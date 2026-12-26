@@ -1,0 +1,383 @@
+// A picture of a space with three dimensions, drawn by the graphics card (M607). A tool shows
+// one in its panel (std/grant, Panel.stage); it looks the same on every system. Pure: this
+// module only says what a scene is.
+//
+//   let stage = (await panel.stage())?
+//   let cube = (await stage.mesh(scene.box(1.0, 1.0, 1.0)))?
+//   await panel.show(scene.view("div#world.w-full.h-full"))
+//   (await stage.draw("world", World(
+//     Camera(Vec3(0.0, 2.0, 5.0), target: Vec3(0.0, 0.0, 0.0)),
+//     things: [Thing(cube, Place(Vec3(0.0, 0.5, 0.0), turn: turnY(0.6)), Look(color: 0xFF7A45FF))]
+//   )))?
+//
+// - The space is std/space's: x right, y up, z towards the viewer; metres and radians. The
+//   front of a triangle is the side its corners go round counter-clockwise on.
+// - Colours are 0xRRGGBBAA as in CSS (sRGB); light is added up and see-through things are
+//   mixed as light is (linear).
+// - A texture's first row is its top; u goes right from 0.0 to 1.0, v down.
+// - Edges are smoothed (four samples a pixel), and what is behind something is hidden.
+//
+// More of it: a Look may shine, glow, show one picture of a sheet (cell) or face the camera;
+// the Sun may cast shadows; Camera.rayAt says what is under the mouse and Camera.spot where
+// a point is in the picture; Place.within puts one thing on another.
+import std/math
+import std/space.{Vec3, Quat, Mat4, Ray, still, up, lookAt, perspective}
+import std/ui/item.{Item, Elem, Element, elementOf}
+
+// Where a scene is shown: an element like any other, sized by CSS and its layout, that may be
+// covered, scrolled, clipped and clicked. spec must give an id, by which Stage.draw names it.
+pub func view(spec: String) -> Item { Elem(Element(...elementOf(spec, []), scene: true)) }
+
+// What a stage gave a number: a mesh, a texture, a crowd. They are kept on the graphics card
+// until dropped, and are of no use to another stage.
+pub struct MeshHandle { pub id: Int }
+pub struct TextureHandle { pub id: Int }
+pub struct CrowdHandle { pub id: Int }
+
+impl MeshHandle {
+  // Stands for something open in this process: not written out (compiler/kept).
+  pub func __kept() -> __Kept { __keptNot() }
+}
+
+impl TextureHandle {
+  // Stands for something open in this process: not written out (compiler/kept).
+  pub func __kept() -> __Kept { __keptNot() }
+}
+
+impl CrowdHandle {
+  // Stands for something open in this process: not written out (compiler/kept).
+  pub func __kept() -> __Kept { __keptNot() }
+}
+
+pub struct World {
+  pub camera: Camera
+  pub things: Array<Object> = []
+  pub sun: Option<Sun> = Some(Sun())
+  pub ambient: Int = 0x59616EFF     // light from everywhere
+  pub background: Int = 0x87CEEBFF  // always opaque
+  pub lamps: Array<Lamp> = []       // at most 8
+  pub fog: Option<Fog> = None
+}
+
+pub struct Camera {
+  pub at: Vec3
+  pub target: Vec3 = Vec3(0.0, 0.0, 0.0)
+  pub up: Vec3 = up
+  pub fov: Float = 1.0471975511965976   // from the bottom of the picture to its top: 60 degrees
+  pub near: Float = 0.1             // nothing nearer than this is seen, nor farther than far
+  pub far: Float = 500.0
+}
+
+// Light from far away, the same everywhere: the way it shines.
+pub struct Sun {
+  pub toward: Vec3 = Vec3(-0.5, -1.0, -0.7)
+  pub color: Int = 0xFFFFFFFF
+  // Things keep its light off what is behind them, up to `reach` metres in front of the
+  // camera: the shorter, the sharper the shadows. Things seen through, unlit or facing the
+  // camera have none; where a texture is cut out, so is the shadow.
+  pub shadows: Bool = false
+  pub reach: Float = 40.0
+}
+
+// Light from a point, weaker with the distance and none from `reach` on.
+pub struct Lamp {
+  pub at: Vec3
+  pub color: Int = 0xFFFFFFFF
+  pub reach: Float = 10.0
+}
+
+// Things fade into the colour from `near` to `far` away from the camera.
+pub struct Fog {
+  pub color: Int
+  pub near: Float
+  pub far: Float
+}
+
+pub enum Object {
+  Thing(MeshHandle, Place, Look)
+  Many(MeshHandle, CrowdHandle, Look)   // one mesh at every place of the crowd
+}
+
+// Where a thing is: made larger, then turned, then moved to its place.
+pub struct Place {
+  pub at: Vec3
+  pub turn: Quat = still
+  pub size: Vec3 = Vec3(1.0, 1.0, 1.0)
+  pub color: Int = 0xFFFFFFFF       // multiplied into the look's
+}
+
+// What a thing is made of. Its colour, the place's, the mesh's and the texture's are
+// multiplied. Pixels of a texture that are less than half there are cut out, unless the look
+// is seeThrough.
+pub struct Look {
+  pub color: Int = 0xFFFFFFFF
+  pub texture: Option<TextureHandle> = None
+  pub unlit: Bool = false           // its colour as it is, whatever the light
+  pub seeThrough: Bool = false      // mixed with what is behind by the colour's alpha; drawn from back to front
+  pub bothSides: Bool = false       // the back of its triangles is seen too
+  pub shine: Float = 0.0            // from 0.0, dull, to 1.0: a small bright spot where a light is mirrored
+  pub glow: Int = 0x000000FF        // light of its own, added whatever the lights: a lamp's bulb, lava, a screen
+  pub part: Part = Part()           // which part of the texture the mesh's uvs are spread over: one picture of a sheet of them
+  pub faceCamera: Bool = false      // its x and y are the camera's right and up, wherever it is: a spark, a tree far away, a mark
+}
+
+// A part of a texture: its top left corner and its size, the whole being 1.0 by 1.0.
+pub struct Part {
+  pub u: Float = 0.0
+  pub v: Float = 0.0
+  pub width: Float = 1.0
+  pub height: Float = 1.0
+}
+
+// Picture number n of a sheet with this many in a row and this many rows, counted from the
+// top left one, by rows.
+pub func cell(n: Int, columns: Int, rows: Int) -> Part {
+  let across = columns.max(1)
+  let down = rows.max(1)
+  Part(u: (n % across).toFloat() / across.toFloat(), v: (n / across % down).toFloat() / down.toFloat(), width: 1.0 / across.toFloat(), height: 1.0 / down.toFloat())
+}
+
+// A place in a picture, from its top left corner.
+pub struct Spot {
+  pub x: Float
+  pub y: Float
+  pub away: Float                   // how far from the camera, along the way it looks
+}
+
+impl Place {
+  // This place when it is said relative to another: a wheel on a car, a hand on an arm. Exact
+  // when the other's size is the same in every direction.
+  pub func within(parent: Place) -> Place {
+    let at = Vec3(self.at.x * parent.size.x, self.at.y * parent.size.y, self.at.z * parent.size.z)
+    Place(
+      parent.at.plus(parent.turn.of(at)), turn: parent.turn.times(self.turn),
+      size: Vec3(self.size.x * parent.size.x, self.size.y * parent.size.y, self.size.z * parent.size.z), color: tinted(self.color, parent.color)
+    )
+  }
+}
+
+// Two colours multiplied, part by part.
+func tinted(a: Int, b: Int) -> Int {
+  let! out = 0
+  for let shift in [24, 16, 8, 0] { out = out | ((((a >> shift) & 255) * ((b >> shift) & 255) + 127) / 255 << shift) }
+  out
+}
+
+// Triangles: three numbers a corner for its place, and three corners a triangle.
+pub struct Mesh {
+  pub positions: Array<Float>
+  pub indices: Array<Int>
+  pub normals: Array<Float> = []    // three numbers a corner; none: made from the triangles (smooth)
+  pub uvs: Array<Float> = []        // two numbers a corner
+  pub colors: Array<Int> = []       // one a corner, 0xRRGGBBAA
+}
+
+impl Mesh {
+  // How far along a ray it first meets this mesh at a place, from either side of a triangle:
+  // what was clicked (Camera.rayAt), what a shot hits, the ground under a thing. Every triangle
+  // is tried, so for a large mesh ask Ray.ball or Ray.box first.
+  pub func hit(ray: Ray, place: Place) -> Option<Float> {
+    // The ray as the mesh sees it; lengths along it stay those of the world.
+    let back = place.turn.back()
+    let size = Vec3(part(place.size.x), part(place.size.y), part(place.size.z))
+    let off = back.of(ray.from.minus(place.at))
+    let from = Vec3(off.x / size.x, off.y / size.y, off.z / size.z)
+    let turned = back.of(ray.way)
+    let way = Vec3(turned.x / size.x, turned.y / size.y, turned.z / size.z)
+    let p = self.positions
+    let corner: (Int) -> Vec3 = k => Vec3(p.at(k * 3) ?? 0.0, p.at(k * 3 + 1) ?? 0.0, p.at(k * 3 + 2) ?? 0.0)
+    let! nearest: Option<Float> = None
+    for let k in 0..self.indices.size() / 3 {
+      match space.meets(from, way, corner(self.indices.get(k * 3)), corner(self.indices.get(k * 3 + 1)), corner(self.indices.get(k * 3 + 2))) {
+        Some(let far) when far < (nearest ?? math.infinity) => { nearest = Some(far) }
+        _ => {}
+      }
+    }
+    nearest
+  }
+}
+
+// A size to divide by.
+func part(size: Float) -> Float { if math.abs(size) < 0.000000001 { 0.000000001 } else { size } }
+
+// What a stage takes at most, on every system.
+pub struct Limits {
+  pub corners: Int = 1048576        // of one mesh
+  pub triangles: Int = 2097152      // of all meshes together
+  pub drawn: Int = 5000000          // triangles in a frame
+  pub places: Int = 100000          // of all crowds together, and of the things in a frame
+  pub draws: Int = 1000             // in a frame; things with the same mesh, texture and kind of look are one
+  pub textureSide: Int = 4096
+  pub textures: Int = 256
+  pub meshes: Int = 4096
+  pub crowds: Int = 1024
+  pub memory: Int = 268435456       // bytes of all of them
+  pub lamps: Int = 8
+  pub views: Int = 4                // scenes in the panel at once
+  pub pixels: Int = 8294400         // of all of them together; larger, they are drawn smaller and stretched
+}
+
+pub let limits: Limits = Limits()
+
+// --- ready-made meshes, their middle at the start ---
+
+pub func box(width: Float, height: Float, depth: Float) -> Mesh {
+  let half = Vec3(width / 2.0, height / 2.0, depth / 2.0)
+  // Each side by the way it faces, and the ways its picture's right and top go.
+  let sides = [
+    Facing(Vec3(1.0, 0.0, 0.0), Vec3(0.0, 0.0, -1.0), Vec3(0.0, 1.0, 0.0)), Facing(Vec3(-1.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0), Vec3(0.0, 1.0, 0.0)),
+    Facing(Vec3(0.0, 1.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 0.0, -1.0)), Facing(Vec3(0.0, -1.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0)),
+    Facing(Vec3(0.0, 0.0, 1.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0)), Facing(Vec3(0.0, 0.0, -1.0), Vec3(-1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0))
+  ]
+  let! out = Mesh([], [])
+  for let s in sides {
+    let first = out.corners()
+    for let c in [Corner(-1.0, -1.0), Corner(1.0, -1.0), Corner(1.0, 1.0), Corner(-1.0, 1.0)] {
+      let p = s.out.plus(s.right.times(c.x)).plus(s.top.times(c.y))
+      out.corner!(Vec3(p.x * half.x, p.y * half.y, p.z * half.z), s.out, (c.x + 1.0) / 2.0, (1.0 - c.y) / 2.0)
+    }
+    out.square!(first, first + 1, first + 2, first + 3)
+  }
+  out
+}
+
+// Flat, facing up.
+pub func plane(width: Float, depth: Float) -> Mesh {
+  let! out = Mesh([], [])
+  for let c in [Corner(-1.0, 1.0), Corner(1.0, 1.0), Corner(1.0, -1.0), Corner(-1.0, -1.0)] {
+    out.corner!(Vec3(c.x * width / 2.0, 0.0, c.y * depth / 2.0), up, (c.x + 1.0) / 2.0, (c.y + 1.0) / 2.0)
+  }
+  out.square!(0, 1, 2, 3)
+  out
+}
+
+// parts: how many pieces go round it.
+pub func sphere(radius: Float, parts: Int = 32) -> Mesh {
+  let round = parts.clamp(3, 512)
+  let high = (round / 2).max(2)
+  let! out = Mesh([], [])
+  for let row in 0..=high {
+    let v = row.toFloat() / high.toFloat()
+    for let k in 0..=round {
+      let u = k.toFloat() / round.toFloat()
+      let a = u * 2.0 * math.pi
+      let ring = math.sin(v * math.pi)
+      let n = Vec3(math.sin(a) * ring, math.cos(v * math.pi), math.cos(a) * ring)
+      out.corner!(n.times(radius), n, u, v)
+    }
+  }
+  for let row in 0..high {
+    for let k in 0..round {
+      let a = row * (round + 1) + k
+      out.square!(a + round + 1, a + round + 2, a + 1, a)
+    }
+  }
+  out
+}
+
+// Standing, with both ends closed.
+pub func cylinder(radius: Float, height: Float, parts: Int = 32) -> Mesh {
+  let round = parts.clamp(3, 512)
+  let! out = Mesh([], [])
+  for let k in 0..=round {
+    let u = k.toFloat() / round.toFloat()
+    let n = Vec3(math.sin(u * 2.0 * math.pi), 0.0, math.cos(u * 2.0 * math.pi))
+    out.corner!(Vec3(n.x * radius, height / 2.0, n.z * radius), n, u, 0.0)
+    out.corner!(Vec3(n.x * radius, -height / 2.0, n.z * radius), n, u, 1.0)
+  }
+  for let k in 0..round { out.square!(k * 2 + 1, k * 2 + 3, k * 2 + 2, k * 2) }
+  for let y in [1.0, -1.0] {
+    let middle = out.corners()
+    out.corner!(Vec3(0.0, y * height / 2.0, 0.0), Vec3(0.0, y, 0.0), 0.5, 0.5)
+    for let k in 0..=round {
+      let a = k.toFloat() / round.toFloat() * 2.0 * math.pi
+      out.corner!(Vec3(math.sin(a) * radius, y * height / 2.0, math.cos(a) * radius), Vec3(0.0, y, 0.0), 0.5 + math.sin(a) / 2.0, 0.5 + y * math.cos(a) / 2.0)
+    }
+    for let k in 1..=round { if y > 0.0 { out.triangle!(middle, middle + k, middle + k + 1) } else { out.triangle!(middle, middle + k + 1, middle + k) } }
+  }
+  out
+}
+
+struct Facing {
+  out: Vec3
+  right: Vec3
+  top: Vec3
+}
+
+struct Corner {
+  x: Float
+  y: Float
+}
+
+impl Mesh {
+  // How many corners it has.
+  pub func corners() -> Int { self.positions.size() / 3 }
+
+  // Adds a corner.
+  pub func corner!(at: Vec3, normal: Vec3, u: Float, v: Float) -> Unit {
+    for let n in [at.x, at.y, at.z] { self.positions.append!(n) }
+    for let n in [normal.x, normal.y, normal.z] { self.normals.append!(n) }
+    self.uvs.append!(u)
+    self.uvs.append!(v)
+  }
+
+  // Adds a triangle of corners, by number: counter-clockwise as seen from its front.
+  pub func triangle!(a: Int, b: Int, c: Int) -> Unit { for let n in [a, b, c] { self.indices.append!(n) } }
+
+  // Adds two that make a square, its corners in the same order.
+  pub func square!(a: Int, b: Int, c: Int, d: Int) -> Unit {
+    self.triangle!(a, b, c)
+    self.triangle!(a, c, d)
+  }
+
+  // The normals, or those of the triangles round each corner together, larger ones counting more.
+  pub func smooth() -> Array<Float> {
+    if self.normals.size() > 0 { return self.normals }
+    let p: (Int) -> Vec3 = k => Vec3(self.positions.get(k * 3), self.positions.get(k * 3 + 1), self.positions.get(k * 3 + 2))
+    let! sums: Array<Float> = Array.filled(self.positions.size(), 0.0)
+    for let t in 0..self.indices.size() / 3 {
+      let a = p(self.indices.get(t * 3))
+      let n = p(self.indices.get(t * 3 + 1)).minus(a).cross(p(self.indices.get(t * 3 + 2)).minus(a))
+      for let k in 0..3 {
+        let at = self.indices.get(t * 3 + k) * 3
+        sums.set!(at, sums.get(at) + n.x)
+        sums.set!(at + 1, sums.get(at + 1) + n.y)
+        sums.set!(at + 2, sums.get(at + 2) + n.z)
+      }
+    }
+    for let k in 0..self.corners() {
+      let n = Vec3(sums.get(k * 3), sums.get(k * 3 + 1), sums.get(k * 3 + 2)).unit()
+      sums.set!(k * 3, n.x)
+      sums.set!(k * 3 + 1, n.y)
+      sums.set!(k * 3 + 2, n.z)
+    }
+    sums
+  }
+}
+
+impl Camera {
+  // Where in the picture a point of the space is seen (a name over a thing, a mark on a map),
+  // for a picture this wide and high; None behind the camera.
+  pub func spot(point: Vec3, width: Float, height: Float) -> Option<Spot> {
+    let away = self.target.minus(self.at).unit().dot(point.minus(self.at))
+    if away <= 0.0 { return None }
+    let seen = self.matrix(width / height).of(point)
+    Some(Spot((seen.x + 1.0) / 2.0 * width, (1.0 - seen.y) / 2.0 * height, away))
+  }
+
+  // What the camera makes of the space, in a picture with this width over height.
+  pub func matrix(aspect: Float) -> Mat4 { perspective(self.fov, aspect, self.near, self.far).times(lookAt(self.at, self.target, above: self.up)) }
+
+  // What lies under a point of the picture: x and y from its top left corner, in the same
+  // units as its width and height (a Drag or a Hover has all four).
+  pub func rayAt(x: Float, y: Float, width: Float, height: Float) -> Ray {
+    let z = self.at.minus(self.target).unit()
+    let view = lookAt(self.at, self.target, above: self.up)
+    let right = Vec3(view.m.get(0), view.m.get(4), view.m.get(8))
+    let top = Vec3(view.m.get(1), view.m.get(5), view.m.get(9))
+    let tall = math.tan(self.fov / 2.0)
+    let across = (2.0 * x / width - 1.0) * tall * width / height
+    let along = (1.0 - 2.0 * y / height) * tall
+    Ray(self.at, right.times(across).plus(top.times(along)).minus(z).unit())
+  }
+}

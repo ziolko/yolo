@@ -1,0 +1,63 @@
+// M112, M113: Option.map changes the value when present; None stays None. With ?? it turns
+// an Option into another type in one line, e.g. an enum variant or a constant. Result has mapOr
+// (the error is dropped).
+import std/test.{expect}
+
+enum Event {
+  Message(String)
+  Ended
+}
+
+func describe(event: Event) -> String {
+  match event {
+    Message(let text) => "message ${text}"
+    Ended => "end"
+  }
+}
+
+func half(n: Int) -> Option<Int> {
+  if n % 2 == 0 { Some(n / 2) } else { None }
+}
+
+test "map with a default" {
+  let some: Option<Int> = Some(20)
+  let none: Option<Int> = None
+  expect((some.map(n => n + 1) ?? 0) == 21)
+  expect((none.map(n => n + 1) ?? 0) == 0)
+  expect((some.map(n => "number ${n}") ?? "none") == "number 20")
+}
+
+test "map to an enum variant" {
+  let text: Option<String> = Some("abc")
+  let gone: Option<String> = None
+  expect(describe(text.map(Message) ?? Ended) == "message abc")
+  expect(describe(gone.map(Message) ?? Ended) == "end")
+}
+
+// Chain: map on map.
+test "map on map" {
+  let some: Option<Int> = Some(20)
+  let none: Option<Int> = None
+  expect((some.map(n => n * 2).map(n => n.toString()) ?? "-") == "40")
+  expect((none.map(n => n * 3) ?? -1) == -1)
+}
+
+test "result map or" {
+  let good: Result<Int, String> = Ok(5)
+  let bad: Result<Int, String> = Err("bad")
+  expect(good.mapOr(n => n * 10, 0) == 50)
+  expect(bad.mapOr(n => n * 10, 0) == 0)
+}
+
+// M162: a step that may itself give nothing is map and flat.
+test "map and flat" {
+  let some: Option<Int> = Some(20)
+  let none: Option<Int> = None
+  let text: Option<String> = Some("abc")
+  expect(some.map(n => half(n)).flat() == Some(10))
+  expect(some.map(n => half(n + 1)).flat() == None)
+  expect(none.map(n => half(n)).flat() == None)
+  expect(some.map(n => half(n)).flat().map(n => half(n)).flat().map(n => half(n)).flat() == None)
+  expect((text.map(t => t.toInt()).flat() ?? -1) == -1)
+  expect((Some("12").map(t => t.toInt()).flat() ?? -1) == 12)
+}

@@ -1,0 +1,5 @@
+func f(x: Option<Int, Int>) -> Int { 0 }
+
+pub func main() -> Unit {
+  print(1)
+}

@@ -1,0 +1,986 @@
+[
+ {
+  "source": "",
+  "want": ""
+ },
+ {
+  "source": "import a",
+  "want": "(import@1 a *)"
+ },
+ {
+  "source": "import a/b.{}",
+  "want": "(import@1 a/b)"
+ },
+ {
+  "source": "import a/b.{C,}",
+  "want": "error E0002 1:15"
+ },
+ {
+  "source": "import a/b.{1}",
+  "want": "error E0002 1:13"
+ },
+ {
+  "source": "import A",
+  "want": "error E0002 1:8"
+ },
+ {
+  "source": "let x = 1\nlet y: Int = 2",
+  "want": "(const -@1 x - (int@1 1))\n(const -@2 y (T Int) (int@2 2))"
+ },
+ {
+  "source": "pub let x = 1 pub let y = 2",
+  "want": "error E0002 1:15"
+ },
+ {
+  "source": "pub impl X {}",
+  "want": "error E0002 1:1"
+ },
+ {
+  "source": "x = 1",
+  "want": "error E0002 1:1"
+ },
+ {
+  "source": "async func f() -> Unit {}",
+  "want": "(func@1 -+async f () () (T Unit) (block@1))"
+ },
+ {
+  "source": "pub async func f() -> Unit {}",
+  "want": "(func@1 pub+async f () () (T Unit) (block@1))"
+ },
+ {
+  "source": "func f() -> async (Int) -> Int {}",
+  "want": "(func@1 - f () () (TF ((T Int)) (T Future (T Int))) (block@1))"
+ },
+ {
+  "source": "func f(x: async (Int) -> Int) -> Unit {}",
+  "want": "(func@1 - f () ((param x (TF ((T Int)) (T Future (T Int))))) (T Unit) (block@1))"
+ },
+ {
+  "source": "func f(a: Int,) -> Unit {}",
+  "want": "error E0002 1:15"
+ },
+ {
+  "source": "func f<>() -> Unit {}",
+  "want": "(func@1 - f () () (T Unit) (block@1))"
+ },
+ {
+  "source": "func f<T,>() -> Unit {}",
+  "want": "error E0002 1:10"
+ },
+ {
+  "source": "func f<S: Seq<Int>, T>(xs: S) -> (T) -> () {}",
+  "want": "error E0002 1:41"
+ },
+ {
+  "source": "func f() -> (Int) {}",
+  "want": "error E0002 1:13"
+ },
+ {
+  "source": "func f() -> Map<> {}",
+  "want": "error E0002 1:13"
+ },
+ {
+  "source": "func f() -> a.B<C, (D, E)> {}",
+  "want": "error E0002 1:20"
+ },
+ {
+  "source": "func F() -> Unit {}",
+  "want": "error E0002 1:6"
+ },
+ {
+  "source": "struct s {}",
+  "want": "error E0002 1:8"
+ },
+ {
+  "source": "struct S { x: Int = 1 }",
+  "want": "(struct@1 - S () (field@1 x (T Int) (int@1 1)))"
+ },
+ {
+  "source": "struct S { let x: Int }",
+  "want": "error E0002 1:12"
+ },
+ {
+  "source": "struct S { x: Int, }",
+  "want": "error E0002 1:20"
+ },
+ {
+  "source": "struct S { x: Int y: Int }",
+  "want": "error E0002 1:19"
+ },
+ {
+  "source": "struct S { x: Int = 1, y: Array<Int> = []\n z: Self }",
+  "want": "(struct@1 - S () (field@1 x (T Int) (int@1 1)) (field@1 y (T Array (T Int)) (array@1)) (field@2 z (T Self) -))"
+ },
+ {
+  "source": "enum E {}",
+  "want": "error E0002 1:10"
+ },
+ {
+  "source": "enum E { A() }",
+  "want": "error E0002 1:10"
+ },
+ {
+  "source": "enum E { A, B(Int, E), }",
+  "want": "error E0002 1:24"
+ },
+ {
+  "source": "enum E { a }",
+  "want": "error E0002 1:10"
+ },
+ {
+  "source": "trait T { func f() -> Unit func g() -> Unit }",
+  "want": "error E0002 1:28"
+ },
+ {
+  "source": "trait T { func f() -> Unit {} }",
+  "want": "error E0002 1:28"
+ },
+ {
+  "source": "trait T { async func f() -> Unit }",
+  "want": "(trait@1 - T () (func@1 -+async f () () (T Unit) -))"
+ },
+ {
+  "source": "trait T<A> {\n  func f<B>(a: A) -> B\n\n  func g() -> Unit\n}",
+  "want": "(trait@1 - T ((tp A -)) (func@2 - f ((tp B -)) ((param a (T A))) (T B) -) (func@4 - g () () (T Unit) -))"
+ },
+ {
+  "source": "impl T for {}",
+  "want": "error E0002 1:12"
+ },
+ {
+  "source": "impl<T> A<T> for B<T> { init() {} func f() -> Unit {} }",
+  "want": "error E0002 1:35"
+ },
+ {
+  "source": "impl A { let x = 1 }",
+  "want": "error E0002 1:10"
+ },
+ {
+  "source": "impl A { init(x: Int) { y = x }\n  func f() -> Unit {}\n}",
+  "want": "(impl@1 () - (T A) (init@1 ((param x (T Int))) (block@1 (set@1 y = (name@1 x)))) (func@2 - f () () (T Unit) (block@2)))"
+ },
+ {
+  "source": "impl A { async func f() -> Unit {} }",
+  "want": "(impl@1 () - (T A) (func@1 -+async f () () (T Unit) (block@1)))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a < b < c\n}",
+  "want": "error E0002 2:15"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a < b == c\n}",
+  "want": "error E0002 2:15"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a < b && c > d || !e\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (bin@2 || (bin@2 && (bin@2 < (name@2 a) (name@2 b)) (bin@2 > (name@2 c) (name@2 d))) (un@2 ! (name@2 e))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a | b ^ c & d << 1 >> 2 >>> 3 + 4 - 5 * 6 / 7 % 8\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (bin@2 | (name@2 a) (bin@2 ^ (name@2 b) (bin@2 & (name@2 c) (bin@2 >>> (bin@2 >> (bin@2 << (name@2 d) (int@2 1)) (int@2 2)) (bin@2 - (bin@2 + (int@2 3) (int@2 4)) (bin@2 % (bin@2 / (bin@2 * (int@2 5) (int@2 6)) (int@2 7)) (int@2 8))))))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a > > b\n}",
+  "want": "error E0002 2:13"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a >= b\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (bin@2 >= (name@2 a) (name@2 b)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a > = b\n}",
+  "want": "error E0002 2:13"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a >>= b\n}",
+  "want": "error E0002 2:13"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = - - a\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (un@2 - (un@2 - (name@2 a))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = !-!a.b?.c()\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (un@2 ! (un@2 - (un@2 ! (call@2 (member@2 (try@2 (member@2 (name@2 a) b)) c) () ())))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = f<Int>(1)\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (call@2 (name@2 f) ((T Int)) ((arg - (int@2 1)))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = f<Int>\n}",
+  "want": "error E0002 2:14"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = f < g > (h)\n}",
+  "want": "error E0002 2:15"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a.b<Map<K, V>>(c)\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (call@2 (member@2 (name@2 a) b) ((T Map (T K) (T V))) ((arg - (name@2 c)))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = (a)<Int>(b)\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (call@2 (name@2 a) ((T Int)) ((arg - (name@2 b)))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = f(a: 1, 2)\n}",
+  "want": "error E0004 2:17"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = f(a: 1, b: g(c: 2))\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (call@2 (name@2 f) () ((arg a (int@2 1)) (arg b (call@2 (name@2 g) () ((arg c (int@2 2))))))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = f(1,)\n}",
+  "want": "error E0002 2:13"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = ()\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (unit@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = (a)\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (name@2 a))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = (a, b)\n}",
+  "want": "error E0002 2:9"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = (a,)\n}",
+  "want": "error E0002 2:12"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = (a) => a\n}",
+  "want": "error E0002 2:9"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = () => (a, b) => _ => c\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (lambda@2 () (lambda@2 (a b) (lambda@2 (_) (name@2 c)))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = (a, 1) => a\n}",
+  "want": "error E0002 2:9"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = (a, b,) => a\n}",
+  "want": "error E0002 2:15"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = async y => y\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (async@2 (lambda@2 (y) (name@2 y))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = await y\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (await@2 (name@2 y)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = spawn Y()\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (spawn@2 (call@2 (upper@2 Y) () ())))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = []\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (array@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = [:]\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (map@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = [1, 2,]\n}",
+  "want": "error E0002 2:15"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = [1: 2, 3]\n}",
+  "want": "error E0002 2:17"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = [a: b, c: d]\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (map@2 ((name@2 a) (name@2 b)) ((name@2 c) (name@2 d))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = [x => x, y => y]\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (array@2 (lambda@2 (x) (name@2 x)) (lambda@2 (y) (name@2 y))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = P(...a, b: 1)\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (copy@2 (upper@2 P) () (name@2 a) (b (int@2 1))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = m.P<Int>(...f(a), b: 1, c: g(...d))\n}",
+  "want": "error E0002 2:37"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = P(...a)\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (copy@2 (upper@2 P) () (name@2 a)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = P(...a, 1)\n}",
+  "want": "error E0004 2:17"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = P(b: 1, ...a)\n}",
+  "want": "error E0004 2:17"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = f(...a, b: 1)\n}",
+  "want": "error E0002 2:10"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a.b(...a, b: 1)\n}",
+  "want": "error E0002 2:12"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = P(...a, ...b)\n}",
+  "want": "error E0004 2:17"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a with {}\n}",
+  "want": "error E0002 2:11"
+ },
+ {
+  "source": "func f() -> Unit {\nlet with: Int = 1\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 with (T Int) (int@2 1))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a.\n}",
+  "want": "error E0002 3:1"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a.B.c\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (member@2 (member@2 (name@2 a) B) c))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = \"a${b +}c\"\n}",
+  "want": "error E0002 2:16"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = \"a${b c}d\"\n}",
+  "want": "error E0002 2:15"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = \"${\"${\"x\"}\"}\"\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (str@2 (str@2 (str@2 (text 120)))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = 1.5 + 2.0e3\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (bin@2 + (float@2 1.5) (float@2 2.0e3)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = 'a' == '\\n'\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (bin@2 == (char@2 97) (char@2 10)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y {}\n}",
+  "want": "error E0002 3:1"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { _ => 1 _ => 2 }\n}",
+  "want": "error E0002 2:26"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { 1 => a, 2 => b, }\n}",
+  "want": "error E0002 2:35"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { let a when a > 1 => a, _ when f => g => g }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (match@2 (name@2 y) (arm@2 (alt (bind a)) (bin@2 > (name@2 a) (int@2 1)) (name@2 a)) (arm@2 (alt _) (name@2 f) (lambda@2 (g) (name@2 g)))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { -1 => a, -b => c }\n}",
+  "want": "error E0002 2:28"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { \"a${b}\" => 1 }\n}",
+  "want": "error E0002 2:19"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { \"\" => 1, 'c' => 2, true => 3, false => 4 }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (match@2 (name@2 y) (arm@2 (alt (pstr)) - (int@2 1)) (arm@2 (alt (pchar 99)) - (int@2 2)) (arm@2 (alt (pbool true)) - (int@2 3)) (arm@2 (alt (pbool false)) - (int@2 4))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { (a) => 1 }\n}",
+  "want": "error E0002 2:19"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { (a, (b, _), C(d, E), m.F, m.G(1)) => 1 }\n}",
+  "want": "error E0002 2:19"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { C(let a, C(let b, _), C(let d, E), m.F, m.G(1)) => 1 }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (match@2 (name@2 y) (arm@2 (alt (pvariant@2 - C (bind a) (pvariant@2 - C (bind b) _) (pvariant@2 - C (bind d) (pvariant@2 - E)) (pvariant@2 m F) (pvariant@2 m G (pint 1)))) - (int@2 1))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor (a, b): Pair in xs {}\n}",
+  "want": "error E0002 2:5"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x: (Int, Int) = y\n}",
+  "want": "error E0002 2:8"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { A() => 1 }\n}",
+  "want": "error E0002 2:20"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match y { m.n => 1 }\n}",
+  "want": "error E0002 2:21"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match (a, b) { (1, 2) => 3 }\n}",
+  "want": "error E0002 2:15"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = match x => x { _ => 1 }\n}",
+  "want": "error E0002 2:17"
+ },
+ {
+  "source": "func f() -> Unit {\nlet 1 = 2\n}",
+  "want": "error E0002 2:5"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x\n}",
+  "want": "error E0002 3:1"
+ },
+ {
+  "source": "func f() -> Unit {\nlet X = 1\n}",
+  "want": "error E0002 2:5"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x: = 1\n}",
+  "want": "error E0002 2:8"
+ },
+ {
+  "source": "func f() -> Unit {\nx = 1\ny += 2\nz -= 3\nw == 4\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (set@2 x = (int@2 1)) (set@3 y += (int@3 2)) (set@4 z -= (int@4 3)) (bin@5 == (name@5 w) (int@5 4))))"
+ },
+ {
+  "source": "func f() -> Unit {\nself.x = 1\nself.y += 2\nself.z -= 3\nself.w == 4\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (assign@2 x = (int@2 1)) (assign@3 y += (int@3 2)) (assign@4 z -= (int@4 3)) (bin@5 == (member@5 (self@5) w) (int@5 4))))"
+ },
+ {
+  "source": "func f() -> Unit {\nself.x.y = 1\n}",
+  "want": "error E0002 2:10"
+ },
+ {
+  "source": "func f() -> Unit {\nself.f() = 1\n}",
+  "want": "error E0002 2:10"
+ },
+ {
+  "source": "func f() -> Unit {\nself = 1\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (set@2 self = (int@2 1))))"
+ },
+ {
+  "source": "func f() -> Unit {\na.b = 1\n}",
+  "want": "error E0002 2:5"
+ },
+ {
+  "source": "func f() -> Unit {\ny += 2\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (set@2 y += (int@2 2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nx *= 2\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (set@2 x = (bin@2 * (name@2 x) (int@2 2)))))"
+ },
+ {
+  "source": "func f!() -> Unit {\nself.n %= a + 1\n}",
+  "want": "(func@1 - f! () () (T Unit) (block@1 (assign@2 n = (bin@2 % (member@2 (self@2) n) (bin@2 + (name@2 a) (int@2 1))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nx <<= 2\n}",
+  "want": "error E0002 2:5"
+ },
+ {
+  "source": "func f() -> Unit {\ndefer { a() }\ndefer b()\n}",
+  "want": "error E0002 3:7"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let x in xs {}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 x - (name@2 xs) - - (block@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let x: Int in xs\n}",
+  "want": "error E0002 3:1"
+ },
+ {
+  "source": "func f() -> Unit {\nfor (a): Int in xs {}\n}",
+  "want": "error E0002 2:5"
+ },
+ {
+  "source": "func f() -> Unit {\nfor (a, (b, _)): (Int, (Int, Int)) in xs while a < b {}\n}",
+  "want": "error E0002 2:5"
+ },
+ {
+  "source": "func f() -> Unit {\nfor X: Int in xs {}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 (pvariant@2 - X) (T Int) (name@2 xs) - - (block@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor _: Int in 0.. {}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 _ (T Int) (int@2 0) (range - -) - (block@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor _: Int in 0.. while a {}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 _ (T Int) (int@2 0) (range - -) (name@2 a) (block@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let i: Int in a..b {}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 i (T Int) (name@2 a) (range - (name@2 b)) - (block@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let i: Int in a..=b while c {}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 i (T Int) (name@2 a) (range incl (name@2 b)) (name@2 c) (block@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let i: Int in a..= {}\n}",
+  "want": "error E0002 3:1"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let i: Int in await xs {}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 i (T Int) (await@2 (name@2 xs)) - - (block@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let i: Int in x => x {}\n}",
+  "want": "error E0002 2:21"
+ },
+ {
+  "source": "func f() -> Unit {\na b\n}",
+  "want": "error E0002 2:3"
+ },
+ {
+  "source": "func f() -> Unit {\na\n  .b()\n  .c\n+ d\n- e\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (bin@5 + (member@4 (call@3 (member@3 (name@2 a) b) () ()) c) (name@5 d)) (un@6 - (name@6 e))))"
+ },
+ {
+  "source": "func f() -> Unit {\n{ { } }\n{}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (block@2 (block@2)) (block@3)))"
+ },
+ {
+  "source": "func f() -> Unit {\nf(x => {\n  a\n  b\n}, {\n  c\n})\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (call@2 (name@2 f) () ((arg - (lambda@2 (x) (block@2 (name@3 a) (name@4 b)))) (arg - (block@5 (name@6 c)))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { 1 | 2 => b, _ => c }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (arm@2 (alt (pint 1)) (alt (pint 2)) - (name@2 b)) (arm@2 (alt _) - (name@2 c)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { A(let x) | B(let x) when x > 1 => x, m.C | D => 0 }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (arm@2 (alt (pvariant@2 - A (bind x))) (alt (pvariant@2 - B (bind x))) (bin@2 > (name@2 x) (int@2 1)) (name@2 x)) (arm@2 (alt (pvariant@2 m C)) (alt (pvariant@2 - D)) - (int@2 0)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a {\n  A\n  | B => 1\n  C |\n  D => 2\n}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (arm@4 (alt (pvariant@3 - A)) (alt (pvariant@4 - B)) - (int@4 1)) (arm@6 (alt (pvariant@5 - C)) (alt (pvariant@6 - D)) - (int@6 2)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { (1, _) | (_, 2) => b, _ => c }\n}",
+  "want": "error E0002 2:11"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { 1 | => b }\n}",
+  "want": "error E0002 2:15"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { | 1 => b }\n}",
+  "want": "error E0002 2:11"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { A(1 | 2) => b }\n}",
+  "want": "error E0002 2:15"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { (1 | 2, 3) => b }\n}",
+  "want": "error E0002 2:11"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a, b { 1, 2 => c, _, _ => d }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (name@2 b) (arm@2 (alt (pint 1) (pint 2)) - (name@2 c)) (arm@2 (alt _ _) - (name@2 d)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a, b, c {\n  A(let x), _, 1 | B, let x, _ when x > 0 => x\n  _, _, _ => 0\n}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (name@2 b) (name@2 c) (arm@3 (alt (pvariant@3 - A (bind x)) _ (pint 1)) (alt (pvariant@3 - B) (bind x) _) (bin@3 > (name@3 x) (int@3 0)) (name@3 x)) (arm@4 (alt _ _ _) - (int@4 0)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a, b { 1 => c }\n}",
+  "want": "error E0002 2:14"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a, b { 1, 2, 3 => c }\n}",
+  "want": "error E0002 2:14"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a, b { 1, 2 | 3 => c }\n}",
+  "want": "error E0002 2:21"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a, { 1 => c }\n}",
+  "want": "error E0002 2:14"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { 1, 2 => c }\n}",
+  "want": "error E0002 2:11"
+ },
+ {
+  "source": "func f() -> Unit {\nf(match a, b { _, _ => 1 }, c)\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (call@2 (name@2 f) () ((arg - (match@2 (name@2 a) (name@2 b) (arm@2 (alt _ _) - (int@2 1)))) (arg - (name@2 c))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = xs.reduce(0, (acc, e) => match acc, e { 0, let y => y, let z, _ => z })\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (call@2 (member@2 (name@2 xs) reduce) () ((arg - (int@2 0)) (arg - (lambda@2 (acc e) (match@2 (name@2 acc) (name@2 e) (arm@2 (alt (pint 0) (bind y)) - (name@2 y)) (arm@2 (alt (bind z) _) - (name@2 z))))))))))"
+ },
+ {
+  "source": "impl A { static func make() -> A { A() } }",
+  "want": "(impl@1 () - (T A) (func@1 static make () () (T A) (block@1 (call@1 (upper@1 A) () ()))))"
+ },
+ {
+  "source": "impl<T> Box<T> {\n  static func empty() -> Box<T> { Box<T>([]) }\n  func size() -> Int { 0 }\n}",
+  "want": "(impl@1 ((tp T -)) - (T Box (T T)) (func@2 static empty () () (T Box (T T)) (block@2 (call@2 (upper@2 Box) ((T T)) ((arg - (array@2)))))) (func@3 - size () () (T Int) (block@3 (int@3 0))))"
+ },
+ {
+  "source": "impl A { static init() {} }",
+  "want": "error E0002 1:17"
+ },
+ {
+  "source": "impl A { static }",
+  "want": "error E0002 1:17"
+ },
+ {
+  "source": "static func f() -> Unit {}",
+  "want": "error E0002 1:1"
+ },
+ {
+  "source": "trait T { static func f() -> Unit }",
+  "want": "(trait@1 - T () (func@1 static f () () (T Unit) -))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet static = 1\n}",
+  "want": "error E0002 2:5"
+ },
+ {
+  "source": "func f() -> Unit {\nlet a: A = A.make()\nlet b: Int = m.A.make(1).x\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 a (T A) (call@2 (member@2 (upper@2 A) make) () ())) (let@3 b (T Int) (member@3 (call@3 (member@3 (member@3 (name@3 m) A) make) () ((arg - (int@3 1)))) x))))"
+ },
+ {
+  "source": "func f() -> Unit {\nif a { b }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (if@2 (name@2 a) (block@2 (name@2 b)) -)))"
+ },
+ {
+  "source": "func f() -> Unit {\nif a { b } else { c }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (if@2 (name@2 a) (block@2 (name@2 b)) (block@2 (name@2 c)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nif a { b } else if c { d } else if e { f } else { g }\n}",
+  "want": "error E0002 2:17"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch { when a => b, when c => { d }, when e => f, _ => g }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (if@2 (name@2 a) (block@2 (name@2 b)) (if@2 (name@2 c) (block@2 (name@2 d)) (if@2 (name@2 e) (block@2 (name@2 f)) (block@2 (name@2 g)))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x: Int = if a > 1 && b { 1 } else { 2 }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x (T Int) (if@2 (bin@2 && (bin@2 > (name@2 a) (int@2 1)) (name@2 b)) (block@2 (int@2 1)) (block@2 (int@2 2))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x: Int = (if a { 1 } else { 2 }) + if b { 3 } else { 4 }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x (T Int) (bin@2 + (if@2 (name@2 a) (block@2 (int@2 1)) (block@2 (int@2 2))) (if@2 (name@2 b) (block@2 (int@2 3)) (block@2 (int@2 4)))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nif a {\n  b\n} else {\n  c\n}\nd\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (if@2 (name@2 a) (block@2 (name@3 b)) (block@4 (name@5 c))) (name@7 d)))"
+ },
+ {
+  "source": "func f() -> Unit {\nif a { b }\nelse { c }\n}",
+  "want": "error E0002 3:1"
+ },
+ {
+  "source": "func f() -> Unit {\nif a { b } else\n{ c }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (if@2 (name@2 a) (block@2 (name@2 b)) (block@3 (name@3 c)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nif a b\n}",
+  "want": "error E0002 2:6"
+ },
+ {
+  "source": "func f() -> Unit {\nif { a }\n}",
+  "want": "error E0002 3:1"
+ },
+ {
+  "source": "func f() -> Unit {\nif a { b } else c\n}",
+  "want": "error E0002 2:17"
+ },
+ {
+  "source": "func f() -> Unit {\nif (a) { b }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (if@2 (name@2 a) (block@2 (name@2 b)) -)))"
+ },
+ {
+  "source": "func f() -> Unit {\nif x => x { b }\n}",
+  "want": "error E0002 2:6"
+ },
+ {
+  "source": "func f() -> Unit {\nelse { a }\n}",
+  "want": "error E0002 2:1"
+ },
+ {
+  "source": "func f() -> Unit {\nlet f: (Int) -> Int = n => if n > 0 { n } else { -n }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 f (TF ((T Int)) (T Int)) (lambda@2 (n) (if@2 (bin@2 > (name@2 n) (int@2 0)) (block@2 (name@2 n)) (block@2 (un@2 - (name@2 n))))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { let b when c => if d { e } else { f }, _ => g }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (arm@2 (alt (bind b)) (name@2 c) (if@2 (name@2 d) (block@2 (name@2 e)) (block@2 (name@2 f)))) (arm@2 (alt _) - (name@2 g)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let x: Int in xs while if a { b } else { c } { d }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 x (T Int) (name@2 xs) - (if@2 (name@2 a) (block@2 (name@2 b)) (block@2 (name@2 c))) (block@2 (name@2 d)))))"
+ },
+ {
+  "source": "func f() -> Unit {",
+  "want": "error E0002 1:19"
+ },
+ {
+  "source": "func f() -> Unit }",
+  "want": "error E0002 1:18"
+ },
+ {
+  "source": "func f() -> Unit { ) }",
+  "want": "error E0002 1:20"
+ },
+ {
+  "source": "func f() -> Unit {\n  let total: Int = 0\n  total += 1\n  total = total - 1\n  total\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 total (T Int) (int@2 0)) (set@3 total += (int@3 1)) (set@4 total = (bin@4 - (name@4 total) (int@4 1))) (name@5 total)))"
+ },
+ {
+  "source": "func f() -> Unit {\n  let x = 1\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (int@2 1))))"
+ },
+ {
+  "source": "let x: Int = 1",
+  "want": "(const -@1 x (T Int) (int@1 1))"
+ },
+ {
+  "source": "func f() -> Unit {\n  var = 1\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (set@2 var = (int@2 1))))"
+ },
+ {
+  "source": "impl C {\n  func bump!(by: Int) -> Unit {\n    self.n += by\n  }\n}",
+  "want": "(impl@1 () - (T C) (func@2 - bump! () ((param by (T Int))) (T Unit) (block@2 (assign@3 n += (name@3 by)))))"
+ },
+ {
+  "source": "func f(c!: Counter, n: Int) -> Unit {\n  c.bump!(n)\n  g(c!, n)\n}",
+  "want": "(func@1 - f () ((param! c (T Counter)) (param n (T Int))) (T Unit) (block@1 (call@2 (member@2 (name@2 c) bump!) () ((arg - (name@2 n)))) (call@3 (name@3 g) () ((arg! - (name@3 c)) (arg - (name@3 n))))))"
+ },
+ {
+  "source": "func f() -> Unit {\n  let ok: Bool = !done(x) && a != b\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 ok (T Bool) (bin@2 && (un@2 ! (call@2 (name@2 done) () ((arg - (name@2 x))))) (bin@2 != (name@2 a) (name@2 b))))))"
+ },
+ {
+  "source": "func f(c!) -> Unit {}",
+  "want": "error E0002 1:10"
+ },
+ {
+  "source": "func f() -> Unit {\n  g(1!)\n  h(a ! b)\n}",
+  "want": "error E0002 3:7"
+ },
+ {
+  "source": "func f() -> Unit {\n  let! total: Int = 0\n  let! c = Counter(0)\n  total += 1\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let!@2 total (T Int) (int@2 0)) (let!@3 c - (call@3 (upper@3 Counter) () ((arg - (int@3 0))))) (set@4 total += (int@4 1))))"
+ },
+ {
+  "source": "let! x: Int = 1",
+  "want": "error E0002 1:1"
+ },
+ {
+  "source": "func f(g: (Buffer!, Int) -> Unit, h: (Int!) -> Bool) -> Unit {\n}",
+  "want": "(func@1 - f () ((param g (TF ((M (T Buffer)) (T Int)) (T Unit))) (param h (TF ((M (T Int))) (T Bool)))) (T Unit) (block@1))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet g = (buf!, n) => buf.push!(n)\nlet h = n! => 1\ng(a!, 2)\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 g - (lambda@2 (buf! n) (call@2 (member@2 (name@2 buf) push!) () ((arg - (name@2 n)))))) (let@3 h - (lambda@3 (n!) (int@3 1))) (call@4 (name@4 g) () ((arg! - (name@4 a)) (arg - (int@4 2))))))"
+ },
+ {
+  "source": "func f(g: (Int, !) -> Unit) -> Unit {\n}",
+  "want": "error E0002 1:17"
+ },
+ {
+  "source": "func f() {}",
+  "want": "error E0002 1:10"
+ },
+ {
+  "source": "trait T { func f() }",
+  "want": "error E0002 1:20"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = await a.b->c!(1)->d<Int>()\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 x - (await@2 (call@2 (send@2 (call@2 (send@2 (member@2 (name@2 a) b) c!) () ((arg - (int@2 1)))) d) ((T Int)) ())))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a->b\n}",
+  "want": "error E0002 3:1"
+ },
+ {
+  "source": "func f() -> Unit {\nlet x = a->B()\n}",
+  "want": "error E0002 2:12"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let i in 0..n {}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 i - (int@2 0) (range - (name@2 n)) - (block@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor _ in xs while ok {}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 _ - (name@2 xs) - (name@2 ok) (block@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let x: in xs {}\n}",
+  "want": "error E0002 2:12"
+ },
+ {
+  "source": "func f() -> Unit {\nwhile a {}\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 _ - (int@2 0) (range - -) (name@2 a) (block@2))))"
+ },
+ {
+  "source": "func f() -> Unit {\nwhile a < n && !done { g() }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 _ - (int@2 0) (range - -) (bin@2 && (bin@2 < (name@2 a) (name@2 n)) (un@2 ! (name@2 done))) (block@2 (call@2 (name@2 g) () ())))))"
+ },
+ {
+  "source": "func f() -> Unit {\nwhile a\n}",
+  "want": "error E0002 3:1"
+ },
+ {
+  "source": "trait Default {\nstatic func default() -> Self\nfunc show() -> String\n}",
+  "want": "(trait@1 - Default () (func@3 - show () () (T String) -) (func@2 static default () () (T Self) -))"
+ },
+ {
+  "source": "trait Default {\nstatic default() -> Self\n}",
+  "want": "error E0002 2:8"
+ },
+ {
+  "source": "let q = sql\"a ${x} b\"",
+  "want": "(const -@1 q - (call@1 (name@1 sql) () ((arg - (array@1 (str@1 (text 97 32)) (str@1 (text 32 98)))) (arg - (array@1 (name@1 x))))))"
+ },
+ {
+  "source": "let q = sql\"\"",
+  "want": "(const -@1 q - (call@1 (name@1 sql) () ((arg - (array@1 (str@1 (text)))) (arg - (array@1)))))"
+ },
+ {
+  "source": "let q = sql \"a\"",
+  "want": "error E0002 1:13"
+ },
+ {
+  "source": "func f(a: Int, b: Int = 2) -> Int { a }",
+  "want": "(func@1 - f () ((param a (T Int)) (param b (T Int) (int@1 2))) (T Int) (block@1 (name@1 a)))"
+ },
+ {
+  "source": "func f(a!: Int = 2) -> Unit { }",
+  "want": "error E0002 1:16"
+ },
+ {
+  "source": "let xs = [\n1,\n2,\n]",
+  "want": "(const -@1 xs - (array@1 (int@2 1) (int@3 2)))"
+ },
+ {
+  "source": "let xs = [1, 2,]",
+  "want": "error E0002 1:16"
+ },
+ {
+  "source": "let x = f(\n1,\n2,\n)",
+  "want": "(const -@1 x - (call@1 (name@1 f) () ((arg - (int@2 1)) (arg - (int@3 2)))))"
+ },
+ {
+  "source": "let x = f(1, 2,)",
+  "want": "error E0002 1:16"
+ },
+ {
+  "source": "trait X {\n  func f<T: Ord>(a: T) -> Unit\n}",
+  "want": "(trait@1 - X () (func@2 - f ((tp T (T Ord))) ((param a (T T))) (T Unit) -))"
+ },
+ {
+  "source": "trait X {\n  func f<T: Ord + Eq, U>(a: T) -> Unit\n}",
+  "want": "(trait@1 - X () (func@2 - f ((tp T (T Ord) + (T Eq)) (tp U -)) ((param a (T T))) (T Unit) -))"
+ },
+ {
+  "source": "trait X {\n  func f<T: Ord +>(a: T) -> Unit\n}",
+  "want": "error E0002 2:18"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { [] => b, [let x] => c, [let x, ..let rest] => d, [Some(let y), ..] => e }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (arm@2 (alt (parray@2)) - (name@2 b)) (arm@2 (alt (parray@2 (bind x))) - (name@2 c)) (arm@2 (alt (parray@2 (bind x) (rest (bind rest)))) - (name@2 d)) (arm@2 (alt (parray@2 (pvariant@2 - Some (bind y)) (rest _))) - (name@2 e)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { [\"set\", [let p, let q], ..] => b, _ => c }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (arm@2 (alt (parray@2 (pstr 115 101 116) (parray@2 (bind p) (bind q)) (rest _))) - (name@2 b)) (arm@2 (alt _) - (name@2 c)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { [..let rest, let x] => b }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (arm@2 (alt (parray@2 (rest (bind rest)) (bind x))) - (name@2 b)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { [let x, ..let rest,] => b }\n}",
+  "want": "error E0002 2:30"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { [let a, ..let m, let y, let z] => b, [.., let x] => c }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (arm@2 (alt (parray@2 (bind a) (rest (bind m)) (bind y) (bind z))) - (name@2 b)) (arm@2 (alt (parray@2 (rest _) (bind x))) - (name@2 c)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { [p, .., q, ..] => d }\n}",
+  "want": "error E0002 2:22"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { Pair(let x, _) => x, [let h, ..let t] => h }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 a) (arm@2 (alt (pvariant@2 - Pair (bind x) _)) - (name@2 x)) (arm@2 (alt (parray@2 (bind h) (rest (bind t)))) - (name@2 h)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch a { [h, ..let] => h }\n}",
+  "want": "error E0002 2:20"
+ },
+ {
+  "source": "func f() -> Unit {\nmatch t { Word(w) => 1, Number(let n) when n > 0 => n }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (match@2 (name@2 t) (arm@2 (alt (pvariant@2 - Word (bind @0))) (bin@2 == (name@2 @0) (name@2 w)) (int@2 1)) (arm@2 (alt (pvariant@2 - Number (bind n))) (bin@2 > (name@2 n) (int@2 0)) (name@2 n)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nif a == Some(let k) && k > 0 { k } else { 0 }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (if@2 (bin@2 && (test@2 (name@2 a) (pvariant@2 - Some (bind k))) (bin@2 > (name@2 k) (int@2 0))) (block@2 (name@2 k)) (block@2 (int@2 0)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nwhile p.next!() == Pair(x, let y) { y }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 _ - (int@2 0) (range - -) (bin@2 && (test@2 (call@2 (member@2 (name@2 p) next!) () ()) (pvariant@2 - Pair (bind @0) (bind y))) (bin@2 == (name@2 @0) (name@2 x))) (block@2 (name@2 y)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet b = t != Word(_)\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 b - (un@2 ! (test@2 (name@2 t) (pvariant@2 - Word _))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nlet b = a == b + 1\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (let@2 b - (bin@2 == (name@2 a) (bin@2 + (name@2 b) (int@2 1))))))"
+ },
+ {
+  "source": "func f() -> Unit {\nif t != Some(let v) { v }\n}",
+  "want": "error E0002 2:9"
+ },
+ {
+  "source": "func f() -> Unit {\nfor let x: Int in xs while x < 3 { x }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 x (T Int) (name@2 xs) - (bin@2 < (name@2 x) (int@2 3)) (block@2 (name@2 x)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor Indexed(let i, _) in xs { i }\n}",
+  "want": "(func@1 - f () () (T Unit) (block@1 (for@2 (pvariant@2 - Indexed (bind i) _) - (name@2 xs) - - (block@2 (name@2 i)))))"
+ },
+ {
+  "source": "func f() -> Unit {\nfor x in xs { x }\n}",
+  "want": "error E0002 2:5"
+ },
+ {
+  "source": "let kept = 1",
+  "want": "(const -@1 kept - (int@1 1))"
+ },
+ {
+  "source": "kept struct S { x: Int = 1 }",
+  "want": "error E0002 1:1"
+ },
+ {
+  "source": "struct S { pub x: Int = 1, y: Int }",
+  "want": "(struct@1 - S () (field@1 pub x (T Int) (int@1 1)) (field@1 y (T Int) -))"
+ },
+ {
+  "source": "struct S { pub pub x: Int }",
+  "want": "error E0002 1:16"
+ }
+]

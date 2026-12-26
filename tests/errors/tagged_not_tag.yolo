@@ -1,0 +1,6 @@
+func first(parts: Array<String>, n: Int) -> Int { n }
+
+pub func main() -> Unit {
+  let x = first"a ${1}"
+  print(x)
+}

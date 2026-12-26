@@ -1,0 +1,5 @@
+pub func main() -> Unit {
+  let a: Option<Int> = Some(1)
+  let b: Option<String> = None
+  print((a ?? b) == None)
+}

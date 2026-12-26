@@ -1,0 +1,33 @@
+// Not a tool: it may import anything. tests/tool/test.js runs it with LANG_SANDBOX=1, the
+// switch the tool app sets (std/toolhost.command), and the operating system must stop
+// every one of these; without the switch they would all work.
+//
+// probe READABLE WRITABLE PORT
+import std/fs
+import std/net
+import std/process
+import std/env
+import std/net/stream.{Connection, Handler}
+
+pub async func main() -> Unit {
+  let args = env.args()
+  shown("read a file", await fs.read(args.get(0)))
+  shown("list a folder", await fs.list(env.get("HOME") ?? "/Users"))
+  shown("write a file", await fs.write("${args.get(1)}/probe.txt", "x".utf8()))
+  shown("connect", await net.connect("127.0.0.1", args.get(2).toInt() ?? 0))
+  shown("listen", net.listen("127.0.0.1", 0, () => spawn Nobody()))
+  shown("run a program", await process.command("/bin/ls", ["/"]).output())
+}
+
+struct Nobody {}
+
+impl Handler for Nobody {
+  async func handle!(connection: Connection) -> Unit {}
+}
+
+func shown<T, E: ToString>(label: String, result: Result<T, E>) -> Unit {
+  match result {
+    Ok(_) => print("${label}: ALLOWED")
+    Err(_) => print("${label}: denied")
+  }
+}

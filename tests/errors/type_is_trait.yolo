@@ -1,0 +1,14 @@
+trait Same {
+  func same(other: Self) -> Bool
+}
+
+struct A { n: Int }
+
+impl Same for A {
+  func same(other: A) -> Bool { self.n == other.n }
+}
+
+pub func main() -> Unit {
+  let x: Same = A(1)
+  print(1)
+}

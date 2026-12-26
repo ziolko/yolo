@@ -1,0 +1,44 @@
+// generic enum and generic struct
+import std/test.{expect}
+
+enum Either<L, R> {
+  Left(L)
+  Right(R)
+}
+
+struct Pair<A, B> {
+  first: A
+  second: B
+}
+
+impl<A, B> Pair<A, B> {
+  func swapped() -> Pair<B, A> { Pair<B, A>(self.second, self.first) }
+}
+
+func describe(e: Either<Int, String>) -> String {
+  match e {
+    Left(let n) => "number ${n}"
+    Right(let s) => "string ${s}"
+  }
+}
+
+test "a generic enum is matched by variant" {
+  let a: Either<Int, String> = Left(7)
+  let b: Either<Int, String> = Right("x")
+  expect(describe(a) == "number 7")
+  expect(describe(b) == "string x")
+}
+
+test "a generic struct method swaps the type arguments" {
+  let p = Pair<Int, String>(1, "one")
+  let q: Pair<String, Int> = p.swapped()
+  expect(q.first == "one")
+  expect(q.second == 1)
+}
+
+test "option compares with none" {
+  let o: Option<Int> = Some(3)
+  let n: Option<Int> = None
+  expect(o != None)
+  expect(n == None)
+}

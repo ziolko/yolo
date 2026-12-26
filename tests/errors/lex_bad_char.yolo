@@ -1,0 +1,3 @@
+pub func main() -> Unit {
+  let x = 1 # 2
+}

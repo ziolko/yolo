@@ -1,0 +1,29 @@
+// helper module for the modules_* tests
+pub struct Point { pub x: Int, pub y: Int }
+
+pub enum Axis { Horizontal, Vertical }
+
+pub let origin = Point(0, 0)
+
+func abs(n: Int) -> Int {
+  if n < 0 {
+    -n
+  } else {
+    n
+  }
+}
+
+pub func distance(a: Point, b: Point) -> Int {
+  abs(a.x - b.x) + abs(a.y - b.y)
+}
+
+pub func along(axis: Axis, p: Point) -> Int {
+  match axis {
+    Horizontal => p.x
+    Vertical => p.y
+  }
+}
+
+impl Point {
+  pub static func unit() -> Point { Point(1, 1) }
+}

@@ -1,0 +1,9 @@
+pub func main() -> Unit {
+  let! total = Var<Int>(0)
+  let add: (Int) -> Unit = x => {
+    let twice: Int = x * 2
+    total.update!(n => n + twice)
+  }
+  add(1)
+  print(total.get())
+}

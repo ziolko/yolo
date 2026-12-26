@@ -1,0 +1,72 @@
+// Closures that do not escape leave what they capture unflagged (M256); those that
+// escape (stored, passed on to a parameter that stores them) still see the old values.
+import std/test.{expect}
+
+struct S {
+  items: Array<Int>
+}
+
+impl S {
+  func mapInPlace!(f: (Int) -> Int) -> Unit {
+    for let i in 0..self.items.size() { self.items.set!(i, f(i)) }
+  }
+}
+
+func run(s0: S) -> S {
+  let! s = s0
+  s.mapInPlace!(i => s0.items.get(0) * 2 + i)
+  s
+}
+
+struct Holder {
+  f: () -> Int
+}
+
+func apply(f: () -> Int) -> Int { f() }
+func twice(f: () -> Int) -> Int { apply(f) + apply(f) }
+func hold(f: () -> Int) -> Holder { Holder(f) }
+func passOn(f: () -> Int) -> Holder { hold(f) }
+func direct(v: Array<Int>) -> Holder { Holder(() => v.get(0)) }
+func viaCall(v: Array<Int>) -> Holder { hold(() => v.get(0)) }
+func viaPass(v: Array<Int>) -> Holder { passOn(() => v.get(0)) }
+func counted(v: Array<Int>) -> Int { twice(() => v.get(0)) }
+
+struct Big {
+  cells: Array<Int>
+  keys: Array<Int>
+}
+
+impl Big {
+  func ok() -> Bool { self.keys.all(k => self.cells.get(k) >= 0) }
+  func step!(i: Int) -> Unit {
+    if self.ok() { self.cells.set!(i % self.cells.size(), i) }
+  }
+}
+
+// A ! call: the closure must see the items from before the call.
+test "a closure in a ! call sees the items from before the call" {
+  let s = run(S([10, 20, 30]))
+  expect(s.items == [20, 21, 22])
+}
+
+test "escaping closures keep the old values" {
+  // Stored, directly and passed on.
+  let! xs = [1, 2, 3]
+  let a = direct(xs)
+  let b = viaCall(xs)
+  let c = viaPass(xs)
+  let n = counted(xs)
+  xs.set!(0, 9)
+  expect(a.f() == 1)
+  expect(b.f() == 1)
+  expect(c.f() == 1)
+  expect(n == 2)
+  expect(xs.get(0) == 9)
+}
+
+// The case that copied: a capture of self in a read made from a ! method.
+test "a capture of self in a read from a ! method" {
+  let! big = Big(Array.filled(100000, 0), [1, 2, 3])
+  for let i in 0..20000 { big.step!(i) }
+  expect(big.cells.get(19999) == 19999)
+}

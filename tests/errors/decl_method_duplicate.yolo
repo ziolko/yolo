@@ -1,0 +1,13 @@
+struct Point { x: Int }
+
+impl Point {
+  func get() -> Int { self.x }
+}
+
+impl Point {
+  func get() -> Int { self.x + 1 }
+}
+
+pub func main() -> Unit {
+  print(1)
+}

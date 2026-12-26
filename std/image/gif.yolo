@@ -1,0 +1,317 @@
+// GIF, read: the inside of std/image for it.
+//
+// A screen size and a table of colours, then pictures that each cover a part of the
+// screen: numbers of colours, packed with LZW in blocks of up to 255 bytes. Before a
+// picture a control block may say which colour number is see-through, how long the
+// picture stays, and what becomes of it when the next one comes. Every frame given
+// here is the whole screen as it looks then.
+
+import std/image/base.{Pixels, Extent, Shot, Shots, Problem, Invalid, rgba, check, checkSize, startsWith, Reader, Writer}
+
+// The rows of a picture in the order the file has them: one after another, or (when
+// interlaced) every eighth, then those between, in four passes.
+func gifRows(height: Int, interlaced: Bool) -> Array<Int> {
+  let! rows: Array<Int> = []
+  let passes = if interlaced { [[0, 8], [4, 8], [2, 4], [1, 2]] } else { [[0, 1]] }
+  for let pass in passes {
+    let! y = pass.get(0)
+    while y < height {
+      rows.append!(y)
+      y += pass.get(1)
+    }
+  }
+  rows
+}
+
+// LZW as GIF has it: codes that grow from `least` + 1 bits to 12, the lowest bits
+// first; the code 1 << least starts the table again, the one after it ends the data.
+struct GifLzw {
+  clear: Int
+  prefix: Array<Int>            // for a code: the code of all but its last number
+  suffix: Array<Int>            // and its last number
+  stack: Array<Int>
+  out: Array<Int>
+  at: Int = 0
+  next: Int
+  bits: Int
+  before: Option<Int> = None    // the code read last
+  first: Int = 0                // the first number of what it stood for
+}
+
+impl GifLzw {
+  func restart!() -> Unit {
+    self.next = self.clear + 2
+    self.bits = gifBits(self.clear) + 1
+    self.before = None
+  }
+
+  func put!(value: Int) -> Unit {
+    if self.at < self.out.size() {
+      self.out.set!(self.at, value)
+      self.at += 1
+    }
+  }
+
+  // One code that is neither clear nor end: what it stands for goes out, and what
+  // came before with the first number of this is a new code.
+  func code!(code: Int) -> Result<Unit, Problem> {
+    match self.before {
+      None => {
+        check(code < self.clear, "GIF: the picture data is damaged")?
+        self.put!(code)
+        self.first = code
+      }
+      Some(let before) => {
+        check(code <= self.next, "GIF: the picture data is damaged")?
+        let! depth = 0
+        // A code not in the table yet is the one before with its own first number.
+        if code >= self.next {
+          self.stack.set!(0, self.first)
+          depth = 1
+        }
+        let! walk = if code >= self.next { before } else { code }
+        while walk >= self.clear && depth < 4096 {
+          self.stack.set!(depth, self.suffix.get(walk))
+          walk = self.prefix.get(walk)
+          depth += 1
+        }
+        self.first = walk
+        self.put!(walk)
+        while depth > 0 {
+          depth -= 1
+          self.put!(self.stack.get(depth))
+        }
+        self.learn!(before)
+      }
+    }
+    self.before = Some(code)
+    Ok(())
+  }
+
+  func learn!(before: Int) -> Unit {
+    if self.next < 4096 {
+      self.prefix.set!(self.next, before)
+      self.suffix.set!(self.next, self.first)
+      self.next += 1
+      if self.next == (1 << self.bits) && self.bits < 12 { self.bits += 1 }
+    }
+  }
+}
+
+// How many bits the number takes when it is a power of two: 4 for 16.
+func gifBits(power: Int) -> Int {
+  let! bits = 0
+  while (1 << bits) < power { bits += 1 }
+  bits
+}
+
+// `count` colour numbers from LZW data whose first codes are `least` + 1 bits long.
+// Data that ends early leaves the rest 0.
+func gifUnpack(data: Bytes, least: Int, count: Int) -> Result<Array<Int>, Problem> {
+  check(least >= 1 && least <= 11, "GIF: the picture data is damaged")?
+  let clear = 1 << least
+  let! lzw = GifLzw(clear, Array.filled(4096, 0), Array.filled(4096, 0), Array.filled(4097, 0), Array.filled(count, 0), next: clear + 2, bits: least + 1)
+  let! held = 0
+  let! have = 0
+  let! at = 0
+  let! going = true
+  while going {
+    while have < lzw.bits && at < data.size() {
+      held = held | (data.get(at).toInt() << have)
+      have += 8
+      at += 1
+    }
+    if have >= lzw.bits {
+      let code = held & ((1 << lzw.bits) - 1)
+      held = held >> lzw.bits
+      have -= lzw.bits
+      match {
+        when code == clear => lzw.restart!()
+        when code == clear + 1 => { going = false }
+        _ => lzw.code!(code)?
+      }
+      if lzw.at >= count { going = false }
+    } else {
+      going = false
+    }
+  }
+  Ok(lzw.out)
+}
+
+// What a control block says about the picture after it.
+struct GifControl {
+  clear: Option<Int>            // the colour number that is see-through
+  delay: Int                    // hundredths of a second
+  after: Int                    // 2: its place is emptied when the next comes; 3: what was there before comes back
+}
+
+// Where a row of a picture is on the screen.
+struct GifSpan {
+  left: Int
+  wide: Int
+}
+
+struct GifReader {
+  r: Reader
+  width: Int = 0
+  height: Int = 0
+  colors: Array<Int> = []       // the table for pictures without their own
+  control: GifControl = GifControl(None, 0, 0)
+  canvas: Array<Int> = []
+  frames: Array<Shot> = []
+  loops: Int = 1
+  ended: Bool = false
+}
+
+impl GifReader {
+  func u16!() -> Result<Int, Problem> {
+    let low = self.r.u8!()?
+    let high = self.r.u8!()?
+    Ok((high << 8) | low)
+  }
+
+  func table!(count: Int) -> Result<Array<Int>, Problem> {
+    let! colors: Array<Int> = []
+    for _ in 0..count {
+      let r = self.r.u8!()?
+      let g = self.r.u8!()?
+      let b = self.r.u8!()?
+      colors.append!(rgba(r, g, b, 255))
+    }
+    Ok(colors)
+  }
+
+  func header!(maxPixels: Int) -> Result<Unit, Problem> {
+    check(startsWith(self.r.data, [71, 73, 70, 56]), "GIF: the file does not start as one")?
+    self.r.skip!(6)?
+    self.width = self.u16!()?
+    self.height = self.u16!()?
+    let packed = self.r.u8!()?
+    self.r.skip!(2)?
+    checkSize(self.width, self.height, maxPixels)?
+    if packed & 0x80 != 0 { self.colors = self.table!(1 << ((packed & 7) + 1))? }
+    Ok(())
+  }
+
+  // Nothing is drawn yet: all see-through.
+  func clear!() -> Unit { self.canvas = Array.filled(self.width * self.height, 0) }
+
+  // The blocks of data up to the empty one, as one piece.
+  func blocks!() -> Result<Bytes, Problem> {
+    let! w = Writer()
+    let! size = self.r.u8!()?
+    while size > 0 {
+      check(size <= self.r.left(), "GIF: the picture ends too early")?
+      w.bytes!(self.r.data.slice(self.r.at, self.r.at + size))
+      self.r.skip!(size)?
+      size = self.r.u8!()?
+    }
+    Ok(w.done())
+  }
+
+  func extension!() -> Result<Unit, Problem> {
+    let kind = self.r.u8!()?
+    let data = self.blocks!()?
+    match kind {
+      0xF9 when data.size() >= 4 => {
+        let packed = data.get(0).toInt()
+        let delay = data.get(1).toInt() | (data.get(2).toInt() << 8)
+        self.control = GifControl(if packed & 1 != 0 { Some(data.get(3).toInt()) } else { None }, delay, (packed >> 2) & 7)
+      }
+      // "NETSCAPE2.0", then 1 and how many more times to play: 0 for without end.
+      0xFF when data.size() >= 14 && data.get(11).toInt() == 1 => {
+        let more = data.get(12).toInt() | (data.get(13).toInt() << 8)
+        self.loops = if more == 0 { 0 } else { more + 1 }
+      }
+      _ => {}
+    }
+    Ok(())
+  }
+
+  // One picture: drawn over the screen, which is then a frame.
+  func picture!() -> Result<Unit, Problem> {
+    let left = self.u16!()?
+    let top = self.u16!()?
+    let wide = self.u16!()?
+    let high = self.u16!()?
+    let packed = self.r.u8!()?
+    let colors = if packed & 0x80 != 0 { self.table!(1 << ((packed & 7) + 1))? } else { self.colors }
+    let least = self.r.u8!()?
+    let data = self.blocks!()?
+    check(wide * high <= self.width * self.height * 4, "GIF: a picture larger than its screen")?
+    let numbers = gifUnpack(data, least, wide * high)?
+    let before = self.canvas
+    let rows = gifRows(high, packed & 0x40 != 0)
+    for let row in rows.enumerate() {
+      let y = top + row.item
+      if y < self.height { self.row!(numbers, row.index * wide, colors, GifSpan(left, wide), y) }
+    }
+    self.frames.append!(Shot(Pixels(self.width, self.height, self.canvas), self.control.delay * 10))
+    match self.control.after {
+      2 => {
+        for let y in top..(top + high).min(self.height) {
+          for let x in left..(left + wide).min(self.width) { self.canvas.set!(y * self.width + x, 0) }
+        }
+      }
+      3 => { self.canvas = before }
+      _ => {}
+    }
+    self.control = GifControl(None, 0, 0)
+    Ok(())
+  }
+
+  // A row of colour numbers from `from` onto row y of the screen; `span` is where
+  // the row starts and how many it has.
+  func row!(numbers: Array<Int>, from: Int, colors: Array<Int>, span: GifSpan, y: Int) -> Unit {
+    for let i in 0..span.wide.min(self.width - span.left) {
+      let number = numbers.get(from + i)
+      if Some(number) != self.control.clear && number < colors.size() { self.canvas.set!(y * self.width + span.left + i, colors.get(number)) }
+    }
+  }
+
+  func block!() -> Result<Unit, Problem> {
+    match self.r.u8!()? {
+      0x21 => self.extension!()
+      0x2C => self.picture!()
+      0x3B => {
+        self.ended = true
+        Ok(())
+      }
+      _ => Err(Invalid("GIF: an unknown block"))
+    }
+  }
+}
+
+// A GIF file's frames, at most `most` of them, each the whole screen. A file cut
+// short gives the frames that were whole.
+pub func gifFrames(data: Bytes, maxPixels: Int, most: Int) -> Result<Shots, Problem> {
+  let! reader = GifReader(r: Reader(data: data))
+  reader.header!(maxPixels)?
+  reader.clear!()
+  let room = (maxPixels / (reader.width * reader.height)).max(1).min(most)
+  let! failed: Option<Problem> = None
+  while !reader.ended && failed == None && reader.frames.size() < room {
+    match reader.block!() {
+      Ok(_) => {}
+      Err(let e) => { failed = Some(e) }
+    }
+  }
+  match failed, reader.frames.size() {
+    Some(let e), 0 => Err(e)
+    None, 0 => Err(Invalid("GIF: no picture in the file"))
+    _, _ => Ok(Shots(reader.width, reader.height, reader.frames, reader.loops))
+  }
+}
+
+// The first frame of a GIF file.
+pub func decodeGif(data: Bytes, maxPixels: Int) -> Result<Pixels, Problem> {
+  let found = gifFrames(data, maxPixels, 1)?
+  found.frames.at(0).map(frame => frame.picture).okOr(Invalid("GIF: no picture in the file"))
+}
+
+// The size of the screen a GIF file's header says.
+pub func gifSize(data: Bytes) -> Result<Extent, Problem> {
+  let! reader = GifReader(r: Reader(data: data))
+  reader.header!(1 << 60)?
+  Ok(Extent(reader.width, reader.height))
+}

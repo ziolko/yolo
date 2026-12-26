@@ -1,0 +1,115 @@
+// Actors, step 1: spawn, messages, Future and await in a free async func
+struct Counter {
+  count: Int = 0
+  log: Array<String> = []
+}
+
+impl Counter {
+  func inc!() -> Unit { self.count += 1 }
+  func add!(n: Int) -> Int {
+    self.count += n
+    self.count
+  }
+  func note!(text: String) -> Unit { self.log = self.log.append(text) }
+  func get() -> Int { self.count }
+  func notes() -> String { self.log.join(",") }
+  func show() -> Unit { print(self.log.join(",")) }
+}
+
+struct Relay {
+  target: Actor<Counter>
+}
+
+impl Relay {
+  func forward(n: Int) -> Future<Int> { self.target->add!(n) }
+  func poke() -> Unit {
+    self.target->note!("poke")
+  }
+}
+
+struct Buffer {
+  data: Array<Int> = []
+}
+
+impl Buffer {
+  func push!(x: Int) -> Unit { self.data = self.data.append(x) }
+  func size() -> Int { self.data.size() }
+}
+
+struct Store {
+  kept: Buffer = Buffer()
+}
+
+impl Store {
+  func keep!(buf: Buffer) -> Unit { self.kept = buf }
+  func grow!() -> Unit { self.kept.push!(0) }
+  func size() -> Int { self.kept.size() }
+  func take() -> Buffer { self.kept }
+}
+
+async func twice(c: Actor<Counter>) -> Int {
+  let first: Int = await c->add!(10)
+  let second: Int = await c->add!(10)
+  first + second
+}
+
+func send(c: Actor<Counter>, text: String) -> Unit {
+  c->note!(text)                        // send without waiting, in a plain func
+}
+
+pub async func main() -> Unit {
+  let c = spawn Counter()
+  await c->inc!()
+  await c->inc!()
+  print(await c->get())
+
+  // messages go in send order, await does not have to
+  let a: Future<Int> = c->add!(5)
+  let b: Future<Int> = c->add!(100)
+  print(await b)
+  print(await a)
+  print(await a)                       // the same future may be awaited many times
+
+  // free async func
+  print(await twice(c))
+
+  // an actor calls another actor and returns its future; through -> it is one
+  // future, not a future in a future (M108)
+  let relay = spawn Relay(c)
+  let inner: Future<Int> = relay->forward(1)
+  print(await inner)
+
+  // spawn of an existing value: the actor and the value live separately
+  let! local = Counter()
+  local.inc!()
+  let copy: Actor<Counter> = spawn local
+  local.inc!()
+  await copy->add!(40)
+  print("${local.get()} ${await copy->get()}")
+
+  // arguments and results are copies
+  let! buf = Buffer()
+  buf.push!(1)
+  let store = spawn Store()
+  await store->keep!(buf)
+  buf.push!(2)
+  await store->grow!()
+  let! taken: Buffer = await store->take()
+  taken.push!(3)
+  taken.push!(4)
+  print("${buf.size()} ${await store->size()} ${taken.size()}")
+
+  // actor references in a collection
+  let all: Array<Actor<Counter>> = [c, copy]
+  let! sum: Int = 0
+  for let one: Actor<Counter> in all { sum += await one->get() }
+  print(sum)
+
+  // sent without waiting runs before a later await and before the program ends
+  send(c, "a")
+  relay->poke()
+  send(c, "b")
+  print(await c->notes())
+  send(c, "end")
+  c->show()
+}

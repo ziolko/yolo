@@ -1,0 +1,296 @@
+// Assembling the program: functions from emit.yolo and type functions from support.yolo go
+// into parts, each of which is a separate LLVM module.
+import compiler/ir.{TypeDef, TArray, TStruct, Export, Module, Ref}
+import compiler/layout.{immortal}
+import compiler/llvm.{ty, zeroText, valueText, retType, sigOf, Sig, counters, declarations}
+import compiler/common.{Common, commonOf, builtinTypes}
+import compiler/support.{maker, releaseMany, destructors, drops, shapes}
+import compiler/emit.{Made, functions}
+
+// Function lang_NAME visible to the runtime, calling a module function.
+func exported(types: Array<TypeDef>, target: String, one: Export, sig: Sig) -> String {
+  let params = sig.params.enumerate().map(p => "${ty(types, p.item)} %p${p.index}")
+  let call = "call ${retType(types, sig.results)} ${target}(${params.join(", ")})"
+  let body = match sig.results.size() { 0 => "  ${call}\n  ret void", _ => "  %r = ${call}\n  ret ${retType(types, sig.results)} %r" }
+  "define ${retType(types, sig.results)} @lang_${one.name}(${params.join(", ")}) {\n${body}\n}"
+}
+
+// A large program comes out in several parts: each is a separate LLVM module, so
+// clang++ can build them at once, one per core (the compiler compiling itself:
+// 15 s as one module, 1.5 s in parts). One part gets roughly
+// this many bytes of function text; a smaller program is one part.
+//
+// The text of a part should depend only on the functions in it, so that after a small change
+// of the program most parts come out unchanged and do not need to be rebuilt:
+// - a function goes to the part determined by its label, and within a part functions
+//   lie in label order;
+// - a part declares only what it uses;
+// - everything that depends on type numbers (tables for the runtime, destructors, type
+//   numbers, constant variant objects) is in a separate, first part.
+let partBytes: Int = 600000
+
+func partOf(label: String, count: Int) -> Int {
+  let! hash = 0
+  for let b in label.utf8() { hash = (hash * 31 + b.toInt()) % 1000003 }
+  hash % count
+}
+
+// What decides each function's part (M250): the module its body is written in (the first
+// part of its name, "js/runtime/interp:..."; a generic function's after "f:"), so that the
+// functions of one module, which call each other most, can be inlined into each other.
+// A module larger than two parts (the instances of std/prelude's generic functions, a large
+// module of the browser) would make one part that holds up the build, so its functions
+// go by their labels, as do the functions the compiler makes (box:, rt:, awaited:).
+func placeKeys(mades: Array<Made>) -> Array<String> {
+  let modules = mades.map(one => moduleOf(one))
+  let! sizes: Map<String, Int> = mapOf([])
+  for let one in mades.enumerate() {
+    let module = modules.get(one.index)
+    sizes.set!(module, sizes.get(module, default: 0) + one.item.text.utf8().size())
+  }
+  mades.enumerate().map(one => {
+    let module = modules.get(one.index)
+    if module != "" && sizes.get(module, default: 0) <= 2 * partBytes { module } else { one.item.label }
+  })
+}
+
+// The module of a function written in the program, "" for one the compiler makes.
+func moduleOf(one: Made) -> String {
+  let name = one.name.stripPrefix("f:") ?? one.name
+  match name.splitOnce(":") {
+    Some(let split) when split.before.contains("/") => split.before
+    _ => ""
+  }
+}
+
+func hostLines(m: Module) -> Array<String> {
+  m.imports.map(one => {
+    let sig = sigOf(m.types.get(one.type))
+    "declare ${retType(m.types, sig.results)} @host_${one.name}(${sig.params.map(t => ty(m.types, t)).join(", ")})"
+  })
+}
+
+// Declaration of the program function with number index (counted together with host functions).
+func declared(m: Module, common: Common, index: Int) -> String {
+  let sig = common.infos.get(common.funcTypes.get(index)).sig
+  "declare hidden ${retType(m.types, sig.results)} ${common.funcName(index)}(${sig.params.map(t => ty(m.types, t)).join(", ")})"
+}
+
+// Part with the tables: global variables, type numbers, constant variant objects,
+// destructors, tables and functions for the runtime. own: visibility (internal when the program
+// is one part; otherwise hidden and declarations of the called functions).
+func tableLines(m: Module, common: Common, shape: String, check: Bool, mades: Array<Made>, own: String, nums: Array<Int>) -> Array<String> {
+  let! parts = [shape]
+  for let one in m.globals.enumerate() {
+    // A module constant computed by the compiler (M338): its value, and nothing writes it.
+    match m.globalValues.find(one.index) {
+      Some(let value) => { parts.append!("@g.${m.globalLabels.get(one.index)} = ${own} constant ${ty(m.types, one.item)} ${valueText(value)}") }
+      None => { parts.append!("@g.${m.globalLabels.get(one.index)} = ${own} global ${ty(m.types, one.item)} ${zeroText(one.item)}") }
+    }
+  }
+  let! tags: Set<Int> = setOf([])
+  for let one in mades { for let key in one.tags { tags.add!(key) } }
+  for let key in tags.toArray() {
+    parts.append!("${common.tagName(key / 65536, key % 65536)} = ${own} global <{ i32, i32, i32, i32 }> <{ i32 ${immortal}, i32 ${nums.get(key / 65536)}, i32 ${key % 65536}, i32 0 }>, align 8")
+  }
+  let! empties: Set<Int> = setOf([])
+  for let one in mades { for let type in one.empties { empties.add!(type) } }
+  for let type in empties.toArray() { parts.append!(emptyArray(m, common, type, own, nums)) }
+  for let one in m.types.enumerate() {
+    match one.item {
+      TStruct(_, _) | TArray(_) when one.index >= builtinTypes => parts.append!("@tid.${m.typeLabels.get(one.index)} = ${own} constant i32 ${nums.get(one.index)}")
+      _ => {}
+    }
+  }
+  for let one in destructors(common) { parts.append!(one) }
+  parts.append!(drops(common, nums))
+  for let one in m.exports {
+    if own != "internal" { parts.append!(declared(m, common, one.index)) }
+    parts.append!(exported(m.types, common.funcName(one.index), one, common.infos.get(common.funcTypes.get(one.index)).sig))
+  }
+  parts.append!("@lang_check = constant i32 ${if check { 1 } else { 0 }}")
+  let start = match m.start {
+    Some(let index) => "${if own != "internal" { "${declared(m, common, index)}\n" } else { "" }}define void @lang_init() {\n  call void ${common.funcName(index)}()\n  ret void\n}"
+    None => "define void @lang_init() {\n  ret void\n}"
+  }
+  parts.append(start)
+}
+
+// The constant empty array of a box type (emit's isEmptyBox): the box (count, type,
+// buffer, size 0, the "shared" flag 1, no trie, writes 0) and its buffer of length 0.
+let emptyShape: String = "<{ i32, i32, ptr, i32, i32, ptr, i32, i32 }>"
+
+func emptyArray(m: Module, common: Common, type: Int, own: String, nums: Array<Int>) -> String {
+  let buffer = match common.fieldsOf(type).get(0) {
+    Ref(let arr) => arr
+    _ => 0
+  }
+  let name = common.emptyName(type)
+  let items = "${name}.items = private global <{ i32, i32, i32, i32 }> <{ i32 ${immortal}, i32 ${nums.get(buffer)}, i32 0, i32 0 }>, align 8"
+  "${items}\n${name} = ${own} global ${emptyShape} <{ i32 ${immortal}, i32 ${nums.get(type)}, ptr ${name}.items, i32 0, i32 1, ptr null, i32 0, i32 0 }>, align 8"
+}
+
+// Functions of one part in label order, with struct creation and freeing of
+// variable groups that they use. order: function numbers of this part (as in mades);
+// copies: those of them that another part holds (see copiesFor).
+// visible: the functions another part refers to (seen), the rest are internal.
+func funcLines(common: Common, mades: Array<Made>, order: Array<Int>, visible: Set<Int>, copies: Set<Int>) -> Array<String> {
+  let! parts: Array<String> = []
+  let! makers: Set<Int> = setOf([])
+  let! releases: Set<Int> = setOf([])
+  for let at in order {
+    let one = mades.get(at)
+    let linkage = match {
+      when copies.contains(at) => "available_externally hidden"
+      when visible.contains(at) => "hidden"
+      _ => "internal"
+    }
+    let text = match one.text.splitOnce(") #0") {
+      Some(let split) when inlined(one) => "${split.before}) #2${split.after}"
+      _ => one.text
+    }
+    parts.append!("; ${one.name}\ndefine ${linkage} ${text}")
+    for let type in one.makers { makers.add!(type) }
+    for let size in one.releases { releases.add!(size) }
+  }
+  let labels = common.typeLabels
+  let! byLabel: Map<String, Int> = mapOf([])
+  for let type in makers.toArray() { byLabel.set!(labels.get(type), type) }
+  for let label in makers.toArray().map(type => labels.get(type)).sorted() { parts.append!("define internal ${maker(common, byLabel.get(label, default: 0))}") }
+  for let size in releases.toArray().sorted() { parts.append!("define internal ${releaseMany(common, size)}") }
+  parts
+}
+
+// Declarations of what the part's functions use and what lies in other parts.
+func needLines(m: Module, common: Common, mades: Array<Made>, order: Array<Int>) -> Array<String> {
+  let first = m.imports.size()
+  let mine = setOf(order.map(at => at + first))
+  let! called: Set<Int> = setOf([])
+  let! globals: Set<Int> = setOf([])
+  let! typeIds: Set<Int> = setOf([])
+  let! tags: Set<Int> = setOf([])
+  let! empties: Set<Int> = setOf([])
+  for let at in order {
+    let one = mades.get(at)
+    for let index in one.called { if index >= first && !mine.contains(index) { called.add!(index) } }
+    for let index in one.globals { globals.add!(index) }
+    for let type in one.typeIds { typeIds.add!(type) }
+    for let type in one.makers { typeIds.add!(type) }
+    for let key in one.tags { tags.add!(key) }
+    for let type in one.empties { empties.add!(type) }
+  }
+  let! parts: Array<String> = []
+  for let index in called.toArray() { parts.append!(declared(m, common, index)) }
+  for let index in globals.toArray() {
+    match m.globalValues.find(index) {
+      // A computed constant (M338): a copy of its own in this part, so that reads fold.
+      Some(let value) => { parts.append!("@g.${m.globalLabels.get(index)} = internal constant ${ty(m.types, m.globals.get(index))} ${valueText(value)}") }
+      None => { parts.append!("@g.${m.globalLabels.get(index)} = external hidden global ${ty(m.types, m.globals.get(index))}") }
+    }
+  }
+  for let type in typeIds.toArray() { parts.append!("@tid.${m.typeLabels.get(type)} = external hidden constant i32") }
+  for let key in tags.toArray() { parts.append!("${common.tagName(key / 65536, key % 65536)} = external hidden global <{ i32, i32, i32, i32 }>") }
+  for let type in empties.toArray() { parts.append!("${common.emptyName(type)} = external hidden global ${emptyShape}") }
+  parts.sorted()
+}
+
+// The small functions of the array runtime (box:get, box:put and others) are called in the
+// hottest loops, and a call to another part cannot be inlined. A part gets a copy of each
+// one it calls that another part holds, as available_externally: LLVM may inline it but
+// does not emit it, like an inline function of a C++ header.
+let copiedBytes: Int = 3000
+
+func copiesFor(m: Module, mades: Array<Made>, mine: Array<Int>) -> Array<Int> {
+  let first = m.imports.size()
+  let own = setOf(mine)
+  let! copies: Set<Int> = setOf([])
+  // A copy's own callees get copies too (M367): Heap.shape copied without Heap.at,
+  // which it calls, still calls into another part. The part's functions, then each
+  // copy found, in the order found.
+  let! found: Array<Int> = []
+  let! i = 0
+  while i < mine.size() + found.size() {
+    let at = if i < mine.size() { mine.get(i) } else { found.get(i - mine.size()) }
+    for let index in mades.get(at).called {
+      let callee = index - first
+      if callee >= 0 && !own.contains(callee) && !copies.contains(callee) && copyable(mades.get(callee)) {
+        copies.add!(callee)
+        found.append!(callee)
+      }
+    }
+    i += 1
+  }
+  copies.toArray().sorted()
+}
+
+// Small functions of the program itself too (M219): a method that reads a character or
+// moves a scanner (Str.unit, peek, advance in the JSON parser) costs more as a call to
+// another part than its body does. The limit is that of inlined (M367): what is always
+// inlined in its own part is inlined in the others too.
+let copiedSmallBytes: Int = 2500
+
+// A function this small is always inlined, where it is called in its own part or has
+// a copy: LLVM's own measure turns down a method like reg of the JS interpreter (two
+// array reads, each with a cold call), whose call costs more than its body.
+func inlined(one: Made) -> Bool { one.text.utf8().size() <= 2500 && !one.name.startsWith("box:") }
+
+func copyable(one: Made) -> Bool {
+  let size = one.text.utf8().size()
+  if one.name.startsWith("box:") { size <= copiedBytes } else { size <= copiedSmallBytes }
+}
+
+// The functions a part refers to that another part holds, and those the first part's
+// tables call (exports, the start): the others are internal (M250), so LLVM may put a
+// function called once into its caller and drop one it no longer calls.
+func seenElsewhere(m: Module, mades: Array<Made>, parts: Array<Array<Int>>, copies: Array<Array<Int>>) -> Set<Int> {
+  let first = m.imports.size()
+  let! seen: Set<Int> = setOf(m.exports.map(one => one.index - first))
+  if m.start == Some(let index) { seen.add!(index - first) }
+  for let part in 0..parts.size() {
+    let mine = setOf(parts.get(part))
+    for let at in parts.get(part).concat(copies.get(part)) {
+      for let index in mades.get(at).called {
+        let callee = index - first
+        if callee >= 0 && !mine.contains(callee) { seen.add!(callee) }
+      }
+    }
+  }
+  seen
+}
+
+// check: freed memory is poisoned, and a write to a constant object is a failure.
+// Result: parts of the program (described above, at partBytes).
+pub func emit(m: Module, check: Bool, counts: Bool = false) -> Array<Bytes> {
+  let common = commonOf(m, check, counts)
+  // A type's number is its index.
+  let nums = Array.generate(m.types.size(), i => i)
+  let mades = functions(m, common)
+  let! total = 0
+  for let one in mades { total += one.text.utf8().size() }
+  let count = if total < 2 * partBytes { 1 } else { total / partBytes }
+  // Functions in label order.
+  let! byLabel: Map<String, Int> = mapOf([])
+  for let one in mades.enumerate() { byLabel.set!(one.item.label, one.index) }
+  let order = mades.map(one => one.label).sorted().map(label => byLabel.get(label, default: 0))
+  let shape = shapes(m, common, nums)
+  let head = [declarations, counters(check)].concat(hostLines(m))
+  match count {
+    1 => {
+      let lines = head.concat(tableLines(m, common, shape, check, mades, "internal", nums)).concat(funcLines(common, mades, order, setOf([]), setOf([])))
+      [lines.append("").join("\n").utf8()]
+    }
+    _ => {
+      let! out = [head.concat(tableLines(m, common, shape, check, mades, "hidden", nums)).append("").join("\n").utf8()]
+      let keys = placeKeys(mades)
+      let parts = Array.generate(count, part => order.filter(at => partOf(keys.get(at), count) == part))
+      let copies = parts.map(mine => copiesFor(m, mades, mine))
+      let visible = seenElsewhere(m, mades, parts, copies)
+      for let part in 0..count {
+        let all = parts.get(part).concat(copies.get(part))
+        let lines = head.append("@lang_flag_at = external constant i32").concat(needLines(m, common, mades, all)).concat(funcLines(common, mades, all, visible, setOf(copies.get(part))))
+        out.append!(lines.append("").join("\n").utf8())
+      }
+      out
+    }
+  }
+}

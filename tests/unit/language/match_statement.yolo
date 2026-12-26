@@ -1,0 +1,37 @@
+// A match that is a statement, not the last one of its block, discards the values of its
+// arms as the last statement does (M136): arms may then have different types.
+import std/test.{expect}
+
+test "match arms of different types in a for loop" {
+  let! xs: Array<Int> = []
+  let! n = 0
+  let! seen: Array<String> = []
+  for let c in "a1b".chars() {
+    match c {
+      'a' => xs.append!(1)
+      '1' => xs.size()
+      _ => { n += 1 }
+    }
+    seen.append!("${xs.size()} ${n}")
+  }
+  if n > 0 {
+    "text"
+  } else {
+    0
+  }
+  expect(seen == ["1 0", "1 0", "1 1"])
+}
+
+// The body of a loop expects Unit too.
+test "match arms of different types in a while loop" {
+  let! log: Array<Int> = []
+  let! i = 0
+  while i < 3 {
+    match i {
+      0 => i.toString()
+      _ => log.append!(i)
+    }
+    i += 1
+  }
+  expect(log == [1, 2])
+}

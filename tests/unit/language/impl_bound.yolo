@@ -1,0 +1,21 @@
+// impl with a parameter bound: ToString for Box<T> only when T has ToString
+import std/test.{expect}
+
+struct Box<T> {
+  item: T
+}
+
+impl<T: ToString> ToString for Box<T> {
+  func toString() -> String { "Box(${self.item})" }
+}
+
+func describe<T: ToString>(x: T) -> String { "<${x}>" }
+
+test "a box of a printable item is printable" {
+  expect("${Box<Int>(1)}" == "Box(1)")
+  expect("${Box<Box<String>>(Box<String>("a"))}" == "Box(Box(a))")
+}
+
+test "a bounded box meets the bound of a generic function" {
+  expect(describe(Box<Float>(1.5)) == "<Box(1.5)>")
+}

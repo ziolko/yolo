@@ -1,0 +1,23 @@
+// The code blocks of an agent's answer, with a button that copies them (M589).
+import workshop/chat/markdown.{copyable, markdownCss}
+import std/test.{expect}
+import std/ui.{Action, Clicked, headless}
+import std/window.{MouseDown, MouseUp, LeftButton, Point}
+
+test "the button gives the code as it is written, and says when it was copied" {
+  let answer = "Run this:\n\n```sh\necho a: b\n  echo c\n```\n"
+  let code = "echo a: b\n  echo c"
+  let! screen = match await headless(400, 300, 2, markdownCss) {
+    Ok(let made) => made
+    Err(let e) => panic(e)
+  }
+  screen.draw!(copyable(answer, None))
+  let! clicked: Array<Action> = []
+  for let y in 0..60 {
+    let p = Point(380, y * 2)
+    if clicked.size() == 0 { clicked = screen.handle!(MouseDown(LeftButton, p)).concat(screen.handle!(MouseUp(LeftButton, p))) }
+  }
+  expect(clicked == [Clicked("copy:${code}")])
+  screen.copy!(code)
+  expect(screen.copied == Some(code))
+}

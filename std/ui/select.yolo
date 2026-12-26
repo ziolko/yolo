@@ -1,0 +1,195 @@
+// std/ui/select: text selected with the mouse across a view (M542), as on a page. A
+// selection is held by what it covers, not by where that is: the key of a text's box,
+// the run in it and the character there. So it stays on its words when the view is
+// drawn again, scrolled or made wider. It lies in one scope: the outermost scroller the
+// mouse went down in (a conversation), or the whole view.
+
+import std/math
+import std/line.{LineEdit}
+import std/ui/layout.{Box, kidsOf, sourceOf}
+import std/ui/style.{NoDisplay}
+import std/ui/text.{Fonts, faceOf}
+
+// Before character `at` of run `run` in the text of the box with this key.
+pub struct Place {
+  pub box: String
+  pub run: Int
+  pub at: Int
+}
+
+pub struct Selection {
+  pub scope: String                 // the key of the box it lies in
+  pub anchor: Place                 // where it started
+  pub head: Place                   // where the mouse is
+}
+
+// The part of one box's text that is selected.
+pub struct Marked {
+  pub from: Place
+  pub to: Place
+}
+
+impl Marked {
+  // The selected characters of a piece of text of n characters, from start in its run.
+  pub func within(run: Int, start: Int, n: Int) -> Cut {
+    let a = match {
+      when self.from.run < run => 0
+      when self.from.run > run => n
+      _ => (self.from.at - start).clamp(0, n)
+    }
+    let b = match {
+      when self.to.run > run => n
+      when self.to.run < run => 0
+      _ => (self.to.at - start).clamp(0, n)
+    }
+    Cut(a, b)
+  }
+}
+
+pub struct Cut {
+  pub from: Int
+  pub to: Int
+}
+
+// The boxes of text that can be selected in a box (on the screen), in reading order:
+// not fields, which have a selection of their own, nor what has user-select: none.
+pub func textsIn(box: Box) -> Array<Box> {
+  let! out: Array<Box> = []
+  gather(box, out!)
+  out
+}
+
+func gather(box: Box, out!: Array<Box>) -> Unit {
+  if box.node.style.display == NoDisplay || box.node.field { return }
+  if box.frags.size() > 0 && box.node.style.selectable { out.append!(box) }
+  for let kid in kidsOf(box) { gather(kid, out!) }
+}
+
+// The place in the texts nearest to a point: in the nearest line of the nearest box.
+pub func placeAt(fonts!: Fonts, texts: Array<Box>, x: Float, y: Float) -> Option<Place> {
+  let! nearest: Option<Box> = None
+  let! down = 0.0
+  let! across = 0.0
+  for let t in texts {
+    let dy = away(y, t.y, t.y + t.h)
+    let dx = away(x, t.x, t.x + t.w)
+    if nearest == None || dy < down || (dy == down && dx < across) {
+      nearest = Some(t)
+      down = dy
+      across = dx
+    }
+  }
+  let box = nearest?
+  if y < box.y { return Some(Place(box.node.key, 0, 0)) }
+  if y >= box.y + box.h { return Some(endOf(box)) }
+  let inX = x - box.textX()
+  let inY = y - box.textY()
+  let line = box.lines.filter(l => l.y <= inY && l.to > l.from).last() ?? box.lines.find(l => l.to > l.from)?
+  let first = box.frags.at(line.from)?
+  let! best = Place(box.node.key, first.run, first.start)
+  for let i in line.from..line.to {
+    match box.frags.at(i) {
+      Some(let f) when inX >= f.x => {
+        let s = box.runs.get(f.run).style
+        let stops = fonts.stops(fonts.faceFor(s.family, s.bold, s.italic, s.mono), s.fontSize, f.text)
+        let! k = 0
+        while k + 1 < stops.size() && f.x + (stops.get(k) + stops.get(k + 1)) / 2.0 < inX { k += 1 }
+        best = Place(box.node.key, f.run, f.start + k)
+      }
+      _ => {}
+    }
+  }
+  Some(best)
+}
+
+func away(at: Float, from: Float, to: Float) -> Float { math.max(0.0, math.max(from - at, at - to)) }
+
+func endOf(box: Box) -> Place {
+  let last = box.runs.size() - 1
+  Place(box.node.key, last, sourceOf(box.runs.get(last)).chars().size())
+}
+
+// The word around a place (a double click), and the whole text of its box (a triple
+// one).
+pub func wordAt(texts: Array<Box>, place: Place, scope: String) -> Option<Selection> {
+  let box = texts.find(t => t.node.key == place.box)?
+  let! edit = LineEdit.of(sourceOf(box.runs.get(place.run)))
+  edit.selectWord!(place.at)
+  Some(Selection(scope, Place(...place, at: edit.start()), Place(...place, at: edit.end())))
+}
+
+pub func allOf(texts: Array<Box>, place: Place, scope: String) -> Option<Selection> {
+  let box = texts.find(t => t.node.key == place.box)?
+  Some(Selection(scope, Place(place.box, 0, 0), endOf(box)))
+}
+
+// What is selected of each text, by the key of its box.
+pub func marked(texts: Array<Box>, s: Selection) -> Map<String, Marked> {
+  let! out: Map<String, Marked> = mapOf([])
+  for let one in covered(texts, s) { out.set!(one.box.node.key, one.part) }
+  out
+}
+
+struct Covered {
+  box: Box
+  part: Marked
+}
+
+func covered(texts: Array<Box>, s: Selection) -> Array<Covered> {
+  let! a = -1
+  let! b = -1
+  for let t in texts.enumerate() {
+    if t.item.node.key == s.anchor.box { a = t.index }
+    if t.item.node.key == s.head.box { b = t.index }
+  }
+  // Its ends are no longer shown.
+  if a < 0 || b < 0 { return [] }
+  let forward = a < b || (a == b && (s.anchor.run < s.head.run || (s.anchor.run == s.head.run && s.anchor.at <= s.head.at)))
+  let from = if forward { s.anchor } else { s.head }
+  let to = if forward { s.head } else { s.anchor }
+  let first = a.min(b)
+  let last = a.max(b)
+  let! out: Array<Covered> = []
+  for let i in first..last + 1 {
+    let box = texts.get(i)
+    let start = if i == first { from } else { Place(box.node.key, 0, 0) }
+    let end = if i == last { to } else { endOf(box) }
+    out.append!(Covered(box, Marked(start, end)))
+  }
+  out
+}
+
+// The selected words, as they are copied: texts beside each other (a bullet and its
+// item, the cells of a row) with a blank between, others on lines of their own, with an
+// empty line where the view leaves a gap (paragraphs).
+pub func wordsOf(texts: Array<Box>, s: Selection) -> String {
+  let! out: Array<String> = []
+  let! before: Option<Box> = None
+  for let one in covered(texts, s) {
+    let! words = ""
+    for let r in one.box.runs.enumerate() {
+      let chars = sourceOf(r.item).chars()
+      let cut = one.part.within(r.index, 0, chars.size())
+      if cut.to > cut.from { words = "${words}${String.fromChars(chars.slice(cut.from, cut.to))}" }
+    }
+    if words != "" {
+      match before {
+        Some(let b) => out.append!(between(b, one.box))
+        None => {}
+      }
+      out.append!(words)
+      before = Some(one.box)
+    }
+  }
+  out.join("")
+}
+
+func between(a: Box, b: Box) -> String {
+  let line = a.runs.get(0).style.lineHeightPx()
+  let shared = math.min(a.y + a.h, b.y + b.h) - math.max(a.y, b.y)
+  match {
+    when shared > math.min(a.h, b.h) / 2.0 => " "
+    when b.y - (a.y + a.h) >= line * 0.4 => "\n\n"
+    _ => "\n"
+  }
+}

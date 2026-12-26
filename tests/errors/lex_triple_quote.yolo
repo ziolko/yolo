@@ -1,0 +1,6 @@
+pub func main() -> Unit {
+  let s: String = """
+    old form
+    """
+  print(s)
+}

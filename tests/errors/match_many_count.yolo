@@ -1,0 +1,7 @@
+pub func main() -> Unit {
+  let n: Int = match 1, 2 {
+    1, 2 => 0
+    _ => 1
+  }
+  print(n)
+}

@@ -1,0 +1,153 @@
+// A value passed at the caller's last read is given to the callee (M208): the callee
+// changes it in place. Every case where someone could still see the old value must
+// still see it.
+struct Holder { items: Array<Int> }
+
+struct Point { x: Int, y: Int }
+
+func show(xs: Array<Int>) -> String { xs.map<String>(x => "${x}").join(",") }
+
+func added(xs: Array<Int>, i: Int) -> Array<Int> {
+  let! out = xs
+  out.append!(i)
+  out
+}
+
+// The given value goes on to another function.
+func twice(xs: Array<Int>, i: Int) -> Array<Int> { added(added(xs, i), i) }
+
+// Changes the second array; the first must keep its value.
+func merged(a: Array<Int>, b: Array<Int>) -> String {
+  let! out = b
+  out.append!(9)
+  "${show(a)} | ${show(out)}"
+}
+
+func pair(xs: Array<Int>, n: Int) -> String { "${show(xs)} after ${n}" }
+
+// The given value is kept in a struct and changed through it.
+func wrapped(xs: Array<Int>) -> Holder {
+  let! h = Holder(xs)
+  h.items.append!(7)
+  h
+}
+
+// A parameter read again after the store: never given.
+func both(xs: Array<Int>) -> String {
+  let! out = xs
+  out.append!(5)
+  "${show(xs)} / ${show(out)}"
+}
+
+// The parameter's last read is inside a loop: not given.
+func looped(xs: Array<Int>, n: Int) -> String {
+  let! last: Array<Int> = []
+  for let i in 0..n {
+    let! one = xs
+    one.append!(i)
+    last = one
+  }
+  "${show(xs)} / ${show(last)}"
+}
+
+impl Point {
+  func setX!(v: Int) -> Unit { self.x = v }
+}
+
+func moved(p: Point) -> Point {
+  let! q = p
+  q.setX!(10)
+  q
+}
+
+// A parameter read later only for its size in the same call: given on.
+func grown(xs: Array<Int>) -> Array<Int> { added(xs, xs.size()) }
+
+impl Holder {
+  func with(xs: Array<Int>) -> Holder { Holder(added(xs, self.items.size())) }
+
+  // Keeps self: the receiver can be given.
+  func plus(i: Int) -> Holder {
+    let! h = self
+    h.items.append!(i)
+    h
+  }
+}
+
+pub func main() -> Unit {
+  // Overwritten right after: given, also in a loop.
+  let! xs: Array<Int> = []
+  for let i in 0..4 { xs = added(xs, i) }
+  print(show(xs))
+  xs = twice(xs, 8)
+  print(show(xs))
+
+  // Read again later: not given.
+  let ys = [1, 2]
+  let zs = added(ys, 3)
+  print("${show(ys)} / ${show(zs)}")
+
+  // Read twice in the new value: the later read sees the old value.
+  let vs0 = [1]
+  print(pair(added(vs0, 2), vs0.size()))
+  let! ws = [1]
+  ws = added(added(ws, 2), ws.size())
+  print(show(ws))
+
+  // The same object in two arguments.
+  let vs = [4]
+  print(merged(vs, vs))
+
+  // Last read of a let variable: given.
+  let us = [1]
+  let h = wrapped(us)
+  print(show(h.items))
+
+  print(both([1]))
+  print(looped([1], 3))
+
+  let p = Point(1, 2)
+  let q = moved(p)
+  print("${p.x} ${q.x}")
+
+  let base = Holder([1, 2, 3])
+  let ts = [0]
+  print(show(base.with(ts).items))
+  print(show(base.items))
+
+  // Read again in the same call, only for a plain value: given.
+  let! ns = [5]
+  for let i in 0..3 { ns = added(ns, ns.size() * 10 + i) }
+  ns = grown(ns)
+  print(show(ns))
+  let ms = [1]
+  let ks = added(ms, ms.size())
+  print(show(ks))
+
+  // One read in each arm: given in each.
+  let! rs = [0]
+  for let i in 0..4 {
+    rs = match i % 2 {
+      0 => added(rs, i)
+      _ => if i > 2 { added(rs, i * 10) } else { rs }
+    }
+  }
+  print(show(rs))
+
+  // The receiver: given at its last read, not when read again.
+  let! cs = [1]
+  for let i in 0..3 { cs = cs.concat([i]) }
+  let cs2 = cs.concat([9])
+  print("${show(cs)} / ${show(cs2)}")
+  cs = cs.concat(cs)
+  print(show(cs))
+  let! hs = Holder([1])
+  for let i in 0..3 { hs = hs.plus(i) }
+  hs = hs.plus(hs.items.size())
+  let hs2 = hs.plus(7)
+  print("${show(hs.items)} / ${show(hs2.items)}")
+
+  // The value of the other read holds the object: not given.
+  let ps = [3]
+  print(merged(ps, ps.map<Int>(x => x + 1)))
+}

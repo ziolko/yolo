@@ -1,0 +1,222 @@
+[
+ {
+  "source": "",
+  "want": "1:1 eof"
+ },
+ {
+  "source": "\n\n",
+  "want": "3:1 eof"
+ },
+ {
+  "source": "// only a comment.",
+  "want": "1:19 eof"
+ },
+ {
+  "source": "let x = 1.",
+  "want": "1:1 kw let s\n1:5 lower x s\n1:7 op = s\n1:9 int 1 s\n1:10 op .\n1:11 eof"
+ },
+ {
+  "source": "let x = 1.5e",
+  "want": "error E0001 1:9"
+ },
+ {
+  "source": "let x = 1.5e+",
+  "want": "error E0001 1:9"
+ },
+ {
+  "source": "let x = 2.0e10 + 1.25E-3",
+  "want": "1:1 kw let s\n1:5 lower x s\n1:7 op = s\n1:9 float 2.0e10 s\n1:16 op + s\n1:18 float 1.25E-3 s\n1:25 eof"
+ },
+ {
+  "source": "let x = 0x",
+  "want": "error E0001 1:9"
+ },
+ {
+  "source": "let x = 0xFFFFFFFFFFFFFFFF",
+  "want": "1:1 kw let s\n1:5 lower x s\n1:7 op = s\n1:9 int -1 s\n1:27 eof"
+ },
+ {
+  "source": "let x = 0x10000000000000000",
+  "want": "error E0001 1:9"
+ },
+ {
+  "source": "let x = 0x00000000000000000001",
+  "want": "1:1 kw let s\n1:5 lower x s\n1:7 op = s\n1:9 int 1 s\n1:31 eof"
+ },
+ {
+  "source": "let x = 9223372036854775807",
+  "want": "1:1 kw let s\n1:5 lower x s\n1:7 op = s\n1:9 int 9223372036854775807 s\n1:28 eof"
+ },
+ {
+  "source": "let x = 9223372036854775808",
+  "want": "1:1 kw let s\n1:5 lower x s\n1:7 op = s\n1:9 int -9223372036854775808 s\n1:28 eof"
+ },
+ {
+  "source": "let x = 0009223372036854775808",
+  "want": "1:1 kw let s\n1:5 lower x s\n1:7 op = s\n1:9 int -9223372036854775808 s\n1:31 eof"
+ },
+ {
+  "source": "let x = 9223372036854775809",
+  "want": "error E0001 1:9"
+ },
+ {
+  "source": "let x = 12abc",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let x = 1.5x",
+  "want": "error E0001 1:12"
+ },
+ {
+  "source": "let c = ''",
+  "want": "error E0001 1:10"
+ },
+ {
+  "source": "let c = 'ab'",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let c = 'a",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let c = '\\q'",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let c = '\\u{}'",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let c = '\\u{110000}'",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let c = '\\u{D800}'",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let c = '\\u{1F600}'",
+  "want": "1:1 kw let s\n1:5 lower c s\n1:7 op = s\n1:9 char 128512 s\n1:20 eof"
+ },
+ {
+  "source": "let c = '\\u{0000041}'",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let c = '😀' + 1",
+  "want": "1:1 kw let s\n1:5 lower c s\n1:7 op = s\n1:9 char 128512 s\n1:13 op + s\n1:15 int 1 s\n1:16 eof"
+ },
+ {
+  "source": "let s = \"abc",
+  "want": "error E0001 1:13"
+ },
+ {
+  "source": "let s = \"a\nb\"",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let s = \"a${\"",
+  "want": "error E0001 1:14"
+ },
+ {
+  "source": "let s = \"a${x\"",
+  "want": "error E0001 1:15"
+ },
+ {
+  "source": "let s = \"${a}${b}\"",
+  "want": "1:1 kw let s\n1:5 lower s s\n1:7 op = s\n1:9 str s\n  interp\n    1:12 lower a\n    1:13 eof\n  interp\n    1:16 lower b\n    1:17 eof\n1:19 eof"
+ },
+ {
+  "source": "let s = \"${ {1} }x\"",
+  "want": "1:1 kw let s\n1:5 lower s s\n1:7 op = s\n1:9 str s\n  interp\n    1:13 op { s\n    1:14 int 1\n    1:15 op }\n    1:17 eof\n  text 120\n1:20 eof"
+ },
+ {
+  "source": "let s = \"a${f(\"b${c}d\")}e\"",
+  "want": "1:1 kw let s\n1:5 lower s s\n1:7 op = s\n1:9 str s\n  text 97\n  interp\n    1:13 lower f\n    1:14 op (\n    1:15 str\n      text 98\n      interp\n        1:19 lower c\n        1:20 eof\n      text 100\n    1:23 op )\n    1:24 eof\n  text 101\n1:27 eof"
+ },
+ {
+  "source": "let s = \"😀\" + x",
+  "want": "1:1 kw let s\n1:5 lower s s\n1:7 op = s\n1:9 str s\n  text 128512\n1:13 op + s\n1:15 lower x s\n1:16 eof"
+ },
+ {
+  "source": "let s = \"\\n\\t\\r\\0\\\\\\\"\\'\\$ \\u{17C}\"",
+  "want": "1:1 kw let s\n1:5 lower s s\n1:7 op = s\n1:9 str s\n  text 10 9 13 0 92 34 39 36 32 380\n1:35 eof"
+ },
+ {
+  "source": "let s = \"\\x\"",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let a = x # y",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let a = x @",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "a..=b ..c => -> == != <= << += -= && || >>> >= > _ _x",
+  "want": "1:1 lower a s\n1:2 op ..=\n1:5 lower b\n1:7 op .. s\n1:9 lower c\n1:11 op => s\n1:14 op -> s\n1:17 op == s\n1:20 op != s\n1:23 op <= s\n1:26 op << s\n1:29 op += s\n1:32 op -= s\n1:35 op && s\n1:38 op || s\n1:41 op > s\n1:42 op >\n1:43 op >\n1:45 op > s\n1:46 op =\n1:48 op > s\n1:50 op _ s\n1:52 lower _x s\n1:54 eof"
+ },
+ {
+  "source": "f(\n  a,\n  b\n)\n[1,\n 2]\n{\n  a\n\n  b\n}",
+  "want": "1:1 lower f s\n1:2 op (\n2:3 lower a s\n2:4 op ,\n3:3 lower b s\n4:1 op ) s\n4:2 nl\n5:1 op [ s\n5:2 int 1\n5:3 op ,\n6:2 int 2 s\n6:3 op ]\n6:4 nl\n7:1 op { s\n8:3 lower a s\n8:4 nl\n10:3 lower b s\n11:1 op } s\n11:2 eof"
+ },
+ {
+  "source": "a +\n b\nc\n  .d()\n  && e\n-f",
+  "want": "1:1 lower a s\n1:3 op + s\n2:2 lower b s\n2:3 nl\n3:1 lower c s\n4:3 op . s\n4:4 lower d\n4:5 op (\n4:6 op )\n5:3 op && s\n5:6 lower e s\n5:7 nl\n6:1 op - s\n6:2 lower f\n6:3 eof"
+ },
+ {
+  "source": "x\n}\n",
+  "want": "1:1 lower x s\n2:1 op } s\n3:1 eof"
+ },
+ {
+  "source": "for _: Int in 0..\n  while true {\n}",
+  "want": "1:1 kw for s\n1:5 op _ s\n1:6 op :\n1:8 upper Int s\n1:12 kw in s\n1:15 int 0 s\n1:16 op ..\n2:3 kw while s\n2:9 kw true s\n2:14 op { s\n3:1 op } s\n3:2 eof"
+ },
+ {
+  "source": "self\nSelf\ntrue\nfalse\nlet\nx",
+  "want": "1:1 kw self s\n1:5 nl\n2:1 kw Self s\n2:5 nl\n3:1 kw true s\n3:5 nl\n4:1 kw false s\n4:6 nl\n5:1 kw let s\n6:1 lower x s\n6:2 eof"
+ },
+ {
+  "source": "a\r\n\tb",
+  "want": "1:1 lower a s\n1:3 nl\n2:2 lower b s\n2:3 eof"
+ },
+ {
+  "source": "ż",
+  "want": "error E0001 1:1"
+ },
+ {
+  "source": "let ż = 1",
+  "want": "error E0001 1:5"
+ },
+ {
+  "source": "x.bump!(1) != !y",
+  "want": "1:1 lower x s\n1:2 op .\n1:3 lower bump!\n1:8 op (\n1:9 int 1\n1:10 op )\n1:12 op != s\n1:15 op ! s\n1:16 lower y\n1:17 eof"
+ },
+ {
+  "source": "let! x = !y",
+  "want": "1:1 kw let! s\n1:6 lower x s\n1:8 op = s\n1:10 op ! s\n1:11 lower y\n1:12 eof"
+ },
+ {
+  "source": "let s = `\n  a ${x} \"b\"\n\n    c\\n\n  `",
+  "want": "1:1 kw let s\n1:5 lower s s\n1:7 op = s\n1:9 str s\n  text 97 32\n  interp\n    2:7 lower x\n    2:8 eof\n  text 32 34 98 34 10 10 32 32 99 10\n5:4 eof"
+ },
+ {
+  "source": "let s = `\n`",
+  "want": "1:1 kw let s\n1:5 lower s s\n1:7 op = s\n1:9 str s\n  text \n2:2 eof"
+ },
+ {
+  "source": "let s = `x\n`",
+  "want": "error E0001 1:11"
+ },
+ {
+  "source": "let s = `\n  a\n b\n  `",
+  "want": "error E0001 3:2"
+ },
+ {
+  "source": "let s = `\n  a",
+  "want": "error E0001 1:10"
+ }
+]

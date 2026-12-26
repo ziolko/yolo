@@ -1,0 +1,106 @@
+// Small prelude helpers (M144): Int abs/min/max/clamp, Array sum/min/max/minBy/maxBy,
+// Array.filled/generate, ASCII character classes, ensure and fail with ?.
+import std/test.{expect}
+
+struct Item {
+  name: String
+  weight: Int
+}
+
+func checked(words: Array<String>) -> Result<String, String> {
+  ensure(words.size() == 2, "bad arguments")?
+  ensure(words.get(0) != words.get(1), "same word")?
+  Ok("${words.get(0)}+${words.get(1)}")
+}
+
+// fail leaves the function from inside a loop.
+func firstComma(text: String) -> Result<Int, String> {
+  let! at = 0
+  for let c in text.chars() {
+    if c == ',' { return Err("comma at ${at}") }
+    at += 1
+  }
+  Ok(at)
+}
+
+func digits(text: String) -> Int {
+  let! value = 0
+  for let c in text.chars() {
+    value = value * 10 + (c.digitValue() ?? 0)
+  }
+  value
+}
+
+test "int abs min max clamp" {
+  expect((-5).abs() == 5)
+  expect(5.abs() == 5)
+  expect(0.abs() == 0)
+  expect(3.min(2) == 2)
+  expect(3.max(9) == 9)
+  expect((-4).min(-4) == -4)
+  expect(15.clamp(0, 10) == 10)
+  expect((-3).clamp(0, 10) == 0)
+  expect(7.clamp(0, 10) == 7)
+  expect(7.clamp(7, 7) == 7)
+}
+
+test "array sum min max" {
+  let empty: Array<Int> = []
+  expect([4, -2, 9].sum() == 11)
+  expect(empty.sum() == 0)
+  expect([4, -2, 9].min() == Some(-2))
+  expect([4, -2, 9].max() == Some(9))
+  expect(empty.min() == None)
+  expect(empty.max() == None)
+  expect(["pear", "fig", "apple"].min() == Some("apple"))
+  expect(["pear", "fig", "apple"].max() == Some("pear"))
+}
+
+// The first of equal ones wins.
+test "array min by and max by" {
+  let items = [Item("a", 3), Item("b", 1), Item("c", 3), Item("d", 1)]
+  expect(items.minBy(i => i.weight) == Some(Item("b", 1)))
+  expect(items.maxBy(i => i.weight) == Some(Item("a", 3)))
+  let none: Array<Item> = []
+  expect(none.maxBy(i => i.weight) == None)
+}
+
+test "array filled and generate" {
+  expect(Array.filled(3, "x") == ["x", "x", "x"])
+  expect(Array.filled(0, "x").size() == 0)
+  expect(Array.generate(5, i => "${i * i}") == ["0", "1", "4", "9", "16"])
+  let grid: Array<Array<Int>> = Array.filled(2, Array.filled(3, 0))
+  expect(grid.size() == 2)
+  expect(grid.get(0).size() == 3)
+}
+
+test "ascii character classes" {
+  expect('7'.isAsciiDigit())
+  expect(!'x'.isAsciiDigit())
+  expect(!'٣'.isAsciiDigit())
+  expect(!'²'.isAsciiDigit())
+  expect('q'.isAsciiLetter())
+  expect('Q'.isAsciiLetter())
+  expect(!'ż'.isAsciiLetter())
+  expect(!'1'.isAsciiLetter())
+  expect('Q'.isAsciiUpper())
+  expect(!'q'.isAsciiUpper())
+  expect('q'.isAsciiLower())
+  expect(!'Q'.isAsciiLower())
+}
+
+test "digit value" {
+  expect('0'.digitValue() == Some(0))
+  expect('9'.digitValue() == Some(9))
+  expect('a'.digitValue() == None)
+  expect('٣'.digitValue() == None)
+  expect(digits("2026") == 2026)
+}
+
+test "ensure and fail with question mark" {
+  expect(checked(["a", "b"]) == Ok("a+b"))
+  expect(checked(["a"]) == Err("bad arguments"))
+  expect(checked(["a", "a"]) == Err("same word"))
+  expect(firstComma("abc") == Ok(3))
+  expect(firstComma("ab,c") == Err("comma at 2"))
+}

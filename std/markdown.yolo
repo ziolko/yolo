@@ -1,0 +1,503 @@
+// Markdown read into blocks and inline pieces (M468): the part of CommonMark and GitHub's
+// tables that chat answers and notes use, for a program that shows them (std/ui).
+//
+//   for let block in markdown.parse(answer) {
+//     match block {
+//       Heading(let level, let pieces) => ...
+//       Paragraph(let pieces) => ...
+//       CodeBlock(let language, let code) => ...
+//       ...
+//     }
+//   }
+//
+// - Blocks: ATX headings (#), paragraphs, fenced code (``` and ~~~, with the
+//   language), indented code (4 spaces after a blank line), block quotes (>), bullet
+//   (- * +) and numbered (1. 1)) lists, nested by indentation, task items ([ ], [x])
+//   as plain text, thematic breaks (--- *** ___), tables (| a | b | with a |---| line).
+// - Inline: `code`, **strong** and __strong__, *emphasis* and _emphasis_, ~~strike~~,
+//   [links](url), <https://autolinks>, backslash escapes, hard breaks (two spaces or
+//   \ at a line's end). HTML is kept as text.
+// - Never fails: what does not parse as something stays text. Not CommonMark's every
+//   corner (setext headings, reference links, lazy continuation lines in quotes).
+// - Like markdown-it's and pulldown-cmark's trees, without source positions.
+
+pub enum Inline {
+  Plain(String)
+  Strong(Array<Inline>)
+  Emphasis(Array<Inline>)
+  Strike(Array<Inline>)
+  CodeSpan(String)
+  Link(Array<Inline>, String)     // its text and its destination
+  LineBreak
+}
+
+pub enum Block {
+  Heading(Int, Array<Inline>)       // level 1 to 6
+  Paragraph(Array<Inline>)
+  CodeBlock(String, String)         // the language ("" when none) and the code
+  Quote(Array<Block>)
+  BulletList(Array<Array<Block>>)   // its items
+  NumberedList(Int, Array<Array<Block>>)  // the first number and its items
+  Rule
+  Table(Array<Array<Inline>>, Array<Array<Array<Inline>>>)  // the head's cells, then rows of cells
+}
+
+// The text of inline pieces, without their marks.
+pub func plainText(pieces: Array<Inline>) -> String {
+  pieces.map(p => match p {
+    Plain(let t) => t
+    Strong(let inner) | Emphasis(let inner) | Strike(let inner) => plainText(inner)
+    CodeSpan(let code) => code
+    Link(let inner, _) => plainText(inner)
+    LineBreak => "\n"
+  }).join("")
+}
+
+// --- blocks ---
+
+// The blocks of a Markdown text.
+pub func parse(text: String) -> Array<Block> { blocksOf(text.replace("\r\n", "\n").replace("\t", "    ").split("\n")) }
+
+// How many spaces a line starts with.
+func indentOf(line: String) -> Int {
+  let! n = 0
+  for let c in line.chars() {
+    if c != ' ' { return n }
+    n += 1
+  }
+  n
+}
+
+func isBlank(line: String) -> Bool { line.trim() == "" }
+
+func dropIndent(line: String, n: Int) -> String {
+  let chars = line.chars()
+  let k = indentOf(line).min(n)
+  String.fromChars(chars.slice(k, chars.size()))
+}
+
+// A fence's mark ("```" or "~~~", or longer) when a line opens one.
+func fenceOf(line: String) -> Option<String> {
+  let t = line.trim()
+  for let mark in ["```", "~~~"] {
+    if t.startsWith(mark) {
+      let c = mark.chars().get(0)
+      let! n = 0
+      for let ch in t.chars() {
+        if ch != c { return Some(String.fromChars(t.chars().slice(0, n))) }
+        n += 1
+      }
+      return Some(t)
+    }
+  }
+  None
+}
+
+func isRule(line: String) -> Bool {
+  let t = line.replace(" ", "")
+  t.chars().size() >= 3 && (t.chars().all(c => c == '-') || t.chars().all(c => c == '*') || t.chars().all(c => c == '_'))
+}
+
+// A list item's mark: whether it is numbered, its number, and how far its text starts.
+struct Mark {
+  numbered: Bool
+  number: Int
+  width: Int                        // the indent, the mark and the spaces after it
+  indent: Int
+}
+
+func markOf(line: String) -> Option<Mark> {
+  let indent = indentOf(line)
+  let chars = line.chars()
+  if indent >= chars.size() { return None }
+  let c = chars.get(indent)
+  if (c == '-' || c == '*' || c == '+') && indent + 1 < chars.size() && chars.get(indent + 1) == ' ' {
+    return Some(Mark(false, 0, indent + 2 + spacesAt(chars, indent + 2), indent))
+  }
+  if c == '-' || c == '*' || c == '+' {
+    return if indent + 1 == chars.size() { Some(Mark(false, 0, indent + 1, indent)) } else { None }
+  }
+  let! k = indent
+  while k < chars.size() && chars.get(k).isAsciiDigit() && k - indent < 9 { k += 1 }
+  if k == indent || k >= chars.size() { return None }
+  let after = chars.get(k)
+  if (after == '.' || after == ')') && (k + 1 == chars.size() || chars.get(k + 1) == ' ') {
+    let number = String.fromChars(chars.slice(indent, k)).toInt() ?? 1
+    return Some(Mark(true, number, k + 1 + spacesAt(chars, k + 1).min(4), indent))
+  }
+  None
+}
+
+func spacesAt(chars: Array<Char>, at: Int) -> Int {
+  let! n = 0
+  while at + n < chars.size() && chars.get(at + n) == ' ' { n += 1 }
+  n
+}
+
+func isTableRow(line: String) -> Bool { line.trim().startsWith("|") || line.contains(" | ") }
+
+func isTableRule(line: String) -> Bool {
+  let t = line.trim()
+  t.contains("-") && t.chars().all(c => c == '|' || c == '-' || c == ':' || c == ' ')
+}
+
+func cellsOf(line: String) -> Array<Array<Inline>> {
+  let t = line.trim()
+  let inner = (t.stripPrefix("|") ?? t)
+  let body = inner.stripSuffix("|") ?? inner
+  body.split("|").map(cell => inlines(cell.trim()))
+}
+
+// What starts a block other than a paragraph's next line.
+func interrupts(line: String) -> Bool {
+  let t = line.trim()
+  t.startsWith("#") || fenceOf(line) != None || t.startsWith(">") || isRule(line) || markOf(line) != None
+}
+
+// The blocks of lines.
+func blocksOf(lines: Array<String>) -> Array<Block> {
+  let! out: Array<Block> = []
+  let! at = 0
+  while at < lines.size() {
+    let line = lines.get(at)
+    let taken = blockAt(lines, at)
+    match taken.block {
+      Some(let block) => out.append!(block)
+      None => {}
+    }
+    at = taken.next.max(at + 1)
+  }
+  out
+}
+
+struct Taken {
+  block: Option<Block>
+  next: Int
+}
+
+// The block starting at line `at`, and where the next one starts.
+func blockAt(lines: Array<String>, at: Int) -> Taken {
+  let line = lines.get(at)
+  let t = line.trim()
+  match {
+    when isBlank(line) => Taken(None, at + 1)
+    when fenceOf(line) != None => fenced(lines, at)
+    when indentOf(line) >= 4 => indented(lines, at)
+    when t.startsWith("#") && headingOf(t) != None => Taken(headingOf(t), at + 1)
+    when isRule(line) => Taken(Some(Rule), at + 1)
+    when t.startsWith(">") => quoted(lines, at)
+    when markOf(line) != None => listAt(lines, at)
+    when isTableRow(line) && at + 1 < lines.size() && isTableRule(lines.get(at + 1)) => tableAt(lines, at)
+    _ => paragraphAt(lines, at)
+  }
+}
+
+func headingOf(t: String) -> Option<Block> {
+  let chars = t.chars()
+  let! level = 0
+  while level < chars.size() && chars.get(level) == '#' { level += 1 }
+  if level > 6 || (level < chars.size() && chars.get(level) != ' ') { return None }
+  let rest = String.fromChars(chars.slice(level, chars.size())).trim()
+  // Closing #s go.
+  let! end = rest.chars().size()
+  let rc = rest.chars()
+  while end > 0 && rc.get(end - 1) == '#' { end -= 1 }
+  let text = if end < rc.size() && (end == 0 || rc.get(end - 1) == ' ') { String.fromChars(rc.slice(0, end)).trim() } else { rest }
+  Some(Heading(level, inlines(text)))
+}
+
+func fenced(lines: Array<String>, at: Int) -> Taken {
+  let open = lines.get(at)
+  let mark = fenceOf(open) ?? "```"
+  let indent = indentOf(open)
+  let language = (open.trim().stripPrefix(mark) ?? "").trim().words().at(0) ?? ""
+  let! code: Array<String> = []
+  let! k = at + 1
+  while k < lines.size() {
+    let line = lines.get(k)
+    if line.trim().startsWith(mark) && line.trim().chars().all(c => c == mark.chars().get(0)) {
+      return Taken(Some(CodeBlock(language, code.join("\n"))), k + 1)
+    }
+    code.append!(dropIndent(line, indent))
+    k += 1
+  }
+  Taken(Some(CodeBlock(language, code.join("\n"))), k)
+}
+
+func indented(lines: Array<String>, at: Int) -> Taken {
+  let! code: Array<String> = []
+  let! k = at
+  while k < lines.size() && (indentOf(lines.get(k)) >= 4 || isBlank(lines.get(k))) {
+    code.append!(dropIndent(lines.get(k), 4))
+    k += 1
+  }
+  while code.size() > 0 && (code.last() ?? "").trim() == "" { code.dropLast!() }
+  Taken(Some(CodeBlock("", code.join("\n"))), k)
+}
+
+func quoted(lines: Array<String>, at: Int) -> Taken {
+  let! inner: Array<String> = []
+  let! k = at
+  while k < lines.size() && lines.get(k).trim().startsWith(">") {
+    let t = lines.get(k).trim()
+    let rest = t.stripPrefix(">") ?? t
+    inner.append!(rest.stripPrefix(" ") ?? rest)
+    k += 1
+  }
+  Taken(Some(Quote(blocksOf(inner))), k)
+}
+
+func paragraphAt(lines: Array<String>, at: Int) -> Taken {
+  let! text: Array<String> = [lines.get(at).trim()]
+  let! k = at + 1
+  while k < lines.size() && !isBlank(lines.get(k)) && !interrupts(lines.get(k)) {
+    text.append!(lines.get(k).trimStart())
+    k += 1
+  }
+  // A line ending in two spaces or a backslash breaks; others join with a space.
+  let joined = text.enumerate().map(l => {
+    let last = l.index == text.size() - 1
+    match {
+      when last => l.item.trimEnd()
+      when lines.get(at + l.index).endsWith("  ") => "${l.item.trimEnd()}\u{2028}"
+      when l.item.endsWith("\\") => "${l.item.stripSuffix("\\") ?? l.item}\u{2028}"
+      _ => "${l.item} "
+    }
+  }).join("")
+  Taken(Some(Paragraph(inlines(joined))), k)
+}
+
+func tableAt(lines: Array<String>, at: Int) -> Taken {
+  let head = cellsOf(lines.get(at))
+  let! rows: Array<Array<Array<Inline>>> = []
+  let! k = at + 2
+  while k < lines.size() && !isBlank(lines.get(k)) && isTableRow(lines.get(k)) {
+    rows.append!(cellsOf(lines.get(k)))
+    k += 1
+  }
+  Taken(Some(Table(head, rows)), k)
+}
+
+// A list: items with the same kind of mark at the same indent; an item's lines are
+// those indented under its text, blank lines between them included.
+func listAt(lines: Array<String>, at: Int) -> Taken {
+  let first = markOf(lines.get(at)) ?? Mark(false, 0, 2, 0)
+  let! items: Array<Array<Block>> = []
+  let! k = at
+  while k < lines.size() {
+    match markOf(lines.get(k)) {
+      Some(let mark) when mark.numbered == first.numbered && mark.indent < first.width && mark.indent >= first.indent.min(mark.indent) => {
+        let item = itemAt(lines, k, mark)
+        items.append!(item.blocks)
+        k = item.next
+      }
+      _ => return Taken(Some(listOf(first, items)), k)
+    }
+  }
+  Taken(Some(listOf(first, items)), k)
+}
+
+func listOf(first: Mark, items: Array<Array<Block>>) -> Block {
+  if first.numbered { NumberedList(first.number, items) } else { BulletList(items) }
+}
+
+struct Item {
+  blocks: Array<Block>
+  next: Int
+}
+
+func itemAt(lines: Array<String>, at: Int, mark: Mark) -> Item {
+  let opening = lines.get(at)
+  let chars = opening.chars()
+  let! inner: Array<String> = [String.fromChars(chars.slice(mark.width.min(chars.size()), chars.size()))]
+  let! k = at + 1
+  while k < lines.size() {
+    let line = lines.get(k)
+    match {
+      when isBlank(line) => {
+        // A blank line belongs to the item when an indented line follows it.
+        let! j = k
+        while j < lines.size() && isBlank(lines.get(j)) { j += 1 }
+        if j < lines.size() && indentOf(lines.get(j)) >= mark.width {
+          inner.append!("")
+          k += 1
+        } else {
+          return Item(blocksOf(inner), k)
+        }
+      }
+      when indentOf(line) >= mark.width => {
+        inner.append!(dropIndent(line, mark.width))
+        k += 1
+      }
+      when markOf(line) != None || interrupts(line) => return Item(blocksOf(inner), k)
+      _ => {
+        // A paragraph's lazy continuation.
+        inner.append!(line.trim())
+        k += 1
+      }
+    }
+  }
+  Item(blocksOf(inner), k)
+}
+
+// --- inline ---
+
+// The inline pieces of a paragraph's text.
+pub func inlines(text: String) -> Array<Inline> {
+  let! out: Array<Inline> = []
+  let! plain: Array<Char> = []
+  let chars = text.chars()
+  let! at = 0
+  while at < chars.size() {
+    let c = chars.get(at)
+    let found = pieceAt(chars, at)
+    match found.piece {
+      Some(let piece) => {
+        if plain.size() > 0 {
+          out.append!(Plain(String.fromChars(plain)))
+          plain = []
+        }
+        out.append!(piece)
+        at = found.next
+      }
+      None => {
+        match c {
+          '\\' when at + 1 < chars.size() && isPunctuation(chars.get(at + 1)) => {
+            plain.append!(chars.get(at + 1))
+            at += 2
+          }
+          '\u{2028}' => {
+            if plain.size() > 0 {
+              out.append!(Plain(String.fromChars(plain)))
+              plain = []
+            }
+            out.append!(LineBreak)
+            at += 1
+          }
+          _ => {
+            plain.append!(c)
+            at += 1
+          }
+        }
+      }
+    }
+  }
+  if plain.size() > 0 { out.append!(Plain(String.fromChars(plain))) }
+  out
+}
+
+func isPunctuation(c: Char) -> Bool { "\\`*_{}[]()#+-.!|~<>\"'".chars().contains(c) }
+
+struct Found {
+  piece: Option<Inline>
+  next: Int
+}
+
+let nothing: Found = Found(None, 0)
+
+// A piece starting at `at`: a code span, a delimited run, a link or an autolink.
+func pieceAt(chars: Array<Char>, at: Int) -> Found {
+  let c = chars.get(at)
+  match c {
+    '`' => codeAt(chars, at)
+    '*' | '_' | '~' => delimitedAt(chars, at)
+    '[' => linkAt(chars, at)
+    '<' => autolinkAt(chars, at)
+    _ => nothing
+  }
+}
+
+func runOf(chars: Array<Char>, at: Int, c: Char) -> Int {
+  let! n = 0
+  while at + n < chars.size() && chars.get(at + n) == c { n += 1 }
+  n
+}
+
+func codeAt(chars: Array<Char>, at: Int) -> Found {
+  let n = runOf(chars, at, '`')
+  let! k = at + n
+  while k < chars.size() {
+    if chars.get(k) == '`' {
+      let m = runOf(chars, k, '`')
+      if m == n {
+        let code = String.fromChars(chars.slice(at + n, k))
+        let trimmed = if code.startsWith(" ") && code.endsWith(" ") && code.trim() != "" { String.fromChars(code.chars().slice(1, code.chars().size() - 1)) } else { code }
+        return Found(Some(CodeSpan(trimmed)), k + m)
+      }
+      k += m
+    } else {
+      k += 1
+    }
+  }
+  nothing
+}
+
+// **strong**, *emphasis*, ~~strike~~ and the _ forms: the closing run of the same
+// mark and length; _ only at a word's edges.
+func delimitedAt(chars: Array<Char>, at: Int) -> Found {
+  let c = chars.get(at)
+  let n = runOf(chars, at, c).min(if c == '~' { 2 } else { 3 })
+  if c == '~' && n < 2 { return nothing }
+  if c == '_' && at > 0 && isWordChar(chars.get(at - 1)) { return nothing }
+  let after = at + n
+  if after >= chars.size() || chars.get(after) == ' ' { return nothing }
+  let! k = after + 1
+  while k < chars.size() {
+    if chars.get(k) == '`' {
+      let code = codeAt(chars, k)
+      k = if code.piece != None { code.next } else { k + 1 }
+    } else {
+      if chars.get(k) == c && chars.get(k - 1) != ' ' && runOf(chars, k, c) >= n && (c != '_' || k + n >= chars.size() || !isWordChar(chars.get(k + n))) {
+        let inner = inlines(String.fromChars(chars.slice(after, k)))
+        let piece = match {
+          when c == '~' => Strike(inner)
+          when n >= 3 => Strong([Emphasis(inner)])
+          when n == 2 => Strong(inner)
+          _ => Emphasis(inner)
+        }
+        return Found(Some(piece), k + n)
+      }
+      k += 1
+    }
+  }
+  nothing
+}
+
+func isWordChar(c: Char) -> Bool { c.isAsciiLetter() || c.isAsciiDigit() || c.toInt() > 127 }
+
+func linkAt(chars: Array<Char>, at: Int) -> Found {
+  let! depth = 0
+  let! k = at
+  while k < chars.size() {
+    let c = chars.get(k)
+    if c == '[' { depth += 1 }
+    if c == ']' {
+      depth -= 1
+      if depth == 0 {
+        if k + 1 < chars.size() && chars.get(k + 1) == '(' {
+          let! e = k + 2
+          while e < chars.size() && chars.get(e) != ')' && chars.get(e) != ' ' { e += 1 }
+          let url = String.fromChars(chars.slice(k + 2, e))
+          // An optional "title" after the destination.
+          while e < chars.size() && chars.get(e) != ')' { e += 1 }
+          if e < chars.size() { return Found(Some(Link(inlines(String.fromChars(chars.slice(at + 1, k))), url)), e + 1) }
+        }
+        return nothing
+      }
+    }
+    k += 1
+  }
+  nothing
+}
+
+func autolinkAt(chars: Array<Char>, at: Int) -> Found {
+  let! k = at + 1
+  while k < chars.size() && chars.get(k) != '>' && chars.get(k) != ' ' { k += 1 }
+  if k >= chars.size() || chars.get(k) != '>' { return nothing }
+  let url = String.fromChars(chars.slice(at + 1, k))
+  if url.startsWith("http://") || url.startsWith("https://") || url.startsWith("mailto:") {
+    Found(Some(Link([Plain(url)], url)), k + 1)
+  } else {
+    nothing
+  }
+}

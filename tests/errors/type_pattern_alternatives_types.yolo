@@ -1,0 +1,6 @@
+pub func main() -> Unit {
+  let p: Result<Int, String> = Ok(1)
+  match p {
+    Ok(let v) | Err(let v) => print(v)
+  }
+}

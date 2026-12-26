@@ -1,0 +1,297 @@
+// Closures that do not escape (M256): a closure made as the argument of a call whose
+// parameter only calls it (or passes it on to such a parameter) is gone when the call
+// returns, so the values it captured need not get the "shared" flag (M27). The flag is
+// what made a capture cost a copy: the next change of a captured array through its
+// owner copied it, though the closure was long gone.
+//
+// Lowering flags every capture: each captured value is a field Do([mark, Var(x)]) of the
+// closure's environment New. This pass, over the finished module, keeps the mark only
+// where the closure may outlive the call, or where something during the call may
+// change a captured value in place: an argument with ! (Give, or Pop after the call),
+// or a write in another argument.
+import compiler/ir.{Node, Body, TypeDef, TFunc, TProc, When, Var, Move, AddrOf, Store, Load, TakeField, Read, SetVar, TeeVar, SetGlobal, Call, CallRef, New, Cast, Do, Then, Take, Give, Pop, Write, SetAt, CopyItems, MoveItems, parts, rebuilt}
+import compiler/runtime.{hostCount}
+
+// A parameter: its function's number and its position.
+func paramKey(f: Int, p: Int) -> Int { f * 4096 + p }
+
+// The parameter from escapes if the parameter to does: from is passed to it.
+struct Pass {
+  from: Int
+  to: Int
+}
+
+// Which parameters escape: used other than in a call of the closure itself or as an
+// argument for a parameter that does not escape (stored, returned, captured, compared
+// all count as escaping). A call of a closure first copies it to a variable, then
+// passes it to its own code as the environment and reads the code from it:
+// CallRef(code, [Var(slot), ...], Read(clo, 0, Var(slot))). A variable given a
+// parameter's value stands for the parameter: each of its uses is one of the parameter.
+struct Uses {
+  params: Int
+  owner: Int
+  aliases: Map<Int, Int> = mapOf([])
+  escaping: Set<Int>
+  passes: Array<Pass>
+}
+
+impl Uses {
+  func look!(params: Int, owner: Int, code: Node) -> Unit {
+    self.params = params
+    self.owner = owner
+    self.aliases = mapOf([])
+    self.visit!(code)
+  }
+
+  // The parameter a variable holds, or -1.
+  func param(v: Int) -> Int {
+    if v < self.params { v } else { self.aliases.get(v, default: 0 - 1) }
+  }
+
+  func escapes!(v: Int) -> Unit {
+    let p = self.param(v)
+    if p >= 0 { self.escaping.add!(paramKey(self.owner, p)) }
+  }
+
+  // The closure in v used as the function of a call through a value: no escape.
+  func callee(f: Node) -> Bool {
+    match f {
+      Var(let v) => self.param(v) >= 0
+      Read(_, 0, Var(let v)) => self.param(v) >= 0
+      _ => false
+    }
+  }
+
+  func visit!(n: Node) -> Unit {
+    match n {
+      Var(let v) | Move(let v) | AddrOf(let v) => self.escapes!(v)
+      SetVar(let v, Var(let from)) when self.param(from) >= 0 && v >= self.params => {
+        match self.aliases.find(v) {
+          Some(let had) when had != self.param(from) => {
+            self.escapes!(v)
+            self.escapes!(from)
+          }
+          _ => self.aliases.set!(v, self.param(from))
+        }
+      }
+      SetVar(let v, let value) | TeeVar(let v, let value) => {
+        self.escapes!(v)
+        self.visit!(value)
+      }
+      CallRef(_, let args, let f) => {
+        for let one in args.enumerate() {
+          match one.item {
+            Var(let v) when one.index == 0 && self.callee(f) && self.callee(Var(v)) => {}
+            _ => self.visit!(one.item)
+          }
+        }
+        if !self.callee(f) { self.visit!(f) }
+      }
+      Call(let g, let args) => {
+        for let one in args.enumerate() {
+          match one.item {
+            Var(let v) when self.param(v) >= 0 => self.passes.append!(Pass(paramKey(self.owner, self.param(v)), paramKey(g, one.index)))
+            _ => self.visit!(one.item)
+          }
+        }
+      }
+      When(_, let c, let yes, let no) => {
+        self.visit!(c)
+        for let one in yes { self.visit!(one) }
+        for let one in no { self.visit!(one) }
+      }
+      Then(let v, let rest) | Take(let v, let rest) => {
+        self.visit!(v)
+        for let one in rest { self.visit!(one) }
+      }
+      _ => {
+        for let one in parts(n) { self.visit!(one) }
+      }
+    }
+  }
+
+  // Passing a parameter on to one that escapes makes it escape, until nothing changes.
+  // A host function's parameters escape.
+  func settle!() -> Unit {
+    let! changed = true
+    while changed {
+      changed = false
+      for let i in 0..self.passes.size() {
+        let pass = self.passes.get(i)
+        if !self.escaping.contains(pass.from) && (pass.to / 4096 < hostCount || self.escaping.contains(pass.to)) {
+          self.escaping.add!(pass.from)
+          changed = true
+        }
+      }
+    }
+  }
+}
+
+func paramsOf(types: Array<TypeDef>, type: Int) -> Int {
+  match types.get(type) {
+    TFunc(let params, _) => params.size()
+    TProc(let params) => params.size()
+    _ => 0
+  }
+}
+
+func escapingOf(funcs: Array<Body>, types: Array<TypeDef>) -> Set<Int> {
+  let! uses = Uses(params: 0, owner: 0, escaping: setOf([]), passes: [])
+  for let f in funcs.enumerate() {
+    uses.look!(paramsOf(types, f.item.type), f.index + hostCount, f.item.code)
+  }
+  uses.settle!()
+  uses.escaping
+}
+
+struct Keep {
+  escaping: Set<Int>
+  envs: Set<Int>                // environment types of closures made by lowering
+}
+
+// A closure made in place: its environment New, perhaps seen as the base closure type.
+func madeClosure(n: Node, envs: Set<Int>) -> Option<Array<Node>> {
+  match n {
+    New(let t, let fields) when envs.contains(t) => Some(fields)
+    Cast(_, let inner) => madeClosure(inner, envs)
+    _ => None
+  }
+}
+
+func isMade(n: Node, envs: Set<Int>) -> Bool {
+  match madeClosure(n, envs) {
+    Some(_) => true
+    None => false
+  }
+}
+
+// The same closure without the marks on its captured values.
+func unmarked(n: Node) -> Node {
+  match n {
+    New(let t, let fields) => New(t, fields.map(one => match one {
+      Do(let both) when both.size() == 2 => both.get(1)
+      _ => one
+    }))
+    Cast(let t, let inner) => Cast(t, unmarked(inner))
+    _ => n
+  }
+}
+
+// Whether test holds for n or a node in it. Nodes with several lists are walked list
+// by list: parts would join them into a new array.
+func someIn(n: Node, test: (Node) -> Bool) -> Bool {
+  test(n) || match n {
+    When(_, let c, let yes, let no) => someIn(c, test) || yes.any(one => someIn(one, test)) || no.any(one => someIn(one, test))
+    Then(let v, let rest) | Take(let v, let rest) => someIn(v, test) || rest.any(one => someIn(one, test))
+    CallRef(_, let args, let f) => args.any(one => someIn(one, test)) || someIn(f, test)
+    _ => parts(n).any(one => someIn(one, test))
+  }
+}
+
+func pops(n: Node) -> Bool {
+  someIn(n, one => match one {
+    Pop => true
+    _ => false
+  })
+}
+
+// Whether evaluating n may change a value in place or give one away.
+func changes(n: Node, captured: Set<Int>) -> Bool {
+  someIn(n, one => match one {
+    Give(_) | Pop | Write(_, _, _, _) | Store(_, _, _) | TakeField(_, _, _) | SetAt(_, _, _, _) | CopyItems(_, _, _) | MoveItems(_, _) | Take(_, _) | SetGlobal(_, _) => true
+    SetVar(let v, _) | TeeVar(let v, _) | Move(let v) | AddrOf(let v) => captured.contains(v)
+    _ => false
+  })
+}
+
+// The variables captured by the closures made among the arguments.
+func capturedIn(args: Array<Node>, envs: Set<Int>) -> Set<Int> {
+  let! found: Set<Int> = setOf([])
+  for let arg in args {
+    match madeClosure(arg, envs) {
+      Some(let fields) => {
+        for let field in fields {
+          match field {
+            Do(let both) when both.size() == 2 => match both.get(1) {
+              // A place given to the function is captured as its whole value (M360).
+              Var(let v) | Load(_, Var(let v)) => found.add!(v)
+              _ => {}
+            }
+            _ => {}
+          }
+        }
+      }
+      None => {}
+    }
+  }
+  found
+}
+
+// bang: n is (in) the value of a Then that pops values back, a call with ! arguments;
+// nothing in it loses its marks.
+func kept(n: Node, bang: Bool, keep: Keep) -> Node {
+  match n {
+    Then(let v, let rest) => Then(kept(v, rest.any(one => pops(one)), keep), rest.map(one => kept(one, false, keep)))
+    When(let t, let c, let yes, let no) => When(t, kept(c, bang, keep), yes.map(one => kept(one, bang, keep)), no.map(one => kept(one, bang, keep)))
+    Take(let v, let rest) => Take(kept(v, bang, keep), rest.map(one => kept(one, bang, keep)))
+    CallRef(let t, let args, let f) => CallRef(t, args.map(one => kept(one, bang, keep)), kept(f, bang, keep))
+    Call(let g, let args) => {
+      let inner = args.map(one => kept(one, bang, keep))
+      if bang { Call(g, inner) } else { Call(g, unmarkedArgs(g, inner, keep)) }
+    }
+    _ => {
+      let kids = parts(n)
+      if kids.size() == 0 { n } else { rebuilt(n, kids.map(one => kept(one, bang, keep))) }
+    }
+  }
+}
+
+func unmarkedArgs(g: Int, args: Array<Node>, keep: Keep) -> Array<Node> {
+  let captured = capturedIn(args, keep.envs)
+  if captured.size() == 0 || args.any(one => !isMade(one, keep.envs) && changes(one, captured)) {
+    args
+  } else {
+    args.enumerate().map(one => match madeClosure(one.item, keep.envs) {
+      Some(_) when !keep.escaping.contains(paramKey(g, one.index)) => unmarked(one.item)
+      _ => one.item
+    })
+  }
+}
+
+func made(n: Node, envs: Set<Int>) -> Bool {
+  someIn(n, one => isMade(one, envs))
+}
+
+// The closures among envs (environment types) that keep the marks on what they
+// capture somewhere: they may outlive the call they are given to (fast struct, M342).
+pub func markedEnvs(funcs: Array<Body>, envs: Set<Int>) -> Set<Int> {
+  let! found: Set<Int> = setOf([])
+  for let f in funcs {
+    if someIn(f.code, one => isMarked(one, envs)) { found = found.addAll(markedIn(f.code, envs)) }
+  }
+  found
+}
+
+func isMarked(n: Node, envs: Set<Int>) -> Bool {
+  match n {
+    New(let t, let fields) when envs.contains(t) => fields.any(field => match field {
+      Do(let both) => both.size() == 2
+      _ => false
+    })
+    _ => false
+  }
+}
+
+// The environment types of the marked closures in n (only for a body that has one).
+func markedIn(n: Node, envs: Set<Int>) -> Array<Int> {
+  let here = match n {
+    New(let t, _) when isMarked(n, envs) => [t]
+    _ => []
+  }
+  here.concat(parts(n).flatMap(one => markedIn(one, envs)))
+}
+
+pub func keepCaptures(funcs: Array<Body>, types: Array<TypeDef>, envs: Set<Int>) -> Array<Body> {
+  let keep = Keep(escapingOf(funcs, types), envs)
+  funcs.map(f => if made(f.code, envs) { Body(...f, code: kept(f.code, false, keep)) } else { f })
+}

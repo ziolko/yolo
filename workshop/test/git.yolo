@@ -1,0 +1,32 @@
+// workshop/git (M574): the address of a repository, as it is given and as it is shown.
+import workshop/git
+import std/test.{expect}
+
+test "an address is taken as it is" {
+  for let address in ["https://example.org/ada/clock.git", "git@example.org:ada/clock.git", "ssh://git@example.org/clock", "/srv/clock.git", "http://localhost:3000/clock"] {
+    expect(git.addressOf(" ${address}\n") == Some(address))
+  }
+  for let other in ["", " ", "git clone https://example.org/clock", "--upload-pack=x.git", "http://example.org/clock", "GIT://example.org/clock", "ext::/tmp/x"] { expect(git.addressOf(other) == None) }
+}
+
+test "a name and password in an address are not shown" {
+  expect(git.shown("https://ada:secret@example.org/clock.git") == "https://example.org/clock.git")
+  expect(git.shown("https://ada:p@ss@example.org/clock") == "https://example.org/clock")
+  expect(git.shown("https://token@example.org/clock") == "https://example.org/clock")
+  expect(git.shown("https://example.org/@ada/clock") == "https://example.org/@ada/clock")
+  expect(git.shown("git@example.org:ada/clock.git") == "git@example.org:ada/clock.git")
+}
+
+test "only plain files with plain names are added" {
+  let entry: (String) -> String = name => "100644 blob 0123\t${name}"
+  for let fine in ["main.yolo", "parts/zegar słoneczny.yolo", ".gitignore"] { expect(git.fileOf(entry(fine)) == Ok(fine)) }
+  for let bad in ["CLAUDE.md", "docs/Agents.md", "agent\u{17F}.md", ".claude/settings.json", "a/.mcp.json", "main\u{202E}.yolo", "a\nb"] { expect(git.fileOf(entry(bad)) == Err(_)) }
+  expect(git.fileOf("120000 blob 0123\tx") == Err(_) && git.fileOf("160000 commit 0123\tx") == Err(_))
+}
+
+test "keys are noticed before they are published" {
+  let tail = "a1B2".repeat(10)
+  expect(git.secretIn("let key = \"sk-ant-api03-${tail}\"") == Some("an Anthropic key"))
+  expect(git.secretIn("x ghp_${tail}") == Some("a GitHub token") && git.secretIn("-----BEGIN RSA PRIVATE KEY-----") == Some("a private key"))
+  for let none in ["", "sk-ant-", "keys start with sk-ant- or ghp_", "AKIA and AIza"] { expect(git.secretIn(none) == None) }
+}

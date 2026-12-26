@@ -1,0 +1,10 @@
+struct Counter { n: Int = 0 }
+
+impl Counter {
+  func add!(by: Int) -> Unit { self.n += by }
+}
+
+pub async func main() -> Unit {
+  let c = spawn Counter()
+  await c.add!(1)
+}

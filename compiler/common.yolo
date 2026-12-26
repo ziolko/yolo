@@ -1,0 +1,249 @@
+// Data shared by all functions of the program: types with their memory layout, function
+// signatures and names in the LLVM text. Created once, before the first function, and
+// never changed afterwards.
+import compiler/ir.{ValType, I32, I64, I8, Ref, Flat, TypeDef, TArray, TStruct, TPacked, Import, Module}
+import compiler/layout.{refsAt, offsets, isObject}
+import compiler/llvm.{Sig, sigOf, ty}
+
+// This many first types are built in: they have fixed numbers in every program.
+pub let builtinTypes: Int = 23
+
+// What is known about a type up front.
+pub struct TypeInfo {
+  object: Bool                  // reference-counted object
+  counted: Bool                 // struct whose value held in place contains references
+  offsets: Array<Int>           // offsets of the struct's fields and its size; empty for other types
+  sig: Sig                      // parameters and results, when this is a function type
+}
+
+pub struct Common {
+  types: Array<TypeDef>
+  infos: Array<TypeInfo>        // description of each type, by number
+  funcTypes: Array<Int>         // type of each function, including host functions
+  imports: Array<Import>
+  globals: Array<ValType>
+  check: Bool                   // freed memory is poisoned
+  counts: Bool = false          // --counts: each count up tells the runtime its function (M255)
+  threadSlots: Map<Int, Int>    // thread-local global variable -> its slot in the thread state
+  cells: Set<Int>               // actor cell types
+  funcLabels: Array<String>     // labels of program functions (without host functions), types and global variables
+  funcNames: Array<String> = [] // with --counts: their names in the program, for the reasons (M259)
+  typeLabels: Array<String>
+  globalLabels: Array<String>
+  lenders: Map<Int, Int> = mapOf([])  // functions whose result is lent: the parameter it is lent through (Body.lends, M257)
+  givers: Map<Int, Array<Int>> = mapOf([])  // functions with parameters the caller gives (M229): their numbers
+  plain: Array<Bool> = []       // by type: a reference of this type never holds an object shared by threads (M246)
+  flatTexts: Array<String> = [] // by type: its LLVM text as a value kept in place (Flat), made once (M412)
+}
+
+impl Common {
+  // A value type as LLVM text (llvm.ty); that of a struct kept in place is made once.
+  pub func ty(t: ValType) -> String {
+    match t {
+      Flat(let index) => self.flatTexts.get(index)
+      _ => ty(self.types, t)
+    }
+  }
+
+  // Whether a value of this type carries references to count.
+  // Whether a type is an enum held in one word (M346).
+  pub func packed(type: Int) -> Bool { self.types.get(type) == TPacked(_, _) }
+
+  // The number of a packed enum's Float variant, -1 for none.
+  pub func floatTag(type: Int) -> Int {
+    match self.types.get(type) {
+      TPacked(_, let tag) => tag
+      _ => 0 - 1
+    }
+  }
+
+  pub func heap(t: ValType) -> Bool {
+    match t {
+      Ref(let index) => self.infos.get(index).object
+      Flat(let index) => self.infos.get(index).counted
+      _ => false
+    }
+  }
+
+  // The numbers and references a value consists of, a value in place field by field.
+  pub func leaves(t: ValType) -> Array<ValType> {
+    match t {
+      // A packed enum is one word (M346).
+      Flat(let index) when self.packed(index) => [I64]
+      Flat(let index) => {
+        let! out: Array<ValType> = []
+        for let field in self.fieldsOf(index) { out = out.concat(self.leaves(field)) }
+        out
+      }
+      I8 => [I32]
+      let other => [other]
+    }
+  }
+
+  // The name suffix of the count functions (llvm.yolo counters) for a reference of this type:
+  // "_plain" when it never holds an object shared by threads (M246).
+  pub func counter(t: ValType) -> String {
+    match t {
+      Ref(let index) when index < self.plain.size() && self.plain.get(index) => "_plain"
+      _ => ""
+    }
+  }
+
+  // The types of the references a value consists of, in the order emit's refsOf! gives them.
+  pub func refTypes(t: ValType) -> Array<ValType> {
+    match t {
+      Flat(let type) => {
+        let! out: Array<ValType> = []
+        for let field in self.fieldsOf(type) {
+          if self.heap(field) { out = out.concat(self.refTypes(field)) }
+        }
+        out
+      }
+      _ => [t]
+    }
+  }
+
+  // Whether type a is type b or one of its subtypes.
+  pub func below(a: Int, b: Int) -> Bool {
+    let! at = a
+    while at >= 0 && at != b {
+      at = match self.types.get(at) {
+        TStruct(Some(let parent), _) => parent
+        _ => -1
+      }
+    }
+    at == b
+  }
+
+  pub func fieldsOf(type: Int) -> Array<ValType> {
+    match self.types.get(type) {
+      TStruct(_, let fields) => fields
+      TPacked(let fields, _) => fields
+      _ => panic("output: type ${type} is not a struct")
+    }
+  }
+
+  pub func itemOf(type: Int) -> ValType {
+    match self.types.get(type) {
+      TArray(let item) => item
+      _ => panic("output: type ${type} is not an array")
+    }
+  }
+
+  // Name of the function with number index (counted together with host functions).
+  pub func funcName(index: Int) -> String {
+    match self.imports.at(index) {
+      Some(let one) => "@host_${one.name}"
+      None => "@f.${self.funcLabels.get(index - self.imports.size())}"
+    }
+  }
+
+  // Name of the constant object of a variant without fields.
+  pub func tagName(type: Int, tag: Int) -> String { "@tag.${self.typeLabels.get(type)}.${tag}" }
+
+  // The constant empty array of a box type (emit's isEmptyBox) and its empty buffer.
+  pub func emptyName(type: Int) -> String { "@empty.${self.typeLabels.get(type)}" }
+
+}
+
+pub func commonOf(m: Module, check: Bool, counts: Bool = false) -> Common {
+  let! threadSlots: Map<Int, Int> = mapOf([])
+  for let one in m.threadGlobals.enumerate() { threadSlots.set!(one.item, one.index) }
+  let common = Common(
+    types: m.types,
+    infos: m.types.enumerate().map(one => match one.item {
+      TStruct(_, let fields) => TypeInfo(true, refsAt(m.types, Flat(one.index)).size() > 0, offsets(m.types, fields), sigOf(one.item))
+      let other => TypeInfo(isObject(other), false, [], sigOf(other))
+    }),
+    funcTypes: m.imports.map(one => one.type).concat(m.funcs.map(f => f.type)), imports: m.imports, globals: m.globals,
+    check: check, threadSlots: threadSlots, cells: setOf(m.cells),
+    funcLabels: m.funcLabels, typeLabels: m.typeLabels, globalLabels: m.globalLabels
+  )
+  let! givers: Map<Int, Array<Int>> = mapOf([])
+  for let f in m.funcs.enumerate() {
+    let params = common.infos.get(f.item.type).sig.params.size()
+    let given = f.item.outs.filter(index => index < params)
+    if given.size() > 0 { givers.set!(m.imports.size() + f.index, given) }
+  }
+  Common(...common, counts: counts, funcNames: if counts { m.funcNames } else { [] }, lenders: mapOf(m.funcs.enumerate().filter(one => one.item.lends).map(one => Entry(m.imports.size() + one.index, 0))), givers: givers, plain: plainTypes(m), flatTexts: m.types.enumerate().map(one => ty(m.types, Flat(one.index))))
+}
+
+// Which references can never hold an object that threads share (M246), so that counting
+// them needs no test for it. The runtime marks shared what a message carries (its
+// arguments), the value of a future and the state of a new actor, and everything reachable
+// from them. A field or element of static type Ref(t) holds objects of t or a subtype of it.
+// Ref(0) is both the byte array (String, Bytes) and "any reference" (host functions, the
+// first parameter of generated code); a field of a program's value has it only as a byte
+// array, so only that type is reached. A static type is plain when neither it nor any of its
+// subtypes can be shared; Ref(0) never is. The checking build verifies this on every count
+// (llvm.yolo), stopping the program at a shared object behind a plain type.
+pub func plainTypes(m: Module) -> Array<Bool> {
+  let! roots: Array<ValType> = m.sent
+  for let type in m.futures { roots.append!(fieldOf(m, type, 2)) }
+  for let type in m.cells { roots.append!(fieldOf(m, type, 0)) }
+  // reached: static types of references in shared values; shared: types of objects that may
+  // be shared, those with a reached type at or above them. Until nothing changes: a newly
+  // shared type reaches the types of its fields or elements.
+  let! reached = m.types.map(t => false)
+  let! shared = m.types.map(t => false)
+  let! todo = roots
+  let! changed = true
+  while changed {
+    changed = false
+    while todo.size() > 0 {
+      let t = todo.get(todo.size() - 1)
+      todo.truncate!(todo.size() - 1)
+      match t {
+        Ref(let type) => { reached.set!(type, true) }
+        Flat(let type) => { todo = todo.concat(fieldsOf(m, type)) }
+        _ => {}
+      }
+    }
+    for let one in m.types.enumerate() {
+      if !shared.get(one.index) && reachedAbove(m, reached, one.index) {
+        shared.set!(one.index, true)
+        changed = true
+        match one.item {
+          TStruct(_, let fields) => { todo = todo.concat(fields) }
+          TArray(let item) => { todo.append!(item) }
+          _ => {}
+        }
+      }
+    }
+  }
+  // A static type is plain when nothing at or below it is shared.
+  let! plain = m.types.map(t => true)
+  plain.set!(0, false)
+  for let one in m.types.enumerate() {
+    if shared.get(one.index) {
+      let! at = one.index
+      while at >= 0 {
+        plain.set!(at, false)
+        at = parentOf(m, at)
+      }
+    }
+  }
+  plain
+}
+
+func parentOf(m: Module, type: Int) -> Int {
+  match m.types.get(type) {
+    TStruct(Some(let parent), _) => parent
+    _ => -1
+  }
+}
+
+func reachedAbove(m: Module, reached: Array<Bool>, type: Int) -> Bool {
+  let! at = type
+  while at >= 0 && !reached.get(at) { at = parentOf(m, at) }
+  at >= 0
+}
+
+func fieldsOf(m: Module, type: Int) -> Array<ValType> {
+  match m.types.get(type) {
+    TStruct(_, let fields) => fields
+    _ => []
+  }
+}
+
+func fieldOf(m: Module, type: Int, index: Int) -> ValType { fieldsOf(m, type).get(index) }

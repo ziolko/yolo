@@ -1,0 +1,26 @@
+// Bytes.empty(): empty bytes without Bytes.fromArray([]).
+import std/test.{expect}
+
+struct Buffer { data: Bytes = Bytes.empty() }
+
+impl Buffer {
+  func add!(more: Bytes) -> Unit { self.data = Bytes.concat([self.data, more]) }
+}
+
+test "empty bytes" {
+  let none: Bytes = Bytes.empty()
+  expect(none.size() == 0)
+  expect(none == Bytes.fromArray([]))
+  expect(none.at(0) == None)
+  expect(Bytes.concat([none, "ab".utf8(), Bytes.empty()]).size() == 2)
+  expect(none.slice(0, 0).size() == 0)
+}
+
+test "empty bytes as a field default" {
+  let! buffer = Buffer()
+  buffer.add!("zaż".utf8())
+  buffer.add!(Bytes.empty())
+  buffer.add!("ółć".utf8())
+  expect(utf8Decode(buffer.data) == Some("zażółć"))
+  expect(Buffer().data.size() == 0)
+}

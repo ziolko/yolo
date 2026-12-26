@@ -1,0 +1,4 @@
+// Every function writes its result type, Unit included (M29).
+func named() -> Unit {}
+
+func missing() {}

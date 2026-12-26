@@ -1,0 +1,26 @@
+// Map, Set, List and Var together: counting words and the order of first occurrences
+import std/test.{expect}
+
+test "counting words in a map" {
+  let words: Array<String> = ["b", "a", "b", "c", "a", "b"]
+  let! counts = Var<Map<String, Int>>([:])
+  for let w: String in words {
+    counts.update!(m => m.set(w, m.get(w, default: 0) + 1))
+  }
+  // A map goes over its keys in order.
+  expect(counts.get().map<String>((w, n) => "${w}=${n}") == ["a=2", "b=3", "c=1"])
+}
+
+test "first occurrences with a set and a list" {
+  let words: Array<String> = ["b", "a", "b", "c", "a", "b"]
+  let! seen = Var<Set<String>>(setOf([]))
+  let! firsts = Var<List<String>>(Empty)
+  for let w: String in words {
+    if !seen.get().contains(w) {
+      seen.set!(seen.get().add(w))
+      firsts.update!(l => l.append(w))
+    }
+  }
+  expect(Array.fromList(firsts.get()) == ["b", "a", "c"])
+  expect(seen.get().size() == 3)
+}

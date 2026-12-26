@@ -1,0 +1,15 @@
+0
+true
+true
+11
+true
+true
+0
+build/no-such-file
+false
+exit code 0
+exit code 1
+exit code 7
+no-such-program: program not found
+: program not found
+before exit

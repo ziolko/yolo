@@ -1,0 +1,308 @@
+// What the person's actions mean: a change of the state (App), and the I/O it needs (Todo),
+// which the session does.
+import std/window.{Pressed}
+import std/term.{Character, Esc, F}
+import std/ui.{Action, Clicked, Submitted, Quit, PastedPicture, OnSurface, KeyPressed}
+import std/ui/remote.{ToPainter, Did, Pasted}
+import workshop/app.{Check, Menu, Front}
+import workshop/sharing.{Wish}
+import workshop/models.{Want}
+
+// What an action asks main to do (its I/O).
+pub enum Todo {
+  Nothing
+  Leave
+  Create(String)                // a tool from this idea
+  Share(Wish)                   // about a tool's Git repository
+  Choose(String)
+  Run(String)                   // the tool
+  Restart(String)               // the running tool: stopped, and run anew once it ended
+  Renew(String)                 // the running tool starts again for its new code: told first, with a moment to save (M614)
+  Halt(String)
+  Watch                         // the page of what runs is opened: measured at once (M617)
+  Trust(String)                 // the tool's code runs although it did not pass the audit
+  Audit(String)                 // the agent is to try again
+  // The answer to a tool's waiting request (named by the tool): the person's, or auto
+  // mode's.
+  Pick(String)
+  Allow(String)
+  RefuseIt(String, String)      // the tool, the reason it is given
+  SaveSettings                  // YOLO's own, changed
+  Remove(String)                // a tool, for good
+  OpenTerminal
+  ChooseAgent(String)           // who writes the tools from now on (workshop/agents)
+  SeeModels                     // the agent is asked which models it has (M637)
+  ChooseModel(Want)             // the model and the thinking, from the next message on
+  AddPicture
+  Revoke(String, Int)
+  Tell(String, ToPainter)       // what the person did on the tool's surface
+}
+
+// What an action does to the state; the I/O it needs comes back as a Todo.
+pub func act(front!: Front, action: Action) -> Todo {
+  match action {
+    Quit => Leave
+    KeyPressed(let key) when key.code == Esc && front.app.renaming != "" => {
+      front.app.renamingSet!("")
+      front.screen.focusOn!("")
+      Nothing
+    }
+    Submitted("rename") => {
+      takeName(front!)
+      front.screen.focusOn!("")
+      Nothing
+    }
+    KeyPressed(let key) | OnSurface(_, Pressed(let key)) when key.code == Esc && (front.app.menu != None || front.app.shield || front.app.picking != "") => {
+      front.app.menuSet!(None)
+      front.app.shieldSet!(false)
+      Nothing
+    }
+    KeyPressed(let key) when key.code == Esc && front.app.watching => {
+      front.app.watchSet!(false)
+      Nothing
+    }
+    KeyPressed(let key) when key.code == Esc && front.app.page => {
+      front.app.pageSet!(false)
+      front.screen.focusOn!("")
+      Nothing
+    }
+    // Also while a tool has the keyboard.
+    KeyPressed(let key) | OnSurface(_, Pressed(let key)) when key.command && key.code == Character('b') => click(front!, "side")
+    // The conversation of the shown tool, opened and put away: F12, or Command-Option-I
+    // as a browser's tools are. Also while a tool has the keyboard.
+    KeyPressed(let key) | OnSurface(_, Pressed(let key)) when key.code == F(12) || (key.command && key.alt && key.code == Character('i')) => {
+      if front.app.away() { return Nothing }
+      let tool = front.app.current
+      click(front!, if front.app.chatOpen() { "chat:hide:${tool}" } else { "chat:show:${tool}" })
+    }
+    Submitted("prompt") => send(front!)
+    PastedPicture("prompt", let picture) | PastedPicture("idea", let picture) => {
+      front.app.attach!(picture)
+      Nothing
+    }
+    Submitted("idea") => create(front!)
+    Submitted("link") => shareOr(sharing.fetching(front!))
+    Submitted(let place) when place.startsWith("address-") => {
+      sharing.addressGiven(front!)
+      Nothing
+    }
+    OnSurface(let place, let event) => Tell(place.stripPrefix("t:") ?? "", match event {
+      // The clipboard is the app's: the tool gets it when the person pastes there.
+      Pressed(let key) when (key.command || key.ctrl) && key.code == Character('v') => Pasted(window.clipboard())
+      _ => Did(event)
+    })
+    Clicked(let what) => click(front!, what)
+    _ => Nothing
+  }
+}
+
+pub func send(front!: Front) -> Todo {
+  let text = front.screen.text("prompt")
+  if (text.trim() == "" && front.app.attached().size() == 0) || front.app.worksOn(front.app.current) || !front.app.ready { return Nothing }
+  front.app.send!(text)
+  front.screen.setText!("prompt", "")
+  Nothing
+}
+
+pub func takeName(front!: Front) -> Unit {
+  front.app.rename!(front.app.renaming, front.screen.text("rename"))
+  front.app.renamingSet!("")
+}
+
+pub func create(front!: Front) -> Todo {
+  let idea = front.screen.text("idea").trim()
+  if (idea == "" && front.app.attached().size() == 0) || front.app.ended || front.app.setup != "" { Nothing } else { Create(idea) }
+}
+
+pub func shareOr(wish: Option<Wish>) -> Todo { wish.map(w => Share(w)) ?? Nothing }
+
+pub func click(front!: Front, what: String) -> Todo {
+  let split = what.splitOnce(":")
+  let verb = split.map(s => s.before) ?? what
+  let rest = split.map(s => s.after) ?? ""
+  // Whatever was clicked, an open menu is done.
+  let menu = front.app.menu
+  front.app.menuSet!(None)
+  // The permissions stay open while they are changed.
+  let picking = front.app.picking
+  let shield = front.app.shield
+  front.app.shieldSet!(shield && (verb == "auto" || verb == "revoke" || verb == "agent-pick"))
+  if front.app.renaming != "" { takeName(front!) }
+  front.app.copiedSet!(None)
+  match verb {
+    // A block of code in the chat.
+    "copy" => {
+      front.screen.copy!(rest)
+      front.app.copiedSet!(Some(rest))
+      Nothing
+    }
+    "rename" => {
+      front.app.renamingSet!(rest)
+      front.screen.setText!("rename", front.app.tools.find(t => t.id == rest).map(t => t.name) ?? "")
+      front.screen.focusOn!("rename", all: true)
+      Nothing
+    }
+    // The menu asks first.
+    "remove" => {
+      front.app.menuSet!(menu.map(m => Menu(...m, removing: true)))
+      Nothing
+    }
+    "removed" => Remove(rest)
+    "menu" => {
+      match front.screen.place("more-${rest}") {
+        Some(let r) => {
+          front.app.menuSet!(Some(if front.app.sideNarrow() { Menu(rest, (r.x + r.w).toInt() + 4, r.y.toInt()) } else { Menu(rest, r.x.toInt(), (r.y + r.h).toInt() + 4) }))
+        }
+        None => {}
+      }
+      Nothing
+    }
+    // The icons in the heads of the conversation and of sharing: each leads to the other
+    // (names of their own: the menu has the same two entries).
+    "tochat" => click(front!, "chat:show:${rest}")
+    "toshare" => click(front!, "share:show:${rest}")
+    "chat" => match rest.splitOnce(":") {
+      Some(let p) => {
+        front.app.chatShown!(p.after, p.before == "show")
+        if p.before != "show" { return Nothing }
+        front.screen.focusOn!("prompt")
+        if p.after == front.app.current { Nothing } else { Choose(p.after) }
+      }
+      None => Nothing
+    }
+    "share" => match rest.splitOnce(":") {
+      Some(let p) => {
+        front.app.shareShown!(p.after, p.before == "show")
+        front.screen.focusOn!("")
+        if p.before != "show" { return Nothing }
+        if front.app.tools.any(t => t.id == p.after && t.from == "" && t.shared == "") { front.screen.focusOn!("address-${p.after}") }
+        if p.after == front.app.current { Nothing } else { Choose(p.after) }
+      }
+      None => Nothing
+    }
+    "agent-pick" => {
+      front.app.pickingSet!(if front.app.picking == "agent" { "" } else { "agent" })
+      Nothing
+    }
+    "agent" => {
+      front.app.pickingSet!("")
+      ChooseAgent(rest)
+    }
+    // The model and the thinking (view.modelChoice). Claude Code and Codex are asked what they
+    // have when the person first looks.
+    // A list opens over the button that was clicked, in the chat box or on the page of a new
+    // tool; a second click closes it. Not while the agent works.
+    "model-pick" | "level-pick" => {
+      let what = if verb == "model-pick" { "model" } else { "level" }
+      if picking == what || front.app.working() { return Nothing }
+      match front.screen.place("pick-${what}"), front.screen.place("root") {
+        Some(let r), Some(let all) => front.app.pickAt!(what, r.x.toInt().min(all.w.toInt() - 268).max(8), (all.h - r.y).toInt() + 6)
+        _, _ => {}
+      }
+      if front.app.picking != "" && front.app.agent.talks() && front.app.models.size() == 0 && !front.app.asking { SeeModels } else { Nothing }
+    }
+    "model" => {
+      front.app.pickingSet!("")
+      ChooseModel(Want(model: rest, level: front.app.wish.level))
+    }
+    "level" => {
+      front.app.pickingSet!("")
+      ChooseModel(Want(model: front.app.wish.model, level: rest))
+    }
+    // Setting the agent up (view.setupCard).
+    "setup" => match rest {
+      "terminal" => OpenTerminal
+      "again" => {
+        front.app.startAgain!()
+        Nothing
+      }
+      _ => Nothing
+    }
+    "send" => send(front!)
+    "earlier" => {
+      front.app.earlier!()
+      Nothing
+    }
+    "stop" => {
+      front.app.stop!()
+      Nothing
+    }
+    "new" => {
+      front.app.pageSet!(true)
+      front.screen.focusOn!("idea")
+      Nothing
+    }
+    "activity" => if front.app.watching { click(front!, "activity-close") } else { Watch }
+    "activity-close" => {
+      front.app.watchSet!(false)
+      Nothing
+    }
+    "page" => {
+      front.app.pageSet!(false)
+      front.screen.focusOn!("")
+      Nothing
+    }
+    // Of the tool found at an address.
+    "cancel" => {
+      front.app.foundClear!()
+      front.screen.focusOn!("link", all: true)
+      Nothing
+    }
+    "create" => create(front!)
+    "tool" => Choose(rest)
+    "run" => Run(rest)
+    "restart" => Restart(rest)
+    "halt" => Halt(rest)
+    "trust" => Trust(rest)
+    "audit" => Audit(rest)
+    "distrust" => {
+      front.app.checkSet!(rest, front.app.checkOf(rest).map(c => Check(...c, later: true)))
+      Nothing
+    }
+    "auto" => {
+      front.app.autoSet!(!front.app.auto)
+      SaveSettings
+    }
+    "chat-auto" => {
+      front.app.chatAutoSet!(rest == "auto")
+      front.screen.focusOn!("prompt")
+      SaveSettings
+    }
+    "side" => {
+      front.app.narrowSet!(!front.app.narrow)
+      SaveSettings
+    }
+    "picture" => match rest {
+      "add" => AddPicture
+      let index => {
+        front.app.detach!(index.toInt() ?? -1)
+        Nothing
+      }
+    }
+    "shield" => {
+      front.app.shieldSet!(!shield)
+      Nothing
+    }
+    // The answer names its tool: not always the one shown.
+    "grant" => match rest.splitOnce(":") {
+      Some(let p) => match p.before {
+        "pick" => Pick(p.after)
+        "allow" => Allow(p.after)
+        _ => RefuseIt(p.after, "the person said no")
+      }
+      None => Nothing
+    }
+    "permit" => {
+      match rest.splitOnce(":") {
+        Some(let p) => front.app.permit!(p.before.toInt() ?? -1, p.after)
+        None => {}
+      }
+      Nothing
+    }
+    "revoke" => match rest.splitOnce(":") {
+      Some(let p) => Revoke(p.before, p.after.toInt() ?? -1)
+      None => Nothing
+    }
+    _ => shareOr(sharing.clicked(front!, verb))
+  }
+}

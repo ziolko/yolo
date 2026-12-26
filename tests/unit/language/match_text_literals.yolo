@@ -1,0 +1,25 @@
+// A match on text literals checks the length and first byte in place (M243).
+import std/test.{expect}
+
+func kind(text: String) -> String {
+  match text {
+    "" => "empty"
+    "a" => "one a"
+    "b" | "c" => "b or c"
+    "ab" => "ab"
+    "ac" => "ac"
+    "for" | "fun" => "f-word"
+    "żółw" => "turtle"
+    "żaba" => "frog"
+    _ => "other"
+  }
+}
+
+test "text literals of different lengths and first bytes" {
+  let texts = ["", "a", "b", "c", "d", "ab", "ac", "ad", "a\u{0}", "for", "fun", "fur", "fo", "żółw", "żaba", "żółwie", "ż"]
+  let got = texts.map(text => "${text.utf8().size()} ${kind(text)}")
+  expect(got == [
+    "0 empty", "1 one a", "1 b or c", "1 b or c", "1 other", "2 ab", "2 ac", "2 other", "2 other",
+    "3 f-word", "3 f-word", "3 other", "2 other", "7 turtle", "5 frog", "9 other", "2 other",
+  ])
+}

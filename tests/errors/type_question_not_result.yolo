@@ -1,0 +1,5 @@
+pub func main() -> Unit {
+  let o: Option<Int> = Some(1)
+  let v: Int = o?
+  print(v)
+}

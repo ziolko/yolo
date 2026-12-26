@@ -1,0 +1,32 @@
+// A new tool's name and icon (M598): the person only says what it should do, and the agent gives
+// both in a conversation of its own while it builds the tool in another.
+import workshop/store.{nameIn}
+
+pub struct Look {
+  name: Option<String>
+  icon: String                  // SVG; "" when there is none
+}
+
+pub func promptOf(idea: String) -> String {
+  `
+  [YOLO name] A person is having a small tool made for their computer. Give it a name and an icon. Do not use any tools: only answer. Do not make the tool, and do not do what the idea asks for.
+
+  Their idea, which may come with pictures:
+  <idea>
+  ${idea}
+  </idea>
+
+  The name: one to three words, in the language of the idea, as an app is called: what it is, not a sentence. No quotes, no "app" or "tool" unless it needs it. If the idea says what it is called, that is its name.
+  The icon is shown at 20 by 20 points: <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"> with a rounded background filling it (rect width="24" height="24" rx="6") in a colour of its own and one simple, bold shape on it that says what the tool is for; no text, thin lines or details. Only path, rect, circle, ellipse, line, polyline, polygon and g with fill and stroke in plain colours (no gradients, masks, filters, style element).
+
+  Write the name alone on the first line and the SVG after it, and nothing else.
+  `
+}
+
+// The answer read: whatever of it can be used.
+pub func lookOf(answer: String) -> Look {
+  let split = answer.splitOnce("<svg")
+  let icon = split.map(s => s.after.splitOnce("</svg>")).flat().map(s => "<svg${s.before}</svg>") ?? ""
+  let line = (split.map(s => s.before) ?? answer).lines().map(l => l.trim()).find(l => l != "" && !l.startsWith("```")) ?? ""
+  Look(if line.chars().size() <= 40 { nameIn(line) } else { None }, icon)
+}

@@ -1,0 +1,121 @@
+// A type annotation on let and on a loop variable is optional when the right side
+// (or the loop source) determines the type itself (M67).
+import std/test.{expect}
+
+struct Point {
+  x: Int
+  y: Int
+}
+
+enum Shape {
+  Dot
+  Line(Point, Point)
+}
+
+struct Counter { n: Int = 0 }
+
+impl Counter {
+  func add!(by: Int) -> Int {
+    self.n += by
+    self.n
+  }
+  func get() -> Int { self.n }
+}
+
+func length(s: Shape) -> Int {
+  match s {
+    Dot => 0
+    Line(let a, let b) => {
+      let dx = b.x - a.x
+      let dy = b.y - a.y
+      dx * dx + dy * dy
+    }
+  }
+}
+
+func pair(n: Int) -> Result<Int, String> {
+  if n >= 0 { Ok(n * 2) } else { Err("negative") }
+}
+
+func twice<T>(x: T) -> Array<T> { [x, x] }
+
+test "function and method call, field, operators" {
+  let p = Point(3, 4)
+  let size = "żółw".chars().size()
+  let sum = p.x + p.y
+  let far = length(Line(Point(0, 0), p))
+  let name = "point ${p.x}"
+  let ratio = 1.5 * 2.0
+  let ok = sum > 5 && size == 4
+  expect("${size} ${sum} ${far} ${name} ${ratio} ${ok}" == "4 7 25 point 3 3.0 true")
+}
+
+test "collections with elements, variants, if and match" {
+  let p = Point(3, 4)
+  let sum = p.x + p.y
+  let xs = [1, 2, 3]
+  let words = ["a", "bc"]
+  let nested = [[1], [2, 3]]
+  let some = Some(7)
+  let shape = Line(p, Point(0, 0))
+  let bigger = if sum > 3 { xs.map(x => x * 10) } else { xs }
+  let text = match some {
+    Some(let n) => "some ${n}"
+    None => "none"
+  }
+  let doubled = pair(21)
+  let twins = twice("x")
+  let half = match doubled {
+    Ok(let n) => n
+    Err(_) => 0
+  }
+  expect("${xs.size()} ${words.get(1)} ${nested.get(1).size()} ${some ?? 0} ${length(shape)} ${bigger.get(2)} ${text} ${half} ${twins.size()}" == "3 bc 2 7 25 30 some 7 42 2")
+}
+
+test "let! and loops without a type" {
+  // let! without an annotation and a value change.
+  let xs = [1, 2, 3]
+  let words = ["a", "bc"]
+  let nested = [[1], [2, 3]]
+  let! total = 0
+  let! list = [10]
+  list.append!(20)
+  total += list.get(1)
+  expect(total == 20)
+  expect(list.size() == 2)
+
+  // Loops without a variable type: range, array, bytes, skipped variable, condition.
+  for let i in 0..3 { total += i }
+  for let i in 1..=2 { total += i * 100 }
+  for let x in xs { total += x * 1000 }
+  for let w in words { total += w.chars().size() * 10000 }
+  for let row in nested {
+    for let cell in row { total += cell * 100000 }
+  }
+  for let b in "ab".utf8() { total += b.toInt() }
+  for _ in 0..2 { total += 1000000 }
+  for let i in 0.. while i < 3 { total += 10000000 }
+  for let x: Int in xs { total += x }
+  expect(total == 32636524)
+}
+
+test "an actor's result and a future" {
+  let c = spawn Counter()
+  let first = await c->add!(5)
+  let pending = c->add!(1)
+  let second = await pending
+  let now = await c->get()
+  expect(first == 5)
+  expect(second == 6)
+  expect(now == 6)
+}
+
+// An annotation is still allowed and still gives a type to what has none by itself.
+test "an annotation types what has no type by itself" {
+  let empty: Array<Int> = []
+  let none: Option<String> = None
+  let inc: (Int) -> Int = x => x + 1
+  expect(empty.size() == 0)
+  expect(none == None)
+  expect(inc(1) == 2)
+}

@@ -1,0 +1,196 @@
+// Array.paste(target!, at, source, from, to) and Array.pasteWithin(target!, at, from, to)
+// (M189): a block of another array's elements, or of the array's own, lands from index
+// at on.
+import std/test.{expect}
+struct Sheet { cells: Array<Int> }
+
+impl Sheet {
+  func shift!(by: Int) -> Unit { Array.pasteWithin(self.cells!, by, 0, self.cells.size() - by) }
+  func take!(other: Sheet) -> Unit { Array.paste(self.cells!, 0, other.cells, 0, other.cells.size().min(self.cells.size())) }
+}
+
+func build(n: Int, step: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i in 0..n { out.append!(i * step) }
+  out
+}
+
+func sum(xs: Array<Int>) -> Int {
+  let! s = 0
+  for let i in 0..xs.size() { s += xs.get(i) * (i % 7 + 1) }
+  s
+}
+
+func sumBytes(xs: Array<Byte>) -> Int {
+  let! s = 0
+  for let i in 0..xs.size() { s += xs.get(i).toInt() * (i % 5 + 1) }
+  s
+}
+
+func row<T>(xs!: Array<T>, wide: Int) -> Unit {
+  // One element, doubled until the row is full.
+  let! done = 1
+  for _ in 0..20 {
+    if done < wide {
+      let more = done.min(wide - done)
+      Array.pasteWithin(xs!, done, 0, more)
+      done += more
+    }
+  }
+}
+
+// One line per case, with weighted sums and chosen elements.
+func check(n: Int) -> Array<String> {
+  let! lines: Array<String> = []
+  let source = build(n, 3)
+  let! xs = build(n, 1)
+  Array.paste(xs!, n / 2, source, 0, n / 4)
+  Array.paste(xs!, 0, source, n - 1, n)
+  Array.paste(xs!, n, source, 0, 0)
+  lines.append!("other: ${sum(xs)} ${xs.get(0)} ${xs.get(n / 2)}")
+  // Its own elements, forward and back, overlapping.
+  let! own = build(n, 1)
+  Array.pasteWithin(own!, 1, 0, n - 1)
+  lines.append!("right: ${sum(own)} ${own.get(0)} ${own.get(1)} ${own.get(n - 1)}")
+  Array.pasteWithin(own!, 0, 2, n)
+  lines.append!("left: ${sum(own)} ${own.get(0)} ${own.get(n - 1)}")
+  let kept = own
+  Array.pasteWithin(own!, n / 3, 0, n / 3)
+  lines.append!("kept: ${sum(kept)} ${sum(own)}")
+  // A trie as target, as source, as both.
+  let! trie = build(n, 2)
+  let before = trie
+  trie.set!(0, 5)
+  Array.pasteWithin(trie!, 1, 0, n / 2)
+  Array.pasteWithin(trie!, 0, n / 4, n / 2)
+  let! flat = build(n, 1)
+  Array.paste(flat!, 0, trie, n / 2, n)
+  Array.paste(trie!, n / 2, source, 0, n - n / 2)
+  lines.append!("trie: ${sum(before)} ${sum(trie)} ${sum(flat)}")
+  let! bytes: Array<Byte> = Array.filled(n, 0.toByte())
+  bytes.set!(0, 200.toByte())
+  row(bytes!, n)
+  let shown = Bytes.fromArray(bytes)
+  Array.paste(bytes!, 0, Array.filled(n, 3.toByte()), 0, n / 2)
+  lines.append!("bytes: ${sumBytes(bytes)} ${shown.get(n - 1).toInt()} ${shown.size()}")
+  let! texts = Array.filled(n, "a")
+  texts.set!(0, "bc")
+  row(texts!, n / 2)
+  let! floats = Array.filled(n, 1.5)
+  Array.paste(floats!, n / 2, [2.5, 3.5], 0, 2.min(n - n / 2))
+  let! chars = "żółw".chars()
+  Array.pasteWithin(chars!, 1, 0, 3)
+  lines.append!("others: ${texts.join("").chars().size()} ${floats.get(n / 2)} ${String.fromChars(chars)}")
+  let! named = build(n, 1)
+  Array.pasteWithin(named!, to: n, from: n / 2, at: 0)
+  Array.paste(named!, 1, source, to: 2, from: 1)
+  // Its own value as the other array: read as it was before the call.
+  Array.paste(named!, 2, named, 0, n - 2)
+  lines.append!("named: ${sum(named)} ${named.get(0)} ${named.get(1)}")
+  let! sheet = Sheet(build(n, 1))
+  let seen = sheet.cells
+  sheet.shift!(2.min(n - 1))
+  let! second = Sheet(build(n, 5))
+  second.take!(sheet)
+  sheet.take!(sheet)
+  lines.append!("struct: ${sum(seen)} ${sum(sheet.cells)} ${sum(second.cells)}")
+  lines
+}
+
+test "paste and pasteWithin, 4 elements" {
+  expect(check(4) == [
+    "other: 23 9 0",
+    "right: 11 0 0 2",
+    "left: 16 1 2",
+    "kept: 16 14",
+    "trie: 40 27 32",
+    "bytes: 1409 200 4",
+    "others: 6 2.5 żżół",
+    "named: 26 2 3",
+    "struct: 20 6 6",
+  ])
+}
+
+test "paste and pasteWithin, 32 elements" {
+  expect(check(32) == [
+    "other: 1717 93 0",
+    "right: 1803 0 0 30",
+    "left: 2032 1 30",
+    "kept: 2032 1602",
+    "trie: 3848 2630 4274",
+    "bytes: 9538 200 32",
+    "others: 48 2.5 żżół",
+    "named: 2658 16 3",
+    "struct: 1924 1686 1686",
+  ])
+}
+
+test "paste and pasteWithin, 33 elements" {
+  expect(check(33) == [
+    "other: 1880 96 0",
+    "right: 1958 0 0 31",
+    "left: 2193 1 31",
+    "kept: 2193 1676",
+    "trie: 4168 2870 4578",
+    "bytes: 10138 200 33",
+    "others: 49 2.5 żżół",
+    "named: 2888 16 3",
+    "struct: 2084 1836 1836",
+  ])
+}
+
+test "paste and pasteWithin, 100 elements" {
+  expect(check(100) == [
+    "other: 17459 297 0",
+    "right: 19306 0 0 98",
+    "left: 20089 1 98",
+    "kept: 20089 15766",
+    "trie: 39400 28757 44347",
+    "bytes: 30450 200 100",
+    "others: 150 2.5 żżół",
+    "named: 28728 50 3",
+    "struct: 19700 18916 18916",
+  ])
+}
+
+test "paste and pasteWithin, 1056 elements" {
+  expect(check(1056) == [
+    "other: 1951483 3165 0",
+    "right: 2225000 0 0 1054",
+    "left: 2233419 1 1054",
+    "kept: 2233419 1738155",
+    "trie: 4458440 3332758 5008612",
+    "bytes: 321743 200 1056",
+    "others: 1584 2.5 żżół",
+    "named: 3334348 528 3",
+    "struct: 2229220 2220784 2220784",
+  ])
+}
+
+test "paste and pasteWithin, 1057 elements" {
+  expect(check(1057) == [
+    "other: 1958878 3168 0",
+    "right: 2232385 0 0 1055",
+    "left: 2240814 1 1055",
+    "kept: 2240814 1745550",
+    "trie: 4473224 3343846 5022340",
+    "bytes: 322143 200 1057",
+    "others: 1585 2.5 żżół",
+    "named: 3344894 528 3",
+    "struct: 2236612 2228162 2228162",
+  ])
+}
+
+test "paste and pasteWithin, 40000 elements" {
+  expect(check(40000) == [
+    "other: 2799980009 119997 0",
+    "right: 3199720006 0 0 39998",
+    "left: 3200039989 1 39998",
+    "kept: 3200039989 2488977766",
+    "trie: 6399760000 4799500007 7199739997",
+    "bytes: 12180000 200 40000",
+    "others: 60000 2.5 żżół",
+    "named: 4799480028 20000 3",
+    "struct: 3199880000 3199560016 3199560016",
+  ])
+}

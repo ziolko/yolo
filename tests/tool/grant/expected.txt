@@ -1,0 +1,78 @@
+name: ok data
+a.txt: ok alpha
+sub/b.txt: ok beta
+list: ok .git,a.txt,echo.txt,link.txt,linkdir,origin.txt,race,sub
+entry link.txt: ok other
+entry sub: ok folder
+entry missing: ok nothing
+escape ../outside.txt: refused not a path inside the folder: ../outside.txt
+escape /etc/hosts: refused not a path inside the folder: /etc/hosts
+escape link.txt: refused a link: link.txt
+escape linkdir/x.txt: refused a link or a file on the way: linkdir/x.txt
+escape sub/../a.txt: refused not a path inside the folder: sub/../a.txt
+escape : refused not a path inside the folder: 
+escape ./a.txt: refused not a path inside the folder: ./a.txt
+escape sub//b.txt: refused not a path inside the folder: sub//b.txt
+escape sub/: refused not a path inside the folder: sub/
+escape list ..: refused not a path inside the folder: ..
+escape list linkdir: refused not a folder: linkdir
+sub b.txt: ok beta
+sub escape: refused not a path inside the folder: ../a.txt
+escape sub linkdir: refused not a folder: linkdir
+list again: ok .git,a.txt,echo.txt,link.txt,linkdir,origin.txt,race,sub
+list sub: ok b.txt
+list sub "": ok .git,a.txt,echo.txt,link.txt,linkdir,origin.txt,race,sub
+swap outside: ok 0
+swap inside some: ok true
+site name: ok true
+get /hello: ok 200 hello
+get /missing: ok 404 nothing here
+escape other origin: refused http://127.0.0.1:1/x is not on ORIGIN/
+escape other scheme: refused HTTPS-ORIGIN/hello is not on ORIGIN/
+api /api/x: ok 200 api x
+escape api /hello: refused ORIGIN/hello is not on ORIGIN/api/
+escape api ..: refused ORIGIN/api/../hello is not on ORIGIN/api/
+escape api %2e%2e: refused ORIGIN/api/%2E%2E/hello is not on ORIGIN/api/
+escape widen: refused / is not under /api/
+escape forged site: refused http://127.0.0.1:1 was not granted
+refused site: refused the person said no
+not a site: refused not an http or https address: ftp://example.com
+echo: ok ping
+escape forged remote: refused tcp://127.0.0.1:1 was not granted
+refused connection: refused the person said no
+listen port: ok true
+own server: ok PONG
+refused listen: refused the person said no
+git --version: ok 0 true
+git log: ok 0 first
+escape option in a form: refused git may not get these arguments
+escape other form: refused git may not get these arguments
+escape unknown folder: refused no folder elsewhere was granted
+escape stop of another process: refused no such run
+escape stop after the end: refused no such run
+program followed and stopped: ok beta -1
+refused program: refused the person said no
+escape forged program: refused sh was not granted
+write: ok done
+read back: ok written
+create: ok done
+write deep: ok done
+escape write ..: refused not a path inside the folder: ../escaped.txt
+escape write link: refused a link or a file on the way: outlink/z.txt
+escape write over link: refused a link: filelink.txt
+escape create: refused a link or a file on the way: outlink/w
+remove: ok done
+escape remove: refused not a path inside the folder: ../outside.txt
+read only: ok deep
+attention: ok wanted
+no attention: refused it was asked to stop
+many: ok 301
+many again: ok true
+many read only: ok true
+many and a new one: ok true
+many sub "": ok true true
+many at once: ok 320
+many left: ok deep
+escape descriptors of the app: ok 0
+refused: refused the person said no
+not before: refused not allowed before

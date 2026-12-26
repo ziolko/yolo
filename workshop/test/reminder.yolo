@@ -1,0 +1,39 @@
+// A test tool that wants attention (M601): Start works for a second and a half, drawing as it
+// goes, says how late its timers were, and calls; Off takes that back; Crash ends it badly.
+import std/grant.{Clicked, Closed}
+import std/time
+import std/ui/item.{Item, el, span}
+
+func shown(said: String) -> Item {
+  el("div.flex.gap-3", [span("div", said)].concat(["start", "off", "crash"].map(a => span("button", a).on(a))))
+}
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  await panel.show(shown("ready"))
+  while true {
+    match await panel.next!() {
+      Clicked("start") => {
+        let! late = 0
+        for let i in 0..6 {
+          let before = time.now()
+          await time.sleep(250)
+          late = late.max(time.now() - before - 250)
+          await panel.show(shown("step ${i}"))
+        }
+        print("late ${late} ms")
+        (await grant.attention(true))?
+        (await grant.attention(true))?
+        print("calls")
+      }
+      Clicked("off") => {
+        (await grant.attention(false))?
+        print("calls no more")
+      }
+      Clicked("crash") => panic("as asked")
+      Closed => return Ok(())
+      _ => {}
+    }
+  }
+  Ok(())
+}

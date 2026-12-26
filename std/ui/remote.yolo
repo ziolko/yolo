@@ -1,0 +1,207 @@
+// std/ui/remote: what an app and a program painting on one of its surfaces tell each
+// other (M544): the app what happens there, the program what it painted. The pixels go
+// through memory both share (std/toolhost.grantPixels); these messages, JSON texts, go on
+// a connection. The two ends are std/grant's panel and std/toolhost.
+
+import std/json.{Json, JNull, JBool, JInt, JFloat, JText, JList, JObject, Member}
+import std/term.{Key, KeyCode, Character, F}
+import std/window.{Event, Pressed, MouseDown, MouseUp, MouseMoved, MouseLeft, Scrolled, Resized, Visible, Closed, Raw, KeysGone, Ticked, Point, Size, Button, LeftButton, RightButton, MiddleButton, Pointer}
+import std/ui.{keyName}
+import std/keys.{Input, Stroke, KeyDown, KeyUp, MovedBy, MouseFreed}
+import std/ui/layout.{Rect}
+
+// The app's.
+pub enum ToPainter {
+  Sized(Int, Int, Int)          // the surface's width and height in CSS pixels, and pixels in one of them
+  Did(Event)               // with places measured from the surface's corner
+  Pasted(String)                // Command-V with this text on the clipboard
+  Keyboard(Bool)                // whether keys come here
+  Blinked                       // half a second passed: the caret goes on or off
+  Taken                         // the last frame was read: the memory is free
+  Sight(Bool)                   // whether the surface can be seen; until said, it can (M607)
+  Shown(Int)                    // the display is about to show a picture, at this time in millionths of a second (M608)
+  Mouse(Bool)                   // whether the mouse is captured, as was asked for
+  Find(String)                  // where would a click reach this action (for scripted runs)
+  Ending                        // the program's new code is about to start in its place (M614)
+}
+
+// The painting program's.
+pub enum FromPainter {
+  Frame(Size, Part)             // of a frame this large, in pixels, this part is in the memory; the rest is as before
+  Shaped(Int)                   // the pointer's shape, its place in pointers
+  Copied(String)                // text for the clipboard
+  WantsKeyboard
+  WantsFrame                    // Shown, once, when the surface is in sight (M608)
+  Settled                       // told Ending, the program is done with it: it may be stopped
+  HoldsKeys(Bool)               // whether keys going down and up are of use here
+  WantsMouse(Bool)              // the mouse captured, or given back
+  Found(String, Option<Point>)
+  Scenes(Array<Rect>)           // where the graphics card's scenes are from now on, by number, in CSS pixels; no width: hidden (M607)
+}
+
+// A rectangle of a frame, in its pixels.
+pub struct Part {
+  pub x: Int
+  pub y: Int
+  pub width: Int
+  pub height: Int
+}
+
+// The pointer's shapes, by number.
+pub let pointers: Array<Pointer> = [
+  window.Arrow, window.Hand, window.TextBar, window.Crosshair, window.OpenHand, window.ClosedHand, window.NotAllowed, window.ResizeSideways,
+  window.ResizeUpDown, window.CopyArrow, window.AliasArrow, window.MenuArrow, window.SidewaysTextBar, window.NoPointer
+]
+
+let named: Array<KeyCode> = [
+  term.Enter, term.Tab, term.Backspace, term.Esc, term.Up, term.Down, term.Left, term.Right, term.Home, term.End, term.PageUp, term.PageDown, term.Insert, term.Delete,
+  F(1), F(2), F(3), F(4), F(5), F(6), F(7), F(8), F(9), F(10), F(11), F(12)
+]
+
+func tagged(what: String, rest: Array<Member>) -> Json { JObject([Member("is", JText(what))].concat(rest)) }
+
+func numbers(values: Array<Int>) -> Member { Member("at", JList(values.map(v => JInt(v)))) }
+
+func numbersOf(message: Json) -> Array<Int> { message.field("at").items().map(v => v.int() ?? 0) }
+
+func flag(message: Json, name: String) -> Bool { message.field(name).bool() ?? false }
+
+pub func toJson(message: ToPainter) -> Json {
+  match message {
+    Sized(let w, let h, let scale) => tagged("sized", [numbers([w, h, scale])])
+    Did(let event) => eventJson(event)
+    Pasted(let words) => tagged("pasted", [Member("text", JText(words))])
+    Keyboard(let on) => tagged("keyboard", [Member("on", JBool(on))])
+    Blinked => tagged("blinked", [])
+    Taken => tagged("taken", [])
+    Ending => tagged("ending", [])
+    Shown(let time) => tagged("shown", [numbers([time])])
+    Mouse(let on) => tagged("mouse", [Member("on", JBool(on))])
+    Sight(let on) => tagged("sight", [Member("on", JBool(on))])
+    Find(let action) => tagged("find", [Member("text", JText(action))])
+  }
+}
+
+// None: not a message the program knows.
+pub func toPainter(message: Json) -> Option<ToPainter> {
+  let at = numbersOf(message)
+  let text = message.field("text").text() ?? ""
+  match message.field("is").text() ?? "" {
+    "sized" => Some(Sized(at.at(0) ?? 0, at.at(1) ?? 0, at.at(2) ?? 1))
+    "pasted" => Some(Pasted(text))
+    "keyboard" => Some(Keyboard(flag(message, "on")))
+    "blinked" => Some(Blinked)
+    "taken" => Some(Taken)
+    "ending" => Some(Ending)
+    "shown" => Some(Shown(at.at(0) ?? 0))
+    "mouse" => Some(Mouse(flag(message, "on")))
+    "sight" => Some(Sight(flag(message, "on")))
+    "find" => Some(Find(text))
+    let what => eventOf(what, message).map(e => Did(e))
+  }
+}
+
+pub func fromJson(message: FromPainter) -> Json {
+  match message {
+    Frame(let of, let p) => tagged("frame", [numbers([of.width, of.height, p.x, p.y, p.width, p.height])])
+    Shaped(let shape) => tagged("shaped", [numbers([shape])])
+    Copied(let words) => tagged("copied", [Member("text", JText(words))])
+    WantsKeyboard => tagged("wantsKeyboard", [])
+    WantsFrame => tagged("wantsFrame", [])
+    Settled => tagged("settled", [])
+    HoldsKeys(let on) => tagged("holdsKeys", [Member("on", JBool(on))])
+    WantsMouse(let on) => tagged("wantsMouse", [Member("on", JBool(on))])
+    Scenes(let spots) => tagged("scenes", [Member("at", JList(spots.flatMap(r => [r.x, r.y, r.w, r.h]).map(n => JFloat(n))))])
+    Found(let action, let spot) => tagged("found", [Member("text", JText(action))].concat(spot.map(p => [numbers([p.x, p.y])]) ?? []))
+  }
+}
+
+// The app reads this from a program it does not trust: whatever comes is one of these, or
+// nothing.
+pub func fromPainter(message: Json) -> Option<FromPainter> {
+  let at = numbersOf(message)
+  let text = message.field("text").text() ?? ""
+  match message.field("is").text() ?? "" {
+    "frame" => if at.size() == 6 { Some(Frame(Size(at.get(0), at.get(1)), Part(at.get(2), at.get(3), at.get(4), at.get(5)))) } else { None }
+    "shaped" => Some(Shaped(at.at(0) ?? 0))
+    "copied" => Some(Copied(text))
+    "wantsKeyboard" => Some(WantsKeyboard)
+    "wantsFrame" => Some(WantsFrame)
+    "settled" => Some(Settled)
+    "holdsKeys" => Some(HoldsKeys(flag(message, "on")))
+    "wantsMouse" => Some(WantsMouse(flag(message, "on")))
+    "scenes" => {
+      let n = message.field("at").items().map(v => v.float() ?? 0.0)
+      let! spots: Array<Rect> = []
+      for let k in 0..n.size() / 4 { spots.append!(Rect(n.get(k * 4), n.get(k * 4 + 1), n.get(k * 4 + 2), n.get(k * 4 + 3))) }
+      Some(Scenes(spots))
+    }
+    "found" => Some(Found(text, if at.size() == 2 { Some(Point(at.get(0), at.get(1))) } else { None }))
+    _ => None
+  }
+}
+
+func buttonNumber(button: Button) -> Int {
+  match button {
+    LeftButton => 0
+    RightButton => 1
+    MiddleButton => 2
+  }
+}
+
+func eventJson(event: Event) -> Json {
+  match event {
+    Pressed(let key) => tagged("key", [Member("text", JText(keyName(key))), Member("ctrl", JBool(key.ctrl)), Member("alt", JBool(key.alt)), Member("shift", JBool(key.shift)), Member("command", JBool(key.command))])
+    MouseDown(let button, let at) => tagged("down", [numbers([at.x, at.y, buttonNumber(button)])])
+    MouseUp(let button, let at) => tagged("up", [numbers([at.x, at.y, buttonNumber(button)])])
+    MouseMoved(let at) => tagged("moved", [numbers([at.x, at.y])])
+    MouseLeft => tagged("left", [])
+    Scrolled(let by, let at) => tagged("scrolled", [numbers([at.x, at.y, by.x, by.y])])
+    // The app's own; a surface's size comes as Sized.
+    Resized(_) | Visible(_) | Closed | Ticked(_) => tagged("", [])
+    KeysGone => tagged("keysGone", [])
+    Raw(KeyDown(let key)) => tagged("keyDown", strokeJson(key))
+    Raw(KeyUp(let key)) => tagged("keyUp", strokeJson(key))
+    Raw(MovedBy(let right, let down)) => tagged("movedBy", [Member("at", JList([JFloat(right), JFloat(down)]))])
+    Raw(MouseFreed) => tagged("mouseFreed", [])
+  }
+}
+
+func strokeJson(key: Stroke) -> Array<Member> {
+  [Member("text", JText(key.name)), Member("place", JText(key.place)), Member("shift", JBool(key.shift)), Member("alt", JBool(key.alt)), Member("ctrl", JBool(key.ctrl)), Member("command", JBool(key.command))]
+}
+
+func strokeOf(message: Json) -> Stroke {
+  Stroke(message.field("text").text() ?? "", message.field("place").text() ?? "", shift: flag(message, "shift"), alt: flag(message, "alt"), ctrl: flag(message, "ctrl"), command: flag(message, "command"))
+}
+
+func eventOf(what: String, message: Json) -> Option<Event> {
+  let at = numbersOf(message)
+  let place = Point(at.at(0) ?? 0, at.at(1) ?? 0)
+  let button = match at.at(2) ?? 0 {
+    1 => RightButton
+    2 => MiddleButton
+    _ => LeftButton
+  }
+  match what {
+    "key" => {
+      let name = message.field("text").text() ?? ""
+      let code = named.find(c => keyName(Key(c, false, false, false)) == name) ?? name.chars().at(0).map(c => Character(c))
+      code.map(c => Pressed(Key(c, flag(message, "ctrl"), flag(message, "alt"), flag(message, "shift"), command: flag(message, "command"))))
+    }
+    "down" => Some(MouseDown(button, place))
+    "up" => Some(MouseUp(button, place))
+    "moved" => Some(MouseMoved(place))
+    "left" => Some(MouseLeft)
+    "keysGone" => Some(KeysGone)
+    "keyDown" => Some(Raw(KeyDown(strokeOf(message))))
+    "keyUp" => Some(Raw(KeyUp(strokeOf(message))))
+    "mouseFreed" => Some(Raw(MouseFreed))
+    "movedBy" => {
+      let far: (Int) -> Float = k => message.field("at").items().at(k).map(v => v.float() ?? 0.0) ?? 0.0
+      Some(Raw(MovedBy(far(0), far(1))))
+    }
+    "scrolled" => Some(Scrolled(Point(at.at(2) ?? 0, at.at(3) ?? 0), place))
+    _ => None
+  }
+}

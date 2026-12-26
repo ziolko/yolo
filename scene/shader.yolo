@@ -1,0 +1,154 @@
+// How a scene looks (M607, M609): the one shader of the 3D helper, in WGSL, which gpu/device.cpp
+// has translated for the system's graphics. server.yolo fills Frame and Look.
+pub let shader: String = `
+struct Lamp { at: vec4f, color: vec4f }
+struct Frame {
+  seen: mat4x4f,
+  eye: vec4f,        // w: how many lamps
+  sun: vec4f,        // towards it; w: 1 when there is one
+  background: vec4f,
+  sunColor: vec4f,   // w: where the fog starts
+  ambient: vec4f,    // w: where it hides everything
+  fog: vec4f,        // w: 1 when there is some
+  lamps: array<Lamp, 8>,
+  shade: mat4x4f,    // what the sun sees: the shadows' picture
+  shadow: vec4f,     // x: 1 when things have shadows; y: how far a point is moved off its side before it is looked up
+  right: vec4f,      // the camera's own right and up, for what faces it
+  upward: vec4f,
+}
+struct Look {
+  color: vec4f,
+  how: vec4f,        // x: 1 unlit, y: 1 seen through, z: how much it shines, w: 1 when it faces the camera
+  glow: vec4f,       // light of its own
+  part: vec4f,       // of the texture: where it starts, and how much of it
+}
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var shades: texture_depth_2d;
+@group(0) @binding(2) var shaded: sampler_comparison;
+@group(1) @binding(0) var<uniform> look: Look;
+@group(1) @binding(1) var smooth_: sampler;
+@group(1) @binding(2) var picture: texture_2d<f32>;
+
+struct Corner {
+  @location(0) at: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f, @location(3) color: vec4f,
+  @location(4) place: vec3f, @location(5) turn: vec4f, @location(6) size: vec3f, @location(7) tint: vec4f,
+}
+struct Seen {
+  @builtin(position) spot: vec4f,
+  @location(0) at: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f, @location(3) color: vec4f,
+}
+
+fn light(c: vec3f) -> vec3f { return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)); }
+
+fn turned(q: vec4f, v: vec3f) -> vec3f {
+  let t = 2.0 * cross(q.xyz, v);
+  return v + q.w * t + cross(q.xyz, t);
+}
+
+// Where a corner is in the world.
+fn placed(c: Corner) -> vec3f {
+  let sized = c.at * c.size;
+  if (look.how.w > 0.5) {
+    // Flat towards the camera, whatever its turn.
+    let ahead = cross(frame.right.xyz, frame.upward.xyz);
+    return c.place + frame.right.xyz * sized.x + frame.upward.xyz * sized.y + ahead * sized.z;
+  }
+  return turned(c.turn, sized) + c.place;
+}
+
+@vertex fn corner(c: Corner) -> Seen {
+  var out: Seen;
+  out.at = placed(c);
+  out.spot = frame.seen * vec4f(out.at, 1.0);
+  // A side made longer turns away from its length: divided, not multiplied.
+  let size = select(c.size, vec3f(1e-6), abs(c.size) < vec3f(1e-6));
+  out.normal = turned(c.turn, c.normal / size);
+  if (look.how.w > 0.5) { out.normal = frame.eye.xyz - out.at; }
+  out.uv = look.part.xy + c.uv * look.part.zw;
+  out.color = vec4f(light(c.color.rgb) * light(c.tint.rgb) * look.color.rgb, c.color.a * c.tint.a * look.color.a);
+  return out;
+}
+
+// How much of the sun reaches a place: 0 in a shadow, 1 outside, between at its edge.
+fn sunlit(at: vec3f, n: vec3f) -> f32 {
+  if (frame.shadow.x < 0.5) { return 1.0; }
+  let s = frame.shade * vec4f(at + n * frame.shadow.y, 1.0);
+  let uv = vec2f(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5);
+  if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || s.z >= 1.0 || s.z <= 0.0) { return 1.0; }
+  let texel = 1.0 / f32(textureDimensions(shades).x);
+  var sum = 0.0;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      sum += textureSampleCompareLevel(shades, shaded, uv + vec2f(f32(x), f32(y)) * texel, s.z);
+    }
+  }
+  // Fading out where the shadows' picture ends.
+  let edge = max(abs(s.x), abs(s.y));
+  return mix(sum / 9.0, 1.0, smoothstep(0.9, 1.0, edge));
+}
+
+// What a light adds: on the side, and the shine of it towards the eye.
+fn lit(n: vec3f, to: vec3f, eye: vec3f, color: vec3f, base: vec3f) -> vec3f {
+  let facing = max(dot(n, to), 0.0);
+  let between = normalize(to + eye);
+  let shine = look.how.z * pow(max(dot(n, between), 0.0), 8.0 + 120.0 * look.how.z) * step(0.0001, facing);
+  return color * (base * facing + vec3f(shine));
+}
+
+@fragment fn colour(s: Seen, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  let texel = textureSample(picture, smooth_, s.uv);
+  var color = s.color * texel;
+  if (look.how.y < 0.5) {
+    if (texel.a < 0.5) { discard; }
+    color.a = 1.0;
+  }
+  if (look.how.x < 0.5) {
+    let long = length(s.normal);
+    var n = select(vec3f(0.0, 1.0, 0.0), s.normal / long, long > 0.0);
+    if (!front) { n = -n; }
+    let eye = normalize(frame.eye.xyz - s.at);
+    var sum = frame.ambient.rgb * color.rgb;
+    if (frame.sun.w > 0.5) { sum += lit(n, frame.sun.xyz, eye, frame.sunColor.rgb, color.rgb) * sunlit(s.at, n); }
+    for (var k = 0; k < i32(frame.eye.w); k++) {
+      let to = frame.lamps[k].at.xyz - s.at;
+      let far = length(to);
+      let near = clamp(1.0 - far / frame.lamps[k].at.w, 0.0, 1.0);
+      sum += lit(n, to / max(far, 1e-4), eye, frame.lamps[k].color.rgb * near * near, color.rgb);
+    }
+    color = vec4f(sum, color.a);
+  }
+  color = vec4f(color.rgb + look.glow.rgb, color.a);
+  let away = distance(s.at, frame.eye.xyz);
+  let misty = frame.fog.w * clamp((away - frame.sunColor.w) / max(frame.ambient.w - frame.sunColor.w, 1e-4), 0.0, 1.0);
+  return vec4f(mix(color.rgb, frame.fog.rgb, misty), color.a);
+}
+
+// The shadows' picture: how far from the sun things are. Only the first binding of the frame
+// is used here, as the picture cannot be read while it is drawn.
+struct Shade {
+  @builtin(position) spot: vec4f,
+  @location(0) uv: vec2f,
+}
+
+@vertex fn shadeCorner(c: Corner) -> Shade {
+  var out: Shade;
+  out.spot = frame.shade * vec4f(placed(c), 1.0);
+  out.uv = look.part.xy + c.uv * look.part.zw;
+  return out;
+}
+
+@fragment fn shadeCut(s: Shade) {
+  if (textureSample(picture, smooth_, s.uv).a * look.color.a < 0.5) { discard; }
+}
+
+// Fills a texture: its width, then its pixels, row by row from the top.
+@group(0) @binding(0) var<storage, read> pixels: array<u32>;
+
+@vertex fn whole(@builtin(vertex_index) k: u32) -> @builtin(position) vec4f {
+  return vec4f(f32(k & 1u) * 4.0 - 1.0, f32(k >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment fn pixel(@builtin(position) at: vec4f) -> @location(0) vec4f {
+  return unpack4x8unorm(pixels[1u + u32(at.y) * pixels[0] + u32(at.x)]);
+}
+`

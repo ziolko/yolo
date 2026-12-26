@@ -1,0 +1,13 @@
+// An ordinary struct is shared freely, so it does not hold a fast one (M342).
+fast struct Engine {
+  depth: Int = 0
+}
+
+struct Page {
+  engine: Engine
+  url: String
+}
+
+pub func main() -> Unit {
+  print("${Page(Engine(), "a").url}")
+}

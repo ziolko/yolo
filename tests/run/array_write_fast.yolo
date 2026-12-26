@@ -1,0 +1,79 @@
+// set! and append! write a flat array in place only when nobody else sees it (M142):
+// copies held by another name, a struct field, a closure, a list of arrays or a constant
+// literal keep their values; a full buffer grows; a trie array keeps its own path.
+struct Holder { items: Array<Int> }
+
+func fill(n: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i in 0..n { out.append!(i) }
+  out
+}
+
+func total(xs: Array<Int>) -> Int {
+  let! sum = 0
+  for let x in xs { sum += x }
+  sum
+}
+
+pub func main() -> Unit {
+  // Another name.
+  let! a = fill(5)
+  let b = a
+  a.set!(0, 100)
+  a.append!(5)
+  print("${total(a)} ${total(b)} ${a.size()} ${b.size()}")
+
+  // A struct field.
+  let! c = fill(6)
+  let h = Holder(c)
+  c.set!(1, 50)
+  c.append!(9)
+  print("${total(c)} ${total(h.items)}")
+
+  // A closure.
+  let! d = fill(4)
+  let snapshot = d
+  let seen: () -> Int = () => total(snapshot)
+  d.set!(3, 30)
+  print("${total(d)} ${seen()}")
+
+  // A list of arrays, changed in a loop.
+  let! e = fill(3)
+  let! kept: Array<Array<Int>> = []
+  for let i in 0..5 {
+    kept.append!(e)
+    e.set!(0, i * 10)
+    e.append!(i)
+  }
+  print("${total(e)} ${kept.map<Int>(k => total(k)).map<String>(t => t.toString()).join(",")}")
+
+  // A constant literal, changed twice.
+  for _ in 0..2 {
+    let! lit = [1, 2, 3]
+    lit.set!(0, 7)
+    lit.append!(4)
+    print("${total(lit)} ${total([1, 2, 3])}")
+  }
+
+  // Growing past the buffer, then writes at the ends.
+  let! g: Array<Int> = []
+  for let i in 0..1000 {
+    g.append!(i)
+    g.set!(i / 2, g.get(i / 2) + 1)
+  }
+  print("${g.size()} ${total(g)} ${g.get(0)} ${g.get(999)}")
+
+  // A trie array (written while shared, M139) keeps changing correctly.
+  let! t = fill(100)
+  let old = t
+  t.set!(50, -1)
+  for let i in 0..40 {
+    t.append!(i)
+    t.set!(i, i * 2)
+  }
+  print("${t.size()} ${total(t)} ${total(old)}")
+
+  // An index out of range still panics.
+  let! last = fill(2)
+  last.set!(2, 0)
+}

@@ -1,0 +1,259 @@
+// In-place update and values held in arrays, maps, enums, closures,
+// generic structs and module constants (M27).
+import std/test.{expect}
+
+struct Cell { n: Int = 0 }
+
+impl Cell {
+  func bump!() -> Unit { self.n += 1 }
+  func add!(k: Int) -> Unit { self.n += k }
+}
+
+struct Box<T> { item: T, hits: Int = 0 }
+
+impl<T> Box<T> {
+  func put!(item: T) -> Unit {
+    self.item = item
+    self.hits += 1
+  }
+  func get() -> T { self.item }
+}
+
+struct Shelf { cells: Array<Cell> = [], best: Option<Cell> = None, named: Map<String, Cell> = mapOf([]) }
+
+impl Shelf {
+  func add!(c: Cell) -> Unit { self.cells.append!(c) }
+  func keep!(c: Cell) -> Unit { self.best = Some(c) }
+  func name!(key: String, c: Cell) -> Unit { self.named.set!(key, c) }
+  func first() -> Cell { self.cells.get(0) }
+  func bumpBest!() -> Unit {
+    match self.best {
+      Some(let c) => {
+        let! mine: Cell = c
+        mine.bump!()
+        self.best = Some(mine)
+      }
+      None => {}
+    }
+  }
+  func total() -> Int {
+    let! sum: Int = 0
+    for let c: Cell in self.cells { sum += c.n }
+    sum
+  }
+}
+
+trait Grow {
+  func grow!() -> Unit
+}
+
+impl Grow for Cell {
+  func grow!() -> Unit { self.n += 2 }
+}
+
+func growTwice<G: Grow>(g!: G) -> Unit {
+  g.grow!()
+  g.grow!()
+}
+
+func unwrap(c: Result<Cell, String>) -> Result<Int, String> {
+  let! inner: Cell = c?
+  inner.add!(40)
+  Ok(inner.n)
+}
+
+let origin: Cell = Cell()
+
+func cellOf(n: Int) -> Cell {
+  let! c = Cell()
+  c.add!(n)
+  c
+}
+
+struct Counter {
+  cell: Cell = Cell()
+}
+
+impl Counter {
+  func reader() -> () -> Int {
+    let seen: Cell = self.cell
+    () => seen.n
+  }
+  func tick!() -> Unit { self.cell.bump!() }
+}
+
+test "an array holds the value from the moment of insertion" {
+  let! c = Cell()
+  c.bump!()
+  let! arr: Array<Cell> = [c]
+  c.bump!()
+  arr.append!(c)
+  c.bump!()
+  expect(arr.map<Int>(x => x.n) == [1, 2])
+  expect(c.n == 3)
+}
+
+test "an element taken from an array and changed does not change the array" {
+  let! c = Cell()
+  c.bump!()
+  let! arr: Array<Cell> = [c]
+  c.bump!()
+  arr.append!(c)
+  let! taken: Cell = arr.get(0)
+  taken.add!(10)
+  let! viaLoop: Array<Cell> = []
+  for let x: Cell in arr {
+    let! y: Cell = x
+    y.add!(100)
+    viaLoop.append!(y)
+  }
+  expect(arr.get(0).n == 1)
+  expect(arr.get(1).n == 2)
+  expect(taken.n == 11)
+  expect(viaLoop.get(0).n == 101)
+  expect(viaLoop.get(1).n == 102)
+}
+
+test "option and result: wrapping, unwrapping, ?" {
+  let! o = Cell()
+  let wrapped: Option<Cell> = Some(o)
+  o.add!(5)
+  let! out: Cell = wrapped ?? Cell()
+  out.bump!()
+  let again: Int = match wrapped {
+    Some(let w) => w.n
+    None => -1
+  }
+  expect(o.n == 5)
+  expect(out.n == 1)
+  expect(again == 0)
+  let res: Result<Cell, String> = Ok(o)
+  let unwrapped: Result<Int, String> = unwrap(res)
+  let stillThere: Int = match res {
+    Ok(let v) => v.n
+    Err(_) => -1
+  }
+  expect(unwrapped == Ok(45))
+  expect(stillThere == 5)
+  expect(o.n == 5)
+}
+
+test "a map holds the value from the moment of insertion" {
+  let! k = Cell()
+  let! m: Map<String, Cell> = mapOf([])
+  m.set!("a", k)
+  k.bump!()
+  m.set!("b", k)
+  let! fromMap: Cell = m.get("a", default: Cell())
+  fromMap.add!(7)
+  expect(m.get("a", default: Cell()).n == 0)
+  expect(m.get("b", default: Cell()).n == 1)
+  expect(fromMap.n == 7)
+  expect(k.n == 1)
+}
+
+test "a struct with collections and option in fields" {
+  let! shelf = Shelf()
+  let! item = Cell()
+  shelf.add!(item)
+  item.bump!()
+  shelf.add!(item)
+  shelf.keep!(item)
+  shelf.name!("x", item)
+  item.bump!()
+  shelf.bumpBest!()
+  let! firstOut: Cell = shelf.first()
+  firstOut.add!(50)
+  let bestNow: Int = match shelf.best {
+    Some(let b) => b.n
+    None => -1
+  }
+  expect(shelf.total() == 1)
+  expect(bestNow == 2)
+  expect(shelf.named.get("x", default: Cell()).n == 1)
+  expect(item.n == 2)
+  expect(firstOut.n == 50)
+  let old: Shelf = shelf
+  shelf.add!(cellOf(9))
+  shelf.bumpBest!()
+  let oldBest: Int = match old.best {
+    Some(let b) => b.n
+    None => -1
+  }
+  expect(old.cells.size() == 2)
+  expect(shelf.cells.size() == 3)
+  expect(oldBest == 2)
+}
+
+test "a generic struct" {
+  let! boxed = Box<Cell>(item: Cell())
+  let! spare = Cell()
+  spare.add!(3)
+  boxed.put!(spare)
+  spare.bump!()
+  let! pulled: Cell = boxed.get()
+  pulled.add!(20)
+  let boxCopy: Box<Cell> = boxed
+  boxed.put!(pulled)
+  expect(boxed.item.n == 23)
+  expect(boxed.hits == 2)
+  expect(boxCopy.item.n == 3)
+  expect(boxCopy.hits == 1)
+  expect(spare.n == 4)
+  expect(pulled.n == 23)
+}
+
+test "a trait through a generic ! parameter" {
+  let! g = Cell()
+  let gBefore: Cell = g
+  growTwice(g!)
+  expect(g.n == 4)
+  expect(gBefore.n == 0)
+}
+
+test "closures capture the value" {
+  let! seen = Cell()
+  seen.bump!()
+  let seenThen: Cell = seen
+  let read: () -> Int = () => seenThen.n
+  seen.bump!()
+  let! counter = Counter()
+  counter.tick!()
+  let reader: () -> Int = counter.reader()
+  counter.tick!()
+  counter.tick!()
+  expect(read() == 1)
+  expect(seen.n == 2)
+  expect(reader() == 1)
+  expect(counter.cell.n == 3)
+  let makers: Array<() -> Int> = [1, 2, 3].map<() -> Int>(k => {
+    let! local = Cell()
+    local.add!(k)
+    let frozen: Cell = local
+    local.add!(100)
+    () => frozen.n + local.n
+  })
+  expect(makers.map<Int>(f => f()) == [102, 104, 106])
+}
+
+test "a module constant does not change" {
+  let! fromConst: Cell = origin
+  fromConst.add!(4)
+  let! second: Cell = origin
+  second.bump!()
+  expect(origin.n == 0)
+  expect(fromConst.n == 4)
+  expect(second.n == 1)
+}
+
+test "a list collects snapshots of a struct changed in a loop" {
+  let! history: List<Shelf> = Empty
+  let! work = Shelf()
+  for let i: Int in 0..3 {
+    work.add!(cellOf(i))
+    work.keep!(cellOf(i * 10))
+    history.append!(work)
+  }
+  let sizes: Array<String> = Array.fromList(history).map<String>(h => "${h.cells.size()}/${h.total()}")
+  expect(sizes == ["1/0", "2/1", "3/3"])
+}

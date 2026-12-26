@@ -1,0 +1,34 @@
+// An if ... else that gives a value may have branches of several statements (M437; it
+// was E0363 from M199 on)
+import std/test.{expect}
+
+func scaled(n: Int) -> Int {
+  if n < 0 {
+    0
+  } else {
+    let twice = n * 2
+    twice + 1
+  }
+}
+
+// As a statement its branches may have several statements.
+func count(n: Int) -> String {
+  let! said = ""
+  if n < 0 {
+    said = "negative"
+  } else {
+    let twice = n * 2
+    said = "${twice}"
+  }
+  said
+}
+
+test "an if statement runs a branch of several statements" {
+  expect(count(2) == "4")
+  expect(count(-1) == "negative")
+}
+
+test "an if value has a branch of several statements" {
+  expect(scaled(1) == 3)
+  expect(scaled(-1) == 0)
+}

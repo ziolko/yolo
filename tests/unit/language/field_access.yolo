@@ -1,0 +1,24 @@
+// struct fields are readable
+// from the same file, also on another object of the same type
+import std/test.{expect}
+
+struct Point { x: Int, y: Int }
+
+struct Account { balance: Int }
+
+impl Account {
+  func richerThan(other: Account) -> Bool { self.balance > other.balance }
+  func total(other: Account) -> Int { self.balance + other.balance }
+}
+
+test "fields are read in the same file" {
+  let p = Point(3, 4)
+  expect(p.x + p.y == 7)
+}
+
+test "a method reads the fields of another object of its type" {
+  let a = Account(10)
+  let b = Account(7)
+  expect(a.richerThan(b))
+  expect(a.total(b) == 17)
+}

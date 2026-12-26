@@ -1,0 +1,26 @@
+// A name a pattern binds reads through what it came from (M352): a call that changes a
+// fast value does not also read such a name, which may be part of it.
+fast struct Engine {
+  depth: Int
+  codes: Vector<Int> = Vector.empty()
+}
+
+fast struct Shelf {
+  engines: Array<Engine>
+}
+
+impl Shelf {
+  func absorb!(other: Engine) -> Unit { self.engines.append!(Engine(other.depth)) }
+  func again!() -> Unit {
+    match self.engines.at(0) {
+      Some(let first) => self.absorb!(first)
+      None => {}
+    }
+  }
+}
+
+pub func main() -> Unit {
+  let! shelf = Shelf([Engine(1)])
+  shelf.again!()
+  print("${shelf.engines.size()}")
+}

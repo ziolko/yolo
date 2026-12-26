@@ -1,0 +1,357 @@
+// A tool and its Git repository (M571, M574). prepare shows what publishing would send, and
+// publish sends just that; fetch shows the tool at an address, and add makes a tool of what
+// was shown. YOLO runs the person's own git with the person's own settings: logging in to a
+// server is git's business. It never forces a push.
+//
+// What git keeps of a tool (its history, its settings) is in the tool's private folder
+// (store.privateOf), not in the tool's: the agent works there, and git runs the programs
+// its settings and hooks name.
+import std/fs
+import std/path
+import std/process
+import std/uri
+import std/json.{JNull, parse}
+import workshop/audit.{Piece}
+import workshop/store.{Tool, plain}
+
+// What publishing a tool would send, as it is shown to the person first.
+pub struct Review {
+  tool: Tool
+  changes: Array<String>        // "new main.yolo"; none: nothing changed since the last time
+  author: String = ""           // the name and e-mail git signs the commit with
+  committed: String = ""        // the message of a commit made already, which only has to be sent
+  tree: String = ""             // git's name for exactly these files
+  secrets: Array<String> = []   // files with what looks like a password or a key: "main.yolo has ..."
+  first: Bool = false           // nothing was sent to this address yet
+}
+
+// A tool added from elsewhere: when, and its files.
+pub struct Origin {
+  added: String
+  files: Array<String>
+}
+
+// A tool at an address, fetched but not added.
+pub struct Found {
+  address: String
+  name: String
+  files: Array<String>
+  made: String = ""             // the version of YOLO it was published with
+}
+
+// Longer than this a git command does not take.
+let patience = 180000
+
+// Never in a repository: hidden files, and files an agent reads as instructions or runs
+// programs from. They are left out when a tool is published, and a repository that has one
+// is not added.
+let forbidden: Array<String> = ["claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md", "rename.txt"]
+
+func isForbidden(name: String) -> Bool { name.startsWith(".") && name != ".gitignore" || forbidden.contains(folded(name)) }
+
+// A name as the disk compares names: two that differ only in this are one file. Two letters have
+// a small form of their own there: the long s and the Kelvin sign.
+func folded(name: String) -> String { name.lower().replace("\u{17F}", "s").replace("\u{212A}", "k") }
+
+// The address the person gave, as it is; None: it cannot be one, or what comes from it could be
+// changed on the way (http, git: a tool is code), or it names a program to run (ext::).
+pub func addressOf(text: String) -> Option<String> {
+  let t = text.trim()
+  let open = ["http://", "git://", "ftp://", "ftps://"].any(s => t.lower().startsWith(s)) && !isHere(t)
+  if t.startsWith("-") || t.words().size() != 1 || t.contains("::") || open { None } else { Some(t) }
+}
+
+// A server on this computer: the way to it cannot be listened to.
+func isHere(address: String) -> Bool {
+  let host = uri.parse(address).map(u => u.host).flat() ?? ""
+  ["localhost", "127.0.0.1", "[::1]"].contains(host)
+}
+
+// An address to show: without a name and password written in it.
+pub func shown(address: String) -> String {
+  match address.splitOnce("://") {
+    Some(let s) when s.before.startsWith("http") => {
+      let host = s.after.splitOnce("/").map(h => h.before) ?? s.after
+      let name = host.splitOnceLast("@").map(h => h.before) ?? ""
+      if name == "" { address } else { "${s.before}://${s.after.stripPrefix("${name}@") ?? s.after}" }
+    }
+    _ => address
+  }
+}
+
+// Runs git and gives what it printed; an error is what it said went wrong, in its words. It asks nothing:
+// there is no terminal to ask in.
+async func git(args: Array<String>) -> Result<String, String> { (await ranGit(args)).map(r => r.text()) }
+
+async func ranGit(args: Array<String>) -> Result<process.Output, String> {
+  let program = (await gitProgram())?
+  let ran = (await process.command(program, args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", if args.any(a => isHere(a)) { "https:ssh:file:http" } else { "https:ssh:file" }).timeout(patience).output()).mapErr(e => "git did not start: ${e}")?
+  if ran.exit.success() { return Ok(ran) }
+  if ran.exit == process.TimedOut { return Err("git took longer than ${patience / 60000} minutes") }
+  let said = (String.fromUtf8(ran.stderr) ?? "").lines().map(l => l.trim()).filter(l => l != "" && !l.startsWith("hint:"))
+  Err(if said.size() == 0 { "git failed: ${ran.exit}" } else { said.slice((said.size() - 6).max(0), said.size()).join("\n") })
+}
+
+// Without Apple's developer tools /usr/bin/git is there but only opens a window that offers to
+// install them, so it is run only when they are there.
+async func gitProgram() -> Result<String, String> {
+  let tools = await process.command("/usr/bin/xcode-select", ["-p"]).timeout(5000).output()
+  if tools.ok().map(t => t.exit.success()) == Some(true) { return Ok("git") }
+  for let own in ["/opt/homebrew/bin/git", "/usr/local/bin/git"] {
+    if (await fs.kind(own)).ok() != None { return Ok(own) }
+  }
+  Err("Sharing needs Git, which is not on this Mac. Open Terminal, type xcode-select --install and press Enter; then try again.")
+}
+
+// git's own folder for a tool, and the arguments that work with it and the tool's files.
+func keptIn(home: String, tool: String) -> String { path.join(store.privateOf(tool, home), "git") }
+
+func at(home: String, tool: String) -> Array<String> { ["--git-dir=${keptIn(home, tool)}", "--work-tree=${store.folderOf(tool, home)}"] }
+
+// --- publishing ---
+
+// The files that publishing the tool would send.
+pub async func filesOf(home: String, tool: String) -> Result<Array<String>, String> {
+  let here = at(home, tool)
+  if (await fs.kind(keptIn(home, tool))).ok() == None {
+    (await fs.createDir(store.privateOf(tool, home))).mapErr(e => "${e}")?
+    (await git(here.concat(["init", "--quiet"])))?
+    (await git(here.concat(["symbolic-ref", "HEAD", "refs/heads/main"])))?
+  }
+  let left = [".*", "!.gitignore"].concat(forbidden).join("\n")
+  (await fs.createDir(path.join(keptIn(home, tool), "info"))).mapErr(e => "${e}")?
+  (await fs.write(path.join(keptIn(home, tool), "info/exclude"), "${left}\n".utf8())).mapErr(e => "${e}")?
+  let listed = (await git(here.concat(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])))?
+  // What git knows and is no more in the folder is no file of the tool.
+  let gone = setOf((await git(here.concat(["ls-files", "-z", "--deleted"])))?.split("\0"))
+  Ok(listed.split("\0").filter(f => f != "" && !gone.contains(f)).sorted())
+}
+
+// What publishing would send: the tool's files as they are now, against what was sent to its
+// address last. They are put in git's index, and nothing leaves this computer. version: this
+// YOLO's, which a tool with changes then carries.
+pub async func prepare(home: String, tool: Tool, version: String) -> Result<Review, String> {
+  let files = (await filesOf(home, tool.id))?
+  ensure(files.contains("main.yolo"), "there is no main.yolo yet")?
+  let here = at(home, tool.id)
+  let sent = await lastSent(here, tool.shared)
+  let first = sent == None
+  let base = sent ?? nothing
+  let! changes = (await changesOf(home, tool.id, base))?
+  if changes.size() == 0 { return Ok(Review(tool, [])) }
+  let marked = Tool(...tool, made: version)
+  if tool.made != version {
+    (await store.saveTool(home, marked))?
+    changes = (await changesOf(home, tool.id, base))?
+  }
+  let tree = (await git(here.concat(["write-tree"])))?.trim()
+  let secrets = await secretsOf(store.folderOf(tool.id, home), files)
+  if (await git(here.concat(["rev-parse", "--verify", "HEAD^{tree}"]))).ok().map(t => t.trim()) == Some(tree) {
+    let last = (await git(here.concat(["log", "-1", "--format=%an <%ae>%n%s"])))?.trim().splitOnce("\n").okOr("git listed something YOLO cannot read")?
+    return Ok(Review(marked, changes, author: last.before, committed: last.after, tree: tree, secrets: secrets, first: first))
+  }
+  // "Name <e-mail> TIME ZONE"
+  // Commits that were never sent anywhere are taken back, their files stay: what was in them and
+  // is gone now, such as a key, is not to be sent (M597).
+  let unsent = await counted(here, ["HEAD", "--not", "--glob=refs/yolo/sent/*", "--remotes"])
+  if unsent > 0 {
+    (await git(here.concat(if unsent == await counted(here, ["HEAD"]) { ["update-ref", "-d", "HEAD"] } else { ["reset", "--quiet", "--soft", "HEAD~${unsent}"] })))?
+  }
+  let who = (await git(here.concat(["var", "GIT_AUTHOR_IDENT"]))).mapErr(e => hinted(e))?.trim()
+  let end = who.splitOnce("> ").map(w => "${w.before}>") ?? who
+  Ok(Review(marked, changes, author: end, tree: tree, secrets: secrets, first: first))
+}
+
+async func counted(here: Array<String>, commits: Array<String>) -> Int { (await git(here.concat(["rev-list", "--count"]).concat(commits))).ok().map(n => n.trim().toInt()).flat() ?? 0 }
+
+// All that publishing would send, for the agent to audit (M597): the files, and as text the
+// changes of the versions its address does not have yet.
+pub struct Outgoing {
+  pieces: Array<Piece>
+  older: String
+}
+
+pub async func outgoing(home: String, review: Review) -> Result<Outgoing, String> {
+  let here = at(home, review.tool.id)
+  let! pieces: Array<Piece> = []
+  for let entry in (await git(here.concat(["ls-tree", "-r", "-z", review.tree])))?.split("\0").filter(e => e != "") {
+    let split = entry.splitOnce("\t").okOr("git listed something YOLO cannot read")?
+    pieces.append!(Piece(split.after, (await ranGit(here.concat(["cat-file", "blob", split.before.words().get(2)])))?.stdout))
+  }
+  let since = (await lastSent(here, review.tool.shared)).map(b => ["--not", b]) ?? []
+  let begun = (await git(here.concat(["rev-parse", "--verify", "--quiet", "HEAD"]))).ok() != None
+  let older = if begun { (await git(here.concat(["log", "-p", "-m", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--format=Version: %B", "HEAD"]).concat(since)))? } else { "" }
+  Ok(Outgoing(pieces, older))
+}
+
+// The files that seem to hold a password or a key of a known kind: once published it is everybody's (M595).
+async func secretsOf(folder: String, files: Array<String>) -> Array<String> {
+  let! out: Array<String> = []
+  for let file in files {
+    let bytes = (await fs.read(path.join(folder, file))).ok() ?? Bytes.empty()
+    match if bytes.size() > 4000000 { None } else { secretIn(String.fromUtf8(bytes) ?? "") } {
+      Some(let what) => out.append!("${file} has what looks like ${what}")
+      None => {}
+    }
+  }
+  out
+}
+
+struct Mark {
+  start: String
+  least: Int                    // letters, digits, - and _ that follow
+  what: String
+}
+
+let marks: Array<Mark> = [
+  Mark("sk-ant-", 20, "an Anthropic key"), Mark("sk-proj-", 20, "an OpenAI key"), Mark("ghp_", 30, "a GitHub token"), Mark("gho_", 30, "a GitHub token"),
+  Mark("github_pat_", 30, "a GitHub token"), Mark("glpat-", 20, "a GitLab token"), Mark("xoxb-", 20, "a Slack token"), Mark("xoxp-", 20, "a Slack token"),
+  Mark("AKIA", 16, "an Amazon key"), Mark("AIza", 30, "a Google key"), Mark("sk_live_", 20, "a Stripe key")
+]
+
+pub func secretIn(text: String) -> Option<String> {
+  if text.contains("PRIVATE KEY-----") { return Some("a private key") }
+  marks.find(m => text.split(m.start).enumerate().any(p => p.index > 0 && keyed(p.item, m.least))).map(m => m.what)
+}
+
+func keyed(text: String, least: Int) -> Bool {
+  let! n = 0
+  for let c in text.chars() while n < least {
+    if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' { n += 1 } else { return false }
+  }
+  n == least
+}
+
+// Puts the tool's files in git's index and tells how they differ from base.
+async func changesOf(home: String, tool: String, base: String) -> Result<Array<String>, String> {
+  let here = at(home, tool)
+  (await git(here.concat(["add", "--all"])))?
+  let parts = (await git(here.concat(["diff", "--cached", "--no-renames", "--name-status", "-z", base])))?.split("\0")
+  let! out: Array<String> = []
+  for let i in 0..parts.size() / 2 {
+    let what = match parts.get(2 * i) {
+      "A" => "new"
+      "D" => "removed"
+      _ => "changed"
+    }
+    out.append!("${what} ${parts.get(2 * i + 1)}")
+  }
+  Ok(out)
+}
+
+// git's name for a folder with no files.
+let nothing = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+// Where git keeps what was sent to an address last.
+func sentTo(address: String) -> String {
+  "refs/yolo/sent/${String.fromChars(address.lower().chars().map(c => if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { c } else { '-' }))}"
+}
+
+// What the address is known to have: what was sent there last, or, for a tool added from
+// there, what was fetched. None: nothing is known.
+async func lastSent(here: Array<String>, address: String) -> Option<String> {
+  if (await git(here.concat(["rev-parse", "--verify", "--quiet", sentTo(address)]))).ok() != None { return Some(sentTo(address)) }
+  let from = (await git(here.concat(["config", "--get", "remote.origin.url"]))).ok()?.trim()
+  let fetched = (await git(here.concat(["rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD"]))).ok()
+  if from == address && fetched != None { Some("refs/remotes/origin/HEAD") } else { None }
+}
+
+// Commits what was shown, with this message, and sends it to the tool's address.
+pub async func publish(home: String, review: Review, message: String) -> Result<Tool, String> {
+  let tool = review.tool
+  let here = at(home, tool.id)
+  if review.committed == "" {
+    ensure((await git(here.concat(["write-tree"])))?.trim() == review.tree, "the files are not those you were shown. Open Publish again")?
+    (await git(here.concat(["commit", "--quiet", "-m", message]))).mapErr(e => hinted(e))?
+  }
+  (await git(here.concat(["push", "--quiet", "--", tool.shared, "HEAD:refs/heads/main"]))).mapErr(e => hinted(e))?
+  (await git(here.concat(["update-ref", sentTo(tool.shared), "HEAD"])))?
+  Ok(tool)
+}
+
+// What git said, and under it what may help, when YOLO knows.
+func hinted(said: String) -> String {
+  let hint = match {
+    when said.contains("[rejected]") => "The repository has something that is not here. YOLO does not overwrite it."
+    when said.contains("could not read Username") || said.contains("terminal prompts disabled") || said.contains("Authentication failed") || said.contains("Permission denied") => "Git is not logged in to that server. YOLO uses the login git has in a terminal."
+    when said.contains("Could not resolve host") || said.contains("Failed to connect") || said.contains("Couldn't connect") => "There may be no connection to the server."
+    when said.contains("not found") || said.contains("does not exist") || said.contains("does not appear to be a git repository") => "Check the address: it starts with https:// or git@. A private repository also looks like this to those who may not open it."
+    when said.contains("tell me who you are") || said.contains("empty ident") || said.contains("auto-detect") => "Git needs your name: git config --global user.name and user.email."
+    _ => ""
+  }
+  if hint == "" { "Git said: ${said}" } else { "Git said: ${said}\n${hint}" }
+}
+
+// --- adding ---
+
+// Where an added tool stands: git's log of its own moves begins on the day it was fetched.
+pub async func originOf(home: String, tool: String) -> Result<Origin, String> {
+  let files = (await filesOf(home, tool))?
+  let moves = (await git(at(home, tool).concat(["log", "-g", "--date=short", "--format=%gd", "HEAD"])))?.trim().lines()
+  let day = (moves.last() ?? "").splitOnce("{").map(d => d.after.stripSuffix("}") ?? d.after) ?? ""
+  Ok(Origin(day, files))
+}
+
+// Where a fetched repository waits for the person's word; the next one takes its place.
+func waitingIn(home: String) -> String { path.join(store.privateIn(home), ".adding") }
+
+// The tool at an address, for the person to see. Its files are looked over, and none is
+// written: only git's own folder is here until it is added.
+pub async func fetch(home: String, address: String) -> Result<Found, String> {
+  let waiting = waitingIn(home)
+  let old = await fs.removeAll(waiting)
+  (await fs.createDir(waiting)).mapErr(e => "${e}")?
+  let found = await fetched(address, waiting)
+  if found.ok() == None { let gone = await fs.removeAll(waiting) }
+  found
+}
+
+async func fetched(address: String, waiting: String) -> Result<Found, String> {
+  (await git(["clone", "--quiet", "--no-checkout", "--no-tags", "--single-branch", "-c", "core.symlinks=false", "--", address, waiting])).mapErr(e => hinted(e))?
+  let there = "--git-dir=${path.join(waiting, ".git")}"
+  let entries = (await git([there, "ls-tree", "-r", "-z", "HEAD"])).mapErr(_ => "the repository is empty")?.split("\0").filter(e => e != "")
+  let! files: Array<String> = []
+  for let e in entries { files.append!(fileOf(e)?) }
+  ensure(setOf(files.map(folded)).size() == files.size(), "two of its files have names that are one on this Mac; YOLO does not add those")?
+  ensure(files.contains("main.yolo"), "there is no YOLO tool in it (no main.yolo)")?
+  let meta = parse((await git([there, "show", "HEAD:tool.json"])).ok() ?? "").ok() ?? JNull
+  let last = path.name(address.stripSuffix("/") ?? address)
+  let name = store.nameIn(meta.field("name").text() ?? "") ?? store.nameIn(last.stripSuffix(".git") ?? last) ?? "Tool"
+  Ok(Found(address, name, files, made: meta.field("yolo").text() ?? ""))
+}
+
+// A tool made of what fetch found.
+pub async func add(home: String, found: Found, taken: Array<Tool>) -> Result<Tool, String> {
+  let tool = (await store.create(home, found.name, taken, from: found.address))?
+  match await filled(home, tool) {
+    Ok(_) => {}
+    Err(let problem) => {
+      let undone = await store.remove(home, tool.id)
+      return Err(problem)
+    }
+  }
+  let kept = Tool(...tool, made: found.made, chat: false, icon: await store.iconOf(home, tool.id))
+  (await store.saveTool(home, kept))?
+  Ok(kept)
+}
+
+// Moves the fetched repository to the tool and writes its files.
+async func filled(home: String, tool: Tool) -> Result<Unit, String> {
+  (await fs.rename(path.join(waitingIn(home), ".git"), keptIn(home, tool.id))).mapErr(e => "${e}")?
+  (await git(at(home, tool.id).concat(["checkout", "--quiet", "--force", "HEAD"])))?
+  let gone = await fs.removeAll(waitingIn(home))
+  Ok(())
+}
+
+// The path in a line of ls-tree ("MODE TYPE HASH\tPATH"), when it is a file a tool may have.
+pub func fileOf(entry: String) -> Result<String, String> {
+  let split = entry.splitOnce("\t").okOr("git listed something YOLO cannot read")?
+  let file = split.after
+  ensure(file == plain(file), "“${plain(file)}” in it has a name with characters that do not show; YOLO does not add those")?
+  ensure(split.before.startsWith("100"), "“${file}” in it is a link, not a file; YOLO does not add those")?
+  ensure(!file.split("/").any(part => isForbidden(part)), "it has “${file}”, a hidden file or one that gives the agent instructions; YOLO does not add those")?
+  Ok(file)
+}
+
+// This YOLO's version: the day of the last change to the language it runs; "" when unknown.
+pub async func versionOf(repo: String) -> String { (await git(["-C", repo, "log", "-1", "--format=%cs"])).ok() ?? "" }

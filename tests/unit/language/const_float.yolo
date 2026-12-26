@@ -1,0 +1,24 @@
+// Module constants of Float arithmetic and std/math are computed by the compiler (M414):
+// the same values as computed while the program runs.
+import std/math
+import std/test.{expect}
+
+let blur: Float = 3.0 * math.sqrt(2.0 * math.pi) / 4.0
+let wave: Float = math.sin(math.pi / 6.0) + math.pow(2.0, 10.0)
+let half: Float = -(7.0 / 2.0)
+let rounded: Float = math.floor(2.5) + math.round(2.5)
+let deep: Float = math.hypot(blur, half) * 2.0
+
+test "constants are printed as computed" {
+  expect("${blur}" == "1.8799712059732503")
+  expect("${wave}" == "1024.5")
+  expect("${half}" == "-3.5")
+  expect("${rounded}" == "5.0")
+}
+
+test "constants equal the values computed at run time" {
+  let two = 2.0
+  expect(blur == 3.0 * math.sqrt(two * math.pi) / 4.0)
+  expect(wave == math.sin(math.pi / (two * 3.0)) + math.pow(two, 10.0))
+  expect(deep == math.hypot(blur, half) * two)
+}

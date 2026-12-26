@@ -1,0 +1,22 @@
+// workshop/naming (M598): the agent's answer, and a tool's name before it.
+import workshop/naming.{lookOf}
+import workshop/store.{firstName}
+import std/test.{expect}
+
+test "a name and an icon are taken from the answer" {
+  let look = lookOf("Interval Timer\n<svg viewBox=\"0 0 24 24\"><rect/></svg>\nThere you go.")
+  expect(look.name == Some("Interval Timer") && look.icon == "<svg viewBox=\"0 0 24 24\"><rect/></svg>")
+  let fenced = lookOf("```\nClock\n<svg></svg>\n```")
+  expect(fenced.name == Some("Clock") && fenced.icon == "<svg></svg>")
+}
+
+test "what is no name or icon is left out" {
+  let long = lookOf("I would rather build it, if you tell me more about it.")
+  expect(long.name == None && long.icon == "")
+  expect(lookOf("").name == None && lookOf("Clock\n<svg><rect/>").icon == "")
+}
+
+test "until then a tool has the first words of the idea" {
+  expect(firstName("A timer for my workouts, with a sound") == "A timer for my" && firstName("Clock.\nBig.") == "Clock")
+  expect(firstName("") == "New tool" && firstName("?") == "New tool")
+}

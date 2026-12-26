@@ -1,0 +1,7 @@
+result and argument without owner: wrong 0
+values held on both sides: wrong 0
+structs: wrong 0
+initial state: wrong 0
+chain: passes 750, wrong 0
+large results: wrong 0
+large arguments: wrong 0

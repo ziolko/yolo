@@ -1,0 +1,23 @@
+// for loop over enumerate() and entries(): the elements are Indexed and Entry structs
+import std/test.{expect}
+
+test "for over enumerate gives index and item" {
+  let names: Array<String> = ["a", "b", "c"]
+  let! seen: Array<String> = []
+  for let x: Indexed<String> in names.enumerate() { seen.append!("${x.index}: ${x.item}") }
+  expect(seen == ["0: a", "1: b", "2: c"])
+}
+
+test "for over entries gives key and value" {
+  let ages: Map<String, Int> = ["p": 3, "q": 7]
+  let! seen: Array<String> = []
+  for let entry: Entry<String, Int> in ages.entries() { seen.append!("${entry.key} ${entry.value}") }
+  expect(seen == ["p 3", "q 7"])
+}
+
+test "for over an array gives the items" {
+  let names: Array<String> = ["a", "b", "c"]
+  let! seen: Array<String> = []
+  for let x: String in names { seen.append!(x) }
+  expect(seen == ["a", "b", "c"])
+}

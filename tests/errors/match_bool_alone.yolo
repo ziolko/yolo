@@ -1,0 +1,9 @@
+// A choice by one Bool is an if ... else, not a match (M196).
+pub func main() -> Unit {
+  let b = 1 > 0
+  let said = match b {
+    true => "yes"
+    false => "no"
+  }
+  print(said)
+}

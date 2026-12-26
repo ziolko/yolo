@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let n = 5
+  print(n(1))
+}

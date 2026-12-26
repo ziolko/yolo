@@ -1,0 +1,126 @@
+// M113: a ?? b gives the value from an Option, or b when it is None. b is evaluated only
+// when needed, also with await. Right-associative, lowest precedence.
+import std/test.{expect}
+
+enum Event {
+  Message(String)
+  Ended
+}
+
+func describe(event: Event) -> String {
+  match event {
+    Message(let text) => "message ${text}"
+    Ended => "end"
+  }
+}
+
+// Notes in calls that it was computed.
+func loud(n: Int, calls!: Array<Int>) -> Int {
+  calls.append!(n)
+  n
+}
+
+async func later(n: Int) -> Int { n }
+
+async func pick(found: Option<Int>) -> Int { found ?? await later(7) }
+
+func found(n: Int) -> Option<Int> { Some(n) }
+
+async func maybe(n: Int) -> Option<Int> { Some(n) }
+
+async func second(first: Option<Int>) -> Option<Int> { first ?? await maybe(7) }
+
+test "the value or the right side" {
+  let some: Option<Int> = Some(5)
+  let none: Option<Int> = None
+  expect((some ?? 0) == 5)
+  expect((none ?? 0) == 0)
+  // A value with a reference: a string.
+  let name: Option<String> = None
+  expect((name ?? "guest") == "guest")
+  // && in parentheses.
+  let flag: Option<Bool> = None
+  expect((flag ?? true) && true)
+}
+
+test "the right side is computed only on none" {
+  let some: Option<Int> = Some(5)
+  let none: Option<Int> = None
+  let! calls: Array<Int> = []
+  expect((some ?? loud(1, calls!)) == 5)
+  expect((none ?? loud(2, calls!)) == 2)
+  expect(calls == [2])
+}
+
+test "a chain associates to the right with the lowest precedence" {
+  let some: Option<Int> = Some(5)
+  let none: Option<Int> = None
+  let other: Option<Int> = Some(9)
+  expect((none ?? none ?? 3) == 3)
+  expect((none ?? other ?? 3) == 9)
+  // Lowest precedence.
+  expect((none ?? 8000 + 80) == 8080)
+  expect((some ?? 0) + 1 == 6)
+}
+
+test "conversion to another type" {
+  let text: Option<String> = Some("abc")
+  let gone: Option<String> = None
+  expect(describe(text.map(Message) ?? Ended) == "message abc")
+  expect(describe(gone.map(Message) ?? Ended) == "end")
+}
+
+// await on the right: evaluated only on None.
+test "await on the right side" {
+  let some: Option<Int> = Some(5)
+  expect((await pick(Some(1))) == 1)
+  expect((await pick(None)) == 7)
+  expect((some ?? await later(100)) == 5)
+}
+
+// M160: with an Option on the right the result stays an Option: the first that has a value.
+test "an option on the right keeps an option" {
+  let some: Option<Int> = Some(5)
+  let none: Option<Int> = None
+  let other: Option<Int> = Some(9)
+  let first: Option<Int> = none ?? other
+  expect(first == Some(9))
+  expect((some ?? other) == Some(5))
+  expect((none ?? none) == None)
+  expect((none ?? none ?? other) == Some(9))
+  expect((none ?? none ?? other ?? 4) == 9)
+  // The right side still only on None.
+  let! calls: Array<Int> = []
+  expect((some ?? found(loud(3, calls!))) == Some(5))
+  expect((none ?? found(loud(4, calls!))) == Some(4))
+  expect(calls == [4])
+  // Values with a reference.
+  let name: Option<String> = None
+  let nick: Option<String> = Some("ann")
+  expect((name ?? nick) == Some("ann"))
+  expect((nick ?? name) == Some("ann"))
+  expect((name ?? name ?? "nobody") == "nobody")
+  // await on the right.
+  expect((await second(None)) == Some(7))
+  expect((await second(Some(1))) == Some(1))
+}
+
+// An Option inside an Option: a right side that can be of the same type is (M161),
+// so None keeps both levels; an inner value takes one level off.
+test "an option inside an option" {
+  let some: Option<Int> = Some(5)
+  let deep: Option<Option<Int>> = None
+  let empty: Option<Option<Int>> = Some(None)
+  let kept: Option<Option<Int>> = deep ?? None
+  expect(kept == None)
+  expect((empty ?? None) == Some(None))
+  expect((deep ?? Some(None)) == Some(None))
+  expect((deep ?? Some(some)) == Some(Some(5)))
+  expect((deep ?? some) == Some(5))
+  expect((empty ?? some) == None)
+  // flat takes one level off.
+  expect(deep.flat() == None)
+  expect(empty.flat() == None)
+  expect(Some(some).flat() == Some(5))
+  expect(some.map(n => found(n + 1)).flat() == Some(6))
+}

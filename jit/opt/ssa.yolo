@@ -1,0 +1,287 @@
+// jit/opt/ssa: the variables emit keeps in allocas as values (M479), as LLVM's mem2reg does.
+//
+// emit gives every variable of the language an alloca, written and read with plain stores
+// and loads: such an alloca, when nothing else uses its address, becomes values. The value
+// of a variable at the start of a block with one predecessor is its value at that
+// predecessor's end; at a block where ways meet it is a phi, made only when a read needs it
+// (Braun et al., "Simple and Efficient Construction of SSA Form", with every block sealed
+// from the start because the whole graph is known), and dropped again when all its inputs
+// are one value.
+import jit/ll/ir.{Ty, TVoid, TInt, TDouble, TPtr, Val, VLocal, VZero, Op, Inst, ILoad, IStore, IAlloca, IPhi, Block, Func}
+import jit/opt/cfg.{predecessors, operands, localsOf, mapOperands}
+
+struct Builder {
+  preds: Array<Array<Int>>
+  vars: Map<Int, Int>               // alloca value -> variable number
+  types: Array<Ty>                  // of each variable
+  count: Int                        // how many variables
+  ends: Table                       // by block * count + variable: the last value stored to it in the block
+  starts: Table                     // the same: its value at the block's start, once known
+  phis: Array<PhiAt>                // the phis made
+  replaced: Table                   // a load or a dropped phi -> the value it stands for
+  values: Int
+  valueTypes: Array<Ty>
+}
+
+impl Builder {
+  func newValue!(ty: Ty) -> Int {
+    self.values += 1
+    self.valueTypes.append!(ty)
+    self.values - 1
+  }
+
+  // A variable's value at the end of block b.
+  func atEnd!(v: Int, b: Int) -> Val {
+    match self.ends.find(b * self.count + v) {
+      Some(let val) => val
+      None => self.atStart!(v, b)
+    }
+  }
+
+  // A variable's value at the start of block b.
+  func atStart!(v: Int, b: Int) -> Val {
+    match self.starts.find(b * self.count + v) {
+      Some(let val) => return val
+      None => {}
+    }
+    let preds = self.preds.get(b)
+    if preds.size() == 0 { return VZero }
+    if preds.size() == 1 {
+      let val = self.atEnd!(v, preds.get(0))
+      self.setStart!(b, v, val)
+      return val
+    }
+    // A phi, known before its inputs are, so that a loop back to b reads it.
+    let ty = self.types.get(v)
+    let dst = self.newValue!(ty)
+    self.setStart!(b, v, VLocal(dst))
+    let! vals: Array<Val> = []
+    for let p in preds { vals.append!(self.atEnd!(v, p)) }
+    // One value from every way (or the phi itself, round a loop): that value, at once,
+    // so that the blocks after this one do not make phis of this phi.
+    let! same: Option<Val> = None
+    let! trivial = true
+    for let one in vals {
+      let r = resolved(self.replaced, one)
+      if r != VLocal(dst) {
+        match same {
+          None => { same = Some(r) }
+          Some(let s) => if s != r { trivial = false }
+        }
+      }
+    }
+    if trivial {
+      let val = same ?? VZero
+      self.replaced.set!(dst, val)
+      self.setStart!(b, v, val)
+      return val
+    }
+    self.phis.append!(PhiAt(b, IPhi(dst, ty, vals, preds)))
+    VLocal(dst)
+  }
+
+  func setStart!(b: Int, v: Int, val: Val) -> Unit { self.starts.set!(b * self.count + v, val) }
+}
+
+// Values by number: an array, as a map from small numbers is a slow way to hold them.
+struct Table {
+  at: Array<Option<Val>>
+}
+
+impl Table {
+  func find(n: Int) -> Option<Val> { if n < 0 || n >= self.at.size() { None } else { self.at.get(n) } }
+
+  func contains(n: Int) -> Bool { self.find(n) != None }
+
+  func set!(n: Int, v: Val) -> Unit {
+    while self.at.size() <= n { self.at.append!(None) }
+    self.at.set!(n, Some(v))
+  }
+}
+
+func tableOf(size: Int) -> Table { Table(Array.filled(size, None)) }
+
+struct PhiAt {
+  block: Int
+  phi: Inst
+}
+
+// What a value stands for, after the loads and phis that were dropped.
+func resolved(replaced: Table, v: Val) -> Val {
+  let! now = v
+  let! steps = 0
+  while steps < 1000000 {
+    match now {
+      VLocal(let n) => match replaced.find(n) {
+        Some(let next) => {
+          now = next
+          steps += 1
+        }
+        None => return now
+      }
+      _ => return now
+    }
+  }
+  now
+}
+
+// The allocas that may become values: of a number or address type or a struct, used only as the
+// address of loads and stores of that type.
+func promotable(f: Func) -> Map<Int, Int> {
+  let! types: Map<Int, Ty> = mapOf([])
+  for let b in f.blocks {
+    for let inst in b.insts {
+      match inst {
+        IAlloca(let d, let ty) => match ty {
+          TInt(_) | TDouble | TPtr => types.set!(d, ty)
+          TVoid => {}
+          // A struct too, of any size (M489: a 152-byte one stored and loaded back was
+          // copied twice): its fields are then read from its value, which jit/opt/fields
+          // turns into loads of the fields read.
+          _ => types.set!(d, ty)
+        }
+        _ => {}
+      }
+    }
+  }
+  let! bad: Set<Int> = setOf([])
+  for let b in f.blocks {
+    for let inst in b.insts {
+      match inst {
+        ILoad(_, let ty, VLocal(let p)) => if types.find(p).map(t => t == ty) == Some(false) { bad.add!(p) }
+        IStore(let v, VLocal(let p)) => {
+          if types.find(p).map(t => t == v.ty) == Some(false) { bad.add!(p) }
+          let! read: Array<Int> = []
+          localsOf(v.v, read!)
+          for let n in read { bad.add!(n) }
+        }
+        _ => {
+          for let v in operands(inst) {
+            let! read: Array<Int> = []
+            localsOf(v, read!)
+            for let n in read { bad.add!(n) }
+          }
+        }
+      }
+    }
+  }
+  let! out: Map<Int, Int> = mapOf([])
+  for let one in types.entries() {
+    if !bad.contains(one.key) { out.set!(one.key, out.size()) }
+  }
+  out
+}
+
+pub func toValues(f: Func) -> Func {
+  let vars = promotable(f)
+  if vars.size() == 0 { return f }
+  let! types: Array<Ty> = Array.filled(vars.size(), TVoid)
+  for let one in vars.entries() { types.set!(one.value, f.types.get(one.key)) }
+  // The allocas' own types (the value's type is the pointer).
+  for let b in f.blocks {
+    for let inst in b.insts {
+      match inst {
+        IAlloca(let d, let ty) => match vars.find(d) {
+          Some(let v) => types.set!(v, ty)
+          None => {}
+        }
+        _ => {}
+      }
+    }
+  }
+  let n = f.blocks.size()
+  // The last store to each variable in each block.
+  let count = vars.size()
+  let! ends = tableOf(n * count)
+  for let b in f.blocks.enumerate() {
+    for let inst in b.item.insts {
+      match inst {
+        IStore(let v, VLocal(let p)) => match vars.find(p) {
+          Some(let var) => ends.set!(b.index * count + var, v.v)
+          None => {}
+        }
+        _ => {}
+      }
+    }
+  }
+  let! g = Builder(predecessors(f), vars, types, count, ends, tableOf(n * count), [], tableOf(f.values), f.values, f.types)
+  // Each load: the value stored before it in its block, or the value at the block's start.
+  for let b in f.blocks.enumerate() {
+    let! current: Map<Int, Val> = mapOf([])
+    for let inst in b.item.insts {
+      match inst {
+        IStore(let v, VLocal(let p)) => match vars.find(p) {
+          Some(let var) => current.set!(var, v.v)
+          None => {}
+        }
+        ILoad(let d, _, VLocal(let p)) => match vars.find(p) {
+          Some(let var) => {
+            let val = match current.find(var) {
+              Some(let known) => known
+              None => g.atStart!(var, b.index)
+            }
+            g.replaced.set!(d, val)
+          }
+          None => {}
+        }
+        _ => {}
+      }
+    }
+  }
+  // Phis whose inputs are one value (and the phi itself) are that value, until none is.
+  let! changed = true
+  while changed {
+    changed = false
+    for let at in g.phis {
+      match at.phi {
+        IPhi(let d, _, let vals, _) when !g.replaced.contains(d) => {
+          let! same: Option<Val> = None
+          let! trivial = true
+          for let v in vals {
+            let r = resolved(g.replaced, v)
+            if r != VLocal(d) {
+              match same {
+                None => { same = Some(r) }
+                Some(let s) => if s != r { trivial = false }
+              }
+            }
+          }
+          if trivial {
+            g.replaced.set!(d, same ?? VZero)
+            changed = true
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  let replaced = g.replaced
+  let! phisOf: Array<Array<Inst>> = Array.filled(n, [])
+  for let at in g.phis {
+    let! list = phisOf.get(at.block)
+    phisOf.set!(at.block, [])
+    list.append!(at.phi)
+    phisOf.set!(at.block, list)
+  }
+  let! blocks: Array<Block> = []
+  for let b in f.blocks.enumerate() {
+    let! insts: Array<Inst> = []
+    for let phi in phisOf.get(b.index) {
+      match phi {
+        IPhi(let d, _, _, _) when !replaced.contains(d) => insts.append!(mapOperands(phi, v => resolved(replaced, v)))
+        _ => {}
+      }
+    }
+    for let inst in b.item.insts {
+      let keep = match inst {
+        IAlloca(let d, _) => !vars.contains(d)
+        IStore(_, VLocal(let p)) => !vars.contains(p)
+        ILoad(let d, _, _) => !replaced.contains(d)
+        _ => true
+      }
+      if keep { insts.append!(mapOperands(inst, v => resolved(replaced, v))) }
+    }
+    blocks.append!(Block(b.item.name, insts))
+  }
+  Func(...f, blocks: blocks, values: g.values, types: g.valueTypes)
+}

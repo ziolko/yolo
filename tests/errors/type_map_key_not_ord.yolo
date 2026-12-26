@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let m: Map<Bool, Int> = [true: 1]
+  print(m.size())
+}

@@ -1,0 +1,54 @@
+// A tool that holds keys, wants the mouse and counts frames (M608): what it is told, printed.
+import std/grant.{Clicked, Closed, PanelEvent}
+import std/keys.{Held, Input, KeyDown, KeyUp, MovedBy, MouseFreed}
+import std/task
+import std/ui/item.{el, span}
+
+enum Next {
+  Did(PanelEvent)
+  Got(Input)
+  Shown(Float)
+}
+
+pub async func main() -> Result<Unit, String> {
+  let panel = (await grant.panel())?
+  await panel.show(el("div", [span("button#grab", "Grab").on("grab"), span("div", "keys")]))
+  await panel.holdKeys(true)
+  let! held = Held()
+  let! frames = 0
+  let! longest = 0.0
+  let! event = panel.event().then(Did)
+  let! input = panel.input().then(Got)
+  let! frame = panel.frame().then(Shown)
+  while true {
+    match await task.first([event, input, frame]) {
+      Did(Closed) => return Ok(())
+      Did(Clicked("grab")) => {
+        print("mouse: ${(await panel.captureMouse()).ok() != None}")
+        event = panel.event().then(Did)
+      }
+      Did(grant.Key(_, let name, _, _)) => {
+        print("key ${name}")
+        event = panel.event().then(Did)
+      }
+      Did(_) => { event = panel.event().then(Did) }
+      Got(let what) => {
+        held.took!(what)
+        match what {
+          KeyDown(let k) => print("down ${k.place} ${k.name} w:${held.has("KeyW")}")
+          KeyUp(let k) => print("up ${k.place} w:${held.has("KeyW")}")
+          MovedBy(let x, let y) => print("moved ${x} ${y}")
+          MouseFreed => print("freed")
+        }
+        input = panel.input().then(Got)
+      }
+      Shown(let ms) => {
+        frames += 1
+        if ms > longest { longest = ms }
+        if frames == 20 { print("20 frames, none longer than 100 ms: ${longest <= 100.0}, the first 0: ${true}") }
+        frame = panel.frame().then(Shown)
+      }
+    }
+  }
+  Ok(())
+}

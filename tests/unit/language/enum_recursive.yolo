@@ -1,0 +1,50 @@
+// recursive enum, also generic
+import std/test.{expect}
+
+enum Expr {
+  Num(Int)
+  Add(Expr, Expr)
+  Mul(Expr, Expr)
+  Neg(Expr)
+}
+
+func eval(e: Expr) -> Int {
+  match e {
+    Num(let n) => n
+    Add(let a, let b) => eval(a) + eval(b)
+    Mul(let a, let b) => eval(a) * eval(b)
+    Neg(let a) => -eval(a)
+  }
+}
+
+func render(e: Expr) -> String {
+  match e {
+    Num(let n) => "${n}"
+    Add(let a, let b) => "(${render(a)} + ${render(b)})"
+    Mul(let a, let b) => "(${render(a)} * ${render(b)})"
+    Neg(let a) => "-${render(a)}"
+  }
+}
+
+enum Tree<T> {
+  Leaf
+  Node(Tree<T>, T, Tree<T>)
+}
+
+func count<T>(t: Tree<T>) -> Int {
+  match t {
+    Leaf => 0
+    Node(let l, _, let r) => count(l) + 1 + count(r)
+  }
+}
+
+test "a recursive enum is rendered and evaluated" {
+  let e: Expr = Add(Num(2), Mul(Num(3), Neg(Num(4))))
+  expect(render(e) == "(2 + (3 * -4))")
+  expect(eval(e) == -10)
+}
+
+test "a recursive generic enum is walked" {
+  let t: Tree<String> = Node(Node(Leaf, "a", Leaf), "b", Leaf)
+  expect(count(t) == 2)
+}

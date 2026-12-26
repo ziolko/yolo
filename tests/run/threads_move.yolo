@@ -1,0 +1,194 @@
+// Threads: large bytes, strings and number arrays that the sender no longer holds move
+// to another thread without a copy (M65). The program must not notice: a value held on
+// both sides is still copied, and the memory of moved blocks goes back into circulation.
+struct Pack {
+  id: Int
+  first: Array<Int>
+  second: Array<Int>
+  own: Array<Int>
+  raw: Bytes
+  text: String
+}
+
+func numbers(count: Int, seed: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i: Int in 0..count { out.append!(seed + i % 97) }
+  out
+}
+
+func sum(xs: Array<Int>) -> Int {
+  let! total: Int = 0
+  for let x: Int in xs { total += x }
+  total
+}
+
+// Bytes of the given size (in kilobytes) with a number at the end.
+func buffer(kilo: Int, id: Int) -> Bytes {
+  let! out: Bytes = Bytes.fromArray(numbers(1024, id).map(x => (x % 251).toByte()))
+  let! size: Int = 1
+  for _: Int in 0..20 while size < kilo {
+    out = Bytes.concat([out, out])
+    size = size * 2
+  }
+  Bytes.concat([out, "${id}".utf8()])
+}
+
+func probe(data: Bytes) -> Int {
+  let n: Int = data.size()
+  n + data.get(0).toInt() + data.get(n / 2).toInt() * 3 + data.get(n - 1).toInt() * 7
+}
+
+// The result of probe(buffer(kilo, id)) computed without building the bytes.
+func expected(kilo: Int, id: Int) -> Int {
+  let n: Int = kilo * 1024 + "${id}".utf8().size()
+  let middle: Int = (id + (n / 2) % 1024 % 97) % 251
+  n + id % 251 + middle * 3 + (48 + id % 10) * 7
+}
+
+struct Worker {
+  kept: Array<Int> = []
+  seen: Int = 0
+  next: Option<Actor<Worker>> = None
+  base: Bytes = Bytes.empty()
+}
+
+impl Worker {
+  func link!(to: Actor<Worker>) -> Unit { self.next = Some(to) }
+  func build(count: Int, seed: Int) -> Array<Int> { numbers(count, seed) }
+  func total(xs: Array<Int>) -> Int { sum(xs) }
+  func keep!(xs: Array<Int>) -> Int {
+    self.kept = xs
+    sum(xs)
+  }
+  func keptSum() -> Int { sum(self.kept) }
+  // Hands out an array it still holds, and right away changes it on its side.
+  func lend!() -> Array<Int> {
+    let out: Array<Int> = self.kept
+    self.kept.set!(0, self.kept.get(0) + 1000)
+    out
+  }
+  func weigh(p: Pack) -> Int { p.id + sum(p.first) + sum(p.second) * 2 + sum(p.own) * 3 + probe(p.raw) + p.text.chars().size() }
+  func change(p: Pack) -> Pack {
+    let! mine: Pack = p
+    mine.first.set!(0, -5)
+    mine.own.append!(1)
+    Pack(...mine, raw: Bytes.concat([p.raw, p.raw]), text: "${p.text}!")
+  }
+  func text(count: Int) -> String {
+    let! parts: Array<String> = []
+    for let i: Int in 0..count { parts.append!("row ${i}") }
+    parts.join("\n")
+  }
+  // Bytes travel along the chain of actors; the last one inspects them.
+  async func pass!(data: Bytes) -> Int {
+    self.seen += 1
+    match self.next {
+      Some(let to) => {
+        let got: Int = await to->pass!(data)
+        got
+      }
+      None => probe(data)
+    }
+  }
+  func getSeen() -> Int { self.seen }
+  func load!(base: Bytes) -> Unit { self.base = base }
+  func make(id: Int) -> Bytes { Bytes.concat([self.base, "${id}".utf8()]) }
+  func look(data: Bytes) -> Int { data.size() + data.get(data.size() - 1).toInt() }
+}
+
+struct Holder {
+  data: Bytes
+  list: Array<Int>
+}
+
+impl Holder {
+  func check() -> Int { probe(self.data) + sum(self.list) }
+}
+
+pub async func main() -> Unit {
+  let! workers: Array<Actor<Worker>> = []
+  for let i: Int in 0..5 { workers.append!(spawn Worker()) }
+  let! wrong: Int = 0
+
+  // A result the actor does not keep, and an argument the sender does not keep.
+  for let round: Int in 0..40 {
+    let w: Actor<Worker> = workers.get(round % 5)
+    let made: Array<Int> = await w->build(5000 + round, round)
+    if sum(made) != sum(numbers(5000 + round, round)) { wrong += 1 }
+    let total: Int = await w->total(numbers(7000, round))
+    if total != sum(numbers(7000, round)) { wrong += 1 }
+  }
+  print("result and argument without owner: wrong ${wrong}")
+
+  // An argument the sender still holds and changes after sending.
+  for let round: Int in 0..40 {
+    let w: Actor<Worker> = workers.get(round % 5)
+    let! mine: Array<Int> = numbers(6000, round)
+    let expected: Int = sum(mine)
+    let pending: Future<Int> = w->keep!(mine)
+    mine.set!(1, 123456)
+    mine.append!(5)
+    let got: Int = await pending
+    let kept: Int = await w->keptSum()
+    if got != expected || kept != expected { wrong += 1 }
+    // A result the actor still holds and changes after handing it out.
+    let lent: Array<Int> = await w->lend!()
+    let after: Int = await w->keptSum()
+    if sum(lent) != expected || after != expected + 1000 { wrong += 1 }
+  }
+  print("values held on both sides: wrong ${wrong}")
+
+  // Struct: the same array in two fields, an owned array, bytes, a string.
+  for let round: Int in 0..40 {
+    let w: Actor<Worker> = workers.get(round % 5)
+    let twice: Array<Int> = numbers(3000, round)
+    let p: Pack = Pack(round, twice, twice, numbers(4000, round + 1), buffer(8, round), await w->text(300))
+    let expected: Int = round + sum(twice) * 3 + sum(p.own) * 3 + probe(p.raw) + p.text.chars().size()
+    let got: Int = await w->weigh(p)
+    if got != expected { wrong += 1 }
+    let back: Pack = await w->change(Pack(...p))
+    if back.first.get(0) != -5 || back.second.get(0) != twice.get(0) { wrong += 1 }
+    if back.own.size() != p.own.size() + 1 || back.raw.size() != p.raw.size() * 2 { wrong += 1 }
+    if back.text != "${p.text}!" || p.first.get(0) != twice.get(0) { wrong += 1 }
+  }
+  print("structs: wrong ${wrong}")
+
+  // Initial actor state.
+  for let round: Int in 0..20 {
+    let want: Int = expected(64, round) + sum(numbers(2000, round))
+    let h: Actor<Holder> = spawn Holder(buffer(64, round), numbers(2000, round))
+    let got: Int = await h->check()
+    if got != want { wrong += 1 }
+  }
+  print("initial state: wrong ${wrong}")
+
+  // A chain of five actors: bytes travel on as an argument the sender holds.
+  for let i: Int in 0..4 { await workers.get(i)->link!(workers.get(i + 1)) }
+  for let round: Int in 0..150 {
+    let got: Int = await workers.get(0)->pass!(buffer(256, round))
+    if got != expected(256, round) { wrong += 1 }
+  }
+  let! seen: Int = 0
+  for let w: Actor<Worker> in workers {
+    let one: Int = await w->getSeen()
+    seen += one
+  }
+  print("chain: passes ${seen}, wrong ${wrong}")
+
+  // 4.5 GB of bytes each way with a 4 GB heap: the memory of moved blocks
+  // must return to the thread that allocates them.
+  let base: Bytes = buffer(1024, 7)
+  for let w: Actor<Worker> in workers { await w->load!(base) }
+  for let round: Int in 0..4500 {
+    let w: Actor<Worker> = workers.get(round % 5)
+    let made: Bytes = await w->make(round)
+    if made.size() != base.size() + "${round}".utf8().size() || made.get(made.size() - 1).toInt() != 48 + round % 10 { wrong += 1 }
+  }
+  print("large results: wrong ${wrong}")
+  for let round: Int in 0..4500 {
+    let w: Actor<Worker> = workers.get(round % 5)
+    let got: Int = await w->look(Bytes.concat([base, "${round}".utf8()]))
+    if got != base.size() + "${round}".utf8().size() + 48 + round % 10 { wrong += 1 }
+  }
+  print("large arguments: wrong ${wrong}")
+}

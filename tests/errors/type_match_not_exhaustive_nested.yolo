@@ -1,0 +1,7 @@
+pub func main() -> Unit {
+  let p: Option<Option<Bool>> = Some(None)
+  match p {
+    Some(Some(_)) => print("a")
+    None => print("b")
+  }
+}

@@ -1,0 +1,136 @@
+// What the readers of the picture formats share. Programs use std/image; this is
+// its inside: pixels as they come out of a file, what can be wrong with a file,
+// and bytes read and written as numbers.
+
+// A picture: rows from the top; a pixel is 0xRRGGBBAA.
+pub struct Pixels {
+  pub width: Int
+  pub height: Int
+  pub pixels: Array<Int>
+}
+
+pub struct Extent {
+  pub width: Int
+  pub height: Int
+}
+
+// One of the pictures that follow each other in a picture that moves: the whole
+// picture as it looks then, and how long it stays, in milliseconds.
+pub struct Shot {
+  pub picture: Pixels
+  pub delay: Int
+}
+
+pub struct Shots {
+  pub width: Int
+  pub height: Int
+  pub frames: Array<Shot>
+  pub loops: Int                    // times it plays; 0: without end
+}
+
+pub enum Problem {
+  Invalid(String)               // the file is damaged
+  Unsupported(String)           // a valid file of a kind not read here
+  TooLarge(Int, Int)            // more pixels than allowed: its width and height
+}
+
+pub func rgba(r: Int, g: Int, b: Int, a: Int) -> Int { (r << 24) | (g << 16) | (b << 8) | a }
+
+pub func red(pixel: Int) -> Int { (pixel >> 24) & 0xFF }
+
+pub func green(pixel: Int) -> Int { (pixel >> 16) & 0xFF }
+
+pub func blue(pixel: Int) -> Int { (pixel >> 8) & 0xFF }
+
+pub func alpha(pixel: Int) -> Int { pixel & 0xFF }
+
+pub func check(ok: Bool, what: String) -> Result<Unit, Problem> {
+  if ok { Ok(()) } else { Err(Invalid(what)) }
+}
+
+pub func unsupported(what: String) -> Result<Unit, Problem> { Err(Unsupported(what)) }
+
+pub func checkSize(width: Int, height: Int, maxPixels: Int) -> Result<Unit, Problem> {
+  match {
+    when width < 1 || height < 1 => Err(Invalid("the picture has size ${width} x ${height}"))
+    when width * height > maxPixels => Err(TooLarge(width, height))
+    _ => Ok(())
+  }
+}
+
+pub func startsWith(data: Bytes, bytes: Array<Int>) -> Bool {
+  let! same = bytes.size() <= data.size()
+  for let b in bytes.enumerate() while same { same = data.get(b.index).toInt() == b.item }
+  same
+}
+
+// --- reading and writing numbers in bytes ---
+
+pub struct Reader {
+  pub data: Bytes
+  pub at: Int = 0
+}
+
+impl Reader {
+  pub func left() -> Int { self.data.size() - self.at }
+
+  pub func u8!() -> Result<Int, Problem> {
+    match {
+      when self.at < self.data.size() => {
+        let value = self.data.get(self.at).toInt()
+        self.at += 1
+        Ok(value)
+      }
+      _ => Err(Invalid("the picture ends too early"))
+    }
+  }
+
+  pub func u16be!() -> Result<Int, Problem> {
+    let high = self.u8!()?
+    let low = self.u8!()?
+    Ok((high << 8) | low)
+  }
+
+  pub func u32be!() -> Result<Int, Problem> {
+    let high = self.u16be!()?
+    let low = self.u16be!()?
+    Ok((high << 16) | low)
+  }
+
+  pub func seek!(at: Int) -> Unit { self.at = at }
+
+  pub func skip!(count: Int) -> Result<Unit, Problem> {
+    match {
+      when count >= 0 && count <= self.left() => {
+        self.at += count
+        Ok(())
+      }
+      _ => Err(Invalid("the picture ends too early"))
+    }
+  }
+}
+
+pub struct Writer {
+  pub out: Array<Byte> = []
+}
+
+impl Writer {
+  pub func u8!(value: Int) -> Unit { self.out.append!((value & 0xFF).toByte()) }
+
+  pub func u32be!(value: Int) -> Unit {
+    self.u8!(value >> 24)
+    self.u8!(value >> 16)
+    self.u8!(value >> 8)
+    self.u8!(value)
+  }
+
+  pub func text!(text: String) -> Unit {
+    for let c in text.chars() { self.u8!(c.toInt()) }
+  }
+
+  pub func bytes!(data: Bytes) -> Unit {
+    for let b in data { self.out.append!(b) }
+  }
+
+  pub func done() -> Bytes { Bytes.fromArray(self.out) }
+}

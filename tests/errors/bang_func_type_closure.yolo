@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let k: (Int) -> Unit = x! => { x += 1 }
+  k(1)
+}

@@ -1,0 +1,15 @@
+// A failure (Never) as an argument or inside a string: the code builds, and the branch
+// that would fail is not taken. Before the fix the first two gave invalid LLVM IR and the
+// last two stopped the compiler.
+import std/test.{expect}
+
+test "never as an argument or inside a string builds" {
+  let! m: Map<String, Int> = mapOf([])
+  m.set!("a", 1)
+  let missing = false
+  if missing { print(m.get("a", default: panic("no default"))) }
+  if missing { print(m.get(panic("no key"), default: 0)) }
+  if missing { print("value: ${panic("no value")}") }
+  if missing { print(panic("nothing to print")) }
+  expect(m.get("a", default: 0) == 1)
+}

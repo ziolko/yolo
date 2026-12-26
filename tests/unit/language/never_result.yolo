@@ -1,0 +1,37 @@
+// Never in a signature (M259): what does not come back. fail(e)? leaves the function,
+// so a value assigned before it needs no count kept for the way on.
+import std/test.{expect}
+
+func give(n: Int) -> Result<Int, String> {
+  if n < 0 { return Err("negative: ${n}") }
+  Ok(n * 2)
+}
+
+func stop(why: String) -> Never { panic(why) }
+
+func pick(n: Int) -> Int {
+  if n > 100 { stop("too big") }
+  n + 1
+}
+
+func show(r: Result<Int, String>) -> String {
+  match r {
+    Ok(let n) => "ok ${n}"
+    Err(let e) => "error: ${e}"
+  }
+}
+
+test "an early return of an error" {
+  expect(show(give(4)) == "ok 8")
+  expect(show(give(0 - 3)) == "error: negative: -3")
+}
+
+test "a never function in a statement and in a match arm" {
+  expect(pick(41) == 42)
+  let words: Array<String> = ["a", "b"]
+  let found = match words.at(1) {
+    Some(let w) => w
+    None => stop("missing")
+  }
+  expect(found == "b")
+}

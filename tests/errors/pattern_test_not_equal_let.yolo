@@ -1,0 +1,5 @@
+// != gives no names
+pub func main() -> Unit {
+  let x = Some(1)
+  if x != Some(let v) { print("no") }
+}

@@ -1,0 +1,160 @@
+// std/ui/layout: how a flex container shares its space (CSS Flexbox 9.7), read from the
+// boxes of a headless screen.
+import std/ui.{Ui, el, span}
+import std/ui/item.{Item}
+import std/ui/layout.{Box, kidsOf}
+import std/window.{Scrolled, Point}
+import std/test.{expect}
+
+async func laid(view: Item) -> Ui {
+  let! screen: Ui = match await ui.headless(400, 400, 1, "") {
+    Ok(let s) => s
+    Err(let problem) => panic(problem)
+  }
+  screen.draw!(view)
+  screen
+}
+
+func find(box: Box, id: String) -> Option<Box> {
+  if box.node.id == id { return Some(box) }
+  for let kid in kidsOf(box) {
+    match find(kid, id) {
+      Some(let found) => return Some(found)
+      None => {}
+    }
+  }
+  None
+}
+
+func boxOf(screen: Ui, id: String) -> Box { screen.root.map(r => find(r, id)).flat() ?? panic("no box ${id}") }
+
+func heights(screen: Ui, ids: Array<String>) -> Array<Int> { ids.map(id => boxOf(screen, id).h.toInt()) }
+func widths(screen: Ui, ids: Array<String>) -> Array<Int> { ids.map(id => boxOf(screen, id).w.toInt()) }
+
+// An item whose content is `size` tall, or wide (in a row).
+func tall(id: String, size: Int, css: String) -> Item { el("div#${id}", [el("div", []).css("height: ${size}px")]).css(css) }
+func wide(id: String, size: Int, css: String) -> Item { el("div#${id}", [el("div", []).css("width: ${size}px; height: 10px")]).css(css) }
+
+// In an element of its own: the outermost one is as large as the window.
+func column(kids: Array<Item>) -> Item { el("div", [el("div#c", kids).css("display: flex; flex-direction: column; height: 300px; gap: 10px")]) }
+func row(kids: Array<Item>) -> Item { el("div", [el("div#c", kids).css("display: flex; width: 300px; gap: 10px")]) }
+
+let list = "overflow: auto; min-height: 0"
+
+test "a column too short: what cannot shrink keeps its height, the list takes the rest" {
+  let screen = await laid(column([tall("a", 60, ""), tall("b", 40, ""), tall("list", 1000, list)]))
+  expect(heights(screen, ["a", "b", "list"]) == [60, 40, 180])
+  expect(boxOf(screen, "list").scrollMax == 820.0)
+}
+
+test "a column too short: one that stops at its min-height leaves its part to the others" {
+  // 1100 of content in 280: in the first pass b would go under its 90, so it stops there;
+  // the 190 left are shared by a and the list, by their sizes.
+  let screen = await laid(column([tall("a", 200, "overflow: hidden; min-height: 0"), tall("b", 100, "overflow: hidden; min-height: 90px"), tall("list", 800, list)]))
+  expect(heights(screen, ["a", "b", "list"]) == [38, 90, 152])
+}
+
+test "a column with room: one that stops at its max-height leaves its part to the others" {
+  let screen = await laid(column([tall("a", 20, "flex-grow: 1"), tall("b", 20, "flex-grow: 1; max-height: 50px"), tall("d", 20, "flex-grow: 1")]))
+  expect(heights(screen, ["a", "b", "d"]) == [115, 50, 115])
+}
+
+test "a column is not bounded by widths" {
+  let screen = await laid(column([tall("a", 20, "flex-grow: 1; min-width: 290px; max-width: 295px"), tall("b", 20, "flex-grow: 1")]))
+  expect(heights(screen, ["a", "b"]) == [145, 145])
+}
+
+test "a row too narrow: what cannot shrink keeps its width, the scroller takes the rest" {
+  let screen = await laid(row([wide("a", 60, ""), wide("b", 40, ""), wide("list", 1000, "overflow: auto; min-width: 0")]))
+  expect(widths(screen, ["a", "b", "list"]) == [60, 40, 180])
+}
+
+test "a row: one that stops at its min-width or max-width leaves its part to the others" {
+  let narrow = await laid(row([wide("a", 200, "overflow: hidden; min-width: 0"), wide("b", 100, "overflow: hidden; min-width: 90px"), wide("list", 800, "overflow: auto; min-width: 0")]))
+  expect(widths(narrow, ["a", "b", "list"]) == [38, 90, 152])
+  let roomy = await laid(row([wide("a", 20, "flex-grow: 1"), wide("b", 20, "flex-grow: 1; max-width: 50px"), wide("d", 20, "flex-grow: 1")]))
+  expect(widths(roomy, ["a", "b", "d"]) == [115, 50, 115])
+}
+
+test "a scroller laid out twice keeps its place, and sticks to its bottom only when it is there" {
+  let! screen = await laid(column([tall("a", 60, ""), tall("list", 1000, "${list}; --stick: bottom")]))
+  expect(boxOf(screen, "list").scrollTop == 770.0)
+  screen.handle!(Scrolled(Point(0, -200), Point(100, 200)))
+  screen.draw!(column([tall("a", 60, ""), tall("list", 1100, "${list}; --stick: bottom")]))
+  expect(boxOf(screen, "list").scrollTop == 570.0)
+}
+
+test "a list at the end of nested columns scrolls inside the window" {
+  // As a tool's view in YOLO: the view in a scrolling column, a card in the
+  // view, the list in the card.
+  let rows = Array.generate(60, i => span("div", "Row ${i}").css("height: 30px"))
+  let card = el("div#card", [tall("title", 30, ""), el("div#list", rows).css("display: flex; flex-direction: column; overflow-y: auto; flex: 1 1 auto; min-height: 0")]).css("display: flex; flex-direction: column; gap: 10px; flex: 1 1 auto; min-height: 0")
+  let view = el("div#view", [tall("head", 50, ""), tall("buttons", 40, ""), card]).css("display: flex; flex-direction: column; gap: 10px; flex: 1 1 auto; min-height: 0")
+  let! screen = await laid(el("div#outer", [view]).css("height: 100%; overflow: auto; display: flex; flex-direction: column; padding: 20px"))
+  expect(heights(screen, ["view", "head", "buttons", "card", "title", "list"]) == [360, 50, 40, 250, 30, 210])
+  expect(boxOf(screen, "outer").scrollMax == 0.0)
+  screen.handle!(Scrolled(Point(0, 100), Point(200, 300)))
+  screen.draw!(el("div#outer", [view]).css("height: 100%; overflow: auto; display: flex; flex-direction: column; padding: 20px"))
+  expect(boxOf(screen, "list").scrollTop == 100.0)
+}
+
+// --- inline-block (M564) ---
+
+let atom = "display: inline-block; padding: 5px 10px"
+
+test "an inline-block in a plain div has a box: its text and its padding" {
+  let screen = await laid(el("div", [el("div", [el("div", []), el("div#w", [span("div#b", "Next page").css(atom)])]).css("display: flex; justify-content: space-between; width: 300px")]))
+  // As wide as the same text and padding in a flex row.
+  let alone = await laid(el("div", [el("div", [span("div#b", "Next page").css(atom)]).css("display: flex; width: 300px")]))
+  let b = boxOf(screen, "b")
+  expect(b.w > 20.0 && b.w == boxOf(alone, "b").w && b.h == boxOf(alone, "b").h)
+  expect(boxOf(screen, "w").w == b.w && boxOf(screen, "w").h == b.h)
+}
+
+test "inline-blocks stand in the line, go to the next one whole, and follow text-align" {
+  let box: (String, String) -> Item = (id, more) => el("div#${id}", []).css("display: inline-block; width: 120px; height: 30px; ${more}")
+  let screen = await laid(el("div", [el("div#p", [box("a", ""), box("b", "margin: 4px 0 6px 10px"), box("d", "white-space: nowrap")]).css("width: 300px")]))
+  expect(widths(screen, ["a", "b", "d"]) == [120, 120, 120])
+  let a = boxOf(screen, "a")
+  let b = boxOf(screen, "b")
+  let d = boxOf(screen, "d")
+  // The first line is as tall as b with its margins; the shorter one is in its middle.
+  let of: (Box, String) -> Float = (lines, id) => kidsOf(lines).find(k => k.node.id == id).map(k => k.x + k.y * 1000.0) ?? -1.0
+  let line = kidsOf(boxOf(screen, "p")).get(0)
+  let left = line.x + line.y * 1000.0
+  expect([of(line, "a") - left, of(line, "b") - left, of(line, "d") - left] == [5000.0, 4130.0, 40000.0])
+  expect(boxOf(screen, "p").h == 70.0 && a.h == 30.0 && b.h == 30.0 && d.h == 30.0)
+  let centered = await laid(el("div", [el("div#p", [box("a", "")]).css("width: 300px; text-align: center")]))
+  let middle = kidsOf(boxOf(centered, "p")).get(0)
+  expect(of(middle, "a") - (middle.x + middle.y * 1000.0) == 90.0)
+}
+
+test "an absolute box is as tall as its parent says: from its top to its bottom, or a part of it" {
+  let screen = await laid(el("div", [el("div.flex.flex-col", [
+    el("div#room.relative.flex-1", [
+      el("div#all.absolute.inset-0", []),
+      el("div#in.absolute", []).css("left: 10px; right: 30px; top: 20px; bottom: 40px"),
+      el("div#half.absolute.w-full", []).css("height: 50%; top: 5px"),
+      el("div#own.absolute", [span("div", "x")]).css("top: 0; bottom: 0; height: 30px")
+    ])
+  ]).css("height: 300px")]))
+  let room = boxOf(screen, "room")
+  expect(room.h == 300.0)
+  expect(boxOf(screen, "all").h == 300.0 && boxOf(screen, "all").w == room.w)
+  expect(boxOf(screen, "in").h == 240.0 && boxOf(screen, "in").w == room.w - 40.0)
+  expect(boxOf(screen, "half").h == 150.0)
+  expect(boxOf(screen, "own").h == 30.0)
+}
+
+// A row 100 tall: an item with content 20 tall, and one that asks to stretch.
+func given(id: String, css: String) -> Item {
+  el("div#${id}", [tall("${id}k", 20, ""), el("div#${id}own", [el("div", []).css("height: 20px")]).css("align-self: stretch")]).css("display: flex; height: 100px; ${css}")
+}
+
+test "a row with a height of its own stretches only the items that are aligned to stretch" {
+  let screen = await laid(el("div", [given("mid", "align-items: center"), given("end", "align-items: flex-end"), given("all", "")]))
+  expect(boxOf(screen, "midk").h == 20.0 && boxOf(screen, "midk").y == 40.0)
+  expect(boxOf(screen, "endk").h == 20.0 && boxOf(screen, "endk").y == 180.0)
+  expect(boxOf(screen, "allk").h == 100.0 && boxOf(screen, "allk").y == 200.0)
+  expect(boxOf(screen, "midown").h == 100.0 && boxOf(screen, "endown").h == 100.0)
+}

@@ -1,0 +1,507 @@
+// The app's side of std/grant (M525): it starts a tool with a grant
+// channel under the tool sandbox (toolhost.command) and answers what the tool asks.
+//
+//   let tool = (await toolhost.command(binary, []).start())?
+//   match await toolhost.next(tool.channel) {
+//     Ok(let request) => ... toolhost.grantFolder(tool.channel, "/Users/me/Bank") ...
+//
+// The app decides: it asks the person, or answers from what the person allowed before.
+// A folder is opened here and its descriptor sent; the tool never sees the path.
+import std/json.{Json, JText, JBool, JObject, Member, parse}
+import std/net/stream.{Connection}
+import std/audio.{Output, open}
+import std/grant.{Frames, frameOf}
+import std/ui/remote.{ToPainter, FromPainter, Part}
+import std/window.{Picture, Size, Scenes}
+import std/random
+import std/net
+import std/tls
+import std/uri
+import std/env
+import std/process.{Child, Code, Command}
+
+// The command that starts a tool: a grant channel at its descriptor 3, and the tool
+// sandbox (M529), which its runtime enters before any of its code runs. Add the app's
+// limits to it (LANG_HEAP_MB). For a tool run by the JIT: binary is build/jit/jit, args
+// the tool's source and --tool.
+pub func command(binary: String, args: Array<String>) -> Command {
+  process.command(binary, args).grantChannel().env("LANG_SANDBOX", "1")
+}
+
+// What a tool asks for: the kind of permission, its reason as the person reads it, and
+// whether the person may be asked now (prompt) or only what was allowed before may be
+// given. Kinds: readFolder, folder (answer with grantFolder); storage, the tool's own folder
+// (grantFolder, without asking anyone); site, for HTTP to origin
+// "https://host[:port]", and connection, for TCP to "tcp://host:port" or
+// "tls://host:port" (answer with grantSite); open, a connection to the origin of a site
+// or connection it holds (openSite and grantConnection); listen, a server on
+// "tcp://127.0.0.1:port" (grantListener). The app checks open against what it granted:
+// a tool can build a Site or Remote value itself. Any host after asking: the app asks the
+// person about whatever origin comes. program: to run the program named origin
+// (grantProgram); run: one run of it with args, in the folder granted by the key at
+// (allowedForm, runProgram); exit: the end of the run named origin (grantExit);
+// stop and kill: end that run (grantStop).
+pub struct Request {
+  pub kind: String
+  pub why: String
+  pub prompt: Bool
+  pub origin: String = ""           // site and open: "https://api.nbp.pl"; program and run: "git"
+  pub args: Array<String> = []      // run: the program's arguments
+  pub at: String = ""               // run: the key of a folder granted before, or ""
+  pub rate: Int = 0                 // speaker: frames a second
+  pub channels: Int = 0             // speaker: 1 or 2
+  pub on: Bool = false              // attention: wanted, or no more
+}
+
+// The tool's next request. Err: the tool has gone, or sent something that is not one.
+pub async func next(channel: Int) -> Result<Request, String> {
+  await hostReady(channel, false)
+  let job = hostGrantStart(2, channel, "", -1)
+  await hostDone(job)
+  let data = hostBytes(job).okOr(hostError())?
+  // A descriptor sent along is not asked for: it would stay open here.
+  let sent = data.get(0).toInt() | (data.get(1).toInt() << 8) | (data.get(2).toInt() << 16) | (data.get(3).toInt() << 24)
+  if sent > 2 && sent < 0x80000000 { await closeDescriptor(sent) }
+  let text = String.fromUtf8(data.slice(4, data.size())) ?? ""
+  let asked = parse(text).mapErr(_ => "the tool's request is not JSON: ${text}")?
+  let kind = asked.field("ask").text().okOr("the tool's request names no permission: ${text}")?
+  let args = asked.field("args").items().map(a => a.text() ?? "")
+  Ok(Request(kind, asked.field("why").text() ?? "", asked.field("prompt").bool() ?? true, origin: asked.field("origin").text() ?? "", args: args, at: asked.field("at").text() ?? "",
+    rate: asked.field("rate").int() ?? 0, channels: asked.field("channels").int() ?? 0, on: asked.field("on").bool() ?? false))
+}
+
+// Grants the folder at path (an absolute path): it is opened here and handed over, with
+// the sandbox extension that lets the tool's process open what is inside it: for
+// reading and writing when writable (a folder request), for reading otherwise
+// (readFolder).
+pub async func grantFolder(channel: Int, path: String, writable: Bool) -> Result<Unit, String> {
+  let opening = hostGrantStart(4, 0, path, -1)
+  await hostDone(opening)
+  let dir = hostNumber(opening)
+  ensure(dir >= 0, "${path}: ${hostError()}")?
+  let issuing = hostGrantStart(8, 0, path, if writable { 1 } else { 0 })
+  await hostDone(issuing)
+  let token = String.fromUtf8(hostBytes(issuing).okOr(hostError())?) ?? ""
+  let name = match (path.stripSuffix("/") ?? path).splitOnceLast("/") {
+    Some(let split) => split.after
+    None => path
+  }
+  let sent = await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText(name)), Member("extension", JText(token))]), dir)
+  await closeDescriptor(dir)
+  sent
+}
+
+// Grants HTTP to the request's origin; the connections come with open requests.
+pub async func grantSite(channel: Int, origin: String) -> Result<Unit, String> {
+  await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText(origin))]), -1)
+}
+
+// A connection to an origin: "https://host[:port]" and "tls://host:port" with TLS,
+// "http://host[:port]" and "tcp://host:port" without.
+// (A name on the internet that leads into the person's own network is refused, unless the
+// connection is encrypted and so checked: whoever owns the name could point it at the router,
+// or at a program on this computer, after the person allowed it. M595.)
+pub async func openSite(origin: String) -> Result<Connection, String> {
+  let parts = uri.parse(origin).okOr("not an origin: ${origin}")?
+  let host = parts.host.okOr("no host in ${origin}")?
+  match parts.scheme {
+    Some("https") => (await tls.connect(host, parts.port ?? 443)).mapErr(e => "${origin}: ${e.reason}")
+    Some("tls") => (await tls.connect(host, parts.port.okOr("no port in ${origin}")?)).mapErr(e => "${origin}: ${e.reason}")
+    Some("http") => (await net.connect(host, reachable(host, parts.port ?? 80))).mapErr(e => "${origin}: ${e.reason}")
+    Some("tcp") => (await net.connect(host, reachable(host, parts.port.okOr("no port in ${origin}")?))).mapErr(e => "${origin}: ${e.reason}")
+    _ => Err("not an origin to connect to: ${origin}")
+  }
+}
+
+// The port to ask for: with the mark of the runtime's onlyPublic for a name of the internet.
+// An address in numbers, a name with no dot and the endings of private networks say what they are.
+pub func reachable(host: String, port: Int) -> Int {
+  let name = host.lower().stripSuffix(".") ?? host.lower()
+  let numbers = name.startsWith("[") || name.chars().all(c => c == '.' || c >= '0' && c <= '9')
+  let near = !name.contains(".") || ["localhost", "local", "lan", "home", "internal", "intranet", "corp", "private", "arpa", "test"].any(end => name.endsWith(".${end}"))
+  if numbers || near { port } else { port + (1 << 20) }
+}
+
+// Grants a server on this machine's port (0: the system picks one), reachable from
+// this machine only; the listening socket is opened here and handed over.
+pub async func grantListener(channel: Int, port: Int) -> Result<Unit, String> {
+  ensure(port >= 0 && port <= 65535, "there is no port ${port}")?
+  let fd: Int = hostListen("127.0.0.1", port)
+  ensure(fd >= 0, "port ${port}: ${hostError()}")?
+  let sent = await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText("127.0.0.1:${port}"))]), fd)
+  await closeDescriptor(fd)
+  sent
+}
+
+// Hands the connection to the tool, which then has it alone (it is closed here).
+pub async func grantConnection(channel: Int, connection: Connection, name: String = "") -> Result<Unit, String> {
+  let sent = await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText(name))]), connection.descriptor())
+  // Only this side's descriptor: connection.close() shuts the socket down for the tool too.
+  await closeDescriptor(connection.descriptor())
+  sent
+}
+
+// Grants running the program the request names; each run is checked on its own.
+pub async func grantProgram(channel: Int, request: Request) -> Result<Unit, String> {
+  await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText(request.origin))]), -1)
+}
+
+// Tells the tool that the app shows, or no longer shows, that it wants attention.
+pub async func grantAttention(channel: Int) -> Result<Unit, String> {
+  await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText(""))]), -1)
+}
+
+// Whether args fit one of the forms the app allows for a program: each form is the
+// arguments in order, where "*" stands for one argument that does not start with "-"
+// (so no option can be slipped in), and anything else for itself.
+pub func allowedForm(forms: Array<Array<String>>, args: Array<String>) -> Bool {
+  forms.any(form => form.size() == args.size() && Array.zip(form, args).all(pair => if pair.left == "*" { !pair.right.startsWith("-") } else { pair.left == pair.right }))
+}
+
+// What a program run for a tool may touch of the person's files (M596): absolute paths of
+// folders that exist.
+pub struct Reach {
+  pub read: Array<String> = []
+  pub write: Array<String> = []     // and read
+  pub temp: String                  // a folder for its temporary files; it runs there when it is not told where
+  pub hidden: String = ""           // the app's own folder: closed even when it lies in a folder of read
+}
+
+// The rules of the sandbox a program runs in, with what it starts. It reads the system and what
+// is installed, not the person's files, and writes nothing; the folders of its Reach are opened
+// after that. It reaches the internet, but no server on this computer, no other app, no
+// clipboard and no keychain. Of two rules for a thing the last holds.
+let programRules: String = `
+(version 1)
+(deny default)
+(allow process-fork process-exec)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow file-read-metadata)
+(allow file-read* file-map-executable)
+(deny file-read-data file-map-executable (subpath (param "HOME")) (subpath "/Users") (subpath "/Volumes") (subpath "/Network") (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/private/var/mail") (subpath "/cores"))
+(define (home path) (string-append (param "HOME") path))
+(allow file-read* file-read-data file-map-executable
+  (subpath (home "/bin")) (subpath (home "/.local/bin")) (subpath (home "/.local/pipx")) (subpath (home "/.local/share/uv")) (subpath (home "/.local/share/mise"))
+  (subpath (home "/.cargo/bin")) (subpath (home "/.deno/bin")) (subpath (home "/.bun/bin")) (subpath (home "/.nvm/versions")) (subpath (home "/.pyenv/versions")) (subpath (home "/.asdf/installs")) (subpath (home "/Library/Python")))
+(allow file-read* file-read-data (literal (home "/.gitconfig")) (literal (home "/.config/git/config")) (literal (home "/.config/git/ignore")) (literal (home "/.config/git/attributes")))
+(allow file-read* file-read-data file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db"))
+(allow file-read* file-read-data file-write-data (literal "/dev/null") (literal "/dev/zero"))
+(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.shm."))
+(allow ipc-posix-sem)
+(allow system-socket)
+(allow network-outbound (remote ip "*:*") (literal "/private/var/run/mDNSResponder"))
+(deny network-outbound (remote ip "localhost:*"))
+(allow mach-lookup (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.SystemConfiguration.DNSConfiguration") (global-name "com.apple.networkd") (global-name "com.apple.dnssd.service")
+  (global-name "com.apple.logd") (global-name "com.apple.system.logger") (global-name "com.apple.system.notification_center") (global-name "com.apple.bsd.dirhelper") (global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.cfprefsd.agent"))
+`
+
+// The command that runs a program under those rules, in folder ("": in reach.temp). macOS only:
+// elsewhere there is no such sandbox, and the start fails.
+pub async func confined(program: String, args: Array<String>, folder: String, reach: Reach) -> Result<Command, String> {
+  let found = (await textOf(13, program)).mapErr(e => "${program}: ${e}")?
+  let temp = (await realPath(reach.temp))?
+  let home = (await realPath(env.homeDir() ?? "/Users"))?
+  let hidden = if reach.hidden == "" { "" } else { (await realPath(reach.hidden))? }
+  let! names = ["HOME=${home}"]
+  let! rules = [programRules]
+  let! late: Array<String> = []
+  for let one in reach.read.map(p => Open(p, false)).concat(reach.write.map(p => Open(p, true))).append(Open(temp, true)) {
+    let real = (await realPath(one.path))?
+    let place = "(subpath (param \"F${names.size()}\"))"
+    let opened = "(allow file-read* file-read-data file-map-executable${if one.write { " file-write*" } else { "" }} ${place})"
+    names.append!("F${names.size()}=${real}")
+    // What lies in the hidden folder is opened after it is closed.
+    if hidden != "" && "${real}/".startsWith("${hidden}/") { late.append!(opened) } else { rules.append!(opened) }
+  }
+  if hidden != "" {
+    names.append!("HIDDEN=${hidden}")
+    rules.append!("(deny file-read-data file-map-executable file-write* (subpath (param \"HIDDEN\")))")
+  }
+  let given = ["-p", rules.concat(late).join("\n")].concat(names.flatMap(n => ["-D", n]))
+  Ok(process.command("/usr/bin/sandbox-exec", given.concat(["--", found]).concat(args)).dir(if folder == "" { temp } else { folder }).fewVariables().env("TMPDIR", temp))
+}
+
+struct Open {
+  path: String
+  write: Bool
+}
+
+// A path with no link in it: the rules know /private/tmp, not /tmp.
+async func realPath(path: String) -> Result<String, String> { (await textOf(12, path)).mapErr(e => "${path}: ${e}") }
+
+async func textOf(op: Int, words: String) -> Result<String, String> {
+  let job = hostGrantStart(op, 0, words, -1)
+  await hostDone(job)
+  String.fromUtf8(hostBytes(job).okOr(hostError())?).okOr("a path that is not text")
+}
+
+// Starts the run the request asks for in folder (a path; "" for a temporary one), confined to
+// reach, and hands the tool its output, standard error mixed in; the tool's input is closed. The
+// result is the running program: keep it under its pid for the tool's exit request.
+pub async func runProgram(channel: Int, request: Request, folder: String, reach: Reach) -> Result<Child, String> {
+  let command = (await confined(request.origin, request.args, folder, reach))?
+  let child = (await command.mergeErrors().start()).mapErr(e => "${e}")?
+  let ending = hostGrantStart(6, child.stream.descriptor(), "", -1)
+  await hostDone(ending)
+  hostBytes(ending)
+  (await grantConnection(channel, child.stream, name: "${child.pid}"))?
+  Ok(child)
+}
+
+// Answers the tool's exit request with the end of the run: its exit code, -1 for a signal.
+pub async func grantExit(channel: Int, child: Child) -> Result<Unit, String> {
+  let code = match await child.wait() {
+    Code(let n) => n
+    _ => -1
+  }
+  await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText("${code}"))]), -1)
+}
+
+// Answers the tool's stop or kill request: the run, and what it started, gets SIGTERM
+// or SIGKILL. The run stays the tool's until its exit request.
+pub async func grantStop(channel: Int, request: Request, child: Child) -> Result<Unit, String> {
+  if request.kind == "kill" { child.kill() } else { child.stop() }
+  await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText(request.origin))]), -1)
+}
+
+// Refuses the request; the tool's call gives Err(reason).
+pub async func refuse(channel: Int, reason: String) -> Result<Unit, String> {
+  await send(channel, JObject([Member("granted", JBool(false)), Member("reason", JText(reason))]), -1)
+}
+
+async func send(channel: Int, reply: Json, attach: Int) -> Result<Unit, String> {
+  let job = hostGrantStart(3, channel, "${reply}", attach)
+  await hostDone(job)
+  hostBytes(job).okOr(hostError())?
+  Ok(())
+}
+
+async func closeDescriptor(fd: Int) -> Unit {
+  let job = hostGrantStart(5, fd, "", -1)
+  await hostDone(job)
+  hostBytes(job)
+  ()
+}
+
+// --- a tool's panel (M531) ---
+//
+// The tool paints it itself (M544, std/ui/painter): the app gives the place, a surface
+// element of its own view, tells what happens there (panelTell) and shows the frames.
+
+// Grants the tool its panel: a connection whose other end the tool gets, for the
+// messages of std/ui/remote.
+pub async func grantPanel(channel: Int) -> Result<Connection, String> { await grantStream(channel, "panel") }
+
+// A connection whose other end goes to the tool.
+async func grantStream(channel: Int, name: String) -> Result<Connection, String> {
+  let making = hostGrantStart(9, 0, "", -1)
+  await hostDone(making)
+  let both = hostNumber(making)
+  ensure(both >= 0, "no panel: ${hostError()}")?
+  let mine = Connection.adopt(both >> 32)
+  let theirs = both & 0xFFFFFFFF
+  let sent = await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText(name))]), theirs)
+  await closeDescriptor(theirs)
+  sent?
+  Ok(mine)
+}
+
+// The most a panel's frame may take: a 5K display's, four bytes a pixel.
+let frameRoom: Int = 5120 * 2880 * 4
+
+// Grants the memory the tool leaves its frames in (request kind pixels): its descriptor.
+pub async func grantPixels(channel: Int) -> Result<Int, String> {
+  let making = hostGrantStart(10, frameRoom, "", -1)
+  await hostDone(making)
+  let memory = hostNumber(making)
+  ensure(memory >= 0, "no memory for a panel: ${hostError()}")?
+  (await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText("pixels"))]), memory))?
+  Ok(memory)
+}
+
+// Gives the memory back when the tool has ended.
+pub async func closePixels(memory: Int) -> Unit { await closeDescriptor(memory) }
+
+// The part of a frame the tool said is in the memory (row after row, from its start); None
+// when there cannot be such a part of such a frame. The tool may write meanwhile, which spoils
+// only its own picture. Answer with Taken.
+pub async func pixelsOf(memory: Int, of: Size, part: Part) -> Option<Picture> {
+  if !isPart(of, part) { return None }
+  let job = hostFolderStart(9, memory, "${part.width * part.height * 4}", Bytes.empty())
+  await hostDone(job)
+  hostBytes(job).map(pixels => Picture(part.width, part.height, pixels))
+}
+
+// Whether the part lies in the frame, and the frame is one a panel may have. The numbers are
+// the tool's: they may be anything.
+pub func isPart(of: Size, part: Part) -> Bool {
+  let fits: (Int, Int, Int) -> Bool = (at, size, room) => room > 0 && room <= 65535 && size > 0 && size <= room && at >= 0 && at <= room - size
+  fits(part.x, part.width, of.width) && fits(part.y, part.height, of.height) && of.width * of.height * 4 <= frameRoom
+}
+
+// The scale a panel of this size is painted at: the display's, or less when a frame would
+// not fit.
+pub func scaleFor(width: Int, height: Int, scale: Int) -> Int {
+  let! fits = scale
+  while fits > 1 && width * fits * height * fits * 4 > frameRoom { fits -= 1 }
+  fits
+}
+
+// A tool's message (as Frames.took! gives it), read. None: not one the app knows.
+pub func panelSaid(text: String) -> Option<FromPainter> { remote.fromPainter(parse(text).ok() ?? JObject([])) }
+
+// Tells the tool's painter messages, in one write.
+pub async func panelTell(panel: Connection, messages: Array<ToPainter>) -> Bool {
+  await panel.write(Bytes.concat(messages.map(m => frameOf(remote.toJson(m)))))
+}
+
+// --- a tool's scenes (M607) ---
+
+// The 3D helper beside a tool, and where the window shows what it draws.
+pub struct Helper {
+  pub child: Child
+  pub scenes: Option<Scenes>        // None: there is no window
+}
+
+// Starts the 3D helper (scene/main.yolo, at the path program) and hands the tool its
+// connection: this side hears nothing of what they say. The helper closes itself in before it
+// reads any of it, and its frames come to the window without the tool.
+pub async func grantScene(channel: Int, program: String) -> Result<Helper, String> {
+  let name = "yolo.scene.${[1, 2, 3, 4].map(_ => "${random.bits()}").join(".")}"
+  let scenes = window.scenes(name)
+  let bare = process.command(program, if scenes == None { [] } else { [name] }).fewVariables().endWithThis()
+  // A test's stand-in for the graphics card (runtime.cpp).
+  let started = await (env.get("LANG_GPU").map(v => bare.env("LANG_GPU", v)) ?? bare).start()
+  let child = match started {
+    Ok(let c) => c
+    Err(let problem) => {
+      closeScenes(scenes)
+      return Err("the 3D helper did not start: ${problem}")
+    }
+  }
+  match scenes {
+    Some(let s) => s.from(child.pid)
+    None => {}
+  }
+  let helper = Helper(child, scenes)
+  match await grantConnection(channel, child.stream) {
+    Ok(_) => Ok(helper)
+    Err(let problem) => {
+      helper.end()
+      Err(problem)
+    }
+  }
+}
+
+func closeScenes(scenes: Option<Scenes>) -> Unit {
+  match scenes {
+    Some(let s) => s.close()
+    None => {}
+  }
+}
+
+impl Helper {
+  pub func end() -> Unit {
+    self.child.kill()
+    closeScenes(self.scenes)
+  }
+}
+
+// --- a tool's sound (M533) ---
+
+// What a speaker the tool was given needs here: the connection its samples come on and
+// the output they play on.
+pub struct Sound {
+  pub connection: Connection
+  pub output: Output
+}
+
+// Grants the tool its speaker: the system's output opened at the rate and channels it
+// asked for, which plays along with those of other tools (M600), and a connection.
+pub async func grantSpeaker(channel: Int, request: Request) -> Result<Sound, String> {
+  ensure(request.rate >= 8000 && request.rate <= 192000 && (request.channels == 1 || request.channels == 2), "no sound at ${request.rate} frames a second with ${request.channels} channels")?
+  let output = open(request.rate, request.channels).okOr("no sound device")?
+  match await grantStream(channel, "speaker") {
+    Ok(let connection) => Ok(Sound(connection, output))
+    Err(let problem) => {
+      output.close()
+      Err(problem)
+    }
+  }
+}
+
+// What a tool's speaker says.
+pub enum SoundSaid {
+  Samples(Bytes)
+  Pause
+  Play
+  Volume(Float)
+  Flush
+  AskedPlayed                   // answer with soundPlayed
+}
+
+// The speaker's messages as data comes: kind (1 byte), length (4), body.
+pub struct SoundFrames {
+  pub buffer: Bytes = Bytes.fromArray([])
+  pub spoiled: Bool = false         // a message longer than soundMost came: nothing more is read
+}
+
+// The tool's side writes samples in pieces of 64 KB.
+let soundMost: Int = 1048576
+
+impl SoundFrames {
+  pub func took!(data: Bytes) -> Array<SoundSaid> {
+    if self.spoiled { return [] }
+    self.buffer = Bytes.concat([self.buffer, data])
+    let! out: Array<SoundSaid> = []
+    let! more = true
+    while more {
+      match self.taken!() {
+        Some(let said) => out.append!(said)
+        None => { more = false }
+      }
+    }
+    out
+  }
+
+  // One whole message from the buffer, taken out of it.
+  func taken!() -> Option<SoundSaid> {
+    if self.buffer.size() < 5 { return None }
+    let! n = 0
+    for let k in 1..5 { n = n * 256 + self.buffer.get(k).toInt() }
+    if n > soundMost {
+      self.spoiled = true
+      self.buffer = Bytes.empty()
+      return None
+    }
+    if self.buffer.size() < 5 + n { return None }
+    let kind = self.buffer.get(0).toInt()
+    let body = self.buffer.slice(5, 5 + n)
+    self.buffer = self.buffer.slice(5 + n, self.buffer.size())
+    match kind {
+      1 => Some(Samples(body))
+      2 => Some(Pause)
+      3 => Some(Play)
+      4 => Some(Volume((String.fromUtf8(body) ?? "1").toFloat() ?? 1.0))
+      5 => Some(Flush)
+      _ => Some(AskedPlayed)
+    }
+  }
+}
+
+// Tells the tool it may send so many bytes of samples more (M604). It sends no others.
+pub func soundRoom(sound: Sound, bytes: Int) -> Bool { soundTold(sound, 1, bytes) }
+
+// The answer to AskedPlayed: frames played.
+pub func soundPlayed(sound: Sound) -> Bool { soundTold(sound, 2, sound.output.played()) }
+
+// Its kind in one byte and the number in 8 (big end first). It does not wait for the tool:
+// false when the tool is gone or has left so much unread that this does not fit.
+func soundTold(sound: Sound, kind: Int, n: Int) -> Bool {
+  let! bytes = [kind.toByte()]
+  for let k in 0..8 { bytes.append!(((n >> ((7 - k) * 8)) & 255).toByte()) }
+  hostSend(sound.connection.descriptor(), Bytes.fromArray(bytes), 0) == bytes.size()
+}

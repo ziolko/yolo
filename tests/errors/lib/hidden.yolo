@@ -1,0 +1,27 @@
+pub enum Mode { Fast, Slow }
+
+enum Inner { Deep }
+
+pub func open() -> Int { secret() }
+
+func secret() -> Int { 1 }
+
+// Methods: only those with pub are for other modules (M191).
+pub struct Counter { count: Int }
+
+impl Counter {
+  pub func value() -> Int { self.doubled() / 2 }
+  func doubled() -> Int { self.count * 2 }
+  pub static func zero() -> Counter { Counter.blank() }
+  static func blank() -> Counter { Counter(0) }
+}
+
+// Fields: only those with pub are for other modules (M615).
+pub struct Account { pub owner: String, balance: Int = 0 }
+
+impl Account {
+  pub static func open(owner: String) -> Account { Account(owner) }
+  pub func worth() -> Int { self.balance }
+}
+
+pub struct Spot { pub x: Int, pub y: Int = 0 }

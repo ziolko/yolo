@@ -1,0 +1,89 @@
+// M117: std/args. Options and arguments following GNU conventions, values through handles,
+// help, errors and subcommands.
+import std/args.{Command, Flag, Opt, Positional, Rest, Ready, Help, Version}
+
+let verbose: Flag = args.flag("verbose", short: Some('v'), help: "more messages")
+let all: Flag = args.flag("all", short: Some('a'))
+let count: Opt<Int> = args.option("count", short: Some('n'), value: "N", help: "how many lines").parse(text => text.toInt())
+let include: Opt<String> = args.option("include", short: Some('I'), help: "extra directory")
+let pattern: Positional<String> = args.positional("pattern", help: "what to search for")
+let files: Rest<String> = args.rest("files", help: "where to search")
+
+func search() -> Command {
+  args.command("search", [verbose, all, count, include, pattern, files], help: "Searches for a pattern in files.", version: "1.2")
+}
+
+func show(argv: Array<String>) -> Unit {
+  match search().parse(argv) {
+    Ok(Ready(let o)) => print("v=${o.count(verbose)} a=${o.flag(all)} n=${o.get(count) ?? -1} I=${o.all(include).join(",")} pattern=${o.value(pattern)} files=${o.rest(files).join(",")}")
+    Ok(Help(let text)) => print(text)
+    Ok(Version(let text)) => print("version: ${text}")
+    Err(let error) => print("error: ${error}")
+  }
+}
+
+pub func main() -> Unit {
+  show(["abc"])
+  show(["-v", "abc", "a.txt", "b.txt"])
+  show(["-vva", "--count=5", "abc"])
+  show(["abc", "-n", "7", "x", "--verbose", "y"])
+  show(["-n3", "-I", "lib", "--include", "src", "--include=a=b", "abc"])
+  // The value after an option is always taken, even with a minus; after -- everything is an argument.
+  show(["-n", "-4", "abc"])
+  show(["--", "-v", "--count"])
+  show(["-", "abc"])
+  // The last value wins.
+  show(["-n", "1", "-n", "2", "abc"])
+  // Errors.
+  show([])
+  show(["--verb", "abc"])
+  show(["-x", "abc"])
+  show(["-5"])
+  show(["--count", "many", "abc"])
+  show(["abc", "-n"])
+  show(["--verbose=yes", "abc"])
+  // Help and version.
+  show(["--version"])
+  show(["abc", "-h"])
+  git()
+}
+
+let message: Opt<String> = args.option("message", short: Some('m'))
+let amend: Flag = args.flag("amend")
+let where: Opt<String> = args.option("dir", short: Some('C'))
+let paths: Rest<String> = args.rest("paths")
+
+func gitCommand() -> Command {
+  let commit = args.command("commit", [message, amend], help: "Records changes.\nSecond line of the description.")
+  let add = args.command("add", [paths], help: "Adds files.")
+  args.command("git", [where], commands: [commit, add])
+}
+
+func runGit(argv: Array<String>) -> Unit {
+  match gitCommand().parse(argv) {
+    Ok(Ready(let o)) => match o.command() {
+      Some(let sub) => match sub.name() {
+        "git commit" => print("commit C=${o.get(where) ?? "."} m=${sub.get(message) ?? "-"} amend=${sub.flag(amend)}")
+        "git add" => print("add C=${o.get(where) ?? "."} ${sub.rest(paths).join(" ")}")
+        let other => print("? ${other}")
+      }
+      None => print("none")
+    }
+    Ok(Help(let text)) => print(text)
+    Ok(Version(let text)) => print(text)
+    Err(let error) => print("error: ${error}")
+  }
+}
+
+func git() -> Unit {
+  runGit(["commit", "-m", "first"])
+  runGit(["-C", "repo", "add", "a", "b"])
+  runGit(["-C", "repo", "commit", "--amend"])
+  // A subcommand option before its name, and the other way round, is an error.
+  runGit(["-m", "x", "commit"])
+  runGit(["commit", "-C", "repo"])
+  runGit([])
+  runGit(["push"])
+  runGit(["--help"])
+  runGit(["commit", "--help"])
+}

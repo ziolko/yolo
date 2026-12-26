@@ -1,0 +1,20 @@
+struct Meter {
+  unit: String
+  total: Int
+  label: String = ""
+}
+
+impl Meter {
+  init(unit: String, start: Int) {
+    self.unit = unit
+    if start > 0 {
+      self.total = start
+    }
+  }
+
+  func get() -> Int { self.total }
+}
+
+pub func main() -> Unit {
+  print(Meter("m", 1).get())
+}

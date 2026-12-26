@@ -1,0 +1,311 @@
+// An array changes form with its history (M185): one written often is copied flat when
+// someone else holds it, and a trie written often becomes flat again. Whatever the form,
+// every name keeps the elements it had. Elements with references go flat only after about
+// as many writes as there are elements (M211).
+import std/test.{expect}
+struct Holder { items: Array<Int> }
+
+impl Holder {
+  // Taken out, changed, put back.
+  func frame!(writes: Int, seed: Int) -> Unit {
+    let! taken = self.items
+    let n = taken.size()
+    for let i in 0..writes { taken.set!((i * 31 + seed) % n, i + seed) }
+    self.items = taken
+  }
+}
+
+func sum(xs: Array<Int>) -> Int {
+  let! s = 0
+  for let x in xs { s += x }
+  s
+}
+
+func sumAt(xs: Array<Int>) -> Int {
+  let! s = 0
+  for let i in 0..xs.size() { s += xs.get(i) }
+  s
+}
+
+// One line per array: size, sum by iteration, sum by index, first, middle, last.
+func show(lines!: Array<String>, name: String, xs: Array<Int>) -> Unit {
+  lines.append!("${name}: ${xs.size()} ${sum(xs)} ${sumAt(xs)} ${xs.get(0)} ${xs.get(xs.size() / 2)} ${xs.get(xs.size() - 1)}")
+}
+
+func check(n: Int) -> Array<String> {
+  let! lines: Array<String> = []
+  // Written in place, then written while a copy is kept: many writes, then few.
+  let! hot = Array.filled(n, 1)
+  for let i in 0..n { hot.set!(i, i) }
+  let before = hot
+  for let i in 0..n { if i % 3 == 0 { hot.set!(i, -i) } }
+  let between = hot
+  hot.set!(n / 2, 77)
+  let after = hot
+  for let i in 0..n { hot.set!(n - 1 - i, i * 2) }
+  hot.append!(9)
+  show(lines!, "before", before)
+  show(lines!, "between", between)
+  show(lines!, "after", after)
+  show(lines!, "hot", hot)
+
+  // A trie written until it is flat again, with copies kept on the way.
+  let! grown: Array<Int> = []
+  for let i in 0..n { grown.append!(i) }
+  let! kept: Array<Array<Int>> = []
+  for let round in 0..6 {
+    kept.append!(grown)
+    for let i in 0..n / 4 + 3 { grown.set!((i * 13 + round) % n, round * 1000 + i) }
+    grown.append!(round)
+  }
+  for let one in kept { show(lines!, "kept", one) }
+  show(lines!, "grown", grown)
+
+  // Kept in a struct: frames with many writes and with few.
+  let! held = Holder(Array.filled(n, 0))
+  let first = held.items
+  for let f in 0..5 { held.frame!(n, f) }
+  let middle = held.items
+  for let f in 0..5 { held.frame!(2, f + 10) }
+  for let f in 0..3 { held.frame!(n / 2, f + 20) }
+  show(lines!, "first", first)
+  show(lines!, "middle", middle)
+  show(lines!, "held", held.items)
+
+  // set without !: every result is a value of its own.
+  let base = hot.set(1, 5)
+  let other = hot.set(2, 6)
+  show(lines!, "base", base)
+  show(lines!, "other", other)
+  show(lines!, "hot", hot)
+  lines
+}
+
+func showTexts(lines!: Array<String>, name: String, xs: Array<String>) -> Unit {
+  let! length = 0
+  for let x in xs { length += x.utf8().size() }
+  lines.append!("${name}: ${xs.size()} ${length} ${xs.get(0)} ${xs.get(xs.size() / 2)} ${xs.get(xs.size() - 1)}")
+}
+
+// Texts kept between rounds of writes: some rounds write fewer than the array's length
+// (it stays a trie), some more (it goes flat).
+func checkTexts(n: Int) -> Array<String> {
+  let! lines: Array<String> = []
+  let! texts: Array<String> = []
+  for let i in 0..n { texts.append!("t${i}") }
+  let! kept: Array<Array<String>> = []
+  for let round in 0..4 {
+    kept.append!(texts)
+    let writes = if round % 2 == 0 { n / 8 + 1 } else { n * 2 }
+    for let i in 0..writes { texts.set!((i * 7 + round) % n, "r${round}w${i % 10}") }
+  }
+  for let one in kept { showTexts(lines!, "kept", one) }
+  showTexts(lines!, "texts", texts)
+  lines
+}
+
+test "ints kept between writes, 8 elements" {
+  expect(check(8) == [
+    "before: 8 28 28 0 4 7",
+    "between: 8 10 10 0 4 7",
+    "after: 8 83 83 0 77 7",
+    "hot: 9 65 65 14 6 9",
+    "kept: 8 28 28 0 4 7",
+    "kept: 9 20 20 0 4 0",
+    "kept: 10 5020 5020 1003 1004 1",
+    "kept: 11 13022 13022 1003 1004 2",
+    "kept: 12 21025 21025 3001 2004 3",
+    "kept: 13 29029 29029 4004 4002 4",
+    "grown: 14 37034 37034 4004 5002 5",
+    "first: 8 0 0 0 0 0",
+    "middle: 8 60 60 8 4 9",
+    "held: 8 158 158 8 24 9",
+    "base: 9 58 58 14 6 9",
+    "other: 9 61 61 14 6 9",
+    "hot: 9 65 65 14 6 9",
+  ])
+}
+
+test "ints kept between writes, 33 elements" {
+  expect(check(33) == [
+    "before: 33 528 528 0 16 32",
+    "between: 33 198 198 0 16 32",
+    "after: 33 259 259 0 77 32",
+    "hot: 34 1065 1065 64 30 9",
+    "kept: 33 528 528 0 16 32",
+    "kept: 34 396 396 0 17 0",
+    "kept: 35 11368 11368 1005 17 1",
+    "kept: 36 27336 27336 2010 9 2",
+    "kept: 37 48300 48300 2010 9 3",
+    "kept: 38 74260 74260 2010 1009 4",
+    "grown: 39 105243 105243 2010 1009 5",
+    "first: 33 0 0 0 0 0",
+    "middle: 33 660 660 6 31 23",
+    "held: 33 963 963 33 25 32",
+    "base: 34 1008 1008 64 30 9",
+    "other: 34 1011 1011 64 30 9",
+    "hot: 34 1065 1065 64 30 9",
+  ])
+}
+
+test "ints kept between writes, 64 elements" {
+  expect(check(64) == [
+    "before: 64 2016 2016 0 32 63",
+    "between: 64 630 630 0 32 -63",
+    "after: 64 675 675 0 77 -63",
+    "hot: 65 4041 4041 126 62 9",
+    "kept: 64 2016 2016 0 32 63",
+    "kept: 65 1692 1692 0 32 0",
+    "kept: 66 20554 20554 0 33 1",
+    "kept: 67 44412 44412 0 33 2",
+    "kept: 68 73266 73266 0 34 3",
+    "kept: 69 107116 107116 0 34 4",
+    "grown: 70 145962 145962 0 35 5",
+    "first: 64 0 0 0 0 0",
+    "middle: 64 2272 2272 8 40 41",
+    "held: 64 2366 2366 44 42 43",
+    "base: 65 3922 3922 126 62 9",
+    "other: 65 3925 3925 126 62 9",
+    "hot: 65 4041 4041 126 62 9",
+  ])
+}
+
+test "ints kept between writes, 200 elements" {
+  expect(check(200) == [
+    "before: 200 19900 19900 0 100 199",
+    "between: 200 6634 6634 0 100 199",
+    "after: 200 6611 6611 0 77 199",
+    "hot: 201 39809 39809 398 198 9",
+    "kept: 200 19900 19900 0 100 199",
+    "kept: 201 16364 16364 0 100 0",
+    "kept: 202 65776 65776 0 101 1",
+    "kept: 203 168588 168588 2046 2023 2",
+    "kept: 204 318311 318311 2046 3023 3",
+    "kept: 205 492011 492011 2046 3023 4",
+    "grown: 206 692016 692016 5015 4023 5",
+    "first: 200 0 0 0 0 0",
+    "middle: 200 20700 20700 120 20 49",
+    "held: 200 13330 13330 60 30 59",
+    "base: 201 39418 39418 398 198 9",
+    "other: 201 39421 39421 398 198 9",
+    "hot: 201 39809 39809 398 198 9",
+  ])
+}
+
+test "ints kept between writes, 1056 elements" {
+  expect(check(1056) == [
+    "before: 1056 557040 557040 0 528 1055",
+    "between: 1056 186384 186384 0 -528 1055",
+    "after: 1056 186989 186989 0 77 1055",
+    "hot: 1057 1114089 1114089 2110 1054 9",
+    "kept: 1056 557040 557040 0 528 1055",
+    "kept: 1057 460380 460380 0 528 0",
+    "kept: 1058 630454 630454 0 529 1",
+    "kept: 1059 1067262 1067262 0 2203 2",
+    "kept: 1060 1844208 1844208 3081 3203 3",
+    "kept: 1061 2699590 2699590 3081 3203 4",
+    "grown: 1062 3612915 3612915 3081 4203 5",
+    "first: 1056 0 0 0 0 0",
+    "middle: 1056 561264 561264 72 600 617",
+    "held: 1056 300654 300654 396 378 395",
+    "base: 1057 1111986 1111986 2110 1054 9",
+    "other: 1057 1111989 1111989 2110 1054 9",
+    "hot: 1057 1114089 1114089 2110 1054 9",
+  ])
+}
+
+test "ints kept between writes, 1057 elements" {
+  expect(check(1057) == [
+    "before: 1057 558096 558096 0 528 1056",
+    "between: 1057 185328 185328 0 -528 -1056",
+    "after: 1057 185933 185933 0 77 -1056",
+    "hot: 1058 1116201 1116201 2112 1054 9",
+    "kept: 1057 558096 558096 0 528 1056",
+    "kept: 1058 461748 461748 0 122 0",
+    "kept: 1059 629581 629581 0 122 1",
+    "kept: 1060 1041171 1041171 0 1122 2",
+    "kept: 1061 1696518 1696518 0 1122 3",
+    "kept: 1062 2668900 2668900 4081 2122 4",
+    "grown: 1063 3725905 3725905 4081 2122 5",
+    "first: 1057 0 0 0 0 0",
+    "middle: 1057 562324 562324 754 55 413",
+    "held: 1057 265977 265977 259 277 258",
+    "base: 1058 1114096 1114096 2112 1054 9",
+    "other: 1058 1114099 1114099 2112 1054 9",
+    "hot: 1058 1116201 1116201 2112 1054 9",
+  ])
+}
+
+test "ints kept between writes, 5000 elements" {
+  expect(check(5000) == [
+    "before: 5000 12497500 12497500 0 2500 4999",
+    "between: 5000 4165834 4165834 0 2500 4999",
+    "after: 5000 4163411 4163411 0 77 4999",
+    "hot: 5001 24995009 24995009 9998 4998 9",
+    "kept: 5000 12497500 12497500 0 2500 4999",
+    "kept: 5001 10334964 10334964 0 2500 0",
+    "kept: 5002 9424176 9424176 0 577 1",
+    "kept: 5003 9709300 9709300 0 577 2",
+    "kept: 5004 12059903 12059903 3769 1577 3",
+    "kept: 5005 15079837 15079837 3769 1577 4",
+    "grown: 5006 20079842 20079842 3769 2577 5",
+    "first: 5000 0 0 0 0 0",
+    "middle: 5000 12517500 12517500 4520 2020 649",
+    "held: 5000 8697910 8697910 4520 2360 989",
+    "base: 5001 24985018 24985018 9998 4998 9",
+    "other: 5001 24985021 24985021 9998 4998 9",
+    "hot: 5001 24995009 24995009 9998 4998 9",
+  ])
+}
+
+test "ints kept between writes, 40000 elements" {
+  expect(check(40000) == [
+    "before: 40000 799980000 799980000 0 20000 39999",
+    "between: 40000 266633334 266633334 0 20000 -39999",
+    "after: 40000 266613411 266613411 0 77 -39999",
+    "hot: 40001 1599960009 1599960009 79998 39998 9",
+    "kept: 40000 799980000 799980000 0 20000 39999",
+    "kept: 40001 661559964 661559964 0 20000 0",
+    "kept: 40002 614763850 614763850 0 20001 1",
+    "kept: 40003 571041660 571041660 0 20001 2",
+    "kept: 40004 530393394 530393394 0 20002 3",
+    "kept: 40005 492819052 492819052 0 20002 4",
+    "grown: 40006 458318634 458318634 0 20003 5",
+    "first: 40000 0 0 0 0 0",
+    "middle: 40000 800140000 800140000 24520 4520 20649",
+    "held: 40000 409374590 409374590 2600 14860 20649",
+    "base: 40001 1599880018 1599880018 79998 39998 9",
+    "other: 40001 1599880021 1599880021 79998 39998 9",
+    "hot: 40001 1599960009 1599960009 79998 39998 9",
+  ])
+}
+
+test "texts kept between rounds of writes, 33 elements" {
+  expect(checkTexts(33) == [
+    "kept: 33 89 t0 t16 t32",
+    "kept: 33 96 r0w0 t16 t32",
+    "kept: 33 132 r1w7 r1w4 r1w1",
+    "kept: 33 132 r1w7 r2w2 r1w1",
+    "texts: 33 132 r3w2 r3w9 r3w6",
+  ])
+}
+
+test "texts kept between rounds of writes, 1057 elements" {
+  expect(checkTexts(1057) == [
+    "kept: 1057 4175 t0 t528 t1056",
+    "kept: 1057 4192 r0w0 t528 t1056",
+    "kept: 1057 4201 r0w0 t528 t1056",
+    "kept: 1057 4217 r0w0 t528 t1056",
+    "texts: 1057 4224 r0w0 r3w8 t1056",
+  ])
+}
+
+test "texts kept between rounds of writes, 5000 elements" {
+  expect(checkTexts(5000) == [
+    "kept: 5000 23890 t0 t2500 t4999",
+    "kept: 5000 23424 r0w0 t2500 t4999",
+    "kept: 5000 20000 r1w7 r1w7 r1w4",
+    "kept: 5000 20000 r1w7 r1w7 r1w4",
+    "texts: 5000 20000 r3w1 r3w1 r3w8",
+  ])
+}

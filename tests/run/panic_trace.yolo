@@ -1,0 +1,25 @@
+// A failure says where it happened (M190): the functions on the stack, innermost first,
+// on standard error. (Functions the optimizer put inside their callers do not show;
+// recursion stays.)
+struct Tree { depth: Int }
+
+impl Tree {
+  func weigh(levels: Array<Int>) -> Int {
+    match self.depth {
+      0 => levels.get(7)
+      _ => 1 + Tree(self.depth - 1).weigh(levels) * 2
+    }
+  }
+}
+
+func climb(n: Int, levels: Array<Int>) -> Int {
+  match n {
+    0 => Tree(2).weigh(levels)
+    _ => 1 + climb(n - 1, levels) * 3
+  }
+}
+
+pub func main() -> Unit {
+  print("start")
+  print("${climb(2, [1, 2, 3])}")
+}

@@ -1,0 +1,23 @@
+// Char: a Unicode scalar
+import std/test.{expect}
+
+test "char to int and back" {
+  let c = 'a'
+  expect(c.toInt() == 97)
+  expect(Char.fromInt(c.toInt() + 1) == Some('b'))
+  // A surrogate is not a scalar.
+  expect(Char.fromInt(0xD800) == None)
+  expect('\n'.toInt() == 10)
+  expect('\u{1F600}'.toInt() == 128512)
+}
+
+test "chars compare and match" {
+  expect('a' < 'b')
+  expect('ż' == 'ż')
+  let c = 'a'
+  let kind: String = match c {
+    'a' => "letter a"
+    _ => "other"
+  }
+  expect(kind == "letter a")
+}

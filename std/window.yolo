@@ -1,0 +1,437 @@
+// A window: a picture the program draws itself, and keys and the mouse as events (M166).
+//
+//   match window.open("Hello", 640, 480) {
+//     None => print("there is no display")
+//     Some(let opened) => {
+//       let! shown = opened
+//       shown.show(window.filled(640, 480, 0x336699))
+//       let! running = true
+//       while running {
+//         match await shown.next!() {
+//           window.Pressed(let key) when key.code == Character('q') => { running = false }
+//           window.Resized(let size) => shown.show(window.filled(size.width, size.height, 0x336699))
+//           window.Closed => { running = false }
+//           _ => {}
+//         }
+//       }
+//     }
+//   }
+//
+// - The window shows the last picture given to it, its top left corner in the window's;
+//   a picture pixel is one point of the screen (several screen pixels on dense
+//   displays, each picture pixel still a sharp square), unless show is given a scale:
+//   a picture drawn at Window.scale pixels a point is as sharp as the display
+//   (M468). Nothing is drawn for the program: no widgets, no text (std/ui does that).
+// - Events come from one place, next!, in order. Keys are std/term's Key values, so a
+//   program can take keys from a terminal and from a window the same way; here Key
+//   also knows the Command key.
+// - A program has one window. It is there until the program ends or closes it; the
+//   close button and Command-Q only send Closed, and the program decides.
+// - Layers (M184) are pictures of their own over the window's, for a program that
+//   draws a lot and changes a little: each has a place and can be moved or given
+//   another picture without the others being drawn again; the system puts them
+//   together, on the graphics card where there is one.
+//
+//     let page = shown.layer()
+//     page.show(drawn)                 // a tall picture, drawn once
+//     page.move(0, 0 - scrolled)       // scrolling moves it
+//     shown.present()                  // what was said since the last time, at once
+//
+// - The clipboard (M445): text a program puts on it with setClipboard and reads with
+//   clipboard, and a picture on it, read with clipboardPicture, while its window is
+//   open. Which keys copy and paste is the program's
+//   choice: the window sends Command-C and Command-V as keys like any other.
+// - macOS only for now: elsewhere open gives None.
+import std/term.{Key, KeyCode, Character, keyName}
+import std/keys.{Input, Stroke, KeyDown, KeyUp, MovedBy, MouseFreed}
+
+pub struct Size {
+  pub width: Int
+  pub height: Int
+}
+
+// A place in the picture, in pixels from its top left corner.
+pub struct Point {
+  pub x: Int
+  pub y: Int
+}
+
+pub enum Button {
+  LeftButton
+  RightButton
+  MiddleButton
+}
+
+// The mouse pointer's shape, as the system draws it.
+pub enum Pointer {
+  Arrow
+  Hand                          // over something to click, as a link
+  TextBar                       // over text to type into or select
+  Crosshair
+  OpenHand                      // over something that can be grabbed
+  ClosedHand                    // while it is held
+  NotAllowed
+  ResizeSideways
+  ResizeUpDown
+  CopyArrow                     // what is dropped here is copied
+  AliasArrow                    // what is dropped here is linked to
+  MenuArrow                     // a menu opens here
+  SidewaysTextBar               // over text written top to bottom
+  NoPointer                     // none at all
+}
+
+pub enum Event {
+  Pressed(Key)
+  MouseDown(Button, Point)
+  MouseUp(Button, Point)
+  MouseMoved(Point)             // over the picture; of several moves in a row the last
+  MouseLeft                     // it is no longer over the picture, and no button is held (M569)
+  Scrolled(Point, Point)        // how far right and down, in pixels; where the mouse is
+  Resized(Size)
+  Visible(Bool)                 // whether any of the window can be seen: not when minimized, covered or on another desktop (M590)
+  Closed                        // the user asked to close the window; it may still be there
+  Raw(Input)                    // a key held or let go after holdKeys, and the mouse after captureMouse (M608)
+  KeysGone                      // the keys go to another window: those held count as let go; after holdKeys
+  Ticked(Int)                   // after tick: when the display shows its next picture, in millionths of a second
+}
+
+// Rows of pixels from the top; a pixel is four bytes: red, green, blue, and how much
+// of what is under it the pixel covers (255: all of it; the window's own picture
+// covers everything, a layer's may let things through).
+pub struct Picture {
+  pub width: Int
+  pub height: Int
+  pub pixels: Bytes
+}
+
+pub struct Window {
+  pub size: Size
+  pub scale: Int = 1                // device pixels a point: 2 on a Retina display (M468)
+}
+
+// A picture of its own over the window's picture (see the top of the file).
+pub struct Layer {
+  id: Int
+}
+
+// A picture in one colour (0xRRGGBB).
+pub func filled(width: Int, height: Int, color: Int) -> Picture {
+  let pixel = [((color >> 16) & 255).toByte(), ((color >> 8) & 255).toByte(), (color & 255).toByte(), 255.toByte()]
+  let! pixels: Array<Byte> = []
+  for _ in 0..(width.max(0) * height.max(0)) {
+    for let part in pixel { pixels.append!(part) }
+  }
+  Picture(width.max(0), height.max(0), Bytes.fromArray(pixels))
+}
+
+// Pixels as 0xRRGGBB numbers, row after row, as a picture.
+pub func pictureOf(width: Int, height: Int, colors: Array<Int>) -> Picture {
+  let! pixels: Array<Byte> = Array.filled(colors.size() * 4, 255.toByte())
+  for let i in 0..colors.size() {
+    let color = colors.get(i)
+    pixels.set!(i * 4, ((color >> 16) & 255).toByte())
+    pixels.set!(i * 4 + 1, ((color >> 8) & 255).toByte())
+    pixels.set!(i * 4 + 2, (color & 255).toByte())
+  }
+  Picture(width, height, Bytes.fromArray(pixels))
+}
+
+// Pixels as 0xRRGGBBAA numbers, row after row: a picture for a layer, which shows
+// what is under it where AA is less than 255.
+pub func seeThrough(width: Int, height: Int, colors: Array<Int>) -> Picture {
+  let! pixels: Array<Byte> = Array.filled(colors.size() * 4, 255.toByte())
+  for let i in 0..colors.size() {
+    let color = colors.get(i)
+    pixels.set!(i * 4, ((color >> 24) & 255).toByte())
+    pixels.set!(i * 4 + 1, ((color >> 16) & 255).toByte())
+    pixels.set!(i * 4 + 2, ((color >> 8) & 255).toByte())
+    pixels.set!(i * 4 + 3, (color & 255).toByte())
+  }
+  Picture(width, height, Bytes.fromArray(pixels))
+}
+
+// What the runtime is told about a layer: what to do, with which one, and the rest
+// (a level, a size or a place).
+pub func said(what: Int, id: Int, rest: Int) -> Int { (what << 60) | ((id & 0xFFFFFF) << 32) | (rest & 0xFFFFFFFF) }
+
+// A place as the runtime takes it: either side from -32768 to 32767.
+pub func placeOf(x: Int, y: Int) -> Int { ((x.clamp(-32768, 32767) + 32768) << 16) | (y.clamp(-32768, 32767) + 32768) }
+
+func packed(width: Int, height: Int) -> Int { (width.clamp(0, 65535) << 16) | height.clamp(0, 65535) }
+
+// Opens the program's window with a place for pictures of this size. None when there
+// is no display to open it on, or the program already has a window.
+pub func open(title: String, width: Int, height: Int) -> Option<Window> {
+  match hostWindowOpen(title, packed(width.max(1), height.max(1))) {
+    0 => None
+    let scale => Some(Window(Size(width.max(1), height.max(1)), scale: scale))
+  }
+}
+
+func namedKey(number: Int) -> Option<KeyCode> {
+  match number {
+    1 => Some(term.Enter)
+    2 => Some(term.Tab)
+    3 => Some(term.Backspace)
+    4 => Some(term.Esc)
+    5 => Some(term.Up)
+    6 => Some(term.Down)
+    7 => Some(term.Left)
+    8 => Some(term.Right)
+    9 => Some(term.Home)
+    10 => Some(term.End)
+    11 => Some(term.PageUp)
+    12 => Some(term.PageDown)
+    13 => Some(term.Insert)
+    14 => Some(term.Delete)
+    _ => if number > 20 && number <= 32 { Some(term.F(number - 20)) } else { None }
+  }
+}
+
+func buttonOf(number: Int) -> Button {
+  match number {
+    0 => LeftButton
+    1 => RightButton
+    _ => MiddleButton
+  }
+}
+
+func farOf(bits: Int) -> Float { ((bits & 0xFFFFFFF) - (1 << 27)).toFloat() / 256.0 }
+
+func strokeOf(event: Int) -> Option<Stroke> {
+  let place = keys.placeOf((event >> 36) & 255)?
+  // As for Pressed; a key that says nothing goes by its place.
+  let name = match decode((1 << 56) | (event & 0xFFFFFFFFF)) {
+    Some(Pressed(let key)) when event & 0xFFFFFFFF != 0 => keyName(key)
+    _ => keys.nameOf(place)
+  }
+  let held: (Int) -> Bool = bit => (event >> bit) & 1 == 1
+  Some(Stroke(name, place, shift: held(32), alt: held(34), ctrl: held(33), command: held(35)))
+}
+
+// An event from the number the runtime gives (runtime.cpp says how it is packed).
+pub func decode(event: Int) -> Option<Event> {
+  let at = Point(event & 0xFFFF, (event >> 16) & 0xFFFF)
+  match event >> 56 {
+    1 => {
+      let code = match (event >> 21) & 255 {
+        0 => Char.fromInt(event & 0x1FFFFF).map(c => Character(c))
+        let named => namedKey(named)
+      }
+      // With Ctrl or Command a letter is the lower-case one, as in a terminal.
+      let chord = (event >> 33) & 1 == 1 || (event >> 35) & 1 == 1
+      let plain = match code {
+        Some(Character(let c)) when chord => Some(Character(c.toString().lower().chars().get(0)))
+        let other => other
+      }
+      plain.map(found => Pressed(Key(...Key(found, (event >> 33) & 1 == 1, (event >> 34) & 1 == 1, (event >> 32) & 1 == 1), command: (event >> 35) & 1 == 1)))
+    }
+    2 => Some(MouseDown(buttonOf((event >> 48) & 3), at))
+    3 => Some(MouseUp(buttonOf((event >> 48) & 3), at))
+    4 => Some(Scrolled(Point(((event >> 44) & 4095) - 2048, ((event >> 32) & 4095) - 2048), at))
+    5 => Some(Resized(Size(at.x, at.y)))
+    6 => Some(Closed)
+    7 => Some(MouseMoved(at))
+    8 => Some(MouseLeft)
+    9 => Some(Visible(event & 1 == 1))
+    10 => strokeOf(event).map(s => Raw(if (event >> 44) & 1 == 1 { KeyDown(s) } else { KeyUp(s) }))
+    11 => Some(KeysGone)
+    12 => Some(Raw(MovedBy(farOf(event >> 28), farOf(event))))
+    13 => Some(Raw(MouseFreed))
+    14 => Some(Ticked(event & 0xFFFFFFFFFFFFFF))
+    _ => None
+  }
+}
+
+// The text on the system's clipboard; "" when there is none, or no window is open.
+pub func clipboard() -> String {
+  match hostWindowClipboard("", 0) {
+    0 => ""
+    let job => hostBytes(job).map(bytes => String.fromUtf8(bytes)).flat() ?? ""
+  }
+}
+
+// The picture on the system's clipboard as a PNG file (a screenshot, an image
+// copied from a browser or a viewer); None when there is none, or no window is open.
+pub func clipboardPicture() -> Option<Bytes> {
+  match hostWindowClipboard("", 2) {
+    0 => None
+    let job => hostBytes(job).map(bytes => if bytes.size() > 0 { Some(bytes) } else { None }).flat()
+  }
+}
+
+// Puts text on the system's clipboard; nothing happens when no window is open.
+pub func setClipboard(text: String) -> Unit {
+  hostWindowClipboard(text, 1)
+  {}
+}
+
+impl Window {
+  // The next event; waits for it.
+  pub async func next!() -> Event {
+    let event = await self.event()
+    if event == Resized(let size) { self.size = size }
+    event
+  }
+
+  // The next event as a future, for a program that waits for other things too
+  // (std/task.first). The window's `size` is not brought up to date: the event says it.
+  // Ask for one event at a time: a second call before the first has its event takes
+  // the event after it.
+  pub async func event() -> Event {
+    let! found: Option<Event> = None
+    while found == None {
+      let job = hostWindowEventStart()
+      await hostDone(job)
+      found = decode(hostNumber(job))
+    }
+    found ?? Closed
+  }
+
+  // Puts the picture in the window. It stays until the next one. `scale`: how many
+  // pixels of the picture make one point of the window; a picture drawn at the
+  // window's `scale` (twice the size on a Retina display) is sharp there (M468).
+  // Sizes and places in events are in points either way.
+  pub func show(picture: Picture, scale: Int = 1) -> Unit {
+    hostWindowShow(picture.pixels, packed(picture.width, picture.height) + scale.clamp(1, 255) * (1 << 32))
+    {}
+  }
+
+  // Puts a part of a picture of size `of` in the window, its corner at x, y in it; the rest
+  // stays as it is there. For a small change in a large picture: only the part is copied. The
+  // window must show a picture of that size, or nothing happens.
+  pub func showPart(part: Picture, x: Int, y: Int, of: Size, scale: Int = 1) -> Unit {
+    let numbers = [of.width, of.height, x, y, part.width, part.height, scale.clamp(1, 255)]
+    let head = Bytes.fromArray(numbers.flatMap(n => [n, n >> 8, n >> 16, n >> 24].map(b => (b & 255).toByte())))
+    hostWindowLayer(Bytes.concat([head, part.pixels]), said(7, 0, 0))
+    {}
+  }
+
+  pub func setTitle(title: String) -> Unit {
+    hostWindowTitle(title)
+    {}
+  }
+
+  // The pointer's shape while it is over the picture.
+  pub func setPointer(shape: Pointer) -> Unit {
+    hostWindowPointer(match shape {
+      Arrow => 0
+      Hand => 1
+      TextBar => 2
+      Crosshair => 3
+      OpenHand => 4
+      ClosedHand => 5
+      NotAllowed => 6
+      ResizeSideways => 7
+      ResizeUpDown => 8
+      CopyArrow => 9
+      AliasArrow => 10
+      MenuArrow => 11
+      SidewaysTextBar => 12
+      NoPointer => 13
+    })
+    {}
+  }
+
+  // The program's icon while it runs, in the Dock and where programs are switched (macOS;
+  // elsewhere nothing happens): a PNG file, square, 512 pixels or more, with its own round
+  // corners and room around them.
+  pub func setIcon(png: Bytes) -> Unit {
+    hostWindowLayer(png, said(6, 0, 0))
+    {}
+  }
+
+  // Whether the person has the system show less motion (macOS; elsewhere false): what moves
+  // only to be noticed should then stand still.
+  // Whether keys going down and up are told, each once, as Raw. (Pressed comes as before.)
+  pub func holdKeys(on: Bool) -> Unit {
+    hostWindowLayer(Bytes.empty(), said(12, 0, if on { 1 } else { 0 }))
+    {}
+  }
+
+  // Keeps the mouse where it is, unseen, and tells how far it is moved, as Raw; false: the
+  // window does not have the keyboard. Esc and going to another window end it (MouseFreed).
+  pub func captureMouse(on: Bool) -> Bool { hostWindowLayer(Bytes.empty(), said(13, 0, if on { 1 } else { 0 })) == 1 }
+
+  // Ticked comes, once, when the display is about to show a picture.
+  pub func tick() -> Unit {
+    hostWindowLayer(Bytes.empty(), said(14, 0, 0))
+    {}
+  }
+
+  pub func lessMotion() -> Bool { hostWindowLayer(Bytes.empty(), said(0, 0, 0)) == 1 }
+
+  // Takes the window off the screen.
+  pub func close() -> Unit {
+    hostWindowClose()
+    {}
+  }
+
+  // A new layer, with nothing in it yet, at the window's top left corner. A layer of
+  // a higher level is over those of a lower one (the window's own picture is under
+  // them all); of two of the same level the one made later is on top.
+  pub func layer(level: Int = 0) -> Layer { Layer(hostWindowLayer(Bytes.fromArray([]), said(1, 0, level.clamp(-1000, 1000)))) }
+
+  // What was said to layers since the last time is seen, all of it at once: until
+  // then the window shows them as they were.
+  pub func present() -> Unit {
+    hostWindowLayer(Bytes.fromArray([]), said(5, 0, 0))
+    {}
+  }
+}
+
+// Pictures another process draws on the graphics card (a 3D helper, M607), seen through the
+// window's own picture where that lets them through. Each of its views has a place. They come
+// by themselves, without the program that has the window.
+pub struct Scenes { id: Int }
+
+// Waits for pictures sent under a name nobody can guess. None: no window is open, or this
+// system has none of this.
+pub func scenes(name: String) -> Option<Scenes> {
+  match hostWindowLayer(name.utf8(), said(8, 0, 0)) {
+    0 => None
+    let id => Some(Scenes(id))
+  }
+}
+
+impl Scenes {
+  // The process they are taken from; until this is said, from none.
+  pub func from(pid: Int) -> Unit {
+    hostWindowLayer(Bytes.empty(), said(9, self.id, pid))
+    {}
+  }
+
+  // Where a view is, in points; no width: hidden. Seen together with the window's next picture,
+  // which has the hole for it, or at once.
+  pub func place(view: Int, x: Float, y: Float, width: Float, height: Float, atOnce: Bool = false) -> Unit {
+    let numbers = [view].concat([x, y, width, height].map(n => (n * 256.0).toInt()))
+    hostWindowLayer(Bytes.fromArray(numbers.flatMap(n => [n, n >> 8, n >> 16, n >> 24].map(b => (b & 255).toByte()))), said(10, self.id, if atOnce { 1 } else { 0 }))
+    {}
+  }
+
+  pub func close() -> Unit {
+    hostWindowLayer(Bytes.empty(), said(11, self.id, 0))
+    {}
+  }
+}
+
+impl Layer {
+  // The layer's picture; the layer is as large as it. Seen at the next present.
+  pub func show(picture: Picture) -> Unit {
+    hostWindowLayer(picture.pixels, said(2, self.id, packed(picture.width, picture.height)))
+    {}
+  }
+
+  // Where the layer's top left corner is, in pixels from the window's; it may be
+  // outside the window, where nothing of it is seen. Seen at the next present.
+  pub func move(x: Int, y: Int) -> Unit {
+    hostWindowLayer(Bytes.fromArray([]), said(3, self.id, placeOf(x, y)))
+    {}
+  }
+
+  // Takes the layer away. Seen at the next present.
+  pub func remove() -> Unit {
+    hostWindowLayer(Bytes.fromArray([]), said(4, self.id, 0))
+    {}
+  }
+}

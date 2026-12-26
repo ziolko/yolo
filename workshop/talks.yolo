@@ -1,0 +1,659 @@
+// The agent when it is Claude Code itself (M583) or Codex itself (M631). To the rest of YOLO it
+// is an agent of the Agent Client Protocol: its lines come in (told!) and go out (take!). Each
+// conversation is a process of `claude` or of `codex app-server`, started when something is said
+// in it and ended when nothing was for a while; workshop/claude and workshop/codex make the
+// messages of one protocol of the other's. What was said is kept with the tool (chat.jsonl in
+// its private folder) and shown from there when the conversation is opened again; one of
+// Claude Code's from before that is read from its own files, once.
+import std/env
+import std/fs
+import std/path
+import std/process.{Child, Exit}
+import std/random
+import std/task
+import std/time
+import std/json.{Json, JNull, JInt, JText, JObject, JBool, Member, parse}
+import std/jsonrpc.{RpcError}
+import workshop/agents.{Agent}
+import workshop/claude.{TalkStep, Said, Complained, Ended, Found, Loaded}
+import workshop/codex
+import workshop/live.{Happened, Talking}
+import workshop/place.{Place}
+import workshop/store
+
+struct Talk {
+  id: String
+  dir: String                   // the tool's folder
+  aside: Bool                   // auto mode's judge, an audit
+  once: Bool = false            // its process ends with the first answer (M597)
+  begun: Bool = false           // the agent has it in its files
+  thread: String = ""          // Codex's own name for it
+  turn: String = ""            // and for the turn under way
+  model: String = ""           // what the person chose, for Codex's turns (M637)
+  level: String = ""
+  waiting: Option<Json> = None  // a prompt for Codex, until its thread is open
+  items: Map<String, Json> = mapOf([])   // what Codex is doing now, by id: a question names only the id
+  spoke: Bool = false           // Codex's last words were not followed by anything else yet
+  child: Option<Child> = None
+  reading: Future<Happened> = task.forever()
+  hearing: Future<Happened> = task.forever()
+  ending: Future<Happened> = task.forever()
+  partial: Array<Byte> = []     // of a line not ended yet
+  prompt: Option<Json> = None   // the id of the request being answered
+  stopping: Bool = false
+  asks: Map<String, Json> = mapOf([])   // questions for a permission not answered yet
+  streamed: Bool = false        // the words of the message that comes were sent as they were written
+  said: Array<Json> = []        // the conversation, as updates
+  errors: String = ""
+  used: Int = 0                 // when something was last said, ms
+  auto: Bool = false            // its process was put into auto mode
+  foreign: Bool = false         // about a tool somebody else wrote: never in auto mode, as its files may talk to the agent (M595)
+}
+
+// What bytes from the agent lead to: lines for the app, lines back to it, and whether they
+// end a turn.
+struct Heard {
+  out: Array<Bytes> = []
+  back: Array<Bytes> = []
+  done: Bool = false
+}
+
+impl Talk {
+  func update(update: Json) -> Bytes {
+    if update.field("sessionUpdate").text() == Some("yolo_note") { return jsonrpc.notification("yolo/note", JObject([Member("sessionId", JText(self.id)), Member("text", update.field("text"))])) }
+    jsonrpc.notification("session/update", JObject([Member("sessionId", JText(self.id)), Member("update", update)]))
+  }
+
+  func asked!(id: Json, words: String) -> Unit {
+    self.prompt = Some(id)
+    self.stopping = false
+    self.used = time.now()
+    self.said.append!(claude.spoken("user_message_chunk", words))
+  }
+
+  // Kept for the next time; the app says it itself now.
+  func note!(words: String) -> Unit { self.said.append!(claude.noteOf(words)) }
+
+  // Claude Code has no auto mode for this person or model: it asks as before, and says so once.
+  func notAuto!() -> Bytes {
+    self.auto = false
+    let words = "Claude Code's auto mode is not available here, so Claude keeps asking you."
+    self.note!(words)
+    self.update(claude.noteOf(words))
+  }
+
+  // The question with this id, answered now.
+  func takeAsk!(id: String) -> Option<Json> {
+    let request = self.asks.find(id)
+    self.asks.remove!(id)
+    request
+  }
+
+  func heard!(bytes: Bytes, agent: Agent) -> Heard {
+    self.reading = if bytes.size() == 0 { task.forever() } else { readingOf(self) }
+    let! lines: Array<String> = []
+    for let b in bytes.toArray() {
+      if b.toInt() == 10 {
+        lines.append!(String.fromUtf8(Bytes.fromArray(self.partial)) ?? "")
+        self.partial = []
+      } else {
+        self.partial.append!(b)
+      }
+    }
+    let! all = Heard()
+    for let message in lines.map(l => parse(l).ok() ?? JNull) {
+      let one = if agent.id == "codex" { self.codexSaid!(message) } else { self.claudeSaid!(message) }
+      all = Heard(out: all.out.concat(one.out), back: all.back.concat(one.back), done: all.done || one.done)
+    }
+    all
+  }
+
+  // One message of Claude Code's.
+  func claudeSaid!(message: Json) -> Heard {
+    let! out: Array<Bytes> = []
+    let! back: Array<Bytes> = []
+    let! done = false
+    match message.field("type").text() ?? "" {
+      "system" when message.field("subtype").text() == Some("init") && !self.aside => {
+        self.begun = true
+        if self.auto && message.field("permissionMode").text() != Some("auto") { out.append!(self.notAuto!()) }
+      }
+      "control_response" when self.auto && message.field("response").field("request_id").text() == Some("mode") && message.field("response").field("subtype").text() == Some("error") => out.append!(self.notAuto!())
+      "stream_event" when message.field("parent_tool_use_id") == JNull => match claude.pieceOf(message) {
+        Some(let piece) => {
+          self.streamed = true
+          out.append!(self.update(piece))
+        }
+        None => if message.field("event").field("type").text() == Some("message_start") { self.streamed = false }
+      }
+      "assistant" | "user" => {
+        for let u in claude.updatesOf(message, self.dir, false) {
+          self.said.append!(u)
+          if !(self.streamed && claude.isSpoken(u)) { out.append!(self.update(u)) }
+        }
+      }
+      "control_request" => {
+        let id = message.field("request_id").text() ?? ""
+        let request = message.field("request")
+        if request.field("subtype").text() == Some("can_use_tool") {
+          self.asks.set!(id, request)
+          let params = claude.questionOf(self.id, self.dir, request)
+          out.append!("${JObject([Member("jsonrpc", JText("2.0")), Member("id", JText("${self.id}/${id}")), Member("method", JText("session/request_permission")), Member("params", params)])}\n".utf8())
+        } else {
+          back.append!(claude.unknownLine(id, request.field("subtype").text() ?? "this"))
+        }
+      }
+      "result" => {
+        let wrong = message.field("is_error").bool() == Some(true)
+        match self.prompt {
+          Some(let id) => out.append!(match {
+            when self.stopping => jsonrpc.reply(id, ended("cancelled"))
+            when wrong => refusal(id, claude.problemOf(message))
+            _ => jsonrpc.reply(id, ended("end_turn"))
+          })
+          None => {}
+        }
+        if wrong && claude.wantsLogin(message) { out.append!(setupNote("login", claude.problemOf(message))) }
+        if self.stopping { self.note!("Stopped.") }
+        if wrong && !self.stopping { self.note!("The agent could not answer: ${claude.problemOf(message)}") }
+        self.prompt = None
+        self.stopping = false
+        self.used = time.now()
+        done = true
+      }
+      _ => {}
+    }
+    Heard(out: out, back: back, done: done)
+  }
+
+  // The turn ended: the prompt is answered.
+  func turnOver!(answer: Bytes) -> Heard {
+    let asked = self.prompt != None
+    self.prompt = None
+    self.stopping = false
+    self.turn = ""
+    self.waiting = None
+    self.items = mapOf([])
+    self.spoke = false
+    self.streamed = false
+    self.used = time.now()
+    Heard(out: if asked { [answer] } else { [] }, done: true)
+  }
+
+  func failed!(why: String) -> Heard {
+    let id = self.prompt ?? JNull
+    let stopped = self.stopping
+    self.note!(if stopped { "Stopped." } else { "The agent could not answer: ${why}" })
+    self.turnOver!(if stopped { jsonrpc.reply(id, ended("cancelled")) } else { refusal(id, why) })
+  }
+
+  // One message of Codex's: an answer to what it was told (it has an id and no method), a
+  // question of its own (both), or news (a method only).
+  func codexSaid!(message: Json) -> Heard {
+    let id = message.field("id")
+    let method = message.field("method").text() ?? ""
+    let params = message.field("params")
+    let wrong = message.field("error").field("message").text()
+    match {
+      when method == "" => match id.text() ?? "", wrong {
+        // Codex no longer has the thread: the conversation goes on in a new one, without what was said.
+        "resume", Some(_) => Heard(back: [codex.threadLine("", self.dir, self.aside)])
+        "thread", Some(let why) => self.failed!(why)
+        "turn", Some(let why) => self.failed!(why)
+        "thread", None => self.opened!(message.field("result").field("thread").field("id").text() ?? "")
+        "resume", None => self.opened!(message.field("result").field("thread").field("id").text() ?? "")
+        "turn", None => self.began!(message.field("result").field("turn").field("id").text() ?? "")
+        _, _ => Heard()
+      }
+      when id != JNull && codex.asksLeave(method) => {
+        let key = "${id}"
+        self.asks.set!(key, message)
+        let question = codex.questionOf(self.id, self.dir, method, params, self.items.get(params.field("itemId").text() ?? "", default: JNull))
+        Heard(out: ["${JObject([Member("jsonrpc", JText("2.0")), Member("id", JText("${self.id}/${key}")), Member("method", JText("session/request_permission")), Member("params", question)])}\n".utf8()])
+      }
+      when id != JNull => Heard(back: [codex.unknownLine(id, method)])
+      _ => self.codexTold!(method, params)
+    }
+  }
+
+  func opened!(thread: String) -> Heard {
+    self.thread = thread
+    self.begun = !self.aside
+    match self.waiting {
+      Some(let prompt) => {
+        self.waiting = None
+        Heard(back: [codex.sayLine(thread, self.dir, prompt, self.aside, self.auto, self.model, self.level)])
+      }
+      None => Heard()
+    }
+  }
+
+  // The turn has its name: it can be stopped, and is when the person asked meanwhile.
+  func began!(turn: String) -> Heard {
+    self.turn = turn
+    if self.stopping && turn != "" { Heard(back: [codex.stopLine(self.thread, turn)]) } else { Heard() }
+  }
+
+  func shown!(update: Json) -> Bytes {
+    self.said.append!(update)
+    self.update(update)
+  }
+
+  func codexTold!(method: String, params: Json) -> Heard {
+    let item = params.field("item")
+    let kind = item.field("type").text() ?? ""
+    match method {
+      "turn/started" => self.began!(params.field("turn").field("id").text() ?? "")
+      "item/agentMessage/delta" => {
+        self.streamed = true
+        Heard(out: [self.update(claude.spoken("agent_message_chunk", params.field("delta").text() ?? ""))])
+      }
+      "item/reasoning/summaryTextDelta" => {
+        self.streamed = true
+        Heard(out: [self.update(claude.spoken("agent_thought_chunk", params.field("delta").text() ?? ""))])
+      }
+      // One message after another: they are apart.
+      "item/started" when kind == "agentMessage" && self.spoke => Heard(out: [self.shown!(claude.spoken("agent_message_chunk", "\n\n"))])
+      "item/started" => match codex.startedOf(item, self.dir) {
+        Some(let update) => {
+          self.spoke = false
+          self.items.set!(item.field("id").text() ?? "", item)
+          Heard(out: [self.shown!(update)])
+        }
+        None => Heard()
+      }
+      "item/completed" => {
+        self.items.remove!(item.field("id").text() ?? "")
+        let words = kind == "agentMessage" || kind == "reasoning"
+        if kind == "agentMessage" { self.spoke = true }
+        let! out: Array<Bytes> = []
+        for let u in codex.endedOf(item, self.dir) {
+          self.said.append!(u)
+          // Its words came as they were written.
+          if !(words && self.streamed) { out.append!(self.update(u)) }
+        }
+        if words { self.streamed = false }
+        Heard(out: out)
+      }
+      "turn/plan/updated" => Heard(out: [self.shown!(codex.planOf(params))])
+      "turn/completed" => {
+        let turn = params.field("turn")
+        let asked = self.prompt ?? JNull
+        match turn.field("status").text() ?? "" {
+          "failed" => {
+            let! heard = self.failed!(codex.problemOf(turn))
+            if codex.wantsLogin(turn) { heard = Heard(...heard, out: heard.out.append(setupNote("login", codex.problemOf(turn)))) }
+            heard
+          }
+          "interrupted" => {
+            self.note!("Stopped.")
+            self.turnOver!(jsonrpc.reply(asked, ended("cancelled")))
+          }
+          _ => self.turnOver!(jsonrpc.reply(asked, ended("end_turn")))
+        }
+      }
+      _ => Heard()
+    }
+  }
+}
+
+// What the agent needs before it can work ("": nothing), and what to say of it.
+func setupNote(needs: String, words: String) -> Bytes { jsonrpc.notification("yolo/setup", JObject([Member("needs", JText(needs)), Member("text", JText(words))])) }
+
+func ended(why: String) -> Json { JObject([Member("stopReason", JText(why))]) }
+
+func refusal(id: Json, why: String) -> Bytes { jsonrpc.replyError(id, RpcError(jsonrpc.internalError, why)) }
+
+pub struct Talks {
+  home: String
+  place: Place
+  agent: Agent                  // Claude Code or Codex
+  program: Array<String> = []   // found when YOLO starts
+  talks: Map<String, Talk> = mapOf([])
+  doing: Map<String, Future<Happened>> = mapOf([])   // looking for the agent, reading a conversation
+  out: Array<Bytes> = []
+  auto: Bool = false            // the agent asks less: Claude Code's auto mode decides, Codex keeps to the tool's folder (M587)
+  model: String = ""            // the model the person chose, "": the agent's own (M637)
+  level: String = ""            // and how hard it thinks
+}
+
+// How long a process waits for the next message, ms.
+let patience = 600000
+
+impl Talks {
+  // The lines for the app since the last time.
+  pub func take!() -> Array<Bytes> {
+    let out = self.out
+    self.out = []
+    out
+  }
+
+  pub func futures() -> Array<Future<Happened>> { self.talks.entries().filter(t => t.value.child != None).flatMap(t => [t.value.reading, t.value.hearing, t.value.ending]).concat(self.doing.entries().map(d => d.value)) }
+
+  // The agent's processes, one for each conversation under way (M617).
+  pub func children() -> Array<Child> { self.talks.entries().flatMap(t => t.value.child.map(c => [c]) ?? []) }
+
+  func reply!(id: Json, result: Json) -> Unit { self.out.append!(jsonrpc.reply(id, result)) }
+
+  func refuse!(id: Json, why: String) -> Unit { self.out.append!(refusal(id, why)) }
+
+  // --- from the app ---
+
+  // Another model, or another way of thinking, from the next message on. Claude Code is told
+  // when its process starts, so those that wait for a message end, and start again with the
+  // next one; Codex is told with each turn. Not while one answers (the app sees to it).
+  pub func wishSet!(model: String, level: String) -> Unit {
+    if self.model == model && self.level == level { return }
+    self.model = model
+    self.level = level
+    for let t in self.talks.entries() { self.talks.set!(t.key, Talk(...t.value, model: model, level: level)) }
+    if self.agent.id == "claude" { self.letGo!(_ => true) }
+  }
+
+  // Auto mode on or off, in the conversations that run too.
+  pub async func autoSet!(on: Bool) -> Unit {
+    if self.auto == on { return }
+    self.auto = on
+    for let t in self.talks.entries().filter(t => t.value.child != None && !t.value.aside && !t.value.foreign) {
+      self.talks.set!(t.key, Talk(...t.value, auto: on))
+      // Codex is told with each turn what it may do.
+      if self.agent.id == "claude" { await self.write(t.value, claude.modeLine(on)) }
+    }
+  }
+
+  pub async func told!(line: Bytes) -> Unit {
+    let message = parse(String.fromUtf8(line) ?? "").ok() ?? JNull
+    let id = message.field("id")
+    let params = message.field("params")
+    let session = params.field("sessionId").text() ?? ""
+    match message.field("method").text() ?? "" {
+      "initialize" => self.doing.set!("start", lookFor(id, self.agent))
+      "session/new" => {
+        let made = newId()
+        self.talks.set!(made, Talk(made, params.field("cwd").text() ?? "", params.field("_meta").field("aside").bool() ?? false, once: params.field("_meta").field("once").bool() ?? false))
+        self.reply!(id, JObject([Member("sessionId", JText(made))]))
+      }
+      "session/load" => self.doing.set!(session, conversationOf(id, session, params.field("cwd").text() ?? "", self.home, self.agent))
+      "session/prompt" => await self.prompt!(id, session, params.field("prompt"))
+      "session/cancel" => await self.cancel!(session)
+      "" => await self.answered!(id.text() ?? "", message.field("result").field("outcome").field("optionId").text() ?? "")
+      let other => if id != JNull { self.refuse!(id, "no ${other} here") }
+    }
+  }
+
+  func found!(id: Json, program: Array<String>, loggedIn: Bool) -> Unit {
+    if !self.doing.contains("start") { return }
+    self.doing.remove!("start")
+    self.program = program
+    if program.size() == 0 {
+      self.refuse!(id, self.agent.missingWords())
+      self.out.append!(setupNote("missing", self.agent.missingWords()))
+      return
+    }
+    // One that runs may still think that nobody is logged in.
+    if loggedIn { self.letGo!(_ => true) }
+    let caps = JObject([Member("loadSession", JBool(true)), Member("promptCapabilities", JObject([Member("image", JBool(true))]))])
+    self.reply!(id, JObject([Member("protocolVersion", JInt(1)), Member("agentInfo", JObject([Member("name", JText(self.agent.name))])), Member("agentCapabilities", caps)]))
+    self.out.append!(if loggedIn { setupNote("", "") } else { setupNote("login", self.agent.loginWords()) })
+  }
+
+  async func loaded!(id: Json, session: String, dir: String, said: Option<Array<Json>>, thread: String) -> Unit {
+    self.doing.remove!(session)
+    match said {
+      Some(let updates) => {
+        let talk = Talk(session, dir, false, begun: true, said: updates, thread: thread)
+        for let u in updates { self.out.append!(talk.update(u)) }
+        self.talks.set!(session, talk)
+        self.reply!(id, JObject([]))
+        await self.keep(talk)
+      }
+      None => self.refuse!(id, "${self.agent.name} no longer has this conversation")
+    }
+  }
+
+  async func keep(talk: Talk) -> Unit {
+    if talk.aside { return }
+    let lines = [JObject([Member("session", JText(talk.id)), Member("thread", JText(talk.thread))])].concat(talk.said).map(l => l.toString()).join("\n")
+    let made = await fs.createDir(path.parent(keptIn(talk.dir, self.home)))
+    let written = await fs.write(keptIn(talk.dir, self.home), "${lines}\n".utf8())
+  }
+
+  async func prompt!(id: Json, session: String, prompt: Json) -> Unit {
+    let! talk = match self.talks.find(session) {
+      Some(let t) => t
+      None => {
+        self.refuse!(id, "there is no such conversation")
+        return
+      }
+    }
+    if talk.child == None {
+      let foreign = await store.isForeign(self.home, path.name(talk.dir))
+      let auto = self.auto && !foreign
+      talk = Talk(...talk, model: self.model, level: self.level)
+      match await started(self.agent, self.program, talk, auto, self.place) {
+        Ok(let child) => { talk = listening(Talk(...talk, child: Some(child), partial: [], errors: "", streamed: false, auto: auto && !talk.aside, foreign: foreign, turn: "", waiting: None, items: mapOf([]), spoke: false)) }
+        Err(let problem) => {
+          self.refuse!(id, "${self.agent.name} did not start: ${problem}")
+          return
+        }
+      }
+      // Codex is greeted and asked for the thread; the prompt waits until that is open.
+      if self.agent.id == "codex" {
+        talk = Talk(...talk, waiting: Some(prompt))
+        await self.write(talk, codex.helloLines(self.place.version))
+        await self.write(talk, codex.threadLine(talk.thread, talk.dir, talk.aside))
+      }
+    }
+    let words = prompt.items().filterMap(p => p.field("text").text()).join("\n")
+    let pictures = prompt.items().filter(p => p.field("type").text() == Some("image")).map(_ => "\n[a picture]").join("")
+    talk.asked!(id, "${claude.withoutBriefing(words)}${pictures}")
+    self.talks.set!(session, talk)
+    match self.agent.id {
+      "codex" => if talk.waiting == None { await self.write(talk, codex.sayLine(talk.thread, talk.dir, prompt, talk.aside, talk.auto, talk.model, talk.level)) }
+      _ => await self.write(talk, claude.sayLine(prompt))
+    }
+  }
+
+  async func write(talk: Talk, line: Bytes) -> Unit {
+    match talk.child {
+      Some(let c) => { let sent = await c.stream.write(line) }
+      None => {}
+    }
+  }
+
+  async func cancel!(session: String) -> Unit {
+    match self.talks.find(session) {
+      Some(let talk) when talk.prompt != None => {
+        self.talks.set!(session, Talk(...talk, stopping: true))
+        match self.agent.id {
+          // A turn that has no name yet is stopped when it gets one.
+          "codex" => if talk.turn != "" { await self.write(talk, codex.stopLine(talk.thread, talk.turn)) }
+          _ => await self.write(talk, claude.stopLine())
+        }
+      }
+      _ => {}
+    }
+  }
+
+  // The person's answer to a question; its id is the conversation's and the agent's own.
+  async func answered!(id: String, choice: String) -> Unit {
+    let of = match id.splitOnce("/") {
+      Some(let s) => s
+      None => return
+    }
+    match self.talks.find(of.before) {
+      Some(let found) => {
+        let! talk = found
+        let request = talk.takeAsk!(of.after)
+        self.talks.set!(talk.id, talk)
+        match request {
+          Some(let r) when self.agent.id == "codex" => await self.write(talk, codex.answerLine(r.field("id"), r.field("method").text() ?? "", choice))
+          Some(let r) => await self.write(talk, claude.answerLine(of.after, r, choice))
+          None => {}
+        }
+      }
+      None => {}
+    }
+  }
+
+  // --- from the agent ---
+
+  pub async func heard!(step: TalkStep) -> Unit {
+    match step {
+      Found(let id, let program, let loggedIn) => self.found!(id, program, loggedIn)
+      Loaded(let id, let session, let dir, let said, let thread) => await self.loaded!(id, session, dir, said, thread)
+      Said(let id, let bytes) => await self.said!(id, bytes)
+      Complained(let id, let bytes) => match self.talks.find(id) {
+        Some(let t) when bytes.size() > 0 => self.talks.set!(id, Talk(...t, errors: "${t.errors}${String.fromUtf8(bytes) ?? ""}", hearing: hearingOf(t)))
+        Some(let t) => self.talks.set!(id, Talk(...t, hearing: task.forever()))
+        None => {}
+      }
+      Ended(let id, let exit) => await self.ended!(id, exit)
+    }
+  }
+
+  async func ended!(id: String, exit: Exit) -> Unit {
+    let! talk = match self.talks.find(id) {
+      Some(let t) => t
+      None => return
+    }
+    match talk.prompt {
+      Some(let asked) => {
+        // Its last words may still be on the way.
+        let late = match await task.first([talk.hearing, time.sleep(200).then(_ => Talking(Complained(id, Bytes.empty())))]) {
+          Talking(Complained(_, let bytes)) => String.fromUtf8(bytes) ?? ""
+          _ => ""
+        }
+        let last = "${talk.errors}${late}".trim().lines()
+        let words = last.slice((last.size() - 3).max(0), last.size()).join(" ")
+        let why = if words == "" { "${self.agent.name} stopped (${exit})" } else { "${self.agent.name} stopped (${exit}): ${words}" }
+        self.refuse!(asked, why)
+        talk.note!("The agent could not answer: ${why}")
+        await self.keep(talk)
+      }
+      None => {}
+    }
+    self.talks.set!(id, Talk(...talk, child: None, prompt: None, asks: mapOf([])))
+  }
+
+  async func said!(id: String, bytes: Bytes) -> Unit {
+    let! talk = match self.talks.find(id) {
+      Some(let t) => t
+      None => return
+    }
+    let heard = talk.heard!(bytes, self.agent)
+    self.talks.set!(id, talk)
+    self.out = self.out.concat(heard.out)
+    for let line in heard.back { await self.write(talk, line) }
+    if heard.done { await self.keep(talk) }
+    if heard.done && talk.once { self.letGo!(t => t.id == id) }
+  }
+
+  // Ends the processes nothing was said to for a while; the next message starts one again.
+  pub func rest!() -> Unit {
+    let now = time.now()
+    self.letGo!(t => now - t.used > patience)
+  }
+
+  // Ends the processes of these conversations, those not answering now. They are forgotten at
+  // once: a message that comes meanwhile starts another.
+  func letGo!(which: (Talk) -> Bool) -> Unit {
+    for let t in self.talks.entries().filter(t => t.value.prompt == None && which(t.value)) {
+      match t.value.child {
+        Some(let c) => {
+          c.stop()
+          self.talks.set!(t.key, Talk(...t.value, child: None))
+        }
+        None => {}
+      }
+    }
+  }
+
+  // YOLO is leaving: what was said so far in a turn under way is kept too.
+  pub async func stop() -> Unit {
+    for let t in self.talks.entries() {
+      if t.value.prompt != None { await self.keep(t.value) }
+      match t.value.child {
+        Some(let c) => c.stop()
+        None => {}
+      }
+    }
+  }
+}
+
+// --- the process ---
+
+// Claude Code is not told that it runs inside another, when YOLO was started from one.
+async func started(agent: Agent, program: Array<String>, talk: Talk, auto: Bool, place: Place) -> Result<Child, process.ProcessError> {
+  let words = match agent.id {
+    "codex" => program.concat(["app-server"])
+    _ => ["-u", "CLAUDECODE", "-u", "CLAUDE_CODE_ENTRYPOINT"].concat(program).concat(claude.argsOf(talk.id, talk.begun, talk.aside, auto, place, talk.model, talk.level))
+  }
+  await process.command("/usr/bin/env", words).dir(talk.dir).separateErrors().endWithThis().start()
+}
+
+func listening(talk: Talk) -> Talk {
+  let id = talk.id
+  Talk(...talk, reading: readingOf(talk), hearing: hearingOf(talk), ending: talk.child.map(c => c.wait().then(x => Talking(Ended(id, x)))) ?? task.forever())
+}
+
+func readingOf(talk: Talk) -> Future<Happened> {
+  let id = talk.id
+  talk.child.map(c => c.stream.read(65536).then(b => Talking(Said(id, b)))) ?? task.forever()
+}
+
+func hearingOf(talk: Talk) -> Future<Happened> {
+  let id = talk.id
+  talk.child.map(c => c.errors.map(e => e.read(65536).then(b => Talking(Complained(id, b))))).flat() ?? task.forever()
+}
+
+// Finds the agent and asks whether it is logged in.
+async func lookFor(id: Json, agent: Agent) -> Happened {
+  let program = await agent.found()
+  if program.size() == 0 { return Talking(Found(id, [], false)) }
+  Talking(Found(id, program, await agent.loggedIn(program)))
+}
+
+func keptIn(dir: String, home: String) -> String { path.join(store.privateOf(path.name(dir), home), "chat.jsonl") }
+
+// What was said in a conversation, from what YOLO kept or from Claude Code's own file. One of
+// another agent's is gone for this one.
+async func conversationOf(id: Json, session: String, dir: String, home: String, agent: Agent) -> Happened {
+  let kept = linesOf((await fs.read(keptIn(dir, home))).ok() ?? Bytes.empty())
+  let known = kept.at(0).map(l => l.field("session").text()).flat() == Some(session)
+  let thread = kept.at(0).map(l => l.field("thread").text()).flat() ?? ""
+  if agent.id == "codex" { return Talking(Loaded(id, session, dir, if known && thread != "" { Some(kept.slice(1, kept.size())) } else { None }, thread)) }
+  let file = await savedBy(session)
+  if file == "" { return Talking(Loaded(id, session, dir, None, "")) }
+  Talking(Loaded(id, session, dir, Some(if known { kept.slice(1, kept.size()) } else { conversationIn((await fs.read(file)).ok() ?? Bytes.empty(), dir) }), ""))
+}
+
+// Claude Code's file of a conversation; "" when it has none.
+async func savedBy(session: String) -> String {
+  let projects = path.join(env.get("CLAUDE_CONFIG_DIR") ?? path.join(env.homeDir() ?? "", ".claude"), "projects")
+  for let name in (await fs.list(projects)).ok() ?? [] {
+    let file = path.join(path.join(projects, name), "${session}.jsonl")
+    if (await fs.kind(file)).ok() != None { return file }
+  }
+  ""
+}
+
+// What was said in Claude Code's file of a conversation, as updates.
+func conversationIn(saved: Bytes, dir: String) -> Array<Json> {
+  let lines = (String.fromUtf8(saved) ?? "").lines().filter(l => l.contains("\"type\":\"user\"") || l.contains("\"type\":\"assistant\""))
+  let messages = lines.filterMap(l => parse(l).ok()).filter(m => ["user", "assistant"].contains(m.field("type").text() ?? ""))
+  messages.filter(m => m.field("isMeta").bool() != Some(true) && m.field("isSidechain").bool() != Some(true)).flatMap(m => claude.updatesOf(m, dir, true))
+}
+
+func linesOf(bytes: Bytes) -> Array<Json> { (String.fromUtf8(bytes) ?? "").lines().filterMap(l => parse(l).ok()) }
+
+// A new conversation's id: a random UUID.
+func newId() -> String {
+  let digits = "0123456789abcdef".chars()
+  let hex = random.bytes(16).enumerate().map(b => match b.index {
+    6 => 0x40 | (b.item & 0x0F)
+    8 => 0x80 | (b.item & 0x3F)
+    _ => b.item
+  }).map(b => "${digits.get(b >> 4)}${digits.get(b & 15)}").join("").chars()
+  [String.fromChars(hex.slice(0, 8)), String.fromChars(hex.slice(8, 12)), String.fromChars(hex.slice(12, 16)), String.fromChars(hex.slice(16, 20)), String.fromChars(hex.slice(20, 32))].join("-")
+}

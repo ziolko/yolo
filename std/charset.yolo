@@ -1,0 +1,543 @@
+// Text in the encodings of older web pages and files, as Unicode (M155).
+//
+//   let text = charset.decode(bytes, charset.find("iso-8859-2") ?? Utf8)
+//
+// decode never fails: bytes that mean nothing in the encoding become U+FFFD, as browsers
+// do (the Encoding Standard). find knows the names pages and mail use for an encoding
+// ("latin1", "cp1252", "ISO-8859-1" all mean Windows-1252, as that standard says).
+// There is no encoding back to bytes other than UTF-8 (String.utf8()).
+
+import std/charset/index
+
+pub enum Charset {
+  Utf8
+  Windows1252                   // Western European; also what "iso-8859-1" and "ascii" mean on the web
+  Latin2                        // ISO-8859-2, Central European
+  Windows1250                   // Central European
+  Windows1251                   // Cyrillic
+  Latin9                        // ISO-8859-15, Western European with the euro sign
+  Cyrillic                      // ISO-8859-5, Cyrillic
+  Arabic                        // ISO-8859-6, Arabic
+  Greek                         // ISO-8859-7, Greek
+  Hebrew                        // ISO-8859-8, Hebrew
+  Windows874                    // Thai; also what "iso-8859-11" and "tis-620" mean on the web
+  Koi8R                         // KOI8-R, Russian
+  Utf16Le                       // UTF-16, the low byte of each unit first; also what "utf-16" means
+  Utf16Be                       // UTF-16, the high byte first
+  ShiftJis                      // Shift_JIS, Japanese
+  EucJp                         // EUC-JP, Japanese
+  Big5                          // Big5, traditional Chinese (with the Hong Kong additions)
+  EucKr                         // EUC-KR, Korean (Windows' Unified Hangul Code)
+  Gb18030                       // gb18030, simplified Chinese; also what "gbk" and "gb2312" mean
+}
+
+// The encoding a label names, without regard to case and surrounding blanks; None for
+// a label this module does not know (ISO-2022-JP and the rarer single-byte ones).
+pub func find(label: String) -> Option<Charset> {
+  match label.trim().lower() {
+    "utf-8" | "utf8" | "unicode-1-1-utf-8" | "x-unicode20utf8" | "unicode11utf8" | "unicode20utf8" => Some(Utf8)
+    "windows-1252" | "cp1252" | "x-cp1252" | "iso-8859-1" | "iso8859-1" | "iso88591" | "iso_8859-1" | "latin1" | "l1" | "ascii" | "us-ascii" | "ansi_x3.4-1968" | "cp819" | "ibm819" | "iso-ir-100" | "csisolatin1" | "iso_8859-1:1987" => Some(Windows1252)
+    "iso-8859-2" | "iso8859-2" | "iso88592" | "iso_8859-2" | "latin2" | "l2" | "iso-ir-101" | "csisolatin2" | "iso_8859-2:1987" => Some(Latin2)
+    "windows-1250" | "cp1250" | "x-cp1250" => Some(Windows1250)
+    "windows-1251" | "cp1251" | "x-cp1251" => Some(Windows1251)
+    "iso-8859-15" | "iso8859-15" | "iso885915" | "iso_8859-15" | "latin9" | "l9" | "csisolatin9" => Some(Latin9)
+    "iso-8859-5" | "iso8859-5" | "iso88595" | "iso_8859-5" | "iso_8859-5:1988" | "iso-ir-144" | "cyrillic" | "csisolatincyrillic" => Some(Cyrillic)
+    "iso-8859-6" | "iso8859-6" | "iso88596" | "iso_8859-6" | "iso_8859-6:1987" | "iso-8859-6-e" | "iso-8859-6-i" | "iso-ir-127" | "arabic" | "asmo-708" | "csiso88596e" | "csiso88596i" | "csisolatinarabic" | "ecma-114" => Some(Arabic)
+    "iso-8859-7" | "iso8859-7" | "iso88597" | "iso_8859-7" | "iso_8859-7:1987" | "iso-ir-126" | "greek" | "greek8" | "csisolatingreek" | "ecma-118" | "elot_928" | "sun_eu_greek" => Some(Greek)
+    "iso-8859-8" | "iso8859-8" | "iso88598" | "iso_8859-8" | "iso_8859-8:1988" | "iso-8859-8-e" | "iso-ir-138" | "hebrew" | "visual" | "csiso88598e" | "csisolatinhebrew" => Some(Hebrew)
+    "windows-874" | "dos-874" | "iso-8859-11" | "iso8859-11" | "iso885911" | "tis-620" => Some(Windows874)
+    "koi8-r" | "koi8_r" | "koi8" | "koi" | "cskoi8r" => Some(Koi8R)
+    "utf-16le" | "utf-16" | "ucs-2" | "unicode" | "unicodefeff" | "iso-10646-ucs-2" | "csunicode" => Some(Utf16Le)
+    "utf-16be" | "unicodefffe" => Some(Utf16Be)
+    "shift_jis" | "shift-jis" | "csshiftjis" | "ms932" | "ms_kanji" | "sjis" | "windows-31j" | "x-sjis" => Some(ShiftJis)
+    "euc-jp" | "cseucpkdfmtjapanese" | "x-euc-jp" => Some(EucJp)
+    "big5" | "big5-hkscs" | "cn-big5" | "csbig5" | "x-x-big5" => Some(Big5)
+    "euc-kr" | "cseuckr" | "csksc56011987" | "iso-ir-149" | "korean" | "ks_c_5601-1987" | "ks_c_5601-1989" | "ksc5601" | "ksc_5601" | "windows-949" => Some(EucKr)
+    "gb18030" | "gbk" | "gb2312" | "chinese" | "csgb2312" | "csiso58gb231280" | "gb_2312" | "gb_2312-80" | "iso-ir-58" | "x-gbk" => Some(Gb18030)
+    _ => None
+  }
+}
+
+// The bytes as text. A byte order mark of the encoding at the start is dropped.
+pub func decode(bytes: Bytes, charset: Charset) -> String {
+  match charset {
+    Utf8 => utf8(if hasMark(bytes) { bytes.slice(3, bytes.size()) } else { bytes })
+    Utf16Le => utf16(if markOf(bytes) == Some(Utf16Le) { bytes.slice(2, bytes.size()) } else { bytes }, false)
+    Utf16Be => utf16(if markOf(bytes) == Some(Utf16Be) { bytes.slice(2, bytes.size()) } else { bytes }, true)
+    Windows1252 => oneByte(bytes, windows1252)
+    Latin2 => oneByte(bytes, latin2)
+    Windows1250 => oneByte(bytes, windows1250)
+    Windows1251 => oneByte(bytes, windows1251)
+    Latin9 => oneByte(bytes, latin9)
+    Cyrillic => oneByte(bytes, cyrillic)
+    Arabic => oneByte(bytes, arabic)
+    Greek => oneByte(bytes, greek)
+    Hebrew => oneByte(bytes, hebrew)
+    Windows874 => oneByte(bytes, windows874)
+    Koi8R => oneByte(bytes, koi8r)
+    ShiftJis => shiftJis(bytes)
+    EucJp => eucJp(bytes)
+    Big5 => big5(bytes)
+    EucKr => eucKr(bytes)
+    Gb18030 => gb18030(bytes)
+  }
+}
+
+// Whether the bytes start with the UTF-8 byte order mark.
+pub func hasMark(bytes: Bytes) -> Bool {
+  bytes.size() >= 3 && bytes.get(0).toInt() == 0xEF && bytes.get(1).toInt() == 0xBB && bytes.get(2).toInt() == 0xBF
+}
+
+// The encoding the byte order mark at the start of the bytes is of (UTF-8, or UTF-16
+// either way round); None without one. A mark wins over what the bytes are said to be
+// in (the Encoding Standard's BOM sniffing).
+pub func markOf(bytes: Bytes) -> Option<Charset> {
+  let first = bytes.at(0).map(b => b.toInt()) ?? -1
+  let second = bytes.at(1).map(b => b.toInt()) ?? -1
+  match {
+    when hasMark(bytes) => Some(Utf8)
+    when first == 0xFF && second == 0xFE => Some(Utf16Le)
+    when first == 0xFE && second == 0xFF => Some(Utf16Be)
+    _ => None
+  }
+}
+
+// UTF-16 units (`high`: the high byte of each first): a pair of surrogates is one
+// character; a surrogate alone, or a byte left over at the end, is U+FFFD.
+func utf16(bytes: Bytes, high: Bool) -> String {
+  let! out: Array<Char> = []
+  let! lead: Option<Int> = None
+  let! at = 0
+  while at + 1 < bytes.size() {
+    let a = bytes.get(at).toInt()
+    let b = bytes.get(at + 1).toInt()
+    let unit = if high { a * 256 + b } else { b * 256 + a }
+    let pending = lead
+    match pending {
+      Some(let first) when unit >= 0xDC00 && unit <= 0xDFFF => {
+        out.append!(Char.fromInt(0x10000 + (first - 0xD800) * 0x400 + (unit - 0xDC00)) ?? replacement)
+        lead = None
+      }
+      _ => {
+        if pending != None { out.append!(replacement) }
+        lead = None
+        match {
+          when unit >= 0xD800 && unit <= 0xDBFF => { lead = Some(unit) }
+          when unit >= 0xDC00 && unit <= 0xDFFF => out.append!(replacement)
+          _ => out.append!(Char.fromInt(unit) ?? replacement)
+        }
+      }
+    }
+    at += 2
+  }
+  if lead != None || at < bytes.size() { out.append!(replacement) }
+  String.fromChars(out)
+}
+
+let replacement: Char = '\u{FFFD}'
+
+// --- the multi-byte encodings of East Asia, as the Encoding Standard decodes them ---
+//
+// Each reads byte by byte; where the standard puts bytes back in front of the
+// stream, to be read again, the reader steps back over them.
+
+func isAscii(b: Int) -> Bool { b < 0x80 }
+
+func within(b: Int, low: Int, high: Int) -> Bool { b >= low && b <= high }
+
+func charOf(code: Int) -> Char { Char.fromInt(code) ?? replacement }
+
+func shiftJis(bytes: Bytes) -> String {
+  let! out: Array<Char> = []
+  let! lead = 0
+  let! at = 0
+  while at < bytes.size() {
+    let b = bytes.get(at).toInt()
+    at += 1
+    if lead != 0 {
+      let offset = if b < 0x7F { 0x40 } else { 0x41 }
+      let leadOffset = if lead < 0xA0 { 0x81 } else { 0xC1 }
+      let pointer = if within(b, 0x40, 0x7E) || within(b, 0x80, 0xFC) { (lead - leadOffset) * 188 + b - offset } else { -1 }
+      lead = 0
+      // Pointers 8836 to 10715 are the user-defined area.
+      let code = if within(pointer, 8836, 10715) { Some(0xE000 - 8836 + pointer) } else { index.pointed(index.jis0208, 4, pointer) }
+      match code {
+        Some(let found) => out.append!(charOf(found))
+        None => {
+          if isAscii(b) { at -= 1 }
+          out.append!(replacement)
+        }
+      }
+    } else {
+      match {
+        when b <= 0x80 => out.append!(charOf(b))
+        when within(b, 0xA1, 0xDF) => out.append!(charOf(0xFF61 - 0xA1 + b))
+        when within(b, 0x81, 0x9F) || within(b, 0xE0, 0xFC) => { lead = b }
+        _ => out.append!(replacement)
+      }
+    }
+  }
+  if lead != 0 { out.append!(replacement) }
+  String.fromChars(out)
+}
+
+func eucJp(bytes: Bytes) -> String {
+  let! out: Array<Char> = []
+  let! lead = 0
+  let! jis0212 = false
+  let! at = 0
+  while at < bytes.size() {
+    let b = bytes.get(at).toInt()
+    at += 1
+    match {
+      // Half-width katakana.
+      when lead == 0x8E && within(b, 0xA1, 0xDF) => {
+        lead = 0
+        out.append!(charOf(0xFF61 - 0xA1 + b))
+      }
+      // The next two bytes are of JIS X 0212.
+      when lead == 0x8F && within(b, 0xA1, 0xFE) => {
+        jis0212 = true
+        lead = b
+      }
+      when lead != 0 => {
+        let table = if jis0212 { index.jis0212 } else { index.jis0208 }
+        let code = if within(lead, 0xA1, 0xFE) && within(b, 0xA1, 0xFE) { index.pointed(table, 4, (lead - 0xA1) * 94 + b - 0xA1) } else { None }
+        lead = 0
+        jis0212 = false
+        match code {
+          Some(let found) => out.append!(charOf(found))
+          None => {
+            if isAscii(b) { at -= 1 }
+            out.append!(replacement)
+          }
+        }
+      }
+      when isAscii(b) => out.append!(charOf(b))
+      when b == 0x8E || b == 0x8F || within(b, 0xA1, 0xFE) => { lead = b }
+      _ => out.append!(replacement)
+    }
+  }
+  if lead != 0 { out.append!(replacement) }
+  String.fromChars(out)
+}
+
+// Four Big5 pointers stand for a letter with a mark after it.
+func big5Pair(pointer: Int) -> Option<Array<Char>> {
+  match pointer {
+    1133 => Some([charOf(0xCA), charOf(0x304)])
+    1135 => Some([charOf(0xCA), charOf(0x30C)])
+    1164 => Some([charOf(0xEA), charOf(0x304)])
+    1166 => Some([charOf(0xEA), charOf(0x30C)])
+    _ => None
+  }
+}
+
+func big5(bytes: Bytes) -> String {
+  let! out: Array<Char> = []
+  let! lead = 0
+  let! at = 0
+  while at < bytes.size() {
+    let b = bytes.get(at).toInt()
+    at += 1
+    if lead != 0 {
+      let offset = if b < 0x7F { 0x40 } else { 0x62 }
+      let pointer = if within(b, 0x40, 0x7E) || within(b, 0xA1, 0xFE) { (lead - 0x81) * 157 + b - offset } else { -1 }
+      lead = 0
+      match big5Pair(pointer), index.pointed(index.big5, 5, pointer) {
+        Some(let pair), _ => { out = out.concat(pair) }
+        None, Some(let found) => out.append!(charOf(found))
+        None, None => {
+          if isAscii(b) { at -= 1 }
+          out.append!(replacement)
+        }
+      }
+    } else {
+      match {
+        when isAscii(b) => out.append!(charOf(b))
+        when within(b, 0x81, 0xFE) => { lead = b }
+        _ => out.append!(replacement)
+      }
+    }
+  }
+  if lead != 0 { out.append!(replacement) }
+  String.fromChars(out)
+}
+
+func eucKr(bytes: Bytes) -> String {
+  let! out: Array<Char> = []
+  let! lead = 0
+  let! at = 0
+  while at < bytes.size() {
+    let b = bytes.get(at).toInt()
+    at += 1
+    if lead != 0 {
+      let code = if within(b, 0x41, 0xFE) { index.pointed(index.eucKr, 4, (lead - 0x81) * 190 + b - 0x41) } else { None }
+      lead = 0
+      match code {
+        Some(let found) => out.append!(charOf(found))
+        None => {
+          if isAscii(b) { at -= 1 }
+          out.append!(replacement)
+        }
+      }
+    } else {
+      match {
+        when isAscii(b) => out.append!(charOf(b))
+        when within(b, 0x81, 0xFE) => { lead = b }
+        _ => out.append!(replacement)
+      }
+    }
+  }
+  if lead != 0 { out.append!(replacement) }
+  String.fromChars(out)
+}
+
+// The code point of a four-byte gb18030 sequence's pointer: from the ranges index.
+func gbRanged(pointer: Int) -> Option<Int> {
+  match {
+    when (pointer > 39419 && pointer < 189000) || pointer > 1237575 => None
+    when pointer == 7457 => Some(0xE7C7)
+    _ => {
+      let ranges = index.gb18030Ranges
+      let! start = 0
+      let! code = 0
+      let! at = 0
+      while at + 1 < ranges.size() && ranges.get(at) <= pointer {
+        start = ranges.get(at)
+        code = ranges.get(at + 1)
+        at += 2
+      }
+      Some(code + pointer - start)
+    }
+  }
+}
+
+func gb18030(bytes: Bytes) -> String {
+  let! out: Array<Char> = []
+  let! first = 0
+  let! second = 0
+  let! third = 0
+  let! at = 0
+  while at < bytes.size() {
+    let b = bytes.get(at).toInt()
+    at += 1
+    match {
+      when third != 0 => {
+        let code = if within(b, 0x30, 0x39) { gbRanged((((first - 0x81) * 10 + second - 0x30) * 126 + third - 0x81) * 10 + b - 0x30) } else { None }
+        // Not a digit: the second and third bytes are read again, with this one.
+        if !within(b, 0x30, 0x39) { at -= 3 }
+        first = 0
+        second = 0
+        third = 0
+        out.append!(code.map(found => charOf(found)) ?? replacement)
+      }
+      when second != 0 && within(b, 0x81, 0xFE) => { third = b }
+      when second != 0 => {
+        at -= 2
+        first = 0
+        second = 0
+        out.append!(replacement)
+      }
+      when first != 0 && within(b, 0x30, 0x39) => { second = b }
+      when first != 0 => {
+        let offset = if b < 0x7F { 0x40 } else { 0x41 }
+        let code = if within(b, 0x40, 0x7E) || within(b, 0x80, 0xFE) { index.pointed(index.gb18030, 4, (first - 0x81) * 190 + b - offset) } else { None }
+        first = 0
+        match code {
+          Some(let found) => out.append!(charOf(found))
+          None => {
+            if isAscii(b) { at -= 1 }
+            out.append!(replacement)
+          }
+        }
+      }
+      when isAscii(b) => out.append!(charOf(b))
+      when b == 0x80 => out.append!(charOf(0x20AC))
+      when within(b, 0x81, 0xFE) => { first = b }
+      _ => out.append!(replacement)
+    }
+  }
+  if first != 0 || second != 0 || third != 0 { out.append!(replacement) }
+  String.fromChars(out)
+}
+
+func oneByte(bytes: Bytes, high: Array<Int>) -> String {
+  let! out: Array<Char> = []
+  for let b in bytes {
+    let code = b.toInt()
+    out.append!(Char.fromInt(if code < 128 { code } else { high.get(code - 128) }) ?? replacement)
+  }
+  String.fromChars(out)
+}
+
+// A sequence being read: how many bytes are still to come, the range the next one
+// must be in (it is narrower right after some first bytes), and the code so far.
+struct Pending {
+  left: Int
+  low: Int
+  high: Int
+  code: Int
+}
+
+let idle: Pending = Pending(0, 0x80, 0xBF, 0)
+
+// What a first byte of a sequence starts; None when no sequence starts with it.
+func start(b: Int) -> Option<Pending> {
+  match {
+    when b >= 0xC2 && b <= 0xDF => Some(Pending(1, 0x80, 0xBF, b & 0x1F))
+    when b >= 0xE0 && b <= 0xEF => Some(Pending(2, if b == 0xE0 { 0xA0 } else { 0x80 }, if b == 0xED { 0x9F } else { 0xBF }, b & 0x0F))
+    when b >= 0xF0 && b <= 0xF4 => Some(Pending(3, if b == 0xF0 { 0x90 } else { 0x80 }, if b == 0xF4 { 0x8F } else { 0xBF }, b & 0x07))
+    _ => None
+  }
+}
+
+// UTF-8 with every invalid sequence as one U+FFFD (the decoder of the Encoding Standard).
+func utf8(bytes: Bytes) -> String {
+  match utf8Decode(bytes) {
+    Some(let text) => text
+    None => {
+      let! out: Array<Char> = []
+      let! now = idle
+      for let byte in bytes {
+        let b = byte.toInt()
+        if now.left > 0 && b >= now.low && b <= now.high {
+          now = Pending(now.left - 1, 0x80, 0xBF, now.code * 64 + (b & 0x3F))
+          if now.left == 0 { out.append!(Char.fromInt(now.code) ?? replacement) }
+        } else {
+          // A sequence cut short is one mark; the byte that cut it is read anew.
+          if now.left > 0 { out.append!(replacement) }
+          now = if b < 0x80 { idle } else { start(b) ?? idle }
+          match {
+            when b < 0x80 => out.append!(Char.fromInt(b) ?? replacement)
+            when now.left == 0 => out.append!(replacement)
+            _ => {}
+          }
+        }
+      }
+      if now.left > 0 { out.append!(replacement) }
+      String.fromChars(out)
+    }
+  }
+}
+
+let windows1252: Array<Int> = [
+  8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143,
+  144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376,
+  160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
+  176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
+  192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
+  208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+  224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+  240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
+]
+
+let latin2: Array<Int> = [
+  128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+  144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+  160, 260, 728, 321, 164, 317, 346, 167, 168, 352, 350, 356, 377, 173, 381, 379,
+  176, 261, 731, 322, 180, 318, 347, 711, 184, 353, 351, 357, 378, 733, 382, 380,
+  340, 193, 194, 258, 196, 313, 262, 199, 268, 201, 280, 203, 282, 205, 206, 270,
+  272, 323, 327, 211, 212, 336, 214, 215, 344, 366, 218, 368, 220, 221, 354, 223,
+  341, 225, 226, 259, 228, 314, 263, 231, 269, 233, 281, 235, 283, 237, 238, 271,
+  273, 324, 328, 243, 244, 337, 246, 247, 345, 367, 250, 369, 252, 253, 355, 729,
+]
+
+let windows1250: Array<Int> = [
+  8364, 65533, 8218, 65533, 8222, 8230, 8224, 8225, 65533, 8240, 352, 8249, 346, 356, 381, 377,
+  65533, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 65533, 8482, 353, 8250, 347, 357, 382, 378,
+  160, 711, 728, 321, 164, 260, 166, 167, 168, 169, 350, 171, 172, 173, 174, 379,
+  176, 177, 731, 322, 180, 181, 182, 183, 184, 261, 351, 187, 317, 733, 318, 380,
+  340, 193, 194, 258, 196, 313, 262, 199, 268, 201, 280, 203, 282, 205, 206, 270,
+  272, 323, 327, 211, 212, 336, 214, 215, 344, 366, 218, 368, 220, 221, 354, 223,
+  341, 225, 226, 259, 228, 314, 263, 231, 269, 233, 281, 235, 283, 237, 238, 271,
+  273, 324, 328, 243, 244, 337, 246, 247, 345, 367, 250, 369, 252, 253, 355, 729,
+]
+
+let windows1251: Array<Int> = [
+  1026, 1027, 8218, 1107, 8222, 8230, 8224, 8225, 8364, 8240, 1033, 8249, 1034, 1036, 1035, 1039,
+  1106, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 65533, 8482, 1113, 8250, 1114, 1116, 1115, 1119,
+  160, 1038, 1118, 1032, 164, 1168, 166, 167, 1025, 169, 1028, 171, 172, 173, 174, 1031,
+  176, 177, 1030, 1110, 1169, 181, 182, 183, 1105, 8470, 1108, 187, 1112, 1029, 1109, 1111,
+  1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047, 1048, 1049, 1050, 1051, 1052, 1053, 1054, 1055,
+  1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071,
+  1072, 1073, 1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087,
+  1088, 1089, 1090, 1091, 1092, 1093, 1094, 1095, 1096, 1097, 1098, 1099, 1100, 1101, 1102, 1103,
+]
+
+let latin9: Array<Int> = [
+  128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+  144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+  160, 161, 162, 163, 8364, 165, 352, 167, 353, 169, 170, 171, 172, 173, 174, 175,
+  176, 177, 178, 179, 381, 181, 182, 183, 382, 185, 186, 187, 338, 339, 376, 191,
+  192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
+  208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+  224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+  240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
+]
+
+let cyrillic: Array<Int> = [
+  128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+  144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+  160, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032, 1033, 1034, 1035, 1036, 173, 1038, 1039,
+  1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047, 1048, 1049, 1050, 1051, 1052, 1053, 1054, 1055,
+  1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071,
+  1072, 1073, 1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087,
+  1088, 1089, 1090, 1091, 1092, 1093, 1094, 1095, 1096, 1097, 1098, 1099, 1100, 1101, 1102, 1103,
+  8470, 1105, 1106, 1107, 1108, 1109, 1110, 1111, 1112, 1113, 1114, 1115, 1116, 167, 1118, 1119,
+]
+
+let arabic: Array<Int> = [
+  128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+  144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+  160, 65533, 65533, 65533, 164, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 1548, 173, 65533, 65533,
+  65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 1563, 65533, 65533, 65533, 1567,
+  65533, 1569, 1570, 1571, 1572, 1573, 1574, 1575, 1576, 1577, 1578, 1579, 1580, 1581, 1582, 1583,
+  1584, 1585, 1586, 1587, 1588, 1589, 1590, 1591, 1592, 1593, 1594, 65533, 65533, 65533, 65533, 65533,
+  1600, 1601, 1602, 1603, 1604, 1605, 1606, 1607, 1608, 1609, 1610, 1611, 1612, 1613, 1614, 1615,
+  1616, 1617, 1618, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533,
+]
+
+let greek: Array<Int> = [
+  128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+  144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+  160, 8216, 8217, 163, 8364, 8367, 166, 167, 168, 169, 890, 171, 172, 173, 65533, 8213,
+  176, 177, 178, 179, 900, 901, 902, 183, 904, 905, 906, 187, 908, 189, 910, 911,
+  912, 913, 914, 915, 916, 917, 918, 919, 920, 921, 922, 923, 924, 925, 926, 927,
+  928, 929, 65533, 931, 932, 933, 934, 935, 936, 937, 938, 939, 940, 941, 942, 943,
+  944, 945, 946, 947, 948, 949, 950, 951, 952, 953, 954, 955, 956, 957, 958, 959,
+  960, 961, 962, 963, 964, 965, 966, 967, 968, 969, 970, 971, 972, 973, 974, 65533,
+]
+
+let hebrew: Array<Int> = [
+  128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+  144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+  160, 65533, 162, 163, 164, 165, 166, 167, 168, 169, 215, 171, 172, 173, 174, 175,
+  176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 247, 187, 188, 189, 190, 65533,
+  65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533,
+  65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 65533, 8215,
+  1488, 1489, 1490, 1491, 1492, 1493, 1494, 1495, 1496, 1497, 1498, 1499, 1500, 1501, 1502, 1503,
+  1504, 1505, 1506, 1507, 1508, 1509, 1510, 1511, 1512, 1513, 1514, 65533, 65533, 8206, 8207, 65533,
+]
+
+let windows874: Array<Int> = [
+  8364, 129, 130, 131, 132, 8230, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+  144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 152, 153, 154, 155, 156, 157, 158, 159,
+  160, 3585, 3586, 3587, 3588, 3589, 3590, 3591, 3592, 3593, 3594, 3595, 3596, 3597, 3598, 3599,
+  3600, 3601, 3602, 3603, 3604, 3605, 3606, 3607, 3608, 3609, 3610, 3611, 3612, 3613, 3614, 3615,
+  3616, 3617, 3618, 3619, 3620, 3621, 3622, 3623, 3624, 3625, 3626, 3627, 3628, 3629, 3630, 3631,
+  3632, 3633, 3634, 3635, 3636, 3637, 3638, 3639, 3640, 3641, 3642, 65533, 65533, 65533, 65533, 3647,
+  3648, 3649, 3650, 3651, 3652, 3653, 3654, 3655, 3656, 3657, 3658, 3659, 3660, 3661, 3662, 3663,
+  3664, 3665, 3666, 3667, 3668, 3669, 3670, 3671, 3672, 3673, 3674, 3675, 65533, 65533, 65533, 65533,
+]
+
+let koi8r: Array<Int> = [
+  9472, 9474, 9484, 9488, 9492, 9496, 9500, 9508, 9516, 9524, 9532, 9600, 9604, 9608, 9612, 9616,
+  9617, 9618, 9619, 8992, 9632, 8729, 8730, 8776, 8804, 8805, 160, 8993, 176, 178, 183, 247,
+  9552, 9553, 9554, 1105, 9555, 9556, 9557, 9558, 9559, 9560, 9561, 9562, 9563, 9564, 9565, 9566,
+  9567, 9568, 9569, 1025, 9570, 9571, 9572, 9573, 9574, 9575, 9576, 9577, 9578, 9579, 9580, 169,
+  1102, 1072, 1073, 1094, 1076, 1077, 1092, 1075, 1093, 1080, 1081, 1082, 1083, 1084, 1085, 1086,
+  1087, 1103, 1088, 1089, 1090, 1091, 1078, 1074, 1100, 1099, 1079, 1096, 1101, 1097, 1095, 1098,
+  1070, 1040, 1041, 1062, 1044, 1045, 1060, 1043, 1061, 1048, 1049, 1050, 1051, 1052, 1053, 1054,
+  1055, 1071, 1056, 1057, 1058, 1059, 1046, 1042, 1068, 1067, 1047, 1064, 1069, 1065, 1063, 1066,
+]

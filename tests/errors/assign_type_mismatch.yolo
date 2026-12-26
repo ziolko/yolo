@@ -1,0 +1,5 @@
+pub func main() -> Unit {
+  let! n: Int = 0
+  n = "text"
+  print(n)
+}

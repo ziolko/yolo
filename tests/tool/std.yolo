@@ -1,0 +1,4 @@
+// A module of the tool's own that is called std is not the standard library (M593).
+pub func clock() -> Int { hostNow() }
+
+pub func main() -> Unit { print("${clock()}") }

@@ -1,0 +1,42 @@
+// `let name` in a pattern gives a new name to the matched part (M149).
+import std/test.{expect}
+
+enum Shape { Circle(Int), Rect(Int, Int) }
+
+func area(s: Shape) -> Int {
+  match s {
+    Circle(let r) => 3 * r * r
+    Rect(let w, let h) => w * h
+  }
+}
+
+func ends(xs: Array<Int>) -> String {
+  match xs {
+    [] => "none"
+    [let only] => "only ${only}"
+    [let first, ..let middle, let last] => "${first}..${last} around ${middle.size()}"
+  }
+}
+
+func firstBig(xs: Array<Option<Int>>) -> Int {
+  match xs {
+    [Some(let x), ..] when x > 10 => x
+    _ => 0
+  }
+}
+
+test "let names the fields of a variant" {
+  expect(area(Circle(2)) == 12)
+  expect(area(Rect(3, 4)) == 12)
+}
+
+test "let names items and the rest of an array" {
+  expect(ends([]) == "none")
+  expect(ends([7]) == "only 7")
+  expect(ends([1, 2, 3, 4]) == "1..4 around 2")
+}
+
+test "a name from a nested pattern is seen by the guard" {
+  expect(firstBig([Some(12), None]) == 12)
+  expect(firstBig([Some(1)]) == 0)
+}

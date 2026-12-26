@@ -1,0 +1,305 @@
+// What the 3D helper keeps for one tool and does when it asks (M607): the meshes, textures
+// and crowds it was given, and frames of them. The tool may send anything, whatever
+// std/scene/stage does: all of it is checked here, before the graphics card sees it.
+import std/scene.{limits}
+import std/scene/wire.{intAt, floatAt, vecAt, floatOf, Packed, cornerSize, placeSize, runSize, ints}
+import std/scene/device
+import std/space.{Vec3, Mat4, lookAt, perspective, flat}
+import std/math
+
+struct Kept {
+  size: Int                     // bytes on the card
+  count: Int                    // a mesh's indices, a crowd's places
+}
+
+pub struct Server {
+  meshes: Map<Int, Kept> = mapOf([])
+  textures: Map<Int, Kept> = mapOf([])
+  crowds: Map<Int, Kept> = mapOf([])
+  made: Int = 0                 // numbers given so far
+  sizes: Map<Int, Int> = mapOf([])   // the pixels each view in use was asked to have
+}
+
+// The pixels of all views together (std/scene.limits.pixels). Asked for more, they are drawn
+// smaller and made larger by the window: what frames take on the card stays below 370 MB at
+// about 44 bytes a pixel, with the samples for smooth edges, the depth and the three that take
+// turns. Where the card keeps the samples and the depth in its tiles alone (M629: Apple's),
+// it is the three that take turns, 12 bytes a pixel.
+let largest: Int = limits.pixels
+
+impl Server {
+  // The answer to one question.
+  pub async func asked!(kind: Int, body: Bytes) -> Result<Bytes, String> {
+    match {
+      when kind == wire.mesh => await self.mesh!(0, body)
+      when kind == wire.texture => await self.texture!(0, body)
+      when kind == wire.meshAgain => {
+        ensure(body.size() >= 4 && self.meshes.contains(intAt(body, 0)), "there is no such mesh")?
+        await self.mesh!(intAt(body, 0), body.slice(4, body.size()))
+      }
+      when kind == wire.textureAgain => {
+        ensure(body.size() >= 4 && self.textures.contains(intAt(body, 0)), "there is no such texture")?
+        await self.texture!(intAt(body, 0), body.slice(4, body.size()))
+      }
+      when kind == wire.crowd => await self.crowd!(0, body)
+      when kind == wire.crowdAgain => {
+        ensure(body.size() >= 4, "a question cut short")?
+        let id = intAt(body, 0)
+        ensure(self.crowds.contains(id), "there is no such crowd")?
+        await self.crowd!(id, body.slice(4, body.size()))
+      }
+      when kind == wire.drop => await self.drop!(body)
+      when kind == wire.draw => await self.draw!(body)
+      when kind == wire.rest => {
+        ensure(body.size() == 4, "a question cut short")?
+        if self.sizes.contains(intAt(body, 0)) { self.sizes.remove!(intAt(body, 0)) }
+        (await device.dropView(intAt(body, 0))).map(_ => Bytes.empty())
+      }
+      when kind == wire.read => {
+        ensure(body.size() == 4, "a question cut short")?
+        await device.picture(intAt(body, 0))
+      }
+      _ => Err("this version of YOLO does not know that question")
+    }
+  }
+
+  func room(more: Int) -> Result<Unit, String> {
+    let used: (Map<Int, Kept>) -> Int = kept => kept.entries().map(e => e.value.size).sum()
+    ensure(used(self.meshes) + used(self.textures) + used(self.crowds) + more <= limits.memory, "meshes, textures and crowds take more than ${limits.memory / 1048576} MB: drop some")
+  }
+
+  func number!() -> Int {
+    self.made += 1
+    self.made
+  }
+
+  // A new mesh, or other triangles for one there is.
+  async func mesh!(again: Int, body: Bytes) -> Result<Bytes, String> {
+    let before = self.meshes.find(again) ?? Kept(0, 0)
+    ensure(body.size() >= 8, "a mesh cut short")?
+    let corners = intAt(body, 0)
+    let count = intAt(body, 4)
+    ensure(corners >= 3 && count >= 3 && count % 3 == 0, "a mesh has no triangle")?
+    ensure(corners <= limits.corners, "a mesh has ${corners} corners, more than ${limits.corners}")?
+    let triangles = (self.meshes.entries().map(e => e.value.count).sum() - before.count) / 3 + count / 3
+    ensure(triangles <= limits.triangles, "all meshes together have ${triangles} triangles, more than ${limits.triangles}")?
+    ensure(again > 0 || self.meshes.size() < limits.meshes, "more than ${limits.meshes} meshes")?
+    let end = 8 + corners * cornerSize
+    ensure(body.size() == end + count * 4, "a mesh cut short")?
+    for let k in 0..corners { ensure(plain(body, 8 + k * cornerSize, 8), "a mesh has a number that is not finite, or too large")? }
+    for let k in 0..count { ensure(intAt(body, end + k * 4) < corners, "a mesh has an index outside its ${corners} corners")? }
+    let size = body.size() - 8
+    self.room(size - before.size)?
+    let id = if again > 0 { again } else { self.number!() }
+    (await device.putMesh(id, body.slice(8, end), body.slice(end, body.size())))?
+    self.meshes.set!(id, Kept(size, count))
+    Ok(ints([id]))
+  }
+
+  async func texture!(again: Int, body: Bytes) -> Result<Bytes, String> {
+    let before = self.textures.find(again) ?? Kept(0, 0)
+    ensure(body.size() >= 12, "a texture cut short")?
+    let width = intAt(body, 0)
+    let height = intAt(body, 4)
+    ensure(width >= 1 && height >= 1, "a texture has no pixels")?
+    ensure(width <= limits.textureSide && height <= limits.textureSide, "a texture is ${width} by ${height} pixels, more than ${limits.textureSide} on a side")?
+    ensure(body.size() == 12 + width * height * 4, "a texture cut short")?
+    ensure(again > 0 || self.textures.size() < limits.textures, "more than ${limits.textures} textures")?
+    // With the smaller ones made of it for far away.
+    let size = width * height * 16 / 3
+    self.room(size - before.size)?
+    let id = if again > 0 { again } else { self.number!() }
+    (await device.putTexture(id, width, height, intAt(body, 8) & 3, body.slice(12, body.size())))?
+    self.textures.set!(id, Kept(size, 1))
+    Ok(ints([id]))
+  }
+
+  // A new crowd, or other places for one there is.
+  async func crowd!(again: Int, places: Bytes) -> Result<Bytes, String> {
+    let count = places.size() / placeSize
+    ensure(count >= 1 && places.size() == count * placeSize, "a crowd has no places")?
+    let before = self.crowds.find(again) ?? Kept(0, 0)
+    let all = self.crowds.entries().map(e => e.value.count).sum() - before.count + count
+    ensure(all <= limits.places, "all crowds together have ${all} places, more than ${limits.places}")?
+    ensure(again > 0 || self.crowds.size() < limits.crowds, "more than ${limits.crowds} crowds")?
+    for let k in 0..count { ensure(plain(places, k * placeSize, 10), "a place has a number that is not finite, or too large")? }
+    self.room(places.size() - before.size)?
+    let id = if again > 0 { again } else { self.number!() }
+    (await device.putCrowd(id, places))?
+    self.crowds.set!(id, Kept(places.size(), count))
+    Ok(ints([id]))
+  }
+
+  async func drop!(body: Bytes) -> Result<Bytes, String> {
+    ensure(body.size() == 4, "a question cut short")?
+    let id = intAt(body, 0)
+    if self.textures.contains(id) {
+      self.textures.remove!(id)
+      (await device.dropTexture(id))?
+    } else {
+      ensure(self.meshes.contains(id) || self.crowds.contains(id), "it was dropped before, or is another stage's")?
+      self.meshes.remove!(id)
+      self.crowds.remove!(id)
+      (await device.dropBuffer(id))?
+    }
+    Ok(Bytes.empty())
+  }
+
+  async func draw!(body: Bytes) -> Result<Bytes, String> {
+    ensure(body.size() >= 92, "a frame cut short")?
+    let view = intAt(body, 0)
+    let width = intAt(body, 4)
+    let height = intAt(body, 8)
+    ensure(view < limits.views, "more than ${limits.views} scenes at once")?
+    ensure(width >= 1 && height >= 1 && width <= 16384 && height <= 16384, "a scene is ${width} by ${height} pixels")?
+    self.sizes.set!(view, width * height)
+    let shrink = math.min(1.0, math.sqrt(largest.toFloat() / self.sizes.entries().map(e => e.value).sum().toFloat()))
+    let world = worldOf(body, width.toFloat() / height.toFloat())?
+    let list = self.things(body, world.end, world.shadows)?
+    let fit: (Int) -> Int = n => (n.toFloat() * shrink).toInt().max(1)
+    await device.frame(view, fit(width), fit(height), Bytes.concat([world.uniform, list]))
+  }
+
+  // The kinds of things of a frame as the card's side takes them, then the places of those
+  // that are no crowd, in the same order. The tool's side put them in order (wire.frameOf); what
+  // is checked here is that each is there and has numbers the card can take.
+  func things(body: Bytes, start: Int, shadows: Bool) -> Result<Bytes, String> {
+    ensure(body.size() >= start + 4, "a frame cut short")?
+    let count = intAt(body, start)
+    ensure(count <= limits.draws, "a frame has ${count} kinds of things, more than ${limits.draws}: use fewer meshes, textures and looks")?
+    let! out = Packed()
+    let! parts: Array<Bytes> = []
+    let! at = start + 4
+    let! places = 0
+    let! own = 0
+    let! triangles = 0
+    out.int!(count)
+    for let k in 0..count {
+      ensure(body.size() >= at + runSize, "a frame cut short")?
+      let mesh = intAt(body, at)
+      let shape = self.meshes.find(mesh).okOr("kind ${k} of the things has a mesh that was dropped, or is another stage's")?
+      let crowd = intAt(body, at + 4)
+      let texture = intAt(body, at + 12)
+      ensure(texture == 0 || self.textures.contains(texture), "kind ${k} of the things has a texture that was dropped, or is another stage's")?
+      let how = intAt(body, at + 16) & 15
+      ensure(plain(body, at + 20, 1) && plain(body, at + 28, 4), "kind ${k} of the things has a look with a number that is not finite, or too large")?
+      let many = if crowd > 0 { self.crowds.find(crowd).okOr("kind ${k} of the things has a crowd that was dropped, or is another stage's")?.count } else { intAt(body, at + 44) }
+      places += many
+      ensure(places <= limits.places, "a frame has more than ${limits.places} things and places")?
+      triangles += shape.count / 3 * many
+      let color = intAt(body, at + 8)
+      out.light!(color, (color & 255).toFloat() / 255.0)
+      for let on in [how & 4 == 4, how & 2 == 2] { out.float!(if on { 1.0 } else { 0.0 }) }
+      out.float!(math.max(0.0, math.min(1.0, floatAt(body, at + 20))))
+      out.float!(if how & 8 == 8 { 1.0 } else { 0.0 })
+      out.light!(intAt(body, at + 24), 0.0)
+      for let j in 0..4 { out.float!(floatAt(body, at + 28 + j * 4)) }
+      // What it is drawn with: 1 both sides, 2 seen through; 4: it has a shadow.
+      let casts = shadows && how & 14 == 0
+      for let n in [(how & 3) | (if casts { 4 } else { 0 }), mesh, texture, crowd, if crowd > 0 { 0 } else { own }, many, shape.count, 0] { out.int!(n) }
+      at += runSize
+      if crowd == 0 {
+        let end = at + many * placeSize
+        ensure(body.size() >= end, "a frame cut short")?
+        for let j in 0..many { ensure(plain(body, at + j * placeSize, 10), "a thing has a number that is not finite, or too large")? }
+        parts.append!(body.slice(at, end))
+        own += many
+        at = end
+      }
+    }
+    ensure(triangles <= limits.drawn, "a frame has ${triangles} triangles, more than ${limits.drawn}")?
+    Ok(Bytes.concat([out.done()].concat(parts)))
+  }
+}
+
+// The side of the shadows' picture, in pixels (gpu/device.cpp makes it).
+let shadowSide = 2048
+
+// A colour as light, and a fourth number.
+impl Packed {
+  func light!(color: Int, fourth: Float) -> Unit {
+    for let shift in [24, 16, 8] {
+      let c = ((color >> shift) & 255).toFloat() / 255.0
+      self.float!(if c <= 0.04045 { c / 12.92 } else { math.pow((c + 0.055) / 1.055, 2.4) })
+    }
+    self.float!(fourth)
+  }
+}
+
+struct Uniform {
+  uniform: Bytes                // the shader's Frame
+  end: Int                      // where the things start in the question
+  shadows: Bool
+}
+
+func worldOf(body: Bytes, aspect: Float) -> Result<Uniform, String> {
+  ensure(plain(body, 12, 15), "the camera or the sun has a number that is not finite, or too large")?
+  let eye = vecAt(body, 12)
+  let fov = floatAt(body, 48)
+  let near = floatAt(body, 52)
+  let far = floatAt(body, 56)
+  ensure(vecAt(body, 24).minus(eye).length() > 0.0, "the camera is at the place it looks at")?
+  ensure(fov > 0.01 && fov < 3.13, "the camera's fov is ${fov}: it is an angle in radians, below 3.13 (degrees(60.0) makes one)")?
+  ensure(near >= 0.0001 && far > near, "the camera's near is ${near} and its far ${far}: near is above 0.0001 and below far")?
+  let sun = vecAt(body, 60)
+  let sunny = sun.length() > 0.0
+  // The things of the world after the sun: its colour, ambient, background, fog and lamps.
+  let lamps = 104
+  ensure(body.size() >= lamps && plain(body, 88, 3), "the fog or the shadows have a number that is not finite, or too large")?
+  let reach = floatAt(body, 96)
+  let shadows = sunny && reach > 0.0
+  let count = intAt(body, 100)
+  ensure(count <= limits.lamps, "${count} lamps, more than ${limits.lamps}")?
+  ensure(body.size() >= lamps + count * 20, "a frame cut short")?
+  let foggy = floatAt(body, 92) > floatAt(body, 88)
+  let! out = Packed()
+  let view = lookAt(eye, vecAt(body, 24), above: vecAt(body, 36))
+  for let n in perspective(fov, aspect, near, far).times(view).m { out.float!(n) }
+  out.vec!(eye)
+  out.float!(count.toFloat())
+  out.vec!(sun.unit().times(-1.0))
+  out.float!(if sunny { 1.0 } else { 0.0 })
+  out.light!(intAt(body, 80), 0.0)
+  out.light!(intAt(body, 72), floatAt(body, 88))
+  out.light!(intAt(body, 76), floatAt(body, 92))
+  out.light!(intAt(body, 84), if foggy { 1.0 } else { 0.0 })
+  for let k in 0..limits.lamps {
+    if k < count {
+      let at = lamps + k * 20
+      ensure(plain(body, at, 4) && floatAt(body, at + 12) > 0.0, "a lamp has a number that is not finite, or no reach")?
+      out.vec!(vecAt(body, at))
+      out.float!(floatAt(body, at + 12))
+      out.light!(intAt(body, at + 16), 0.0)
+    } else {
+      for _ in 0..8 { out.float!(0.0) }
+    }
+  }
+  // What the sun sees: a box round the middle of what the camera sees up to `reach`, twice as
+  // deep towards the sun for what stands between. It moves by whole pixels of the shadows'
+  // picture, so the shadows' edges do not crawl when the camera does.
+  let half = math.max(reach, 1.0) * 0.6
+  let ahead = vecAt(body, 24).minus(eye).unit()
+  let turnOnly = lookAt(sun.unit().times(-1.0), Vec3(0.0, 0.0, 0.0))
+  let across = Vec3(turnOnly.m.get(0), turnOnly.m.get(4), turnOnly.m.get(8))
+  let along = Vec3(turnOnly.m.get(1), turnOnly.m.get(5), turnOnly.m.get(9))
+  let pixel = 2.0 * half / shadowSide.toFloat()
+  let rough = eye.plus(ahead.times(half / 1.2))
+  let off: (Vec3) -> Float = way => rough.dot(way) - math.floor(rough.dot(way) / pixel) * pixel
+  let middle = rough.minus(across.times(off(across))).minus(along.times(off(along)))
+  let shade = flat(2.0 * half, 2.0 * half, 0.0, 4.0 * half).times(lookAt(middle.minus(sun.unit().times(3.0 * half)), middle))
+  for let n in shade.m { out.float!(if shadows { n } else { 0.0 }) }
+  for let n in [if shadows { 1.0 } else { 0.0 }, pixel * 1.5, 0.0, 0.0] { out.float!(n) }
+  // The camera's own right and up.
+  for let n in [view.m.get(0), view.m.get(4), view.m.get(8), 0.0, view.m.get(1), view.m.get(5), view.m.get(9), 0.0] { out.float!(n) }
+  Ok(Uniform(out.done(), lamps + count * 20, shadows))
+}
+
+// Whether `count` numbers from there are finite and below 2 to the 30.
+func plain(data: Bytes, at: Int, count: Int) -> Bool {
+  // By the number's power of two: 157 is that of 2 to the 30.
+  for let n in 0..count {
+    let k = at + n * 4
+    if ((data.get(k + 3).toInt() & 127) << 1) | (data.get(k + 2).toInt() >> 7) >= 157 { return false }
+  }
+  true
+}

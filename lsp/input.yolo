@@ -1,0 +1,76 @@
+// Language server input: messages from the editor on standard input.
+// Each message is a header "Content-Length: N", an empty line and N bytes of JSON.
+import std/io
+
+// The position right after the empty line that ends the header.
+func headerEnd(data: Bytes) -> Option<Int> {
+  let! found: Option<Int> = None
+  for let at in 3..data.size() while found == None {
+    let lines = data.get(at).toInt() == 10 && data.get(at - 2).toInt() == 10
+    let returns = data.get(at - 1).toInt() == 13 && data.get(at - 3).toInt() == 13
+    if lines && returns { found = Some(at + 1) }
+  }
+  found
+}
+
+func contentLength(head: String) -> Option<Int> {
+  let! found: Option<Int> = None
+  for let line in head.split("\r\n") {
+    let parts = line.split(":")
+    if parts.size() == 2 && parts.get(0).trim().lower() == "content-length" { found = parts.get(1).trim().toInt() }
+  }
+  found
+}
+
+// A message from input and the bytes that came after it.
+struct Read {
+  message: Option<String>       // None: input has ended
+  rest: Bytes
+}
+
+// Cuts the first message out of the bytes, if it is complete.
+func cut(buffer: Bytes) -> Option<Read> {
+  match headerEnd(buffer) {
+    None => None
+    Some(let start) => {
+      let size = contentLength(utf8Decode(buffer.slice(0, start)) ?? "") ?? 0
+      if buffer.size() < start + size {
+        None
+      } else {
+        Some(Read(Some(utf8Decode(buffer.slice(start, start + size)) ?? ""), buffer.slice(start + size, buffer.size())))
+      }
+    }
+  }
+}
+
+// Reads the next message from input, starting with the bytes rest.
+async func readFrom(rest: Bytes) -> Read {
+  let! buffer = rest
+  let! found = cut(buffer)
+  let! open = true
+  while found == None && open {
+    let chunk = await io.read(65536)
+    open = chunk.size() > 0
+    buffer = Bytes.concat([buffer, chunk])
+    found = cut(buffer)
+  }
+  found ?? Read(None, buffer)
+}
+
+// Messages from the editor: the current one and moving to the next. The server runs
+// it as an actor; ack! is called with await, so that the next current() comes after it.
+pub struct Input {
+  pending: Future<Read>
+}
+
+impl Input {
+  init() { self.pending = readFrom(Bytes.empty()) }
+
+  // The current message; the same however many times asked, until ack!.
+  pub func current() -> Future<Option<String>> { self.pending.then(read => read.message) }
+
+  // Moves to the next message. Reading the next one starts from the bytes that
+  // came after the current one, so two tasks never read input at once.
+  // Called after the current one was received, so waiting for it ends right away.
+  pub async func ack!() -> Unit { self.pending = readFrom((await self.pending).rest) }
+}

@@ -1,0 +1,5 @@
+func sum(a: Int, b: Int) -> Int { a + b }
+
+pub func main() -> Unit {
+  print(sum(a: 12, 10))
+}

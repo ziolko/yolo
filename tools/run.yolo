@@ -1,0 +1,242 @@
+// tools run [filter ...] [--with compiler] [--check]: the tests in tests/run/ (M456).
+//
+// Each NAME.yolo is a program, and what it prints is compared with NAME.out. A program
+// that ends with a panic has the last line "panic: message" in .out and exit code 1.
+// --check builds the programs with poisoning freed memory. Compiler warnings, as code
+// and line ("W0001 12"), are compared with NAME.warn; a test without it must build
+// without warnings. Files next to a test change how it runs:
+//
+//   NAME.threads  how many threads (the others run on one: their output depends on
+//                 the order of messages); TEST_THREADS sets it for all
+//   NAME.heap     a heap of this many megabytes: a leak ends the test quickly
+//   NAME.env      lines NAME=value: environment variables
+//   NAME.in       its standard input (the others get none)
+//   NAME.exit     the exit code it must end with
+//   NAME.stderr   what it must write on its error output
+//
+// All programs go into one executable (build/tests/all): macOS checks every new
+// executable on its first run (about 0.3 s, one at a time), which with a file per
+// test took most of the time. The compiler writes the LLVM IR text of each test, the
+// names the program shares with the runtime and between its parts get the test's
+// prefix, clang++ makes .o files of it, and all are linked with the runtime built with
+// LANG_MANY; the variable LANG_PROGRAM picks the program when it runs.
+import std/fs
+import std/env
+import std/process
+import std/time
+import tools/common.{root, compilerOf, optimization, runtimeObject, eachOf, errorsOf, firstLines, textOf}
+
+let partMark = "; --- next program part ---\n"
+
+// How the tests are built.
+struct Setup {
+  compiler: String
+  dir: String
+  out: String
+  opt: String
+  check: Bool
+}
+
+pub async func runTests(filter: String, compiler: Option<String>, check: Bool) -> Result<Unit, String> {
+  let dir = "${root()}/tests/run"
+  let filters = filter.words()
+  let out = "${root()}/build/${if check { "tests-check" } else { "tests" }}"
+  (await fs.createDir(out)).mapErr(error => error.toString())?
+  let names = (await fs.list(dir)).mapErr(error => error.toString())?.filter(name => name.endsWith(".yolo") && (filters.size() == 0 || filters.any(f => name.contains(f))))
+  let setup = Setup(compilerOf(compiler), dir, out, optimization(), check)
+  let workers = (env.cores() - 1).max(1)
+  let started = time.now()
+  let builds = await eachOf(names.size(), workers, async at => await build(setup, names.get(at)))
+  let builtAt = time.now()
+  let! problems: Map<String, Array<String>> = mapOf([])
+  let! built: Array<Built> = []
+  for let one in builds {
+    match one {
+      Ok(let made) => built.append!(made)
+      Err(let failed) => problems.set!(failed.name, [failed.reason])
+    }
+  }
+  match await link(setup, built) {
+    Err(let reason) => { for let one in built { problems.set!(one.name, [reason]) } }
+    Ok(let all) => {
+      let linkedAt = time.now()
+      let runs = await eachOf(built.size(), workers, async at => await run(setup, all, built.get(at).name))
+      for let one in built.enumerate() { problems.set!(one.item.name, runs.get(one.index)) }
+      if env.get("TEST_TIMES") != None { print("build ${builtAt - started} ms, link ${linkedAt - builtAt} ms, run ${time.now() - linkedAt} ms") }
+    }
+  }
+  let! passed = 0
+  for let name in names {
+    let found = problems.get(name, default: [])
+    if found.size() == 0 { passed += 1 } else { print("ERROR ${name}: ${found.join("; ")}") }
+  }
+  print("tests/run${if check { " with poisoning freed memory" } else { "" }}: ${passed}/${names.size()} tests pass")
+  ensure(passed == names.size(), "")
+}
+
+// A test built: its name and its object files.
+struct Built {
+  name: String
+  objects: Array<String>
+}
+
+struct BuildFailed {
+  name: String
+  reason: String
+}
+
+func entryOf(name: String) -> String { name.stripSuffix(".yolo") ?? name }
+
+// The prefix of the names a test program shares: t_<name>_.
+func prefixOf(entry: String) -> String {
+  "t_${String.fromChars(entry.chars().map(c => if c.isAsciiLetter() || c.isAsciiDigit() || c == '_' { c } else { '_' }))}_"
+}
+
+// A test program to .o files: the compiler's text, its warnings checked, names
+// prefixed, each part through clang++.
+async func build(setup: Setup, name: String) -> Result<Built, BuildFailed> {
+  let entry = entryOf(name)
+  let ll = "${setup.out}/${entry}.ll"
+  let flags = ["emit", "${setup.dir}/${name}", "--root", setup.dir, "--std", "${root()}/std", "-o", ll]
+  let emitted = (await process.command(setup.compiler, if setup.check { flags.append("--check") } else { flags }).output()).mapErr(error => BuildFailed(name, "build: ${error}"))?
+  let said = String.fromUtf8(emitted.stdout) ?? ""
+  ensure(emitted.exit.success(), BuildFailed(name, "build: ${firstLines("${said}${errorsOf(emitted)}", 3)}"))?
+  let warned = warningsOf(said)
+  let expected = ((await textOf("${setup.dir}/${entry}.warn")) ?? "").trim().split("\n").filter(line => line != "")
+  ensure(warned == expected, BuildFailed(name, "warnings: expected [${expected.join(", ")}], got [${warned.join(", ")}]"))?
+  // A large program comes in several LLVM modules (M92); each becomes its own .o
+  // file. Names are prefixed over the whole text, so the parts still reach each other.
+  let text = (await textOf(ll)) ?? ""
+  let parts = prefixed(text, prefixOf(entry)).split(partMark)
+  let! objects: Array<String> = []
+  for let part in parts.enumerate() {
+    let stem = if part.index == 0 { entry } else { "${entry}.${part.index}" }
+    let partLl = "${setup.out}/${stem}.ll"
+    (await fs.write(partLl, part.item.utf8())).mapErr(error => BuildFailed(name, "build: ${error}"))?
+    let made = (await process.command("clang++", [setup.opt, "-Wno-override-module", "-c", "-o", "${setup.out}/${stem}.o", partLl]).output()).mapErr(error => BuildFailed(name, "build: ${error}"))?
+    ensure(made.exit.success(), BuildFailed(name, "build: compiler failed: ${firstLines(errorsOf(made), 3)}"))?
+    objects.append!("${setup.out}/${stem}.o")
+  }
+  Ok(Built(name, objects))
+}
+
+// "W0001 file:12:5 message" -> "W0001 12".
+func warningsOf(said: String) -> Array<String> {
+  let! found: Array<String> = []
+  for let line in said.lines() {
+    let words = line.split(" ")
+    let code = words.get(0)
+    if words.size() > 2 && code.chars().size() == 5 && (code.stripPrefix("W") ?? "").toInt() != None {
+      let place = words.get(1).split(":")
+      if place.size() >= 3 { found.append!("${code} ${place.get(place.size() - 2)}") }
+    }
+  }
+  found
+}
+
+// The program's text with a prefix on the names it shows the runtime (lang_init,
+// lang_main, type tables) and on the hidden names its parts share (M92): otherwise
+// the programs do not link into one file.
+func prefixed(text: String, prefix: String) -> String {
+  let! names: Set<String> = setOf([])
+  for let line in text.lines() {
+    match line.chars().at(0) {
+      Some('@') => match line.splitOnce(" = ") {
+        Some(let split) when split.before.startsWith("@lang_") || split.after.startsWith("hidden ") => names.add!(split.before.stripPrefix("@") ?? split.before)
+        _ => {}
+      }
+      Some('d') when line.startsWith("define ") => match line.splitOnce("@") {
+        Some(let split) => {
+          let name = nameAt(split.after)
+          if name.startsWith("lang_") || line.startsWith("define hidden ") { names.add!(name) }
+        }
+        None => {}
+      }
+      _ => {}
+    }
+  }
+  let pieces = text.split("@")
+  let! out: Array<String> = [pieces.get(0)]
+  for let piece in pieces.slice(1, pieces.size()) {
+    out.append!(if names.contains(nameAt(piece)) { "${prefix}${piece}" } else { piece })
+  }
+  out.join("@")
+}
+
+// The name at the start of a text: letters, digits, _ and dots.
+func nameAt(text: String) -> String {
+  let chars = text.chars()
+  let! end = 0
+  while end < chars.size() && (chars.get(end).isAsciiLetter() || chars.get(end).isAsciiDigit() || chars.get(end) == '_' || chars.get(end) == '.') { end += 1 }
+  String.fromChars(chars.slice(0, end))
+}
+
+// One executable of all the tests built.
+async func link(setup: Setup, built: Array<Built>) -> Result<String, String> {
+  let runtime = await runtimeObject([setup.opt, "-DLANG_MANY"])?
+  let all = "${setup.out}/all"
+  let made = (await process.command("clang++", [setup.opt, "-o", all].concat(built.flatMap(one => one.objects)).append(runtime)).output()).mapErr(error => "link: ${error}")?
+  ensure(made.exit.success(), "link: ${firstLines(errorsOf(made), 6)}")?
+  Ok(all)
+}
+
+// Runs one test from the executable of all; what is wrong with what it did.
+async func run(setup: Setup, all: String, name: String) -> Array<String> {
+  let entry = entryOf(name)
+  let base = "${setup.dir}/${entry}"
+  let expected = match await textOf("${base}.out") {
+    Some(let text) => text
+    None => return ["missing .out file"]
+  }
+  let threads = env.get("TEST_THREADS") ?? (await textOf("${base}.threads")).map(text => text.trim()) ?? "1"
+  // The program's current directory is the repository: file tests give paths relative to it.
+  let! command = process.command(all, []).dir(root()).timeout(60000).env("LANG_PROGRAM", prefixOf(entry)).env("LANG_THREADS", threads)
+  match await textOf("${base}.heap") {
+    Some(let heap) => { command = command.env("LANG_HEAP_MB", heap.trim()) }
+    None => {}
+  }
+  for let line in ((await textOf("${base}.env")) ?? "").split("\n") {
+    match line.splitOnce("=") {
+      Some(let split) => { command = command.env(split.before, split.after) }
+      None => {}
+    }
+  }
+  command = command.input((await fs.read("${base}.in")).ok() ?? Bytes.empty())
+  let ran = match await command.output() {
+    Err(let error) => return ["failed to start: ${error}"]
+    Ok(let ran) when ran.exit == process.TimedOut => return ["did not end in 60 s"]
+    Ok(let ran) => ran
+  }
+  // The exit code: from NAME.exit, and without it 1 when the output ends with a panic line.
+  let status = match await textOf("${base}.exit") {
+    Some(let text) => text.trim().toInt() ?? 0
+    None => if expected.lines().last().map(line => line.startsWith("panic: ")) == Some(true) && expected.endsWith("\n") { 1 } else { 0 }
+  }
+  let got = String.fromUtf8(ran.stdout) ?? "(not UTF-8)"
+  let! problems: Array<String> = []
+  if got != expected {
+    let want = expected.split("\n")
+    let have = got.split("\n")
+    let! line = 0
+    while line < want.size() && have.at(line) == Some(want.get(line)) { line += 1 }
+    problems.append!("output differs from expected (line ${line + 1}: expected ${quoted(want.at(line))}, got ${quoted(have.at(line))})")
+  }
+  let errors = errorsOf(ran)
+  match await textOf("${base}.stderr") {
+    Some(let wanted) when wanted != errors => problems.append!("standard error differs from expected: ${quoted(Some(errors))}")
+    _ => {}
+  }
+  match ran.exit {
+    process.Code(let code) when code == status => {}
+    _ => problems.append!("exit code ${ran.exit}")
+  }
+  if problems.size() > 0 && errors != "" { problems.append!("stderr: ${firstLines(errors, 3)}") }
+  problems
+}
+
+func quoted(line: Option<String>) -> String {
+  match line {
+    Some(let text) => "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")}\""
+    None => "undefined"
+  }
+}

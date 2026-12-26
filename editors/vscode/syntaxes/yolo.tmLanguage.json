@@ -1,0 +1,57 @@
+{
+  "name": "yolo",
+  "scopeName": "source.yolo",
+  "fileTypes": ["lang"],
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#string" },
+    { "include": "#template" },
+    { "include": "#char" },
+    { "include": "#code" }
+  ],
+  "repository": {
+    "code": {
+      "patterns": [
+        { "name": "keyword.control.yolo", "match": "\\b(if|else|match|when|for|in|while|defer|await|spawn|return)\\b" },
+        { "name": "keyword.other.yolo", "match": "\\b(let|func|struct|enum|impl|init|trait|pub|import|static|async)\\b" },
+        { "name": "variable.language.self.yolo", "match": "\\bself\\b" },
+        { "name": "constant.language.yolo", "match": "\\b(true|false)\\b" },
+        { "name": "constant.numeric.yolo", "match": "\\b[0-9][0-9_]*(\\.[0-9]+)?([eE][+-]?[0-9]+)?\\b" },
+        { "name": "entity.name.type.yolo", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" },
+        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)(!)?(?=\\()",
+          "captures": { "1": { "name": "entity.name.function.yolo" }, "2": { "name": "keyword.operator.mutation.yolo" } }
+        },
+        { "name": "keyword.operator.mutation.yolo", "match": "(?<=[A-Za-z0-9_])!(?!=)" },
+        { "name": "keyword.operator.message.yolo", "match": "->" },
+        { "name": "keyword.operator.yolo", "match": "=>|==|!=|<=|>=|&&|\\|\\||\\.\\.=|\\.\\.\\.|\\.\\.|[+\\-*/%<>=!?&|]" },
+        { "name": "punctuation.section.parens.yolo", "match": "[()]" },
+        { "name": "punctuation.section.brackets.yolo", "match": "[\\[\\]]" },
+        { "name": "punctuation.section.braces.yolo", "match": "[{}]" }
+      ]
+    },
+    "comment": { "name": "comment.line.double-slash.yolo", "match": "//.*$\\n?" },
+    "escape": { "name": "constant.character.escape.yolo", "match": "\\\\." },
+    "interpolation": {
+      "name": "meta.interpolation.yolo",
+      "begin": "(\\$)(\\{)",
+      "end": "\\}",
+      "beginCaptures": { "1": { "name": "punctuation.definition.interpolation.yolo" }, "2": { "name": "punctuation.section.interpolation.begin.yolo" } },
+      "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.yolo" } },
+      "patterns": [{ "include": "#string" }, { "include": "#code" }]
+    },
+    "string": {
+      "name": "string.quoted.double.yolo",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [{ "include": "#escape" }, { "include": "#interpolation" }]
+    },
+    "template": {
+      "name": "string.quoted.other.yolo",
+      "begin": "`",
+      "end": "`",
+      "patterns": [{ "include": "#escape" }, { "include": "#interpolation" }]
+    },
+    "char": { "name": "string.quoted.single.yolo", "match": "'(\\\\.|[^'\\\\])'" }
+  }
+}

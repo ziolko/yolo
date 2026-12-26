@@ -1,0 +1,65 @@
+// Methods with ! on collections: the name gets the collection with the result (decision M22).
+import std/test.{expect}
+
+struct Index {
+  words: Map<String, Int> = mapOf([])
+  seen: Set<Int> = setOf([])
+  order: Array<String> = []
+}
+
+impl Index {
+  func note!(word: String, n: Int) -> Unit {
+    self.words.set!(word, n)
+    self.seen.add!(n)
+    self.order.append!(word)
+  }
+}
+
+func collect(into!: Map<String, Int>, keys: Array<String>) -> Unit {
+  for let key: Indexed<String> in keys.enumerate() { into.set!(key.item, key.index) }
+}
+
+test "set! on a map keeps an earlier copy" {
+  let! lowers: Map<String, Int> = mapOf([])
+  lowers.set!("a", 1)
+  let before: Map<String, Int> = lowers
+  lowers.set!("b", 2)
+  lowers.set!("a", 3)
+  expect(lowers.size() == 2)
+  expect(lowers.get("a", default: 0) == 3)
+  expect(before.size() == 1)
+  expect(before.get("a", default: 0) == 1)
+
+  let! other: Map<String, Int> = ["c": 7]
+  other.merge!(lowers)
+  collect(other!, ["x", "y"])
+  expect(other.keys() == ["a", "b", "c", "x", "y"])
+}
+
+test "add! on a set and append! on an array and a list" {
+  let! ids: Set<Int> = setOf([])
+  ids.add!(3)
+  ids.add!(3)
+  ids.addAll!([1, 2])
+  expect(ids.size() == 3)
+
+  let! items: Array<Int> = []
+  let! list: List<Int> = Empty
+  for let i: Int in 0..4 {
+    items.append!(i * i)
+    list.append!(i)
+  }
+  expect(items.size() == 4)
+  expect(items.get(3) == 9)
+  expect(list.size() == 4)
+}
+
+test "collections in struct fields" {
+  let! index = Index()
+  index.note!("one", 1)
+  index.note!("two", 2)
+  index.note!("one", 2)
+  expect(index.words.get("one", default: 0) == 2)
+  expect(index.seen.size() == 2)
+  expect(index.order == ["one", "two", "one"])
+}

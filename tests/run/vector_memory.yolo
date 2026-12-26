@@ -1,0 +1,23 @@
+// Vectors changed in place, copied and in fields are freed (M336): a million rounds
+// stay within a small heap.
+fast struct Pair { v: Vector<String> }
+
+func round(n: Int) -> Int {
+  let! v: Vector<String> = Vector.empty()
+  for let i in 0..20 { v.append!("x${i + n}") }
+  let shared = v.copy()
+  v.set!(3, "changed${n}")
+  v.dropLast!()
+  let! b = Pair(v.copy())
+  let other = Pair(b.v.copy())
+  b.v.append!("more")
+  b.v.dropLast!()
+  b.v.dropLast!()
+  shared.size() + v.size() + b.v.size() + other.v.size()
+}
+
+pub func main() -> Unit {
+  let! sum = 0
+  for let n in 0..1000000 { sum += round(n) }
+  print("${sum}")
+}

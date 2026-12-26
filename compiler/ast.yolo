@@ -1,0 +1,295 @@
+// Syntax tree.
+
+pub struct Pos {
+  pub line: Int
+  pub column: Int
+}
+
+// --- types ---
+
+pub enum TypeExpr {
+  TName(NamedType)
+  TFunc(Array<TypeExpr>, Array<Bool>, TypeExpr)   // parameters, which of them have !, result
+}
+
+pub struct NamedType {
+  qualifier: Option<String>     // module in the form token.Token
+  pub name: String
+  pub args: Array<TypeExpr>
+  pub pos: Pos
+}
+
+// --- expressions ---
+
+pub struct Expr {
+  pub kind: ExprKind
+  pub pos: Pos
+  pub id: Int                       // node number in the module; key of the type checking notes
+}
+
+pub enum ExprKind {
+  EInt(Int)
+  EFloat(String)                // literal text
+  EChar(Char)
+  EStr(Array<StrPiece>)
+  EBool(Bool)
+  EUnit
+  EName(String)
+  EUpper(String)
+  ESelf
+  EArray(Array<Expr>)
+  EMap(Array<MapEntry>)
+  EBlock(Block)
+  EMatch(Array<Expr>, Array<Arm>)   // match a, b { ... }: values and arms
+  EIf(Expr, Block, Option<Expr>)   // condition, branch, else: a block or another if
+  ELambda(Array<String>, Array<String>, Expr)  // parameters ("_" means: skipped), those with !, body
+  EBinary(String, Expr, Expr)
+  EUnary(String, Expr)
+  ECall(Expr, Array<TypeExpr>, Array<Arg>)
+  EMember(Expr, String, Bool)    // target, name, whether written with -> (message to an actor)
+  ETry(Expr)
+  EReturn(Expr)                 // return value: leaves the function early (M440)
+  ESpawn(Expr, Option<Expr>)    // spawn Type(...), or spawn Type(...) in pool (M448): starts the value as an actor
+  EAwait(Expr)                  // await future
+  EAsync(Expr)                  // async closure: a call creates a task and gives a Future
+  // Type(...value, field: new): constructor, type arguments, value, changed fields
+  ECopy(Expr, Array<TypeExpr>, Expr, Array<FieldInit>)
+  // a == Some(let k) (M149): whether the value matches the pattern; names from let are
+  // visible where the test is known to be true (conditionNames)
+  ETest(Expr, Pattern)
+}
+
+pub enum StrPiece {
+  PieceText(String)
+  PieceExpr(Expr)
+}
+
+pub struct MapEntry {
+  pub key: Expr
+  pub value: Expr
+}
+
+pub struct Arg {
+  name: Option<String>
+  pub value: Expr
+  isMut: Bool                   // argument! : the called function changes this value
+}
+
+pub struct FieldInit {
+  name: String
+  pub value: Expr
+}
+
+pub struct Arm {
+  pub alternatives: Array<Array<Pattern>>   // A | B; each has as many patterns as match has values
+  pub guard: Option<Expr>
+  pub body: Expr
+  pos: Pos
+}
+
+pub enum Pattern {
+  PWild
+  PBind(String)
+  PInt(Int)
+  PChar(Char)
+  PStr(String)
+  PBool(Bool)
+  PVariant(Option<String>, String, Array<Pattern>, Pos)   // qualifier, name, fields
+  // [a, ..rest, z] (M147, M148): the elements before the rest, the rest if the pattern
+  // has one (PWild for `..`, PBind for `..name`), the elements after it
+  PArray(Array<Pattern>, Option<Pattern>, Array<Pattern>, Pos)
+}
+
+// Names given by the tests of a condition: those on the chain a && b && c, where each
+// is known to hold (M149). Names of a test under ||, ! or in a call are not given.
+pub func conditionNames(e: Expr) -> Array<String> {
+  match e.kind {
+    EBinary("&&", let left, let right) => conditionNames(left).concat(conditionNames(right))
+    ETest(_, let p) => patternBound(p)
+    _ => []
+  }
+}
+
+// Names given by a condition that may be absent (M149).
+pub func optionalNames(e: Option<Expr>) -> Array<String> {
+  match e {
+    Some(let found) => conditionNames(found)
+    None => []
+  }
+}
+
+// Whether a condition has a test a == P on its chain of && (M149).
+pub func hasTest(e: Expr) -> Bool {
+  match e.kind {
+    EBinary("&&", let left, let right) => hasTest(left) || hasTest(right)
+    ETest(_, _) => true
+    _ => false
+  }
+}
+
+// Names a pattern gives, in written order.
+pub func patternBound(p: Pattern) -> Array<String> {
+  match p {
+    PBind(let name) => [name]
+    PVariant(_, _, _, _) | PArray(_, _, _, _) => patternParts(p).flatMap(part => patternBound(part))
+    _ => []
+  }
+}
+
+// The patterns inside a pattern: fields of a variant, elements and rest of an array.
+pub func patternParts(p: Pattern) -> Array<Pattern> {
+  match p {
+    PVariant(_, _, let items, _) => items
+    PArray(let front, let rest, let back, _) => match rest {
+      Some(let r) => front.append(r).concat(back)
+      None => front
+    }
+    _ => []
+  }
+}
+
+// --- statements ---
+
+pub struct Block {
+  pub stmts: Array<Stmt>
+  pos: Pos
+}
+
+pub enum Stmt {
+  SLet(LetStmt)
+  SDefer(Block, Pos)
+  SFor(ForStmt)
+  SAssign(String, String, Expr, Pos)   // self.field, operator, value
+  SSet(String, String, Expr, Pos)      // let name, operator, value
+  SExpr(Expr)
+}
+
+pub struct LetStmt {
+  pub name: String
+  pub type: Option<TypeExpr>
+  pub value: Expr
+  pub pos: Pos
+  changes: Bool                 // let!: the name can be replaced and changed by methods with !
+}
+
+pub struct ForStmt {
+  pub pattern: ForPattern
+  type: Option<TypeExpr>        // None: the element type comes from the loop source
+  pub source: Expr                  // an array or the start of a range
+  pub range: Option<RangeEnd>
+  pub condition: Option<Expr>
+  pub body: Block
+  pub pos: Pos
+}
+
+pub struct RangeEnd {
+  inclusive: Bool
+  pub end: Option<Expr>             // None: open range
+}
+
+pub enum ForPattern {
+  ForWild
+  ForBind(String)
+  ForMatch(Pattern)   // for Indexed(let i, let x) in ... (M150): matches every element
+}
+
+// --- declarations ---
+
+// bounds: bounds written after the colon, separated by + (M102); empty when there are none.
+pub struct TypeParam {
+  name: String
+  bounds: Array<NamedType>
+}
+
+pub struct Param {
+  pub name: String
+  pub type: TypeExpr
+  isMut: Bool                   // parameter!: the function changes the caller's value
+  default: Option<Expr>         // value used when the call does not give the argument (M82)
+}
+
+pub struct FuncDecl {
+  pub name: String
+  typeParams: Array<TypeParam>
+  pub params: Array<Param>
+  pub result: Option<TypeExpr>
+  pub body: Option<Block>           // None: signature in a trait
+  pub pos: Pos
+  isAsync: Bool
+  isPub: Bool = false           // a method or static function other modules may call (M191)
+  testName: Option<String> = None   // a test block `test "name" { ... }` (M458): its name
+}
+
+pub struct Field {
+  pub name: String
+  pub type: TypeExpr
+  pub default: Option<Expr>
+  pub pos: Pos
+  pub isPub: Bool = false           // `pub name: Type`: other modules reach the field too (M615)
+}
+
+pub struct StructDecl {
+  pub name: String
+  typeParams: Array<TypeParam>
+  pub fields: Array<Field>
+  pos: Pos
+  isFast: Bool = false          // fast struct (M342): one holder, never shared
+}
+
+pub struct Variant {
+  name: String
+  pub types: Array<TypeExpr>
+  pos: Pos
+}
+
+pub struct EnumDecl {
+  name: String
+  typeParams: Array<TypeParam>
+  pub variants: Array<Variant>
+  pos: Pos
+}
+
+pub struct TraitDecl {
+  pub name: String
+  typeParams: Array<TypeParam>
+  pub sigs: Array<FuncDecl>
+  pub statics: Array<FuncDecl>      // static func: type functions that an impl must have
+  pos: Pos
+}
+
+pub enum ImplMember {
+  MInit(Array<Param>, Block, Pos)
+  MFunc(FuncDecl)
+  MStatic(FuncDecl)             // static func: a type function, without self
+}
+
+pub struct ImplDecl {
+  typeParams: Array<TypeParam>
+  pub traitRef: Option<NamedType>
+  pub target: NamedType
+  pub members: Array<ImplMember>
+  pos: Pos
+}
+
+pub enum Item {
+  IConst(Bool, LetStmt)         // first field: whether pub
+  IFunc(Bool, FuncDecl)
+  IStruct(Bool, StructDecl)
+  IEnum(Bool, EnumDecl)
+  ITrait(Bool, TraitDecl)
+  IImpl(ImplDecl)
+}
+
+pub struct Import {
+  path: Array<String>
+  names: Option<Array<String>>  // None: import with a qualifier
+  pos: Pos
+}
+
+pub struct Module {
+  imports: Array<Import>
+  pub items: Array<Item>
+  // The ifs the parser made of a match without a value, by node: the checker holds them
+  // to the rules of a match (M199).
+  chains: Set<Int> = setOf([])
+}

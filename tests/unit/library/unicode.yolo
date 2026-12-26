@@ -1,0 +1,79 @@
+// std/unicode: which characters are punctuation, and of what kind (M180); capitals
+// and small letters (M183).
+import std/unicode.{upper, lower, titleOf, upperOf, lowerOf, isCased, punctuation, isPunctuation, Connector, Dash, Open, Close, InitialQuote, FinalQuote, Other}
+import std/test.{expect}
+
+func name(c: Char) -> String {
+  match punctuation(c) {
+    Some(Connector) => "connector"
+    Some(Dash) => "dash"
+    Some(Open) => "open"
+    Some(Close) => "close"
+    Some(InitialQuote) => "initial quote"
+    Some(FinalQuote) => "final quote"
+    Some(Other) => "other"
+    None => "none"
+  }
+}
+
+test "kinds of punctuation" {
+  let chars = ['_', '-', '(', ')', '\u{201C}', '\u{201D}', '\u{00AB}', '\u{00BB}', '.', '!', '\u{00BF}', '\u{2026}', '\u{3001}', '\u{FF08}', '\u{2014}']
+  expect(chars.map(c => c.toInt()) == [95, 45, 40, 41, 8220, 8221, 171, 187, 46, 33, 191, 8230, 12289, 65288, 8212])
+  expect(chars.map(c => name(c)) == [
+    "connector", "dash", "open", "close", "initial quote", "final quote", "initial quote", "final quote",
+    "other", "other", "other", "other", "other", "open", "dash"
+  ])
+}
+
+// Letters, digits, blanks and symbols are not punctuation.
+test "letters digits blanks and symbols are not punctuation" {
+  for let c in ['a', 'Z', '0', ' ', '+', '$', '^', '<', '\u{20AC}', '\u{0105}'] {
+    expect(!isPunctuation(c))
+  }
+}
+
+// The ends: the first and the last character there is, and the ends of a range.
+test "the ends of the ranges" {
+  expect(!isPunctuation('\u{0}'))
+  expect(!isPunctuation('\u{10FFFF}'))
+  expect(isPunctuation('!'))
+  expect(isPunctuation('#'))
+  expect(!isPunctuation('$'))
+  expect(isPunctuation('%'))
+  expect("(Hello, world!)".chars().filter(c => isPunctuation(c)).size() == 4)
+}
+
+// Capitals, small letters, and each word with its first letter as at the start of a word.
+test "upper lower and title case" {
+  let texts = ["Hello, World!", "stra\u{00DF}e", "\u{01C6}ungla", "\u{039F}\u{0394}\u{039F}\u{03A3} \u{039F}\u{0394}\u{039F}\u{03A3}", "\u{03A3}", "\u{0130}stanbul", "\u{00C0}\u{00C9}\u{00CE}\u{00F5}\u{00FC} \u{00FF}", "\u{043F}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442} \u{0401}\u{0436}", "\u{FB01}n \u{FB00}", "\u{01C4} \u{01C5} \u{01C6}", "\u{0390} \u{1F50} \u{1FB3}", "\u{10428}\u{10429} \u{10400}", "\u{0531}\u{0532} \u{0561}\u{0562}", "\u{2170}\u{2171} \u{24D0}", "\u{01F0} \u{0149}"]
+  let got = texts.map(text => {
+    let words = text.split(" ").map(word => word.chars().enumerate().map(one => if one.index == 0 { titleOf(one.item) } else { String.fromChars([one.item]) }).join("")).join(" ")
+    "${upper(text)} | ${lower(text)} | ${words}"
+  })
+  expect(got == [
+    "HELLO, WORLD! | hello, world! | Hello, World!",
+    "STRASSE | straße | Straße",
+    "ǄUNGLA | ǆungla | ǅungla",
+    "ΟΔΟΣ ΟΔΟΣ | οδος οδος | ΟΔΟΣ ΟΔΟΣ",
+    "Σ | σ | Σ",
+    "İSTANBUL | i̇stanbul | İstanbul",
+    "ÀÉÎÕÜ Ÿ | àéîõü ÿ | ÀÉÎõü Ÿ",
+    "ПРИВЕТ ЁЖ | привет ёж | Привет Ёж",
+    "FIN FF | ﬁn ﬀ | Fin Ff",
+    "Ǆ Ǆ Ǆ | ǆ ǆ ǆ | ǅ ǅ ǅ",
+    "Ϊ́ Υ̓ ΑΙ | ΐ ὐ ᾳ | Ϊ́ Υ̓ ᾼ",
+    "𐐀𐐁 𐐀 | 𐐨𐐩 𐐨 | 𐐀𐐩 𐐀",
+    "ԱԲ ԱԲ | աբ աբ | ԱԲ Աբ",
+    "ⅠⅡ Ⓐ | ⅰⅱ ⓐ | Ⅰⅱ Ⓐ",
+    "J̌ ʼN | ǰ ŉ | J̌ ʼN"
+  ])
+}
+
+test "single characters" {
+  expect(upperOf('\u{00DF}') == "SS")
+  expect(lowerOf('\u{0130}').chars().size() == 2)
+  expect(upperOf('1') == "1")
+  expect(lowerOf('\u{4E2D}') == "中")
+  expect(upper("") == "")
+  expect(['a', 'Z', '\u{00DF}', '\u{03A3}', '1', ' ', '\u{4E2D}', '\u{10428}'].map(c => isCased(c)) == [true, true, true, true, false, false, false, true])
+}

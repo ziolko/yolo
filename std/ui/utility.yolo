@@ -1,0 +1,369 @@
+// std/ui/utility: Tailwind-like utility classes (M506). A class std/ui's style sheet
+// has no rule for is read as a utility, as Tailwind CSS 3 names them, and becomes a
+// rule of its own, so a view can be styled where it is written:
+//
+//   el("div.flex.items-center.gap-2.px-3.py-2.rounded-lg.hover:bg-stone-100", [...])
+//   span("span.text-sm.font-bold.text-stone-500.truncate", title)
+//
+// - Spacing (p, px, py, pt, pr, pb, pl; m and its sides; gap, gap-x, gap-y; top,
+//   right, bottom, left, inset): 1 is 4px, 0.5 steps; px is 1px; auto; negative
+//   with a leading "-" (-mt-2). space-x-N and space-y-N: that much between the
+//   element's children.
+// - Sizes (w, h, size for both, min-w, min-h, max-w, max-h): the spacing scale, full,
+//   1/2 and the other fractions (of the containing box), screen (the window: h-screen,
+//   min-h-screen, w-screen), and for max-w xs to 7xl;
+//   aspect-square, aspect-video, aspect-[4/3]: the height from the width.
+// - Layout: block, inline, inline-block, hidden, relative, absolute, fixed,
+//   overflow-auto/hidden/scroll (and -y).
+// - Flex: flex, inline-flex, flex-row, flex-col (and -reverse), flex-wrap, flex-nowrap,
+//   flex-wrap-reverse, flex-1, flex-auto, flex-initial, flex-none, grow, shrink (and -0),
+//   basis-*, order-*, items-*, self-*, justify-*, content-*.
+// - Grid: grid, inline-grid, grid-cols-N, grid-rows-N (and -none, and a track list in
+//   brackets: grid-cols-[200px_1fr]; grid-cols-subgrid), col-span-N, col-span-full, col-start-N, col-end-N
+//   and the same for rows, grid-flow-row/col (and -dense), auto-cols-*, auto-rows-*,
+//   justify-items-*, justify-self-*, place-content-*, place-items-*, place-self-*.
+// - Text: text-xs to text-9xl (with their line heights), text-left/center/right,
+//   font-thin to font-black, font-mono, font-serif, italic, underline, line-through, truncate,
+//   whitespace-nowrap/pre-wrap/normal, leading-*.
+// - Colours (text-, bg-, border-): Tailwind 3's palette, slate to rose, 50 to 900,
+//   white, black, transparent; an opacity after a slash (bg-black/50).
+// - Borders and effects: border, border-0/2/4/8, border-t/r/b/l, rounded (sm to
+//   3xl, full, none), shadow (sm to xl, none), opacity-*, cursor-*, select-none.
+// - Any value in brackets: w-[240px], bg-[#fbfaf8], text-[13px].
+// - Variants before a colon: hover:, focus:, active:, first:, last:.
+//
+// What it does not know is skipped, as a browser skips an unknown class. Utilities
+// come after the style sheet's rules (Tailwind's utilities layer), shorthands before
+// sides before colours, so `p-4 pt-2` and `border border-red-500` work as there.
+
+// A utility read: the states it needs, its declarations, and where it goes among the
+// others (0 shorthands, 1 axes, 2 sides, 3 colours).
+pub struct Utility {
+  pub states: Array<String>
+  pub decls: String
+  pub rank: Int
+  pub between: Bool = false         // for the element's children but the first (space-x, space-y)
+}
+
+// The utility a class names; None when it names none.
+pub func utility(cls: String) -> Option<Utility> {
+  let pieces = cls.split(":")
+  let! states: Array<String> = []
+  for let v in pieces.slice(0, pieces.size() - 1) {
+    match v {
+      "hover" | "focus" | "active" => states.append!(v)
+      "first" => states.append!("first-child")
+      "last" => states.append!("last-child")
+      _ => return None
+    }
+  }
+  let name = pieces.last() ?? cls
+  match spaceOf(name) {
+    Some(let decls) => return Some(Utility(states, decls, 0, between: true))
+    None => {}
+  }
+  declsOf(name).map(d => Utility(states, d.key, d.value))
+}
+
+// space-x-4, space-y-2, -space-x-1: room between an element's children, as a margin before
+// each but the first.
+func spaceOf(name: String) -> Option<String> {
+  let bare = name.stripPrefix("-") ?? name
+  let sign = if name.startsWith("-") { "-" } else { "" }
+  match bare.stripPrefix("space-x-") {
+    Some(let v) => return lengthOf(v, "").map(l => "margin-left: ${sign}${l}")
+    None => {}
+  }
+  bare.stripPrefix("space-y-").map(v => lengthOf(v, "").map(l => "margin-top: ${sign}${l}")).flat()
+}
+
+// The declarations of a utility's name, and its rank.
+func declsOf(name: String) -> Option<Entry<String, Int>> {
+  match fixed.find(name) {
+    Some(let d) => return Some(Entry(d, 0))
+    None => {}
+  }
+  let negative = name.startsWith("-")
+  let bare = name.stripPrefix("-") ?? name
+  for let p in spacing {
+    match bare.stripPrefix("${p.name}-") {
+      Some(let v) => return lengthOf(v, p.name).map(l => Entry(p.props.map(prop => "${prop}: ${if negative { "-" } else { "" }}${l}").join("; "), p.rank))
+      None => {}
+    }
+  }
+  if negative { return None }
+  match bare.splitOnce("-") {
+    Some(let s) => prefixed(s.before, s.after)
+    None => None
+  }
+}
+
+// text-, bg-, border-, rounded-, shadow-, font-, leading-, opacity-, cursor-.
+func prefixed(kind: String, v: String) -> Option<Entry<String, Int>> {
+  match kind {
+    "text" => match sizes.find(v) {
+      Some(let size) => Some(Entry(size, 0))
+      None => match bracket(v) {
+        Some(let raw) when raw.endsWith("px") || raw.endsWith("em") => Some(Entry("font-size: ${raw}", 0))
+        _ => colorOf(v).map(c => Entry("color: ${c}", 3))
+      }
+    }
+    "bg" => colorOf(v).map(c => Entry("background: ${c}", 3))
+    "border" => match v {
+      "0" | "2" | "4" | "8" => Some(Entry("border-width: ${v}px; border-color: #e5e7eb", 0))
+      "t" | "r" | "b" | "l" => Some(Entry("border-${side(v)}: 1px solid #e5e7eb", 2))
+      _ => match v.splitOnce("-") {
+        Some(let s) when side(s.before) != "" => Some(Entry("border-${side(s.before)}: ${s.after}px solid #e5e7eb", 2))
+        _ => colorOf(v).map(c => Entry("border-color: ${c}", 3))
+      }
+    }
+    "rounded" => (radii.find(v) ?? bracket(v)).map(r => Entry("border-radius: ${r}", 0))
+    "shadow" => (shadows.find(v) ?? bracket(v).map(b => b.replace("_", " "))).map(s => Entry("box-shadow: ${s}", 0))
+    "font" => weights.find(v).map(w => Entry("font-weight: ${w}", 0))
+    "leading" => (leadings.find(v) ?? lengthOf(v, "")).map(l => Entry("line-height: ${l}", 2))
+    "opacity" => v.toInt().map(n => Entry("opacity: ${n.toFloat() / 100.0}", 0))
+    "grid" | "auto" => v.splitOnce("-").map(s => gridOf(kind, s.before, s.after)).flat()
+    "col" | "row" => v.splitOnce("-").map(s => lineOf(if kind == "col" { "column" } else { "row" }, s.before, s.after)).flat()
+    "aspect" => (bracket(v) ?? ratios.find(v)).map(r => Entry("aspect-ratio: ${r}", 0))
+    "order" => (bracket(v) ?? v).toInt().map(n => Entry("order: ${n}", 0))
+    "cursor" => Some(Entry("cursor: ${v}", 0))
+    _ => None
+  }
+}
+
+// grid-cols-3, grid-rows-[auto_1fr], auto-cols-fr, auto-rows-[minmax(0,2fr)].
+func gridOf(kind: String, axis: String, v: String) -> Option<Entry<String, Int>> {
+  let name = match axis {
+    "cols" => "columns"
+    "rows" => "rows"
+    _ => return None
+  }
+  let listed = bracket(v).map(b => b.replace("_", " "))
+  if kind == "auto" {
+    let size = match v {
+      "auto" => Some("auto")
+      "min" => Some("min-content")
+      "max" => Some("max-content")
+      "fr" => Some("minmax(0, 1fr)")
+      _ => listed
+    }
+    return size.map(s => Entry("grid-auto-${name}: ${s}", 0))
+  }
+  let tracks = match v {
+    "none" => Some("none")
+    "subgrid" => Some("subgrid")
+    _ => listed ?? v.toInt().map(n => "repeat(${n.max(1)}, minmax(0, 1fr))")
+  }
+  tracks.map(t => Entry("grid-template-${name}: ${t}", 0))
+}
+
+// col-span-2, col-span-full, col-start-1, col-end-[-1]; the same for rows.
+func lineOf(axis: String, what: String, v: String) -> Option<Entry<String, Int>> {
+  let n = (bracket(v) ?? v).toInt()
+  match what {
+    "span" => if v == "full" { Some(Entry("grid-${axis}: 1 / -1", 1)) } else { n.map(k => Entry("grid-${axis}: span ${k} / span ${k}", 1)) }
+    "start" => if v == "auto" { Some(Entry("grid-${axis}-start: auto", 2)) } else { n.map(k => Entry("grid-${axis}-start: ${k}", 2)) }
+    "end" => if v == "auto" { Some(Entry("grid-${axis}-end: auto", 2)) } else { n.map(k => Entry("grid-${axis}-end: ${k}", 2)) }
+    _ => None
+  }
+}
+
+func side(v: String) -> String {
+  match v {
+    "t" => "top"
+    "r" => "right"
+    "b" => "bottom"
+    "l" => "left"
+    _ => ""
+  }
+}
+
+func bracket(v: String) -> Option<String> { v.stripPrefix("[").map(x => x.stripSuffix("]")).flat() }
+
+// A length on the spacing scale: 4 is 16px; px, auto, full, fractions, brackets; screen
+// (the window's width for w, min-w and max-w, else its height); for max-w the named
+// widths. `of`: the utility's name (w, max-w, pt ...).
+func lengthOf(v: String, of: String) -> Option<String> {
+  match bracket(v) {
+    Some(let raw) => return Some(raw)
+    None => {}
+  }
+  if v == "screen" || v == "dvh" || v == "svh" || v == "lvh" || v == "dvw" {
+    return Some(if of.endsWith("w") && v == "screen" || v == "dvw" { "100vw" } else { "100vh" })
+  }
+  if of.startsWith("max-w") {
+    match widths.find(v) {
+      Some(let w) => return Some(w)
+      None => {}
+    }
+  }
+  match v {
+    "px" => return Some("1px")
+    "auto" => return Some("auto")
+    "full" => return Some("100%")
+    _ => {}
+  }
+  match v.splitOnce("/") {
+    Some(let f) => {
+      let a = f.before.toInt() ?? -1
+      let b = f.after.toInt() ?? 0
+      return if a >= 0 && b > 0 { Some("${a.toFloat() * 100.0 / b.toFloat()}%") } else { None }
+    }
+    None => {}
+  }
+  (v.toFloat() ?? v.toInt().map(n => n.toFloat())).map(n => "${n * 4.0}px")
+}
+
+// A colour: a palette name and shade (stone-500), white, black, transparent, or a
+// bracketed one; an opacity after a slash.
+func colorOf(v: String) -> Option<String> {
+  let split = v.splitOnce("/")
+  let name = split.map(s => s.before) ?? v
+  let hex = match name {
+    "white" => Some("#ffffff")
+    "black" => Some("#000000")
+    "transparent" => return Some("transparent")
+    _ => bracket(name) ?? palette.find(name)
+  }
+  match split {
+    Some(let s) => match hex {
+      Some(let h) when h.startsWith("#") && h.chars().size() == 7 => s.after.toInt().map(pct => "${h}${hex2((pct * 255 + 50) / 100)}")
+      _ => None
+    }
+    None => hex
+  }
+}
+
+func hex2(n: Int) -> String {
+  let digits = "0123456789abcdef".chars()
+  let c = n.clamp(0, 255)
+  String.fromChars([digits.get(c / 16), digits.get(c % 16)])
+}
+
+struct Spacing {
+  name: String
+  props: Array<String>
+  rank: Int
+}
+
+// Longer names first: gap-x before gap.
+let spacing: Array<Spacing> = [
+  Spacing("px", ["padding-left", "padding-right"], 1), Spacing("py", ["padding-top", "padding-bottom"], 1),
+  Spacing("pt", ["padding-top"], 2), Spacing("pr", ["padding-right"], 2), Spacing("pb", ["padding-bottom"], 2), Spacing("pl", ["padding-left"], 2),
+  Spacing("p", ["padding"], 0),
+  Spacing("mx", ["margin-left", "margin-right"], 1), Spacing("my", ["margin-top", "margin-bottom"], 1),
+  Spacing("mt", ["margin-top"], 2), Spacing("mr", ["margin-right"], 2), Spacing("mb", ["margin-bottom"], 2), Spacing("ml", ["margin-left"], 2),
+  Spacing("m", ["margin"], 0),
+  Spacing("gap-x", ["column-gap"], 1), Spacing("gap-y", ["row-gap"], 1), Spacing("gap", ["gap"], 0),
+  Spacing("basis", ["flex-basis"], 0),
+  Spacing("min-w", ["min-width"], 0), Spacing("min-h", ["min-height"], 0), Spacing("max-w", ["max-width"], 0), Spacing("max-h", ["max-height"], 0),
+  Spacing("w", ["width"], 0), Spacing("h", ["height"], 0), Spacing("size", ["width", "height"], 0),
+  Spacing("inset-x", ["left", "right"], 1), Spacing("inset-y", ["top", "bottom"], 1), Spacing("inset", ["top", "right", "bottom", "left"], 0),
+  Spacing("top", ["top"], 2), Spacing("right", ["right"], 2), Spacing("bottom", ["bottom"], 2), Spacing("left", ["left"], 2)
+]
+
+let fixed: Map<String, String> = [
+  "block": "display: block", "inline": "display: inline", "inline-block": "display: inline-block", "hidden": "display: none",
+  "flex": "display: flex", "inline-flex": "display: inline-flex", "grid": "display: grid", "inline-grid": "display: inline-grid",
+  "flex-row": "flex-direction: row", "flex-col": "flex-direction: column",
+  "flex-row-reverse": "flex-direction: row-reverse", "flex-col-reverse": "flex-direction: column-reverse",
+  "flex-wrap": "flex-wrap: wrap", "flex-nowrap": "flex-wrap: nowrap", "flex-wrap-reverse": "flex-wrap: wrap-reverse",
+  "flex-1": "flex: 1 1 0px", "flex-auto": "flex: 1 1 auto", "flex-initial": "flex: 0 1 auto", "flex-none": "flex: none",
+  "order-first": "order: -9999", "order-last": "order: 9999", "order-none": "order: 0",
+  "items-baseline": "align-items: baseline", "self-baseline": "align-self: baseline",
+  "justify-evenly": "justify-content: space-evenly", "justify-normal": "justify-content: normal", "justify-stretch": "justify-content: stretch",
+  "content-normal": "align-content: normal", "content-start": "align-content: flex-start", "content-center": "align-content: center", "content-end": "align-content: flex-end",
+  "content-between": "align-content: space-between", "content-around": "align-content: space-around", "content-evenly": "align-content: space-evenly", "content-stretch": "align-content: stretch",
+  "justify-items-start": "justify-items: start", "justify-items-center": "justify-items: center", "justify-items-end": "justify-items: end", "justify-items-stretch": "justify-items: stretch",
+  "justify-self-auto": "justify-self: auto", "justify-self-start": "justify-self: start", "justify-self-center": "justify-self: center", "justify-self-end": "justify-self: end", "justify-self-stretch": "justify-self: stretch",
+  "place-content-start": "place-content: start", "place-content-center": "place-content: center", "place-content-end": "place-content: end",
+  "place-content-between": "place-content: space-between", "place-content-around": "place-content: space-around", "place-content-evenly": "place-content: space-evenly", "place-content-stretch": "place-content: stretch",
+  "place-items-start": "place-items: start", "place-items-center": "place-items: center", "place-items-end": "place-items: end", "place-items-stretch": "place-items: stretch",
+  "place-self-auto": "place-self: auto", "place-self-start": "place-self: start", "place-self-center": "place-self: center", "place-self-end": "place-self: end", "place-self-stretch": "place-self: stretch",
+  "grid-flow-row": "grid-auto-flow: row", "grid-flow-col": "grid-auto-flow: column", "grid-flow-dense": "grid-auto-flow: row dense",
+  "grid-flow-row-dense": "grid-auto-flow: row dense", "grid-flow-col-dense": "grid-auto-flow: column dense",
+  "col-auto": "grid-column: auto", "row-auto": "grid-row: auto",
+  "grow": "flex-grow: 1", "grow-0": "flex-grow: 0", "shrink": "flex-shrink: 1", "shrink-0": "flex-shrink: 0",
+  "items-start": "align-items: flex-start", "items-center": "align-items: center", "items-end": "align-items: flex-end", "items-stretch": "align-items: stretch",
+  "justify-start": "justify-content: flex-start", "justify-center": "justify-content: center", "justify-end": "justify-content: flex-end",
+  "justify-between": "justify-content: space-between", "justify-around": "justify-content: space-around",
+  "self-start": "align-self: flex-start", "self-center": "align-self: center", "self-end": "align-self: flex-end", "self-stretch": "align-self: stretch", "self-auto": "align-self: auto",
+  "static": "position: static", "relative": "position: relative", "absolute": "position: absolute", "fixed": "position: fixed",
+  "overflow-auto": "overflow: auto", "overflow-hidden": "overflow: hidden", "overflow-scroll": "overflow: scroll", "overflow-visible": "overflow: visible",
+  "overflow-y-auto": "overflow-y: auto", "overflow-y-scroll": "overflow-y: scroll", "overflow-y-hidden": "overflow-y: hidden",
+  "text-left": "text-align: left", "text-center": "text-align: center", "text-right": "text-align: right",
+  "italic": "font-style: italic", "not-italic": "font-style: normal",
+  "underline": "text-decoration: underline", "line-through": "text-decoration: line-through", "no-underline": "text-decoration: none",
+  "truncate": "overflow: hidden; text-overflow: ellipsis; white-space: nowrap",
+  "whitespace-nowrap": "white-space: nowrap", "whitespace-pre-wrap": "white-space: pre-wrap", "whitespace-normal": "white-space: normal",
+  "font-mono": "font-family: monospace", "font-sans": "font-family: sans-serif", "font-serif": "font-family: serif",
+  "border": "border-width: 1px; border-color: #e5e7eb", "select-none": "user-select: none"
+]
+
+let sizes: Map<String, String> = [
+  "xs": "font-size: 12px; line-height: 16px", "sm": "font-size: 14px; line-height: 20px", "base": "font-size: 16px; line-height: 24px",
+  "lg": "font-size: 18px; line-height: 28px", "xl": "font-size: 20px; line-height: 28px", "2xl": "font-size: 24px; line-height: 32px",
+  "3xl": "font-size: 30px; line-height: 36px", "4xl": "font-size: 36px; line-height: 40px",
+  "5xl": "font-size: 48px; line-height: 1", "6xl": "font-size: 60px; line-height: 1", "7xl": "font-size: 72px; line-height: 1",
+  "8xl": "font-size: 96px; line-height: 1", "9xl": "font-size: 128px; line-height: 1"
+]
+
+let ratios: Map<String, String> = ["square": "1 / 1", "video": "16 / 9", "auto": "auto"]
+
+let weights: Map<String, String> = [
+  "thin": "100", "extralight": "200", "light": "300", "normal": "400", "medium": "500", "semibold": "600", "bold": "700", "extrabold": "800", "black": "900"
+]
+
+let leadings: Map<String, String> = ["none": "1", "tight": "1.25", "snug": "1.375", "normal": "1.5", "relaxed": "1.625", "loose": "2"]
+
+let radii: Map<String, String> = [
+  "none": "0px", "sm": "2px", "md": "6px", "lg": "8px", "xl": "12px", "2xl": "16px", "3xl": "24px", "full": "9999px"
+]
+
+let shadows: Map<String, String> = [
+  "sm": "0 1px 2px 0 rgba(0, 0, 0, 0.05)", "md": "0 4px 6px -1px rgba(0, 0, 0, 0.1)", "lg": "0 10px 15px -3px rgba(0, 0, 0, 0.1)",
+  "xl": "0 20px 25px -5px rgba(0, 0, 0, 0.1)", "none": "none"
+]
+
+let widths: Map<String, String> = [
+  "xs": "320px", "sm": "384px", "md": "448px", "lg": "512px", "xl": "576px", "2xl": "672px", "3xl": "768px",
+  "4xl": "896px", "5xl": "1024px", "6xl": "1152px", "7xl": "1280px", "none": "none"
+]
+
+// Tailwind CSS 3's palette: each colour's shades 50, 100, 200 ... 900.
+let palette: Map<String, String> = paletteOf([
+  "slate f8fafc f1f5f9 e2e8f0 cbd5e1 94a3b8 64748b 475569 334155 1e293b 0f172a",
+  "gray f9fafb f3f4f6 e5e7eb d1d5db 9ca3af 6b7280 4b5563 374151 1f2937 111827",
+  "zinc fafafa f4f4f5 e4e4e7 d4d4d8 a1a1aa 71717a 52525b 3f3f46 27272a 18181b",
+  "neutral fafafa f5f5f5 e5e5e5 d4d4d4 a3a3a3 737373 525252 404040 262626 171717",
+  "stone fafaf9 f5f5f4 e7e5e4 d6d3d1 a8a29e 78716c 57534e 44403c 292524 1c1917",
+  "red fef2f2 fee2e2 fecaca fca5a5 f87171 ef4444 dc2626 b91c1c 991b1b 7f1d1d",
+  "orange fff7ed ffedd5 fed7aa fdba74 fb923c f97316 ea580c c2410c 9a3412 7c2d12",
+  "amber fffbeb fef3c7 fde68a fcd34d fbbf24 f59e0b d97706 b45309 92400e 78350f",
+  "yellow fefce8 fef9c3 fef08a fde047 facc15 eab308 ca8a04 a16207 854d0e 713f12",
+  "lime f7fee7 ecfccb d9f99d bef264 a3e635 84cc16 65a30d 4d7c0f 3f6212 365314",
+  "green f0fdf4 dcfce7 bbf7d0 86efac 4ade80 22c55e 16a34a 15803d 166534 14532d",
+  "emerald ecfdf5 d1fae5 a7f3d0 6ee7b7 34d399 10b981 059669 047857 065f46 064e3b",
+  "teal f0fdfa ccfbf1 99f6e4 5eead4 2dd4bf 14b8a6 0d9488 0f766e 115e59 134e4a",
+  "cyan ecfeff cffafe a5f3fc 67e8f9 22d3ee 06b6d4 0891b2 0e7490 155e75 164e63",
+  "sky f0f9ff e0f2fe bae6fd 7dd3fc 38bdf8 0ea5e9 0284c7 0369a1 075985 0c4a6e",
+  "blue eff6ff dbeafe bfdbfe 93c5fd 60a5fa 3b82f6 2563eb 1d4ed8 1e40af 1e3a8a",
+  "indigo eef2ff e0e7ff c7d2fe a5b4fc 818cf8 6366f1 4f46e5 4338ca 3730a3 312e81",
+  "violet f5f3ff ede9fe ddd6fe c4b5fd a78bfa 8b5cf6 7c3aed 6d28d9 5b21b6 4c1d95",
+  "purple faf5ff f3e8ff e9d5ff d8b4fe c084fc a855f7 9333ea 7e22ce 6b21a8 581c87",
+  "fuchsia fdf4ff fae8ff f5d0fe f0abfc e879f9 d946ef c026d3 a21caf 86198f 701a75",
+  "pink fdf2f8 fce7f3 fbcfe8 f9a8d4 f472b6 ec4899 db2777 be185d 9d174d 831843",
+  "rose fff1f2 ffe4e6 fecdd3 fda4af fb7185 f43f5e e11d48 be123c 9f1239 881337"
+])
+
+func paletteOf(lines: Array<String>) -> Map<String, String> {
+  let shades = ["50", "100", "200", "300", "400", "500", "600", "700", "800", "900"]
+  let! out: Map<String, String> = mapOf([])
+  for let line in lines {
+    let words = line.words()
+    for let i in 0..shades.size() {
+      out.set!("${words.get(0)}-${shades.get(i)}", "#${words.get(i + 1)}")
+    }
+  }
+  out
+}

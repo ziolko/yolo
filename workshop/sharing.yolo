@@ -1,0 +1,230 @@
+// A tool's Git repository as the person sees it (M571, M574): what they ask for (Wish), what
+// comes of it later (Outcome), the panel beside the tool (App.shares) and the card. Each step is one the person
+// clicked. workshop/git does the work; the session only passes both on.
+import std/time
+import workshop/app.{News, Share, Front, ToSend}
+import workshop/audit
+import workshop/git.{Found, Outgoing, Review, Origin}
+import workshop/store.{Tool}
+
+pub enum Wish {
+  Fetch(String)                 // the tool at this address, to be shown
+  AddIt(Found)
+  Look(Review, String)          // the agent is to audit what the panel shows, with this message, before it is sent (M597)
+  Send(Review, String)          // what the panel shows, with this message
+}
+
+pub enum Outcome {
+  Fetched(Result<Found, String>)
+  AddedIt(Result<Tool, String>)
+  Prepared(String, Result<Review, String>)   // what publishing the tool would send
+  Traced(String, Result<Origin, String>)
+  Gathered(Review, String, Result<Outgoing, String>)   // what the agent is to audit
+  Sent(String, Result<Tool, String>)
+}
+
+// Starts the work: one git command at a time (App.syncing).
+pub struct Sharer {
+  home: String
+  version: String               // this YOLO's
+  begun: Array<Future<Outcome>> = []   // started since the session last looked
+}
+
+impl Sharer {
+  pub func wish!(wish: Wish, front!: Front) -> Unit {
+    if front.app.syncing() { return }
+    match wish {
+      Fetch(let address) => {
+        front.app.newsSet!(Some(News("Fetching ${git.shown(address)}…", busy: true)))
+        self.begun.append!(git.fetch(self.home, address).then(r => Fetched(r)))
+      }
+      AddIt(let found) => {
+        front.app.newsSet!(Some(News("Adding ${found.name}…", busy: true)))
+        self.begun.append!(git.add(self.home, found, front.app.tools).then(r => AddedIt(r)))
+      }
+      Look(let review, let message) => {
+        let id = review.tool.id
+        front.app.shareSet!(id, Share(...front.app.shareOf(id), checking: true, found: "", failed: ""))
+        self.begun.append!(git.outgoing(self.home, review).then(r => Gathered(review, message, r)))
+      }
+      Send(let review, let message) => {
+        let id = review.tool.id
+        front.app.shareSet!(id, Share(...front.app.shareOf(id), sending: true, failed: "", found: ""))
+        self.begun.append!(git.publish(self.home, review, message).then(r => Sent(id, r)))
+      }
+    }
+  }
+
+  // Looks again at the shown tool, when its panel is open and what it says may be old. Only
+  // this computer is looked at.
+  pub func look!(front!: Front) -> Unit {
+    let share = front.app.shareOf(front.app.current)
+    if !share.open || !share.stale || share.looking || share.sending { return }
+    match front.app.tool() {
+      Some(let t) when t.from != "" => self.begun.append!(git.originOf(self.home, t.id).then(r => Traced(t.id, r)))
+      Some(let t) when t.shared != "" => self.begun.append!(git.prepare(self.home, t, self.version).then(r => Prepared(t.id, r)))
+      _ => return
+    }
+    front.app.shareSet!(front.app.current, Share(...share, stale: false, looking: true))
+  }
+
+  // The work begun since the last time, for the session to wait for.
+  pub func take!() -> Array<Future<Outcome>> {
+    let out = self.begun
+    self.begun = []
+    out
+  }
+}
+
+// What came of it; Some: the tool to show then.
+pub func done(step: Outcome, front!: Front) -> Option<String> {
+  match step {
+    Fetched(Ok(let found)) => {
+      front.app.newsSet!(None)
+      front.app.foundSet!(found)
+    }
+    Fetched(Err(let problem)) => front.app.newsSet!(Some(News("Not fetched: ${problem}", bad: true)))
+    AddedIt(Ok(let tool)) => {
+      front.screen.setText!("link", "")
+      front.app.newsSet!(None)
+      front.app.added!(tool)
+      return Some(tool.id)
+    }
+    AddedIt(Err(let problem)) => front.app.newsSet!(Some(News("Not added: ${problem}", bad: true)))
+    Prepared(let id, Ok(let review)) => {
+      let share = front.app.shareOf(id)
+      front.app.madeSet!(review.tool)
+      // Of the address it was asked for: another may have been given since.
+      let same = front.app.tools.find(t => t.id == id).map(t => t.shared) == Some(review.tool.shared)
+      front.app.shareSet!(id, Share(...share, looking: false, asked: false, trouble: "", review: if same { Some(review) } else { None }, found: if share.review.map(r => r.tree) == Some(review.tree) { share.found } else { "" }))
+      if review.changes.size() == 0 || review.committed != "" { return None }
+      let place = "message-${id}"
+      if front.screen.text(place) == "" && front.screen.focus != place { front.screen.setText!(place, if review.first { "Add ${review.tool.name}" } else { "Update ${review.tool.name}" }) }
+      if share.asked && same && front.app.current == id { front.screen.focusOn!(place, all: true) }
+    }
+    Prepared(let id, Err(let problem)) => front.app.shareSet!(id, Share(...front.app.shareOf(id), looking: false, review: None, trouble: problem))
+    Gathered(let review, let message, let gathered) => {
+      let prompt = match gathered {
+        Ok(let all) => audit.beforePublish(review.tool.name, git.shown(review.tool.shared), message, all.pieces, all.older)
+        Err(let problem) => Err(problem)
+      }
+      match prompt {
+        Ok(let words) => front.app.ask!(review.tool.id, ToSend(review, message), words, time.now())
+        Err(let problem) => { let none = checked(front!, review, message, audit.NotDone(problem)) }
+      }
+    }
+    Traced(let id, let result) => front.app.shareSet!(id, match result {
+      Ok(let origin) => Share(...front.app.shareOf(id), looking: false, trouble: "", origin: Some(origin))
+      Err(let problem) => Share(...front.app.shareOf(id), looking: false, trouble: problem)
+    })
+    Sent(let id, let result) => {
+      let share = Share(...front.app.shareOf(id), sending: false, stale: true)
+      let name = front.app.tools.find(t => t.id == id).map(t => t.name) ?? ""
+      let failed = match result {
+        Ok(_) => ""
+        Err(let problem) => problem
+      }
+      if name == "" { return None }
+      front.app.shareSet!(id, Share(...share, failed: failed))
+      if failed == "" { front.screen.setText!("message-${id}", "") }
+      // Said on a card when the panel is not there to say it.
+      if front.app.current != id || !share.open { front.app.newsSet!(Some(News(if failed == "" { "${name} is published." } else { "${name} is not published. ${failed}" }, bad: failed != ""))) }
+    }
+  }
+  None
+}
+
+// Whether this is what the panel shows now.
+func shows(share: Share, review: Review) -> Bool { share.checking && (share.review.map(r => r.tree == review.tree && r.tool.shared == review.tool.shared) ?? false) }
+
+// The audit of what was to be sent is done: with nothing found it is sent, as the person asked.
+pub func checked(front!: Front, review: Review, message: String, report: audit.Report) -> Option<Wish> {
+  let id = review.tool.id
+  let share = front.app.shareOf(id)
+  if !share.checking { return None }
+  let found = match report {
+    _ when !shows(share, review) => ["The files changed while the agent was looking through them. Publish again."]
+    audit.Clean => review.secrets
+    audit.Found(let what) => [what].concat(review.secrets)
+    audit.NotDone(let why) => ["Nobody looked through the files: ${why}"].concat(review.secrets)
+  }
+  let clean = found.size() == 0
+  front.app.shareSet!(id, Share(...share, checking: false, found: found.join("\n"), passed: if clean { keyOf(review, message) } else { "" }))
+  if clean { return Some(Send(review, message)) }
+  if front.app.current != id || !share.open { front.app.newsSet!(Some(News("${review.tool.name} is not published yet: something in it needs a look. Open Sharing from its menu.", bad: true))) }
+  None
+}
+
+// What an audit was of: these files, to this address, with this message.
+func keyOf(review: Review, message: String) -> String { "${review.tree} ${review.tool.shared}\n${if review.committed == "" { message } else { review.committed }}" }
+
+// What a click on one of these means.
+pub func clicked(front!: Front, verb: String) -> Option<Wish> {
+  let id = front.app.current
+  let share = front.app.shareOf(id)
+  match verb {
+    "link" => front.screen.focusOn!("link", all: true)
+    "fetch" => return fetching(front!)
+    "add" => return front.app.found.map(f => AddIt(f))
+    "news" => front.app.newsSet!(None)
+    "address-change" => {
+      front.app.shareSet!(id, Share(...share, editing: true, wrong: false))
+      front.screen.setText!("address-${id}", front.app.tool().map(t => t.shared) ?? "")
+      front.screen.focusOn!("address-${id}", all: true)
+    }
+    "address-keep" => {
+      front.app.shareSet!(id, Share(...share, editing: false, wrong: false))
+      front.screen.focusOn!("")
+    }
+    "address-clear" => {
+      front.app.repositorySet!(id, "")
+      front.screen.setText!("address-${id}", "")
+      front.screen.focusOn!("address-${id}")
+    }
+    "mine" => front.app.mineSet!(id)
+    "address-save" => addressGiven(front!)
+    "publish" => return sending(front!, false)
+    "publish-anyway" => return sending(front!, true)
+    _ => {}
+  }
+  None
+}
+
+// The address in the field for a tool to add.
+pub func fetching(front!: Front) -> Option<Wish> { git.addressOf(front.screen.text("link")).map(a => Fetch(a)) }
+
+// The address of the shown tool's repository.
+pub func addressGiven(front!: Front) -> Unit {
+  let id = front.app.current
+  let share = front.app.shareOf(id)
+  match git.addressOf(front.screen.text("address-${id}")) {
+    Some(let address) => {
+      front.app.shareSet!(id, Share(...share, asked: true, editing: false, wrong: false))
+      front.app.repositorySet!(id, address)
+      front.screen.focusOn!("")
+    }
+    None => {
+      front.app.shareSet!(id, Share(...share, wrong: true))
+      front.screen.focusOn!("address-${id}", all: true)
+    }
+  }
+}
+
+// What the panel shows is sent, once it has a message and git is not looking anew.
+// It goes through the agent's audit first, unless it did already or the person saw what was found.
+func sending(front!: Front, anyway: Bool) -> Option<Wish> {
+  let place = "message-${front.app.current}"
+  let message = front.screen.text(place).trim()
+  let share = front.app.shareOf(front.app.current)
+  match share.review {
+    Some(let review) when front.app.syncing() || share.stale || share.looking || share.checking => None
+    Some(let review) when message != "" || review.committed != "" => {
+      front.screen.focusOn!("")
+      Some(if anyway && share.found != "" || share.passed == keyOf(review, message) { Send(review, message) } else { Look(review, message) })
+    }
+    _ => {
+      front.screen.focusOn!(place)
+      None
+    }
+  }
+}

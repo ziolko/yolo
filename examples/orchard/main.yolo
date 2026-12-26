@@ -1,0 +1,261 @@
+// Orchard: a small world to walk in (M610). Pick the glowing apples before the evening.
+// W A S D or the arrows walk, the mouse looks round after a click on the picture (Esc gives
+// the mouse back), Space jumps. It shows what a tool does with std/scene: a ground with a
+// texture, trees as a crowd, shadows, lamps, fog, things that glow and things seen through,
+// keys held, the display's clock and words over the picture.
+import std/grant.{Panel, PanelEvent, Stage, Clicked, Closed}
+import std/image.{Image}
+import std/keys.{Held, Input, KeyDown, MovedBy, MouseFreed}
+import std/math
+import std/scene.{World, Camera, Sun, Lamp, Fog, Object, Thing, Many, Place, Look, Mesh, MeshHandle, TextureHandle, CrowdHandle, box, plane, sphere, cylinder}
+
+import std/space.{Vec3, turnY, turnX, degrees}
+import std/task
+import std/ui/item.{Item, el, span}
+
+enum Next {
+  Did(PanelEvent)
+  Got(Input)
+  Shown(Float)
+}
+
+// What is on the stage, made once.
+struct Parts {
+  ground: MeshHandle
+  grass: TextureHandle
+  trunk: MeshHandle
+  crown: MeshHandle
+  trunks: CrowdHandle
+  crowns: CrowdHandle
+  apple: MeshHandle
+  post: MeshHandle
+  bulb: MeshHandle
+  pond: MeshHandle
+  wall: MeshHandle
+  bricks: TextureHandle
+}
+
+struct Game {
+  at: Vec3 = Vec3(0.0, 0.0, 8.0)
+  rise: Float = 0.0             // metres a second upwards, while in the air
+  yaw: Float = 0.0              // the way the walker looks: round, and up or down
+  pitch: Float = -0.1
+  apples: Array<Vec3>
+  picked: Int = 0
+  time: Float = 0.0             // seconds played
+  held: Held = Held()
+  looking: Bool = false         // the mouse is the game's
+}
+
+let half = 24.0                 // the garden's wall is this far from its middle
+let eyes = 1.7
+let lamps: Array<Vec3> = [Vec3(-8.0, 0.0, -8.0), Vec3(9.0, 0.0, -3.0), Vec3(-3.0, 0.0, 10.0), Vec3(12.0, 0.0, 12.0)]
+let pond: Vec3 = Vec3(6.0, 0.0, 4.0)
+let trees: Array<Vec3> = Array.generate(90, k => spotOf(k, 3.0)).filter(t => clear(t, 5.5, 3.0))
+
+// Whether a place is that far from the pond, and from the start and the lamps.
+func clear(at: Vec3, water: Float, rest: Float) -> Bool {
+  at.minus(pond).length() > water && at.minus(Vec3(0.0, 0.0, 8.0)).length() > rest && lamps.all(l => at.minus(l).length() > rest)
+}
+
+// A place in the garden that is the same every time, for the thing with this number.
+func spotOf(k: Int, spread: Float) -> Vec3 {
+  let a = (k * 7919 % 1000).toFloat() / 1000.0
+  let b = (k * 104729 % 1000).toFloat() / 1000.0
+  Vec3((a * 2.0 - 1.0) * (half - spread), 0.0, (b * 2.0 - 1.0) * (half - spread))
+}
+
+// Grass: greens that differ a little from pixel to pixel.
+func grassImage() -> Image {
+  Image(64, 64, Array.generate(64 * 64, k => {
+    let mixed = (k * 374761393 + 668265263) & 0x7FFFFFFF
+    let shade = ((mixed ^ (mixed >> 13)) * 1274126177 >> 9) % 40
+    ((60 + shade) << 24) | ((120 + shade) << 16) | ((50 + shade / 2) << 8) | 255
+  }))
+}
+
+func brickImage() -> Image {
+  Image(32, 32, Array.generate(32 * 32, k => {
+    let x = k % 32
+    let y = k / 32
+    let joint = y % 8 == 0 || (x + (y / 8 % 2) * 8) % 16 == 0
+    if joint { 0xB8B0A4FF } else { 0x9A4A32FF + ((k * 31 % 3) << 24) }
+  }))
+}
+
+async func parts(stage: Stage) -> Result<Parts, String> {
+  // The ground's picture is laid out again every two metres.
+  let! ground = plane(half * 2.0, half * 2.0)
+  ground = Mesh(...ground, uvs: ground.uvs.map(n => n * half))
+  let! wall = box(half * 2.0, 2.0, 0.5)
+  wall = Mesh(...wall, uvs: wall.uvs.enumerate().map(e => if e.index % 2 == 0 { e.item * half } else { e.item * 2.0 }))
+  Ok(Parts(
+    ground: (await stage.mesh(ground))?,
+    grass: (await stage.texture(grassImage(), repeat: true))?,
+    trunk: (await stage.mesh(cylinder(0.25, 2.0, parts: 10)))?,
+    crown: (await stage.mesh(sphere(1.4, parts: 12)))?,
+    trunks: (await stage.crowd(trees.map(t => Place(t.plus(Vec3(0.0, 1.0, 0.0))))))?,
+    crowns: (await stage.crowd(trees.enumerate().map(t => Place(t.item.plus(Vec3(0.0, 2.8, 0.0)), size: Vec3(1.0, 0.8 + (t.index % 5).toFloat() * 0.1, 1.0), color: if t.index % 3 == 0 { 0xD8F0C0FF } else { 0xFFFFFFFF }))))?,
+    apple: (await stage.mesh(sphere(0.3, parts: 16)))?,
+    post: (await stage.mesh(cylinder(0.08, 3.0, parts: 8)))?,
+    bulb: (await stage.mesh(sphere(0.25, parts: 12)))?,
+    pond: (await stage.mesh(cylinder(4.0, 0.1, parts: 40)))?,
+    wall: (await stage.mesh(wall))?,
+    bricks: (await stage.texture(brickImage(), smooth: false, repeat: true))?
+  ))
+}
+
+impl Game {
+  func camera() -> Camera {
+    let eye = self.at.plus(Vec3(0.0, eyes, 0.0))
+    Camera(eye, target: eye.plus(turnY(self.yaw).times(turnX(self.pitch)).of(Vec3(0.0, 0.0, -1.0))), fov: degrees(70.0), far: 120.0)
+  }
+
+  // The evening comes in three minutes: the sun goes down and reddens, and the lamps count more.
+  func day() -> Float { math.max(0.0, 1.0 - self.time / 180.0) }
+
+  func left() -> Int { self.apples.size() }
+
+  func over() -> Bool { self.left() == 0 || self.day() <= 0.0 }
+
+  // seconds: since the last frame.
+  func step!(seconds: Float) -> Unit {
+    if self.over() { return }
+    self.time += seconds
+    let ahead = turnY(self.yaw).of(Vec3(0.0, 0.0, -1.0))
+    let right = turnY(self.yaw).of(Vec3(1.0, 0.0, 0.0))
+    let held = self.held
+    let go: (String, String) -> Float = (a, b) => if held.has(a) || held.has(b) { 1.0 } else { 0.0 }
+    let way = ahead.times(go("KeyW", "ArrowUp") - go("KeyS", "ArrowDown")).plus(right.times(go("KeyD", "ArrowRight") - go("KeyA", "ArrowLeft")))
+    let speed = if self.held.has("ShiftLeft") { 9.0 } else { 5.0 }
+    let! next = self.at.plus(way.unit().times(speed * seconds))
+    // Not through the wall, nor through a tree.
+    next = Vec3(math.clamp(next.x, 1.0 - half, half - 1.0), next.y, math.clamp(next.z, 1.0 - half, half - 1.0))
+    for let t in trees {
+      let off = Vec3(next.x - t.x, 0.0, next.z - t.z)
+      if off.length() < 0.7 { next = Vec3(t.x, next.y, t.z).plus(off.unit().times(0.7)) }
+    }
+    // Up and down again.
+    if self.at.y <= 0.0 && self.held.has("Space") { self.rise = 5.0 }
+    self.rise -= 12.0 * seconds
+    let height = math.max(0.0, next.y + self.rise * seconds)
+    if height == 0.0 { self.rise = 0.0 }
+    self.at = Vec3(next.x, height, next.z)
+    let chest = self.at.plus(Vec3(0.0, 1.0, 0.0))
+    let near = self.apples.filter(a => a.minus(chest).length() > 1.2)
+    self.picked += self.apples.size() - near.size()
+    self.apples = near
+  }
+
+  func look!(on: Bool) -> Unit { self.looking = on }
+
+  func took!(input: Input) -> Unit {
+    self.held.took!(input)
+    match input {
+      MovedBy(let right, let down) => {
+        self.yaw -= right * 0.0025
+        self.pitch = math.clamp(self.pitch - down * 0.0025, -1.4, 1.4)
+      }
+      MouseFreed => { self.looking = false }
+      _ => {}
+    }
+  }
+
+  func world(p: Parts) -> World {
+    let day = self.day()
+    let glow = 0.5 + 0.5 * math.sin(self.time * 3.0)
+    let bright: (Float) -> Int = part => (math.clamp(part, 0.0, 1.0) * 255.0).toInt()
+    let sky = (bright(0.2 + 0.33 * day) << 24) | (bright(0.25 + 0.55 * day) << 16) | (bright(0.4 + 0.52 * day) << 8) | 255
+    let sun = (255 << 24) | (bright(0.55 + 0.45 * day) << 16) | (bright(0.3 + 0.7 * day) << 8) | 255
+    let! things: Array<Object> = [
+      Thing(p.ground, Place(Vec3(0.0, 0.0, 0.0)), Look(texture: Some(p.grass))),
+      Many(p.trunk, p.trunks, Look(color: 0x6B4A2BFF)),
+      Many(p.crown, p.crowns, Look(color: 0x3F8F3FFF)),
+      Thing(p.pond, Place(pond), Look(color: 0x3F7FBFA0, seeThrough: true, shine: 1.0))
+    ]
+    for let k in 0..4 {
+      let side = turnY(degrees(90.0) * k.toFloat())
+      things.append!(Thing(p.wall, Place(side.of(Vec3(0.0, 1.0, 0.0 - half)), turn: side), Look(texture: Some(p.bricks))))
+    }
+    for let l in lamps {
+      things.append!(Thing(p.post, Place(l.plus(Vec3(0.0, 1.5, 0.0))), Look(color: 0x30343AFF, shine: 0.6)))
+      things.append!(Thing(p.bulb, Place(l.plus(Vec3(0.0, 3.1, 0.0))), Look(color: 0xFFE9B0FF, glow: 0xFFD27AFF, unlit: true)))
+    }
+    for let a in self.apples {
+      let hover = Vec3(0.0, 0.15 * math.sin(self.time * 2.0 + a.x), 0.0)
+      things.append!(Thing(p.apple, Place(a.plus(hover), turn: turnY(self.time)), Look(color: 0xD8322AFF, shine: 0.8, glow: (bright(0.35 * glow) << 24) | (bright(0.08 * glow) << 16) | 255)))
+    }
+    World(
+      self.camera(), things: things,
+      sun: Some(Sun(toward: Vec3(-0.4, -0.25 - 0.9 * day, -0.5), color: sun, shadows: true, reach: 45.0)),
+      ambient: (bright(0.12 + 0.2 * day) << 24) | (bright(0.14 + 0.22 * day) << 16) | (bright(0.2 + 0.24 * day) << 8) | 255,
+      background: sky, fog: Some(Fog(sky, 30.0, 110.0)),
+      lamps: lamps.map(l => Lamp(l.plus(Vec3(0.0, 3.1, 0.0)), color: 0xFFD27AFF, reach: 6.0 + 8.0 * (1.0 - day)))
+    )
+  }
+
+  // The words over the picture.
+  func words() -> Item {
+    let line = match {
+      when self.left() == 0 => "All ${self.picked} apples picked in ${self.time.toInt()} seconds."
+      when self.day() <= 0.0 => "Night fell: ${self.picked} apples picked, ${self.left()} left."
+      when !self.looking => "Click the picture to look round. W A S D walk, Space jumps, Shift runs."
+      _ => "Esc gives the mouse back."
+    }
+    el("div#words.absolute.flex.flex-col.gap-1", [
+      span("div.text-2xl.font-bold", "Apples ${self.picked} / ${self.picked + self.left()}"),
+      span("div.text-sm", line)
+    ]).css("left: 16px; top: 12px; color: white; padding: 8px 12px; border-radius: 10px; background: #00000066")
+  }
+}
+
+// The picture fills the panel, over its edge too; the words lie over the picture.
+func view(game: Game) -> Item {
+  el("div.relative.flex-1", [scene.view("div#world.absolute.inset-0").on("look"), game.words()]).css("margin: -20px")
+}
+
+pub async func main() -> Result<Unit, String> {
+  let panel = (await grant.panel())?
+  let stage = match await panel.stage() {
+    Ok(let s) => s
+    Err(let why) => {
+      await panel.show(span("div.p-4", "No 3D here: ${why}"))
+      while (await panel.event()) != Closed {}
+      return Ok(())
+    }
+  }
+  let made = (await parts(stage))?
+  let! game = Game(apples: Array.generate(40, k => spotOf(k + 100, 4.0)).filter(a => clear(a, 4.5, 2.0) && trees.all(t => t.minus(a).length() > 1.5)).slice(0, 12).map(a => a.plus(Vec3(0.0, 1.0, 0.0))))
+  await panel.holdKeys(true)
+  await panel.show(view(game))
+  let! said = "${game.picked} ${game.looking} ${game.over()}"
+  let! event = panel.event().then(Did)
+  let! input = panel.input().then(Got)
+  let! frame = panel.frame().then(Shown)
+  while true {
+    match await task.first([event, input, frame]) {
+      Did(Closed) => return Ok(())
+      Did(Clicked("look")) => {
+        game.look!((await panel.captureMouse()).ok() != None)
+        event = panel.event().then(Did)
+      }
+      Did(_) => { event = panel.event().then(Did) }
+      Got(let what) => {
+        game.took!(what)
+        input = panel.input().then(Got)
+      }
+      Shown(let ms) => {
+        game.step!(ms / 1000.0)
+        (await stage.draw("world", game.world(made)))?
+        frame = panel.frame().then(Shown)
+      }
+    }
+    // The words change rarely; the picture never waits for them.
+    let now = "${game.picked} ${game.looking} ${game.over()}"
+    if now != said {
+      said = now
+      await panel.update("words", game.words())
+    }
+  }
+  Ok(())
+}

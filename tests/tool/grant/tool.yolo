@@ -1,0 +1,252 @@
+// A tool (built with --tool) that uses its folders and tries every way out of them.
+// Each line: a label, then "ok VALUE" or "refused REASON"; tests/tool/test.js checks them.
+import std/grant.{ReadFolder, Folder, Site, Program, Ran, Running, Entry, NoEntry, FileEntry, FolderEntry, OtherEntry}
+import std/http/message.{Request, Response}
+import std/net/stream.{Connection, Handler}
+
+// The tool's own server: answers what it reads in capitals.
+struct Upper { served: Int = 0 }
+
+impl Handler for Upper {
+  async func handle!(connection: Connection) -> Unit {
+    let data = await connection.read(100)
+    self.served += 1
+    let sent = await connection.write((String.fromUtf8(data) ?? "").upper().utf8())
+  }
+}
+
+pub async func main() -> Unit {
+  match await grant.readFolder("data") {
+    Ok(let data) => {
+      await reads(data)
+      // The test's HTTP server, written there by tests/tool/test.js.
+      match await data.readText("origin.txt") {
+        Ok(let origin) => await sites(origin.trim())
+        Err(let reason) => failed("origin", reason)
+      }
+      match await data.readText("echo.txt") {
+        Ok(let port) => await connections(port.trim().toInt() ?? 0)
+        Err(let reason) => failed("echo", reason)
+      }
+      await programs(data)
+    }
+    Err(let reason) => failed("data", reason)
+  }
+  match await grant.folder("out") {
+    Ok(let out) => {
+      await writes(out)
+      match await lists(out) {
+        Ok(_) => {}
+        Err(let reason) => failed("lists", reason)
+      }
+    }
+    Err(let reason) => failed("out", reason)
+  }
+  // Descriptors the app holds must not be here: a Connection can be built with any number.
+  let! reachable = 0
+  for let fd in 4..256 {
+    if await Connection.adopt(fd).write("x".utf8()) { reachable += 1 }
+  }
+  say("escape descriptors of the app", Ok("${reachable}"))
+  say("refused", (await grant.readFolder("nope")).map(f => f.name))
+  say("not before", (await grant.folder("later", prompt: false)).map(f => f.name))
+}
+
+async func reads(data: ReadFolder) -> Unit {
+  say("name", Ok(data.name))
+  say("a.txt", await data.readText("a.txt"))
+  say("sub/b.txt", await data.readText("sub/b.txt"))
+  say("list", (await data.list()).map(names => names.join(",")))
+  say("entry link.txt", Ok(shown(await data.entry("link.txt"))))
+  say("entry sub", Ok(shown(await data.entry("sub"))))
+  say("entry missing", Ok(shown(await data.entry("missing"))))
+  for let path in ["../outside.txt", "/etc/hosts", "link.txt", "linkdir/x.txt", "sub/../a.txt", "", "./a.txt", "sub//b.txt", "sub/"] {
+    say("escape ${path}", await data.readText(path))
+  }
+  say("escape list ..", (await data.list("..")).map(names => names.join(",")))
+  say("escape list linkdir", (await data.list("linkdir")).map(names => names.join(",")))
+  match await data.sub("sub") {
+    Ok(let sub) => {
+      say("sub b.txt", await sub.readText("b.txt"))
+      say("sub escape", await sub.readText("../a.txt"))
+    }
+    Err(let reason) => failed("sub", reason)
+  }
+  say("escape sub linkdir", (await data.sub("linkdir")).map(f => f.name))
+  // Listing again gives the same (M605), also through a second permission for the same folder.
+  say("list again", (await data.list()).map(names => names.join(",")))
+  say("list sub", (await data.list("sub")).map(names => names.join(",")))
+  match await data.sub("") {
+    Ok(let same) => say("list sub \"\"", (await same.list()).map(names => names.join(",")))
+    Err(let reason) => failed("sub \"\"", reason)
+  }
+  // tests/tool/test.js swaps race/swap between a folder and a link to the outside meanwhile.
+  let! outside = 0
+  let! inside = 0
+  for _ in 0..3000 {
+    match await data.readText("race/swap/x.txt") {
+      Ok(let text) when text == "inside" => { inside += 1 }
+      Ok(_) => { outside += 1 }
+      Err(_) => {}
+    }
+  }
+  say("swap outside", Ok("${outside}"))
+  say("swap inside some", Ok("${inside > 0}"))
+}
+
+// A folder listed again and again, with files added meanwhile, and by several at once (M605).
+async func lists(out: Folder) -> Result<Unit, String> {
+  (await out.createFolder("many/deep"))?
+  let many = (await out.sub("many"))?
+  for let i in 0..300 { (await many.writeText("a file with quite a long name, number ${i}", ""))? }
+  let first = (await many.list())?
+  say("many", Ok("${first.size()}"))
+  say("many again", Ok("${(await many.list())? == first}"))
+  say("many read only", Ok("${(await many.readOnly().list())? == first}"))
+  (await many.writeText("new", ""))?
+  say("many and a new one", Ok("${(await many.list())? == first.append("new").sorted()}"))
+  (await many.remove("new"))?
+  let same = (await many.sub(""))?
+  say("many sub \"\"", Ok("${(await same.list())? == first} ${(await many.list())? == first}"))
+  let! whole = 0
+  for _ in 0..20 {
+    let lists = Array.filled(8, many).concat(Array.filled(8, same)).map(f => f.list())
+    for let got in await Future.all(lists) { if got == Ok(first) { whole += 1 } }
+  }
+  say("many at once", Ok("${whole}"))
+  for let name in first.filter(n => n != "deep") { (await many.remove(name))? }
+  say("many left", Ok(((await out.list("many"))?).join(",")))
+  (await out.remove("many/deep"))?
+  await out.remove("many")
+}
+
+async func sites(origin: String) -> Unit {
+  match await grant.site("${origin}/anything?x=1", "rates") {
+    Ok(let site) => {
+      say("site name", Ok(site.origin == origin))
+      say("get /hello", (await site.get("/hello")).map(answer))
+      say("get /missing", (await site.get("/missing")).map(answer))
+      say("escape other origin", (await site.send(Request("GET", "http://127.0.0.1:1/x", [], Bytes.empty()))).map(answer))
+      say("escape other scheme", (await site.send(Request("GET", "${origin.replace("http:", "https:")}/hello", [], Bytes.empty()))).map(answer))
+      match site.path("/api/") {
+        Ok(let api) => {
+          say("api /api/x", (await api.get("/api/x")).map(answer))
+          say("escape api /hello", (await api.get("/hello")).map(answer))
+          say("escape api ..", (await api.get("/api/../hello")).map(answer))
+          say("escape api %2e%2e", (await api.get("/api/%2E%2E/hello")).map(answer))
+          say("escape widen", api.path("/").map(s => s.prefix))
+        }
+        Err(let reason) => failed("api", reason)
+      }
+    }
+    Err(let reason) => failed("site", reason)
+  }
+  say("escape forged site", (await Site("http://127.0.0.1:1").get("/")).map(answer))
+  say("refused site", (await grant.site("https://evil.example", "evil")).map(s => s.origin))
+  say("not a site", (await grant.site("ftp://example.com", "files")).map(s => s.origin))
+}
+
+async func connections(echoPort: Int) -> Unit {
+  match await grant.connection("127.0.0.1", echoPort, "echo") {
+    Ok(let remote) => match await remote.connect() {
+      Ok(let connection) => {
+        let sent = await connection.write("ping".utf8())
+        say("echo", Ok(String.fromUtf8(await connection.read(100)) ?? ""))
+        connection.close()
+      }
+      Err(let reason) => failed("echo connect", reason)
+    }
+    Err(let reason) => failed("echo", reason)
+  }
+  say("escape forged remote", (await grant.Remote("127.0.0.1", 1, false).connect()).map(c => "${c.descriptor() >= 0}"))
+  say("refused connection", (await grant.connection("example.com", 25, "mail")).map(r => r.origin()))
+  match await grant.listen(0, "server", () => spawn Upper()) {
+    Ok(let listener) => {
+      say("listen port", Ok("${listener.port() > 0}"))
+      match await grant.connection("127.0.0.1", listener.port(), "self") {
+        Ok(let remote) => match await remote.connect() {
+          Ok(let connection) => {
+            let sent = await connection.write("pong".utf8())
+            say("own server", Ok(String.fromUtf8(await connection.read(100)) ?? ""))
+            connection.close()
+          }
+          Err(let reason) => failed("own server connect", reason)
+        }
+        Err(let reason) => failed("own server", reason)
+      }
+      listener.close()
+    }
+    Err(let reason) => failed("listen", reason)
+  }
+  say("refused listen", (await grant.listen(0, "other", () => spawn Upper())).map(l => "${l.port()}"))
+}
+
+async func programs(data: ReadFolder) -> Unit {
+  match await grant.program("git", "history") {
+    Ok(let git) => {
+      say("git --version", (await git.run(["--version"])).map(ran => "${ran.code} ${ran.output.startsWith("git version")}"))
+      say("git log", (await git.run(["log", "--format=%s", "-n", "1"], at: data.key)).map(shownRun))
+      say("escape option in a form", (await git.run(["log", "--format=%s", "-n", "--output=/tmp/x"], at: data.key)).map(shownRun))
+      say("escape other form", (await git.run(["config", "--global", "user.name", "x"])).map(shownRun))
+      say("escape unknown folder", (await git.run(["log", "--format=%s", "-n", "1"], at: "elsewhere")).map(shownRun))
+    }
+    Err(let reason) => failed("git", reason)
+  }
+  match await follow(data) {
+    Ok(let how) => say("program followed and stopped", Ok(how))
+    Err(let reason) => failed("follow", reason)
+  }
+  say("refused program", (await grant.program("sh", "shell")).map(p => p.name))
+  say("escape forged program", (await Program("sh").run(["-c", "echo hi"])).map(shownRun))
+}
+
+// tail -f never ends by itself: what it writes comes while it runs, and stop ends it.
+async func follow(data: ReadFolder) -> Result<String, String> {
+  let tail = (await grant.program("tail", "follow"))?
+  let following = (await tail.start(["-n", "1", "-f", "sub/b.txt"], at: data.key))?
+  let first = String.fromUtf8(await following.read()) ?? ""
+  // Process 1 is not a run of this tool's.
+  say("escape stop of another process", (await Running("launchd", "1", following.output).stop()).map(_ => "stopped"))
+  (await following.stop())?
+  let ran = (await following.wait())?
+  say("escape stop after the end", (await following.kill()).map(_ => "killed"))
+  Ok("${first} ${ran.code}")
+}
+
+func shownRun(ran: Ran) -> String { "${ran.code} ${ran.output.trim()}" }
+
+func answer(response: Response) -> String { "${response.status} ${response.text() ?? ""}" }
+
+async func writes(out: Folder) -> Unit {
+  say("write", (await out.writeText("new.txt", "written")).map(_ => "done"))
+  say("read back", await out.readText("new.txt"))
+  say("create", (await out.createFolder("x/y")).map(_ => "done"))
+  say("write deep", (await out.writeText("x/y/z.txt", "deep")).map(_ => "done"))
+  say("escape write ..", (await out.writeText("../escaped.txt", "no")).map(_ => "done"))
+  say("escape write link", (await out.writeText("outlink/z.txt", "no")).map(_ => "done"))
+  say("escape write over link", (await out.writeText("filelink.txt", "no")).map(_ => "done"))
+  say("escape create", (await out.createFolder("outlink/w")).map(_ => "done"))
+  say("remove", (await out.remove("new.txt")).map(_ => "done"))
+  say("escape remove", (await out.remove("../outside.txt")).map(_ => "done"))
+  say("read only", await out.readOnly().readText("x/y/z.txt"))
+  say("attention", (await grant.attention(true)).map(_ => "wanted"))
+  say("no attention", (await grant.attention(false)).map(_ => "wanted"))
+}
+
+func shown(entry: Entry) -> String {
+  match entry {
+    NoEntry => "nothing"
+    FileEntry => "file"
+    FolderEntry => "folder"
+    OtherEntry => "other"
+  }
+}
+
+func failed(label: String, reason: String) -> Unit { printError("${label}: refused ${reason}") }
+
+func say<T: ToString>(label: String, result: Result<T, String>) -> Unit {
+  match result {
+    Ok(let value) => printError("${label}: ok ${value}")
+    Err(let reason) => printError("${label}: refused ${reason}")
+  }
+}

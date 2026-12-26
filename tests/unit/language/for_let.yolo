@@ -1,0 +1,9 @@
+// M150: the name a for loop gives is written with let.
+import std/test.{expect}
+
+test "for loops name the element with let" {
+  let! total = 0
+  for let x in [1, 2, 3] { total += x }
+  for let i: Int in 0..3 while i < 2 { total += 10 }
+  expect(total == 26)
+}

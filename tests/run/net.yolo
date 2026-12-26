@@ -1,0 +1,65 @@
+// std/net: a server with an actor per connection and a client in the same program.
+import std/net.{listen, connect, InUse, Refused}
+import std/net/stream.{Connection, Handler, Listener}
+
+// State of handling one connection: how many bytes have arrived so far.
+struct Echo { seen: Int = 0 }
+
+impl Handler for Echo {
+  async func handle!(connection: Connection) -> Unit {
+    let! open: Bool = true
+    for _: Int in 0.. while open {
+      let data: Bytes = await connection.read(100)
+      self.seen += data.size()
+      match {
+        when data.size() == 0 => { open = false }
+        when (utf8Decode(data) ?? "") == "failure" => panic("handler is dead")
+        _ => { let sent: Bool = await connection.write(Bytes.concat(["${self.seen}: ".utf8(), data])) }
+      }
+    }
+  }
+}
+
+async func say(connection: Connection, text: String) -> Unit {
+  let sent: Bool = await connection.write(text.utf8())
+  print(utf8Decode(await connection.read(100)) ?? "?")
+}
+
+async func talk(port: Int) -> Unit {
+  match await connect("127.0.0.1", port), await connect("127.0.0.1", port) {
+    Ok(let a), Ok(let b) => {
+      // Two connections at once: each has its own actor and its own counter.
+      await say(a, "zażółć")
+      await say(b, "gęś")
+      await say(a, "jaźń")
+      // A failure in the handler ends just this connection: the server closes it.
+      let sent: Bool = await b.write("failure".utf8())
+      print((await b.read(100)).size())
+      await say(a, "again")
+      a.close()
+      b.close()
+    }
+    _, _ => print("could not connect")
+  }
+}
+
+pub async func main() -> Unit {
+  match listen("127.0.0.1", 0, () => spawn Echo()) {
+    Err(let reason) => print(reason)
+    Ok(let server) => {
+      print(server.port() > 0)
+      // A second listener on the same port fails.
+      match listen("127.0.0.1", server.port(), () => spawn Echo()) {
+        Ok(_) => print("second listener?")
+        Err(let reason) => print(reason.address == "127.0.0.1:${server.port()}" && reason.kind == InUse)
+      }
+      let port: Int = server.port()
+      await talk(port)
+      server.close()
+      match await connect("127.0.0.1", port) {
+        Ok(_) => print("connection after close?")
+        Err(let reason) => print(if reason.kind == Refused { "closed" } else { "other error: ${reason}" })
+      }
+    }
+  }
+}

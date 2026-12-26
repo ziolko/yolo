@@ -1,0 +1,6 @@
+// a name from let in a test is given only in a condition
+pub func main() -> Unit {
+  let x = Some(1)
+  let found = x == Some(let v)
+  print(found)
+}

@@ -1,0 +1,7 @@
+// async main with Result: Ok ends the program with exit code 0, background tasks run to completion.
+async func twice(x: Int) -> Result<Int, String> { if x < 0 { Err("negative") } else { Ok(x * 2) } }
+
+pub async func main() -> Result<Unit, String> {
+  print((await twice(4))?)
+  Ok(())
+}

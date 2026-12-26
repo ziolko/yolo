@@ -1,0 +1,16 @@
+trait Shape {
+  func area() -> Int
+}
+
+struct Sq { side: Int }
+
+impl Shape for Sq {
+  func area() -> Int { self.side * self.side }
+}
+
+func same<T: Eq>(a: T, b: T) -> Bool { a == b }
+
+pub func main() -> Unit {
+  let a: Shape = Sq(2)
+  print(same(a, a))
+}

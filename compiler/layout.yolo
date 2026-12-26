@@ -1,0 +1,118 @@
+// Memory layout of values: size, alignment, field offsets, reference slots
+// and block size. The runtime knows the same rules (runtime/runtime.cpp).
+//
+// A reference is the address of an object (64 bits; no object is zero). Object: reference
+// count (4 bytes), type number (4 bytes), then the struct fields aligned to
+// their own size; an array has the length (4 bytes) after the header, and elements from byte 16.
+import compiler/ir.{ValType, I32, I64, F64, I8, Ref, Flat, Addr, TypeDef, TStruct, TPacked, TArray}
+
+pub let arrayHeader: Int = 16
+// Count of a constant object: with balanced counting it never drops to zero.
+pub let immortal: Int = 0x40000000
+
+pub func flat(t: ValType) -> ValType {
+  match t {
+    I8 => I32
+    let other => other
+  }
+}
+
+// Reference type when the object's type number does not matter.
+pub let anyRef: ValType = Ref(0)
+
+// A value in place (Flat) has the layout LLVM gives a struct: each field aligned to
+// its size, the whole to the largest field. Thanks to this the whole value is read
+// and written with one load/store.
+pub func alignOf(types: Array<TypeDef>, t: ValType) -> Int {
+  match t {
+    I8 => 1
+    I32 => 4
+    I64 | F64 | Ref(_) | Addr(_) => 8
+    Flat(let index) => match types.get(index) {
+      TStruct(_, let fields) => {
+        let! most = 4
+        for let field in fields {
+          if alignOf(types, field) > most { most = alignOf(types, field) }
+        }
+        most
+      }
+      TPacked(_, _) => 8
+      _ => 4
+    }
+  }
+}
+
+pub func sizeOf(types: Array<TypeDef>, t: ValType) -> Int {
+  match t {
+    I8 => 1
+    I32 => 4
+    I64 | F64 | Ref(_) | Addr(_) => 8
+    Flat(let index) => match types.get(index) {
+      TStruct(_, let fields) => {
+        let! at = 0
+        for let field in fields {
+          let step = alignOf(types, field)
+          at = (at + step - 1) / step * step + sizeOf(types, field)
+        }
+        let whole = alignOf(types, t)
+        (at + whole - 1) / whole * whole
+      }
+      TPacked(_, _) => 8
+      _ => 4
+    }
+  }
+}
+
+// Whether the type is a reference-counted object.
+pub func isObject(def: TypeDef) -> Bool {
+  match def {
+    TStruct(_, _) | TArray(_) => true
+    _ => false
+  }
+}
+
+// Reference slots in a value of type t, in bytes from its start: a reference itself
+// has one, a value in place as many as its fields have references (also nested).
+pub func refsAt(types: Array<TypeDef>, t: ValType) -> Array<Int> {
+  match t {
+    Ref(let index) => if isObject(types.get(index)) { [0] } else { [] }
+    Flat(let index) => match types.get(index) {
+      TStruct(_, let fields) => {
+        let! out: Array<Int> = []
+        let! at = 0
+        for let field in fields {
+          let step = alignOf(types, field)
+          at = (at + step - 1) / step * step
+          for let inner in refsAt(types, field) { out.append!(at + inner) }
+          at += sizeOf(types, field)
+        }
+        out
+      }
+      _ => []
+    }
+    _ => []
+  }
+}
+
+// Offsets of the struct fields and its size at the end of the list.
+pub func offsets(types: Array<TypeDef>, fields: Array<ValType>) -> Array<Int> {
+  let! out: Array<Int> = []
+  let! at = 8
+  for let field in fields {
+    let step = alignOf(types, field)
+    at = (at + step - 1) / step * step
+    out.append!(at)
+    at += sizeOf(types, field)
+  }
+  out.append((at + 7) / 8 * 8)
+}
+
+// Block size for an object of the given size: a multiple of 8 up to 512, then a power
+// of two. The runtime computes the same; from 64 KB the runtime takes a multiple of
+// 64 KB for arrays, but there are no structs of that size.
+pub func blockOf(size: Int) -> Int {
+  let even = (size + 7) / 8 * 8
+  let! power = 1024
+  for _ in 0..22 while power < even { power = power * 2 }
+  if even <= 512 { even } else { power }
+}

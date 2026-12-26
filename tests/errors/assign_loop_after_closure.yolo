@@ -1,0 +1,8 @@
+pub func main() -> Unit {
+  let! total: Int = 0
+  for let x: Int in [1, 2] {
+    let seen: Array<Int> = [1].map(y => y + total)
+    total += x
+  }
+  print(total)
+}

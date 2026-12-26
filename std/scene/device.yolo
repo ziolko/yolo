@@ -1,0 +1,41 @@
+// The graphics card, as the 3D helper asks for it (M607; host_gpu_start in the runtime,
+// gpu/device.cpp). For scene/main.yolo only: a tool's process has no graphics card, and
+// everything here is Err there.
+
+// Opens the card, for frames that go to the window with this name ("": to none). The shader
+// is WGSL. Ok(true): the processor draws, for want of a card.
+pub async func open(window: String, shader: String) -> Result<Bool, String> {
+  let said = (await ask(1, 0, "${window}\n${shader}".utf8(), 0))?
+  Ok(said.at(0) == Some(1.toByte()))
+}
+
+// From here on this process may open nothing.
+pub async func closeIn() -> Result<Unit, String> { nothing(await ask(0, 0, Bytes.empty(), 0)) }
+
+// Meshes and crowds share their numbers, above 0; so do textures among themselves.
+pub async func putMesh(id: Int, corners: Bytes, indices: Bytes) -> Result<Unit, String> { nothing(await ask(2, id, Bytes.concat([corners, indices]), corners.size())) }
+
+pub async func putCrowd(id: Int, places: Bytes) -> Result<Unit, String> { nothing(await ask(3, id, places, 0)) }
+
+pub async func putTexture(id: Int, width: Int, height: Int, how: Int, pixels: Bytes) -> Result<Unit, String> { nothing(await ask(4, id, pixels, (width << 32) | (height << 16) | how)) }
+
+pub async func dropBuffer(id: Int) -> Result<Unit, String> { nothing(await ask(7, id, Bytes.empty(), 0)) }
+
+pub async func dropTexture(id: Int) -> Result<Unit, String> { nothing(await ask(8, id, Bytes.empty(), 0)) }
+
+pub async func dropView(view: Int) -> Result<Unit, String> { nothing(await ask(9, view, Bytes.empty(), 0)) }
+
+// Draws a frame of a view and hands it to the window; done when the window has it. How long
+// the card worked on it, in millionths of a second in 4 bytes.
+pub async func frame(view: Int, width: Int, height: Int, data: Bytes) -> Result<Bytes, String> { await ask(5, view, data, (width << 32) | height) }
+
+// The last frame of a view, when there is no window.
+pub async func picture(view: Int) -> Result<Bytes, String> { await ask(6, view, Bytes.empty(), 0) }
+
+func nothing(done: Result<Bytes, String>) -> Result<Unit, String> { done.map(_ => ()) }
+
+async func ask(op: Int, a: Int, data: Bytes, b: Int) -> Result<Bytes, String> {
+  let job = hostGpuStart(op, a, data, b)
+  await hostDone(job)
+  hostBytes(job).okOr(hostError())
+}

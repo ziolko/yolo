@@ -1,0 +1,8 @@
+// helper module for the modules_* tests
+pub let kilo = 1000
+
+func helper() -> String { "units" }
+
+pub func toMeters(km: Int) -> Int { km * kilo }
+
+pub func tag() -> String { helper() }

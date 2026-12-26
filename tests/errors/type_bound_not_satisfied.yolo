@@ -1,0 +1,8 @@
+struct Point { x: Int }
+
+func top<T: Ord>(a: T, b: T) -> T { a }
+
+pub func main() -> Unit {
+  let p: Point = top(Point(1), Point(2))
+  print(p.x)
+}

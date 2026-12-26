@@ -1,0 +1,622 @@
+// HTTP client (HTTP/1.1 over TCP or TLS).
+//
+//   let page = (await http.get("https://example.com/")).mapErr(e => "${e}")?
+//   print(page.status)
+//   print(page.text() ?? "not text")
+//
+// - A response with any status is Ok: 404 is an answer, not a failure. Err is for an
+//   exchange that did not happen (bad address, no connection, time ran out, broken reply).
+// - The body arrives whole, already decompressed, as Bytes; maxBody limits its size.
+// - Redirects are followed (maxRedirects), and the whole exchange with all its
+//   redirects must fit in timeout.
+// - Connections are kept open and used again for the next request to the same server
+//   (reuse: false asks for a connection of its own, closed after the answer). The
+//   program does nothing for it and has nothing to close; see "Kept connections" below.
+// - A request's cancel signal (std/task, M446) stops the exchange when it is cancelled:
+//   its connection is closed, as when the time runs out, and the error is Cancelled.
+//   It is the request's, as Fetch's Request has its signal, so it goes along redirects.
+
+import std/net
+import std/net/stream.{Connection}
+import std/tls
+import std/uri.{Uri}
+import std/compress
+import std/compress/brotli.{brotliDecode}
+import std/time.{now}
+import std/task.{CancelSignal, forever}
+import std/http/message.{Header, Request, Response, HttpErrorKind, HttpError, InvalidRequest, Connect, Tls, TimedOut, TooManyRedirects, Protocol, TooLarge, Closed, Cancelled, headerIn}
+
+// GET with the default limits of send.
+pub async func get(url: String) -> Result<Response, HttpError> {
+  await send(Request("GET", url, [], Bytes.empty()))
+}
+
+// Sends the request and returns the answer, following redirects.
+// - timeout: milliseconds for everything, redirects included (default 30 s). Clients
+//   without a default limit hang forever on a silent server.
+// - maxRedirects: 0 returns the 3xx answer itself. After 301, 302 and 303 the next
+//   request is a GET without the body (HEAD stays HEAD); 307 and 308 repeat the request.
+//   Authorization and Cookie headers are not sent on to another host, port or scheme.
+// - maxBody: the largest body accepted, in bytes after decompression (default 64 MB).
+// - extraRoots: PEM certificates trusted besides the system's (see std/tls).
+// - reuse: false: a connection of its own, with Connection: close.
+// Headers the request does not give are added: Host, User-Agent, Accept and
+// Accept-Encoding (gzip, deflate, br).
+pub async func send(request: Request, timeout: Int = 30000, maxRedirects: Int = 10, maxBody: Int = 67108864, extraRoots: String = "", reuse: Bool = true) -> Result<Response, HttpError> {
+  let deadline = now() + timeout
+  let stop: Future<Unit> = match request.cancel {
+    Some(let signal) => signal->cancelled!()
+    None => forever()
+  }
+  let limits = Limits(deadline, maxBody, extraRoots, reuse, stop)
+  let! current = request
+  let! target = locate(request.url, request.url)?
+  let! answer: Option<Response> = None
+  let! hops = 0
+  while answer == None {
+    checkHeaders(current)?
+    ensure(!hostFilled(stop), HttpError(Cancelled, current.url, "cancelled"))?
+    let response = await exchange(current, target, limits)?
+    match redirect(current, target, response) {
+      Some(let next) when maxRedirects > 0 => {
+        hops += 1
+        ensure(hops <= maxRedirects, HttpError(TooManyRedirects, current.url, "more than ${maxRedirects} redirects"))?
+        target = locate(next.url, current.url)?
+        current = next
+      }
+      _ => { answer = Some(response) }
+    }
+  }
+  answer.okOr(HttpError(Protocol, current.url, "no answer"))
+}
+
+// One request on a connection that was opened elsewhere (std/grant: the tool app
+// opened it), and its answer; no redirect is followed and the connection is closed
+// after. The connection must lead to the request's server.
+pub async func sendOn(connection: Connection, request: Request, timeout: Int = 30000, maxBody: Int = 67108864) -> Result<Response, HttpError> {
+  checkHeaders(request)?
+  let target = locate(request.url, request.url)?
+  let limits = Limits(now() + timeout, maxBody, "", false, forever())
+  let trip = (await within(roundTrip(connection, request, target, limits), limits)) ?? Trip(Err(gaveUp(limits, request.url, "")), false, None)
+  connection.close()
+  trip.result
+}
+
+struct Limits {
+  deadline: Int
+  maxBody: Int
+  extraRoots: String
+  reuse: Bool
+  stop: Future<Unit>            // comes when the exchange is cancelled (send's cancel)
+}
+
+// --- Kept connections ---
+//
+// After an answer whose end is known (a length or chunks) on HTTP/1.1, from a server
+// that did not say "Connection: close", the connection waits for the next request to
+// the same scheme, host and port (and the same extra roots).
+// - It waits at most idleTime, or as long as the server's Keep-Alive header allows if
+//   that is less; then it is closed. At most idlePerServer wait for one server and
+//   idleInAll in the whole program; the oldest give way.
+// - A server may close a waiting connection at any moment, also in the instant the
+//   next request goes out. A request that may be repeated without harm (GET, HEAD,
+//   PUT, DELETE, OPTIONS, TRACE) is then sent once more on a new connection; the
+//   program sees nothing of it. Any other request (POST, PATCH) never goes on a kept
+//   connection: nobody can tell whether the server acted on it before closing.
+// - A connection on which anything went wrong, or time ran out, is closed.
+// - How many connections are open at once is the program's matter: every request
+//   that finds none waiting opens one.
+
+// How long a connection waits for its next request, in milliseconds. Shorter than
+// what servers and load balancers usually allow (60 s and more), so that it is this
+// side that closes first.
+let idleTime: Int = 30000
+
+let idlePerServer: Int = 8
+
+let idleInAll: Int = 64
+
+struct Idle {
+  connection: Connection
+  until: Int                    // closed when not used by then
+}
+
+// The connections that wait, by server; in each list the one that waited longest first.
+struct Pool {
+  idle: Map<String, Array<Idle>>
+  count: Int
+}
+
+impl Pool {
+  // The connection to this server that was used last, if one is still good.
+  func take!(key: String, at: Int) -> Option<Connection> {
+    let waiting = self.idle.get(key, default: [])
+    for let old in waiting.filter(one => one.until <= at) { old.connection.close() }
+    let good = waiting.filter(one => one.until > at)
+    self.count -= waiting.size() - good.size()
+    match good.last() {
+      Some(let found) => {
+        self.count -= 1
+        self.put!(key, good.slice(0, good.size() - 1))
+        Some(found.connection)
+      }
+      None => {
+        self.put!(key, [])
+        None
+      }
+    }
+  }
+
+  func put!(key: String, waiting: Array<Idle>) -> Unit {
+    if waiting.size() == 0 { self.idle.remove!(key) } else { self.idle.set!(key, waiting) }
+  }
+
+  func give!(key: String, connection: Connection, until: Int) -> Unit {
+    let waiting = self.idle.get(key, default: []).append(Idle(connection, until))
+    // Too many: the one that waited longest goes; of all servers when the program holds too many.
+    let over = waiting.size() > idlePerServer
+    if over { waiting.get(0).connection.close() }
+    self.put!(key, if over { waiting.slice(1, waiting.size()) } else { waiting })
+    if !over { self.count += 1 }
+    if self.count > idleInAll { self.closeAll!() }
+  }
+
+  func closeAll!() -> Unit {
+    for let entry in self.idle.entries() {
+      for let one in entry.value { one.connection.close() }
+    }
+    self.idle = mapOf([])
+    self.count = 0
+  }
+}
+
+let pool: Actor<Pool> = spawn Pool(mapOf([]), 0)
+
+// Closes the connections that wait for a next request. Nothing needs this: they close
+// by themselves and do not keep a program running.
+pub async func closeIdle() -> Unit { await pool->closeAll!() }
+
+func repeatable(method: String) -> Bool {
+  ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"].contains(method)
+}
+
+// Until when a connection may wait after this answer; None when it must be closed.
+func keptUntil(head: Head, request: Request, framed: Bool) -> Option<Int> {
+  let closing: (Array<Header>) -> Bool = headers => headers.any(h => h.name.lower() == "connection" && h.value.lower().split(",").any(word => word.trim() == "close"))
+  // "Keep-Alive: timeout=5, max=100": the seconds the server waits. A second less,
+  // so that this side closes first.
+  let allowed = headerIn(head.headers, "Keep-Alive").map(value => value.split(",").filterMap(part => match part.trim().splitOnce("=") {
+    Some(Split(let name, let seconds)) when name.trim().lower() == "timeout" => seconds.trim().toInt()
+    _ => None
+  }).at(0)).flat().map(seconds => (seconds - 1) * 1000)
+  let time = idleTime.min(allowed ?? idleTime)
+  if head.version == "HTTP/1.1" && framed && time > 0 && !closing(head.headers) && !closing(request.headers) { Some(now() + time) } else { None }
+}
+
+// The parts of a full http or https address.
+func locate(url: String, asked: String) -> Result<Uri, HttpError> {
+  match uri.parse(url) {
+    Some(let found) when (found.scheme == Some("http") || found.scheme == Some("https")) && found.host != None && found.host != Some("") => Ok(found)
+    _ => Err(HttpError(InvalidRequest, asked, "not a full http or https address: ${url}"))
+  }
+}
+
+// A line break in a header would let a value start a second header or request.
+func checkHeaders(request: Request) -> Result<Unit, HttpError> {
+  let broken: (String) -> Bool = text => text.chars().any(c => c == '\r' || c == '\n')
+  let bad = request.headers.any(h => broken(h.name) || broken(h.value) || h.name == "" || h.name.contains(":") || h.name.contains(" "))
+  ensure(!bad && !broken(request.method) && !request.method.contains(" ") && request.method != "", HttpError(InvalidRequest, request.url, "a header or the method has a character that is not allowed"))
+}
+
+func portOf(target: Uri) -> Int { target.port ?? if target.scheme == Some("https") { 443 } else { 80 } }
+
+// The request that follows a redirecting answer, when it is one.
+func redirect(request: Request, target: Uri, response: Response) -> Option<Request> {
+  let location = response.header("Location")?
+  let reference = uri.parse(cleanAddress(location))?
+  let resolved = target.resolve(reference)
+  let next = Uri(...resolved, fragment: if resolved.fragment == None { target.fragment } else { resolved.fragment })
+  let sameOrigin = next.scheme == target.scheme && next.host == target.host && portOf(next) == portOf(target)
+  let kept = request.headers.filter(h => sameOrigin || (h.name.lower() != "authorization" && h.name.lower() != "cookie"))
+  match response.status {
+    301 | 302 | 303 when request.method != "GET" && request.method != "HEAD" => {
+      let plain = kept.filter(h => !h.name.lower().startsWith("content-"))
+      Some(Request(...Request("GET", next.toString(), plain, Bytes.empty()), cancel: request.cancel))
+    }
+    301 | 302 | 303 | 307 | 308 => Some(Request(...request, url: next.toString(), headers: kept))
+    _ => None
+  }
+}
+
+// An address as servers write it in Location, made fit for uri.parse: blanks around it
+// dropped, and spaces and control characters inside written as %XX.
+func cleanAddress(text: String) -> String {
+  text.trim().chars().map(c => if c.toInt() <= 32 || c.toInt() == 127 { uri.percentEncode(c.toString()) } else { c.toString() }).join("")
+}
+
+func remaining(limits: Limits) -> Int { (limits.deadline - now()).max(0) }
+
+// The result of f, or None when the time runs out or the exchange is cancelled first.
+// The task behind f is not interrupted: whoever gave it a connection closes that.
+// One signal, filled by the time or by either of them, so that nothing is left waiting
+// after (a timer of its own would keep the program alive until it ran out).
+async func within<T>(f: Future<T>, limits: Limits) -> Option<T> {
+  let signal = hostSleep(remaining(limits))
+  hostAttach(f, signal)
+  // Without a cancel signal the stop never comes, and a future that will never come
+  // wakes what it is attached to at once.
+  if !hostGone(limits.stop) { hostAttach(limits.stop, signal) }
+  await signal
+  hostDetach(f, signal)
+  hostDetach(limits.stop, signal)
+  if hostFilled(f) { Some(await f) } else { None }
+}
+
+// Why an exchange gave up: cancelled, or out of time.
+func gaveUp(limits: Limits, url: String, doing: String) -> HttpError {
+  if hostFilled(limits.stop) { HttpError(Cancelled, url, "cancelled") } else { HttpError(TimedOut, url, "timed out${doing}") }
+}
+
+// What a round trip on a connection gave.
+struct Trip {
+  result: Result<Response, HttpError>
+  silent: Bool                  // the connection ended before a single byte of an answer
+  until: Option<Int>            // the connection may wait for another request until then
+}
+
+// One request and its answer: on a connection that waits for this server when the
+// request may go on one, else on a new one.
+async func exchange(request: Request, target: Uri, limits: Limits) -> Result<Response, HttpError> {
+  let key = "${target.scheme ?? ""}://${target.host ?? ""}:${portOf(target)} ${limits.extraRoots}"
+  let kept = if limits.reuse && repeatable(request.method) { await pool->take!(key, now()) } else { None }
+  let first = match kept {
+    Some(let connection) => Some(await onConnection(connection, request, target, limits, key))
+    None => None
+  }
+  match first {
+    // The server had closed the waiting connection: once more, on a new one.
+    Some(let trip) when !trip.silent => trip.result
+    _ => {
+      let opening = open(request.url, target, limits.extraRoots)
+      match await within(opening, limits) {
+        None => {
+          // The connection may still arrive: nobody will use it.
+          let closing = opening.then(late => { if late == Ok(let connection) { connection.close() } })
+          Err(gaveUp(limits, request.url, " while connecting"))
+        }
+        Some(let opened) => (await onConnection(opened?, request, target, limits, key)).result
+      }
+    }
+  }
+}
+
+// The round trip, and then the connection given to wait or closed.
+async func onConnection(connection: Connection, request: Request, target: Uri, limits: Limits, key: String) -> Trip {
+  // Closing the connection also ends a round trip that ran out of time.
+  let trip = (await within(roundTrip(connection, request, target, limits), limits)) ?? Trip(Err(gaveUp(limits, request.url, "")), false, None)
+  match trip.until {
+    Some(let until) when limits.reuse => await pool->give!(key, connection, until)
+    _ => connection.close()
+  }
+  trip
+}
+
+async func open(url: String, target: Uri, extraRoots: String) -> Result<Connection, HttpError> {
+  let named = target.host ?? ""
+  // An IPv6 address is written in brackets in an address, without them to the system.
+  let host = if named.startsWith("[") { named.replace("[", "").replace("]", "") } else { named }
+  match target.scheme {
+    Some("https") => (await tls.connect(host, portOf(target), extraRoots: extraRoots)).mapErr(e => {
+      let kind = match e.kind {
+        tls.UnknownHost | tls.Refused | tls.Failed => Connect
+        tls.TimedOut => TimedOut
+        _ => Tls
+      }
+      HttpError(kind, url, e.reason)
+    })
+    _ => (await net.connect(host, portOf(target))).mapErr(e => HttpError(Connect, url, e.reason))
+  }
+}
+
+async func roundTrip(connection: Connection, request: Request, target: Uri, limits: Limits) -> Trip {
+  let sent = await connection.write(render(request, target, !limits.reuse))
+  let reader = Reader(connection, Bytes.empty(), 0, request.url, 0)
+  let answer = if sent { await answered(reader, request, limits.maxBody) } else { Answer(Err(HttpError(Closed, request.url, "the connection closed while the request was being sent")), true, None) }
+  Trip(answer.result, answer.silent, answer.until)
+}
+
+struct Answer {
+  result: Result<Response, HttpError>
+  silent: Bool
+  until: Option<Int>
+}
+
+async func answered(start: Reader, request: Request, maxBody: Int) -> Answer {
+  let! reader = start
+  let read = await reader.answer!(request, maxBody)
+  match read {
+    Ok(let whole) => {
+      // Bytes after the answer's end belong to nothing: such a connection is not kept.
+      let clean = reader.at == reader.buffer.size()
+      let decoded = decode(whole.raw, whole.head.headers, maxBody).mapErr(reason => HttpError(if reason == "too large" { TooLarge } else { Protocol }, request.url, "body: ${reason}"))
+      Answer(decoded.map(found => Response(whole.head.status, whole.head.reason, found.headers, found.body, request.url)), false, if clean { keptUntil(whole.head, request, whole.framed) } else { None })
+    }
+    Err(let e) => Answer(Err(e), reader.received == 0, None)
+  }
+}
+
+// An answer as it came: its head and its body still packed.
+struct Whole {
+  head: Head
+  raw: Bytes
+  framed: Bool                  // the body's end was told by a length or by chunks, not by closing
+}
+
+// The bytes of a request: request line, headers, empty line, body.
+func render(request: Request, target: Uri, close: Bool) -> Bytes {
+  let path = if target.path == "" { "/" } else { target.path }
+  let asked = "${path}${target.query.map(q => "?${q}") ?? ""}"
+  let authority = "${target.host ?? ""}${target.port.map(p => ":${p}") ?? ""}"
+  let given = request.headers.map(h => h.name.lower())
+  let! lines = ["${request.method} ${asciiOnly(asked)} HTTP/1.1"]
+  let defaults = [
+    Header("Host", authority), Header("User-Agent", "yolo-http/1"), Header("Accept", "*/*"),
+    Header("Accept-Encoding", "gzip, deflate, br")
+  ].concat(if close { [Header("Connection", "close")] } else { [] })
+  for let h in defaults { if !given.contains(h.name.lower()) { lines.append!("${h.name}: ${h.value}") } }
+  for let h in request.headers { lines.append!("${h.name}: ${h.value}") }
+  let needsLength = request.body.size() > 0 || request.method == "POST" || request.method == "PUT" || request.method == "PATCH"
+  if needsLength && !given.contains("content-length") { lines.append!("Content-Length: ${request.body.size()}") }
+  Bytes.concat(["${lines.join("\r\n")}\r\n\r\n".utf8(), request.body])
+}
+
+let hexDigits: Array<Char> = "0123456789ABCDEF".chars()
+
+// A request target may hold only ASCII: other characters go as the %XX of their UTF-8.
+func asciiOnly(text: String) -> String {
+  match {
+    when !text.chars().any(c => c.toInt() > 126) => text
+    _ => {
+      let! out: Array<Char> = []
+      for let b in text.utf8() {
+        let code = b.toInt()
+        match Char.fromInt(code) {
+          Some(let c) when code <= 126 => out.append!(c)
+          _ => { out = out.concat(['%', hexDigits.get(code / 16), hexDigits.get(code % 16)]) }
+        }
+      }
+      String.fromChars(out)
+    }
+  }
+}
+
+// Status line and headers of an answer.
+struct Head {
+  version: String               // "HTTP/1.1"
+  status: Int
+  reason: String
+  headers: Array<Header>
+}
+
+// Reads an answer from a connection: bytes received and not yet used start at `at`.
+struct Reader {
+  connection: Connection
+  buffer: Bytes
+  at: Int
+  url: String
+  received: Int                 // bytes that came on the connection for this answer
+}
+
+let maxHead: Int = 262144
+
+impl Reader {
+  func error(kind: HttpErrorKind, reason: String) -> HttpError { HttpError(kind, self.url, reason) }
+
+  // Receives more bytes; false when the other side has finished.
+  async func more!() -> Bool {
+    let got = await self.connection.read(65536)
+    self.received += got.size()
+    if got.size() > 0 {
+      self.buffer = Bytes.concat([self.buffer.slice(self.at, self.buffer.size()), got])
+      self.at = 0
+    }
+    got.size() > 0
+  }
+
+  // Receives until `count` bytes are waiting or the other side has finished; whether
+  // it has not. The reads are kept apart and put together once: adding each to the
+  // buffer copied all of it again for every read, and a body of 31 MB took 30 s
+  // instead of one (M446).
+  async func gather!(count: Int) -> Bool {
+    let! parts: Array<Bytes> = [self.buffer.slice(self.at, self.buffer.size())]
+    let! have = self.buffer.size() - self.at
+    let! open = true
+    while open && have < count {
+      let got = await self.connection.read(65536)
+      self.received += got.size()
+      parts.append!(got)
+      have += got.size()
+      open = got.size() > 0
+    }
+    if parts.size() > 1 {
+      self.buffer = Bytes.concat(parts)
+      self.at = 0
+    }
+    open
+  }
+
+  // The next line without its line end; None when the connection ends first or the
+  // line is longer than a head may be.
+  async func line!() -> Option<String> {
+    let! found: Option<Int> = None
+    let! from = self.at
+    let! open = true
+    while found == None && open {
+      for let i in from..self.buffer.size() while found == None {
+        if self.buffer.get(i).toInt() == 10 { found = Some(i) }
+      }
+      if found == None {
+        let scanned = self.buffer.size() - self.at
+        open = scanned <= maxHead && await self.more!()
+        from = self.at + scanned
+      }
+    }
+    let end = found?
+    let line = self.buffer.slice(self.at, end)
+    self.at = end + 1
+    Some(text(line).replace("\r", ""))
+  }
+
+  // A whole answer to the request.
+  async func answer!(request: Request, maxBody: Int) -> Result<Whole, HttpError> {
+    let! head = await self.head!()?
+    // 100 Continue and other interim answers come before the real one.
+    while head.status >= 100 && head.status <= 199 { head = await self.head!()? }
+    let bodiless = request.method == "HEAD" || head.status == 204 || head.status == 304
+    let framed = bodiless || head.headers.any(h => h.name.lower() == "content-length" || (h.name.lower() == "transfer-encoding" && h.value.lower().contains("chunked")))
+    let raw = if bodiless { Bytes.empty() } else { await self.body!(head.headers, maxBody)? }
+    Ok(Whole(head, raw, framed))
+  }
+
+  async func head!() -> Result<Head, HttpError> {
+    let first = (await self.line!()).okOr(self.error(Closed, "the connection closed before an answer"))?
+    let words = first.split(" ")
+    let status = words.at(1).map(word => word.toInt() ?? 0) ?? 0
+    ensure(first.startsWith("HTTP/") && status >= 100 && status <= 999, self.error(Protocol, "not an HTTP answer: ${first}"))?
+    let! headers: Array<Header> = []
+    let! done = false
+    let! size = 0
+    while !done {
+      let line = (await self.line!()).okOr(self.error(Closed, "the connection closed inside the headers"))?
+      size += line.utf8().size()
+      ensure(size <= maxHead, self.error(Protocol, "the headers are too long"))?
+      match line.splitOnce(":"), headers.last() {
+        _, _ when line == "" => { done = true }
+        // A line that starts with a blank continues the header before it (old servers).
+        _, Some(let last) when line.startsWith(" ") || line.startsWith("\t") => {
+          headers.set!(headers.size() - 1, Header(last.name, "${last.value} ${line.trim()}"))
+        }
+        Some(Split(let name, let value)), _ when name.trim() != "" => headers.append!(Header(name.trim(), value.trim()))
+        _, _ => return Err(self.error(Protocol, "not a header line: ${line}"))
+      }
+    }
+    Ok(Head(words.at(0) ?? "", status, words.slice(2, words.size()).join(" "), headers))
+  }
+
+  // Exactly count bytes; None when the connection ends first.
+  async func take!(count: Int) -> Option<Bytes> {
+    let open = await self.gather!(count)
+    match {
+      when self.buffer.size() - self.at < count => None
+      _ => {
+        let out = self.buffer.slice(self.at, self.at + count)
+        self.at += count
+        Some(out)
+      }
+    }
+  }
+
+  // The body as sent (still compressed): chunked, of a given length, or up to the end.
+  async func body!(headers: Array<Header>, maxBody: Int) -> Result<Bytes, HttpError> {
+    let lengths = headers.filter(h => h.name.lower() == "content-length").map(h => h.value)
+    let chunked = headers.any(h => h.name.lower() == "transfer-encoding" && h.value.lower().contains("chunked"))
+    match lengths.at(0) {
+      _ when chunked => await self.chunks!(maxBody)
+      Some(let text) => {
+        let length = text.toInt().okOr(self.error(Protocol, "Content-Length is not a number: ${text}"))?
+        ensure(length >= 0 && !lengths.any(other => other != text), self.error(Protocol, "Content-Length headers disagree"))?
+        ensure(length <= maxBody, self.error(TooLarge, "the body has ${length} bytes, the limit is ${maxBody}"))?
+        (await self.take!(length)).okOr(self.error(Closed, "the connection closed before the whole body arrived"))
+      }
+      None => {
+        let longer = await self.gather!(maxBody + 1)
+        ensure(self.buffer.size() - self.at <= maxBody, self.error(TooLarge, "the body is larger than ${maxBody} bytes"))?
+        Ok(self.buffer.slice(self.at, self.buffer.size()))
+      }
+    }
+  }
+
+  // A chunked body: each chunk is its size in hex on a line, the bytes and a line end;
+  // a chunk of size 0 ends it, and lines after it (trailers) are skipped.
+  async func chunks!(maxBody: Int) -> Result<Bytes, HttpError> {
+    let cut = self.error(Closed, "the connection closed inside a chunked body")
+    let! parts: Array<Bytes> = []
+    let! total = 0
+    let! done = false
+    while !done {
+      let line = (await self.line!()).okOr(cut)?
+      let size = hexNumber((line.splitOnce(";").map(pair => pair.before) ?? line).trim()).okOr(self.error(Protocol, "not a chunk size: ${line}"))?
+      total += size
+      ensure(total <= maxBody, self.error(TooLarge, "the body is larger than ${maxBody} bytes"))?
+      match size {
+        0 => {
+          while (await self.line!()).okOr(cut)? != "" {}
+          done = true
+        }
+        _ => {
+          parts.append!((await self.take!(size)).okOr(cut)?)
+          let ending = (await self.line!()).okOr(cut)?
+          ensure(ending == "", self.error(Protocol, "a chunk is longer than its size"))?
+        }
+      }
+    }
+    Ok(Bytes.concat(parts))
+  }
+}
+
+// Header bytes as text: UTF-8 when valid, otherwise each byte as its character (Latin-1).
+func text(bytes: Bytes) -> String {
+  match utf8Decode(bytes) {
+    Some(let found) => found
+    None => {
+      let! chars: Array<Char> = []
+      for let b in bytes { chars.append!(Char.fromInt(b.toInt()) ?? '?') }
+      String.fromChars(chars)
+    }
+  }
+}
+
+// A hex number of at most 8 digits.
+func hexNumber(text: String) -> Option<Int> {
+  let digits = text.chars()
+  let! value = 0
+  let! ok = digits.size() > 0 && digits.size() <= 8
+  for let c in digits while ok {
+    match c.digitValue() {
+      Some(let d) => { value = value * 16 + d }
+      None when (c >= 'a' && c <= 'f') => { value = value * 16 + c.toInt() - 'a'.toInt() + 10 }
+      None when (c >= 'A' && c <= 'F') => { value = value * 16 + c.toInt() - 'A'.toInt() + 10 }
+      None => { ok = false }
+    }
+  }
+  if ok { Some(value) } else { None }
+}
+
+struct Decoded {
+  headers: Array<Header>
+  body: Bytes
+}
+
+// The body with its Content-Encoding undone (gzip, deflate, br), and the headers that
+// described the compressed form removed. Another encoding is left as it is, with its
+// header. Err: the reason ("too large" for the limit). br is undone also when the
+// request did not list it, as browsers do: servers send pre-compressed files anyway.
+func decode(body: Bytes, headers: Array<Header>, maxBody: Int) -> Result<Decoded, String> {
+  let encoding = (headerIn(headers, "Content-Encoding") ?? "identity").trim().lower()
+  let reason: (compress.CompressError) -> String = e => if e.kind == compress.TooLarge { "too large" } else { e.reason }
+  let plain = match encoding {
+    _ when body.size() == 0 => Some(body)
+    "gzip" | "x-gzip" => Some(compress.gzipDecode(body, maxBody).mapErr(reason)?)
+    "br" => Some(brotliDecode(body, maxBody).mapErr(reason)?)
+    // "deflate" should be the zlib format, but some servers send it without the wrapper.
+    "deflate" => match compress.zlibDecode(body, maxBody) {
+      Err(let wrapped) when wrapped.kind != compress.TooLarge => Some(compress.inflate(body, maxBody).mapErr(reason)?)
+      let unwrapped => Some(unwrapped.mapErr(reason)?)
+    }
+    _ => None
+  }
+  match plain {
+    Some(let found) => Ok(Decoded(headers.filter(h => h.name.lower() != "content-encoding" && h.name.lower() != "content-length"), found))
+    None => Ok(Decoded(headers, body))
+  }
+}

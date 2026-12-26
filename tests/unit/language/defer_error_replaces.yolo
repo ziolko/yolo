@@ -1,0 +1,41 @@
+// ? in a defer block replaces the function result
+import std/test.{expect}
+
+func fail(msg: String) -> Result<Unit, String> { Err(msg) }
+func fine() -> Result<Unit, String> { Ok(()) }
+
+// Err from cleanup replaces an Ok result
+func a() -> Result<Int, String> {
+  defer { fail("defer a")? }
+  Ok(1)
+}
+
+// Err from cleanup replaces an earlier error, which is lost
+func b() -> Result<Int, String> {
+  defer { fail("defer b")? }
+  fail("body b")?
+  Ok(2)
+}
+
+// cleanup without an error does not change the result
+func c() -> Result<Int, String> {
+  defer { fine()? }
+  Ok(3)
+}
+
+// cleanup without an error does not change an earlier error either
+func d() -> Result<Int, String> {
+  defer { fine()? }
+  fail("body d")?
+  Ok(4)
+}
+
+test "an error in a defer replaces the result" {
+  expect(a() == Err("defer a"))
+  expect(b() == Err("defer b"))
+}
+
+test "a defer without an error keeps the result" {
+  expect(c() == Ok(3))
+  expect(d() == Err("body d"))
+}

@@ -1,0 +1,25 @@
+// The receiver is read before the argument changes it: the call would get a copy of all
+// of the engine (E0365). Naming the argument first is the way: let at = self.name!(x).
+struct Engine {
+  names: Array<String>
+}
+
+impl Engine {
+  func name!(text: String) -> Int {
+    self.names.append!(text)
+    self.names.size() - 1
+  }
+
+  func nameAt(at: Int) -> String { self.names.get(at) }
+
+  func named!(text: String) -> String {
+    let fine = self.name!(text)
+    let also = self.nameAt(fine)
+    self.nameAt(self.name!(text))
+  }
+}
+
+pub func main() -> Unit {
+  let! engine = Engine([])
+  print(engine.named!("a"))
+}

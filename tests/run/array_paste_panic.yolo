@@ -1,0 +1,8 @@
+// Array.paste outside either array stops the program (M189).
+pub func main() -> Unit {
+  let! xs = [1, 2, 3, 4]
+  Array.pasteWithin(xs!, 2, 0, 2)
+  print("${xs.get(2)} ${xs.get(3)}")
+  Array.paste(xs!, 3, [7, 8], 0, 2)
+  print("not reached")
+}

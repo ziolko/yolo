@@ -1,0 +1,7 @@
+// the rest of an array is named with let
+pub func main() -> Unit {
+  match [1, 2] {
+    [x, ..rest] => print(rest)
+    _ => {}
+  }
+}

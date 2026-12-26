@@ -1,0 +1,5 @@
+pub func main() -> Unit {
+  let r: Result<Int, String> = Ok(1)
+  r.mapErr(e => 1)
+  print(1)
+}

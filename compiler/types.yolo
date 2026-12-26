@@ -1,0 +1,896 @@
+// Types and declarations of the program: the first part of type checking.
+//
+// Input: Program from compiler/resolve.yolo. Output: Decls, that is the types of fields,
+// variants, function signatures and methods. Errors have codes E03xx (C49).
+import compiler/diagnostic.{Diagnostic}
+import compiler/resolve.{Program, Source, Scope, UpperSym, typeKey}
+import compiler/ast.{Pos, TypeExpr, TName, TFunc, NamedType, Expr, EInt, EFloat, EChar, EStr, EBool, EUnary, ECall, EUpper, EMember, EName, LetStmt, TypeParam, Param, FuncDecl, Field, StructDecl, Variant, EnumDecl, TraitDecl, ImplMember, MInit, MFunc, MStatic, ImplDecl, Item, IConst, IFunc, IStruct, IEnum, ITrait, IImpl}
+
+pub enum Type {
+  TyCon(String, Array<Type>)    // type key ("module:Name", built-ins ":Int") and arguments
+  TyFunc(Array<Type>, Type)
+  TyParam(String)               // type parameter from a declaration; "Self" in a trait
+  TyVar(Int)                    // inference unknown
+  TyNever                       // type of panic(...): matches everything
+  TyError                       // after a reported error; does not cause further ones
+}
+
+pub func builtin(name: String) -> Type { TyCon(":${name}", []) }
+
+// Marker of a parameter with ! in a function type: (Buffer!, Int) -> Unit has the parameter Mut<Buffer>.
+pub let mutKey = ":Mut"
+
+pub func showType(t: Type) -> String {
+  match t {
+    TyCon(let key, let args) when key == mutKey => "${args.map(a => showType(a)).join(", ")}!"
+    TyCon(let key, let args) => {
+      let name = String.fromChars(afterColon(key.chars()))
+      match args.size() {
+        0 => name
+        _ => "${name}<${args.map(a => showType(a)).join(", ")}>"
+      }
+    }
+    TyFunc(let params, let result) => "(${params.map(a => showType(a)).join(", ")}) -> ${showType(result)}"
+    TyParam(let name) => name
+    TyVar(_) => "_"
+    TyNever => "Never"
+    TyError => "?"
+  }
+}
+
+// Trait object (M68): a trait used as a type. It is a TyCon with the trait's key, and its
+// methods are the trait's methods: collect adds for each trait an impl "Trait for Trait",
+// whose bodies are made by the code generator (a call of the method of the value held in the object).
+// A trait cannot be a type when a method uses Self or has its own type parameters:
+// the object does not know what type sits in it. It also cannot have an async method with ! (its
+// new state would have no way back to the object) or a static function (M74).
+func isBangName(name: String) -> Bool {
+  let chars = name.chars()
+  chars.size() > 0 && chars.get(chars.size() - 1) == '!'
+}
+
+func mentionsSelf(t: Type) -> Bool {
+  match t {
+    TyParam(let name) => name == "Self"
+    TyCon(_, let args) => args.any(arg => mentionsSelf(arg))
+    TyFunc(let params, let result) => params.any(p => mentionsSelf(p)) || mentionsSelf(result)
+    _ => false
+  }
+}
+
+// Eq (M101) is satisfied by the compiler; there is no Eq object, because an object has no ==.
+pub let eqKey = "std/prelude:Eq"
+
+pub func objectSafe(info: TraitInfo) -> Bool {
+  info.key != eqKey && info.statics.size() == 0 && !info.sigs.any(sig => sig.typeParams.size() > 0 || mentionsSelf(sig.result) || sig.params.any(p => mentionsSelf(p.type)) || (sig.isAsync && isBangName(sig.name)))
+}
+
+func objectImpl(info: TraitInfo) -> ImplInfo {
+  let args = info.params.map(p => TyParam(p))
+  let module = info.key.split(":").get(0)
+  ImplInfo(module, info.params.map(p => TypeParamInfo(p, [])), Some(TraitBound(info.key, args)), TyCon(info.key, args), info.sigs, [])
+}
+
+func afterColon(chars: Array<Char>) -> Array<Char> {
+  let at = chars.lastIndexWhere(c => c == ':') ?? -1
+  chars.slice(at + 1, chars.size())
+}
+
+// Reference to a trait: Ord, Seq<Int>.
+pub struct TraitBound {
+  key: String
+  args: Array<Type>
+}
+
+pub struct TypeParamInfo {
+  name: String
+  bounds: Array<TraitBound>
+}
+
+pub struct ParamInfo {
+  name: String
+  type: Type
+  isMut: Bool
+}
+
+pub struct FuncSig {
+  name: String
+  typeParams: Array<TypeParamInfo>
+  params: Array<ParamInfo>
+  result: Type
+  pos: Pos
+  isAsync: Bool                 // a call gives Future<result>
+  defaults: Array<Option<Expr>> // default values of parameters, in order (M82)
+  home: String                  // module of the declaration: the type notes of the default values are there
+  isPub: Bool = true            // a method: other modules may call it (M191); built-in ones all are
+}
+
+pub struct FieldInfo {
+  pub name: String
+  pub type: Type
+  pub hasDefault: Bool
+  pub isPub: Bool = false
+}
+
+pub struct StructInfo {
+  key: String
+  name: String
+  params: Array<String>
+  fields: Array<FieldInfo>
+  initParams: Option<Array<ParamInfo>>
+  isFast: Bool = false          // fast struct (M342): one holder, so no shared flag is ever tested
+}
+
+pub struct VariantInfo {
+  name: String
+  types: Array<Type>
+}
+
+pub struct EnumInfo {
+  key: String
+  name: String
+  params: Array<String>
+  variants: Array<VariantInfo>
+}
+
+pub struct TraitInfo {
+  key: String
+  name: String
+  params: Array<String>
+  sigs: Array<FuncSig>
+  statics: Array<FuncSig>           // static func: Type.function(...), also T.function(...) through a bound
+}
+
+pub struct ImplInfo {
+  module: String
+  typeParams: Array<TypeParamInfo>
+  traitRef: Option<TraitBound>
+  target: Type
+  methods: Array<FuncSig>
+  statics: Array<FuncSig>           // static func: Type.function(...)
+}
+
+pub struct Decls {
+  structs: Map<String, StructInfo>
+  enums: Map<String, EnumInfo>
+  traits: Map<String, TraitInfo>
+  funcs: Map<String, FuncSig>       // "module:name"
+  consts: Map<String, Type>         // "module:name"
+  impls: Array<ImplInfo>
+  methods: Map<String, Array<Int>>  // type key -> numbers of impls with methods of this type
+  arities: Map<String, Int>         // type or trait key -> number of type parameters
+}
+
+// --- turning a written type into a type ---
+
+pub struct TypeCtx {
+  scope: Scope
+  owns: Map<String, Scope>
+  arities: Map<String, Int>
+  params: Set<String>               // type parameters in scope
+  file: String
+}
+
+pub func lookupUpper(named: NamedType, ctx: TypeCtx) -> Option<UpperSym> {
+  match named.qualifier {
+    None => ctx.scope.uppers.find(named.name)
+    Some(let qualifier) => match ctx.owns.find(ctx.scope.qualifiers.get(qualifier, default: "")) {
+      Some(let dep) => dep.uppers.find(named.name)
+      None => None
+    }
+  }
+}
+
+pub func toTypes(list: Array<TypeExpr>, ctx: TypeCtx) -> Result<Array<Type>, Diagnostic> {
+  let! out: Array<Type> = []
+  for let t in list {
+    let converted = toType(t, ctx)?
+    out.append!(converted)
+  }
+  Ok(out)
+}
+
+pub func toType(t: TypeExpr, ctx: TypeCtx) -> Result<Type, Diagnostic> {
+  match t {
+    TFunc(let params, let marks, let result) => {
+      let converted = toTypes(params, ctx)?
+      // A parameter with ! in a function type: the type wrapped in Mut (decision M23).
+      let marked = Array.zip(converted, marks).map(p => if p.right { TyCon(mutKey, [p.left]) } else { p.left })
+      Ok(TyFunc(marked, toType(result, ctx)?))
+    }
+    TName(let named) => {
+      let args = toTypes(named.args, ctx)?
+      let isParam = named.qualifier == None && (ctx.params.contains(named.name) || named.name == "Self")
+      if isParam {
+        if args.size() > 0 {
+          Err(Diagnostic("E0301", "type parameter ${named.name} takes no type arguments", ctx.file, named.pos.line, named.pos.column))
+        } else {
+          Ok(TyParam(named.name))
+        }
+      } else {
+        match lookupUpper(named, ctx) {
+          None => Ok(TyError)         // reported during name resolution
+          // Never (M259): the type of what does not come back, written in signatures.
+          Some(let sym) when typeKey(sym) == ":Never" && args.size() == 0 => Ok(TyNever)
+          Some(let sym) => {
+            let key = typeKey(sym)
+            let want = ctx.arities.get(key, default: 0)
+            if want == args.size() {
+              Ok(TyCon(key, args))
+            } else {
+              Err(Diagnostic("E0301", "type ${named.name} has ${want} type parameters, given: ${args.size()}", ctx.file, named.pos.line, named.pos.column))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// --- methods and static functions of built-in types (C31) ---
+
+func method(name: String, params: Array<ParamInfo>, result: Type) -> FuncSig {
+  FuncSig(name, [], params, result, Pos(0, 0), false, params.map<Option<Expr>>(p => None), "")
+}
+
+func builtinImpl(target: Type, typeParams: Array<String>, methods: Array<FuncSig>, statics: Array<FuncSig>) -> ImplInfo {
+  ImplInfo("", typeParams.map(name => TypeParamInfo(name, [])), None, target, methods, statics)
+}
+
+pub func builtinImpls() -> Array<ImplInfo> {
+  let int = builtin("Int")
+  let item = TyParam("T")
+  let array = TyCon(":Array", [item])
+  let vector = TyCon(":Vector", [item])
+  let chars = TyCon(":Array", [builtin("Char")])
+  let bytes = builtin("Bytes")
+  [
+    builtinImpl(int, [], [method("toFloat", [], builtin("Float")), method("toByte", [], builtin("Byte")), method("toInt32", [], builtin("Int32"))], []),
+    // A 32-bit integer (M345): wraps like Int; toInt and toFloat are exact.
+    builtinImpl(builtin("Int32"), [], [method("toInt", [], int), method("toFloat", [], builtin("Float"))], []),
+    builtinImpl(builtin("Float"), [], [method("toInt", [], int), method("toBits", [], int)], [method("fromBits", [ParamInfo("bits", int, false)], builtin("Float"))]),
+    builtinImpl(builtin("Char"), [], [method("toInt", [], int)], [
+      method("fromInt", [ParamInfo("code", int, false)], TyCon("std/prelude:Option", [builtin("Char")]))
+    ]),
+    builtinImpl(builtin("Byte"), [], [method("toInt", [], int)], []),
+    // The only place where a program sees a failure: None instead of a result (M26).
+    builtinImpl(TyCon(":Future", [item]), ["T"], [method("recover", [], TyCon(":Future", [TyCon("std/prelude:Result", [item, builtin("String")])]))], []),
+    // cachedHash (M437): the hash of its bytes, worked out once and kept with the string.
+    builtinImpl(builtin("String"), [], [method("chars", [], chars), method("utf8", [], bytes), method("cachedHash", [], int)], [method("fromChars", [ParamInfo("chars", chars, false)], builtin("String")), method("fromUtf8", [ParamInfo("bytes", bytes, false)], TyCon("std/prelude:Option", [builtin("String")]))]),
+    builtinImpl(array, ["T"], [
+      method("size", [], int),
+      method("get", [ParamInfo("index", int, false)], item),
+      method("append", [ParamInfo("item", item, false)], array),
+      method("set", [ParamInfo("index", int, false), ParamInfo("item", item, false)], array),
+      method("dropLast", [], array)
+    ], [method("fromList", [ParamInfo("list", TyCon("std/prelude:List", [item]), false)], array)]),
+    // One object with its elements in it, never a trie (M336).
+    builtinImpl(vector, ["T"], [
+      method("size", [], int),
+      method("get", [ParamInfo("index", int, false)], item),
+      method("append", [ParamInfo("item", item, false)], vector),
+      method("set", [ParamInfo("index", int, false), ParamInfo("item", item, false)], vector),
+      method("dropLast", [], vector)
+    ], [method("empty", [], vector)]),
+    builtinImpl(TyCon(":Array", [builtin("String")]), [], [method("join", [ParamInfo("separator", builtin("String"), false)], builtin("String"))], []),
+    builtinImpl(bytes, [], [
+      method("size", [], int), method("get", [ParamInfo("index", int, false)], builtin("Byte")),
+      method("slice", [ParamInfo("from", int, false), ParamInfo("to", int, false)], bytes),
+      method("toArray", [], TyCon(":Array", [builtin("Byte")]))
+    ], [
+      method("empty", [], bytes),
+      method("fromArray", [ParamInfo("bytes", TyCon(":Array", [builtin("Byte")]), false)], bytes),
+      method("concat", [ParamInfo("parts", TyCon(":Array", [bytes]), false)], bytes)
+    ])
+  ]
+}
+
+// Host functions with an ordinary signature (sockets, input and output); the others have their own
+// places in check and lower.
+pub func hostSig(name: String) -> Option<FuncSig> {
+  let int = builtin("Int")
+  let handle = ParamInfo("handle", int, false)
+  let address = [ParamInfo("host", builtin("String"), false), ParamInfo("port", int, false)]
+  match name {
+    "hostListen" | "hostConnectStart" => Some(method(name, address, int))
+    // A TLS connection as a socket (std/tls): roots is PEM text of extra trusted certificates.
+    "hostTlsConnectStart" => Some(method(name, address.append(ParamInfo("roots", builtin("String"), false)), int))
+    // The terminal (std/term): its size as columns * 65536 + rows with a count of resumes
+    // above (0: output is not a terminal); raw mode with the bytes to write on entering and
+    // on leaving (1: done, 0: no terminal); back to the mode before (always 1).
+    "hostTerminalSize" | "hostTerminalRestore" => Some(method(name, [], int))
+    // A window (std/window): opened with a title and width * 65536 + height (1: done,
+    // 0: there is no display); a picture shown in it, 4 bytes a pixel, of the size given
+    // the same way; a job that ends with the next event as a number; a new title; closing.
+    "hostWindowOpen" => Some(method(name, [ParamInfo("title", builtin("String"), false), ParamInfo("size", int, false)], int))
+    "hostWindowShow" => Some(method(name, [ParamInfo("pixels", builtin("Bytes"), false), ParamInfo("size", int, false)], int))
+    "hostWindowTitle" => Some(method(name, [ParamInfo("title", builtin("String"), false)], int))
+    "hostWindowEventStart" | "hostWindowClose" => Some(method(name, [], int))
+    // The mouse pointer's shape over the window: 0 an arrow, 1 a hand, 2 a text bar.
+    "hostWindowPointer" => Some(method(name, [ParamInfo("shape", int, false)], int))
+    // A layer over the window's picture: what to do with which one, see std/window.
+    "hostWindowLayer" => Some(method(name, [ParamInfo("pixels", builtin("Bytes"), false), ParamInfo("what", int, false)], int))
+    // The system's clipboard: `what` 1 puts the text on it (1: done); 0 gives a job, already
+    // ended, with the text on it as bytes (0: there is no window).
+    "hostWindowClipboard" => Some(method(name, [ParamInfo("text", builtin("String"), false), ParamInfo("what", int, false)], int))
+    "hostTerminalRaw" => Some(method(name, [ParamInfo("enter", builtin("Bytes"), false), ParamInfo("interrupt", int, false), ParamInfo("leave", builtin("Bytes"), false)], int))
+    "hostPort" | "hostAccept" => Some(method(name, [handle], int))
+    "hostReceive" => Some(method(name, [handle, ParamInfo("limit", int, false)], builtin("Bytes")))
+    "hostSend" => Some(method(name, [handle, ParamInfo("data", builtin("Bytes"), false), ParamInfo("from", int, false)], int))
+    "hostClose" => Some(method(name, [handle], builtin("Unit")))
+    // Background jobs: Start returns the job number, hostNumber its numeric result.
+    "hostReadStart" | "hostListStart" | "hostKindStart" | "hostCreateDirStart" | "hostRemoveStart" | "hostRemoveAllStart" | "hostInfoStart" => Some(method(name, [ParamInfo("path", builtin("String"), false)], int))
+    "hostWriteStart" => Some(method(name, [ParamInfo("path", builtin("String"), false), ParamInfo("data", builtin("Bytes"), false)], int))
+    "hostInputEnded" => Some(method(name, [], int))
+    "hostProcessStart" => Some(method(name, [
+      ParamInfo("command", TyCon(":Array", [builtin("String")]), false), ParamInfo("env", TyCon(":Array", [builtin("String")]), false),
+      ParamInfo("dir", builtin("String"), false), ParamInfo("input", builtin("Bytes"), false), ParamInfo("mode", int, false)
+    ], int))
+    "hostNumber" => Some(method(name, [handle], int))
+    // Keyboard: hostKeyboard switches the terminal to single keys (0: there is no terminal).
+    "hostKeyboard" => Some(method(name, [], int))
+    // Clock: milliseconds since the start of 1970.
+    "hostNow" => Some(method(name, [], int))
+    "hostPool" => Some(method(name, [ParamInfo("threads", int, false)], int))
+    "hostCores" => Some(method(name, [], int))
+    "hostRenameStart" => Some(method(name, [ParamInfo("from", builtin("String"), false), ParamInfo("to", builtin("String"), false)], int))
+    // A running child (M467): start gives a job whose bytes are pid, stream and error
+    // stream; wait start a job whose number is the status (signal 0) or sends a signal.
+    "hostChildStart" => Some(method(name, [
+      ParamInfo("command", TyCon(":Array", [builtin("String")]), false), ParamInfo("env", TyCon(":Array", [builtin("String")]), false),
+      ParamInfo("dir", builtin("String"), false), ParamInfo("mode", int, false)
+    ], int))
+    "hostChildWaitStart" => Some(method(name, [ParamInfo("pid", int, false), ParamInfo("signal", int, false)], int))
+    // Machine code made by the program (std/jit, M476): memory for it (exec 1: code, 0:
+    // data), bytes written there, the address of a C function by name, a call of code with
+    // one number, and the process handed over to a program made this way (it does not return).
+    "hostJitMemory" => Some(method(name, [ParamInfo("size", int, false), ParamInfo("exec", int, false)], int))
+    "hostJitWrite" => Some(method(name, [ParamInfo("data", builtin("Bytes"), false), ParamInfo("at", int, false)], int))
+    "hostJitSymbol" => Some(method(name, [ParamInfo("name", builtin("String"), false)], int))
+    "hostJitCall" => Some(method(name, [ParamInfo("at", int, false), ParamInfo("arg", int, false)], int))
+    "hostJitBecome" => Some(method(name, [ParamInfo("names", builtin("Bytes"), false), ParamInfo("addresses", builtin("Bytes"), false)], int))
+    // Sound (std/audio): the output opened at a rate with channels, samples written by a job
+    // that waits for room, and what is said to the output or asked of it.
+    "hostAudioOpen" => Some(method(name, [ParamInfo("rate", int, false), ParamInfo("channels", int, false)], int))
+    "hostAudioWriteStart" => Some(method(name, [ParamInfo("output", int, false), ParamInfo("samples", builtin("Bytes"), false)], int))
+    "hostAudioControl" => Some(method(name, [ParamInfo("output", int, false), ParamInfo("what", int, false), ParamInfo("value", int, false)], int))
+    "hostFolderStart" => Some(method(name, [ParamInfo("op", int, false), ParamInfo("dir", int, false), ParamInfo("path", builtin("String"), false), ParamInfo("data", builtin("Bytes"), false)], int))
+    "hostGrantStart" => Some(method(name, [ParamInfo("op", int, false), ParamInfo("fd", int, false), ParamInfo("text", builtin("String"), false), ParamInfo("attach", int, false)], int))
+    // What the 3D helper asks of the graphics card (std/scene/device, M607); see host_gpu_start.
+    "hostGpuStart" => Some(method(name, [ParamInfo("op", int, false), ParamInfo("a", int, false), ParamInfo("data", builtin("Bytes"), false), ParamInfo("b", int, false)], int))
+    // One operation over whole arrays of numbers, many at a time (M591): `what` it is, two
+    // arrays and its settings; the result is as long as the first. See host_numbers.
+    "hostNumbers" => Some(method(name, [
+      ParamInfo("what", int, false), ParamInfo("a", TyCon(":Array", [int]), false),
+      ParamInfo("b", TyCon(":Array", [int]), false), ParamInfo("by", TyCon(":Array", [builtin("Float")]), false)
+    ], TyCon(":Array", [int])))
+    // The same on arrays of Float (M592): Fourier transforms, see host_floats.
+    "hostFloats" => {
+      let floats = TyCon(":Array", [builtin("Float")])
+      Some(method(name, [ParamInfo("what", int, false), ParamInfo("a", floats, false), ParamInfo("b", floats, false), ParamInfo("by", floats, false)], floats))
+    }
+    "hostRandom" => Some(method(name, [], int))
+    // Kind of the last system error, paired with hostError.
+    "hostErrorKind" => Some(method(name, [], int))
+    // Order of two strings by their bytes in one pass: 0 less, 1 equal, 2 greater (String.compare).
+    "hostMath" => Some(method(name, [ParamInfo("op", int, false), ParamInfo("x", builtin("Float"), false)], builtin("Float")))
+    "hostMath2" => Some(method(name, [ParamInfo("op", int, false), ParamInfo("x", builtin("Float"), false), ParamInfo("y", builtin("Float"), false)], builtin("Float")))
+    // Decimal text of an Int; text of a finite Float other than zero, given by its bits (M141).
+    "hostIntText" | "hostFloatText" => Some(method(name, [ParamInfo("n", int, false)], builtin("String")))
+    // Bytes that std knows are valid UTF-8 as a String: the same object (a string is its
+    // UTF-8 bytes), as String.utf8 goes the other way.
+    "hostText" => Some(method(name, [ParamInfo("bytes", builtin("Bytes"), false)], builtin("String")))
+    // Bits of the Float nearest to a decimal number in the syntax of a Float literal (M141).
+    "hostParseFloat" => Some(method(name, [ParamInfo("text", builtin("String"), false)], int))
+    "hostCompareText" => Some(method(name, [ParamInfo("a", builtin("String"), false), ParamInfo("b", builtin("String"), false)], int))
+    "hostOutput" | "hostOutputError" => Some(method(name, [ParamInfo("data", builtin("Bytes"), false)], builtin("Bool")))
+    _ => None
+  }
+}
+
+// Substitutes types for type parameters.
+pub func substitute(t: Type, map: Map<String, Type>) -> Type {
+  match t {
+    TyCon(let key, let args) => TyCon(key, args.map(a => substitute(a, map)))
+    TyFunc(let params, let result) => TyFunc(params.map(a => substitute(a, map)), substitute(result, map))
+    TyParam(let name) => map.get(name, default: t)
+    _ => t
+  }
+}
+
+func orEmpty(text: Option<String>) -> String {
+  match text {
+    Some(let found) => found
+    None => ""
+  }
+}
+
+pub func targetKey(t: Type) -> Option<String> {
+  match t {
+    TyCon(let key, _) => Some(key)
+    _ => None
+  }
+}
+
+// Place of a declaration: the module and the context for turning a written type into a type. The methods are
+// pure queries; an invalid written type gives TyError, and the diagnostic is reported
+// separately by Collected.
+struct Site {
+  path: String
+  ctx: TypeCtx
+}
+
+impl Site {
+  func withParams(params: Array<TypeParam>) -> Site {
+    Site(self.path, TypeCtx(...self.ctx, params: self.ctx.params.addAll(params.map(param => param.name))))
+  }
+
+  func type(t: TypeExpr) -> Type {
+    match toType(t, self.ctx) {
+      Ok(let found) => found
+      Err(_) => TyError
+    }
+  }
+
+  func types(list: Array<TypeExpr>) -> Array<Type> { list.map(t => self.type(t)) }
+
+  func traitBound(named: NamedType) -> Option<TraitBound> {
+    match lookupUpper(named, self.ctx) {
+      None => None
+      Some(let sym) => Some(TraitBound(typeKey(sym), self.types(named.args)))
+    }
+  }
+
+  func optBound(named: Option<NamedType>) -> Option<TraitBound> {
+    match named {
+      None => None
+      Some(let found) => self.traitBound(found)
+    }
+  }
+
+  // Description of type parameters; self already has them in scope.
+  func typeParamInfos(params: Array<TypeParam>) -> Array<TypeParamInfo> {
+    params.map(param => TypeParamInfo(param.name, param.bounds.filterMap(bound => self.traitBound(bound))))
+  }
+
+  func paramInfos(params: Array<Param>) -> Array<ParamInfo> {
+    params.map(param => ParamInfo(param.name, self.type(param.type), param.isMut))
+  }
+
+  func sig(decl: FuncDecl) -> FuncSig {
+    let inner = self.withParams(decl.typeParams)
+    let result = match decl.result {
+      Some(let t) => inner.type(t)
+      None => builtin("Unit")
+    }
+    FuncSig(decl.name, inner.typeParamInfos(decl.typeParams), inner.paramInfos(decl.params), result, decl.pos, decl.isAsync, decl.params.map(p => p.default), self.path)
+  }
+
+  // Type of a constant without an annotation: a literal or a constructor with a full type (C11).
+  func constType(value: Expr) -> Type {
+    match value.kind {
+      EInt(_) => builtin("Int")
+      EFloat(_) => builtin("Float")
+      EChar(_) => builtin("Char")
+      EStr(_) => builtin("String")
+      EBool(_) => builtin("Bool")
+      EUnary("-", let inner) => self.constType(inner)
+      _ => match constTypeExpr(value) {
+        Some(let t) => self.type(t)
+        None => TyError
+      }
+    }
+  }
+}
+
+// Written type in a constant without an annotation, when its value is a constructor.
+func constTypeExpr(value: Expr) -> Option<TypeExpr> {
+  match value.kind {
+    EUnary("-", let inner) => constTypeExpr(inner)
+    ECall(let callee, let typeArgs, _) => match callee.kind {
+      EUpper(let name) => Some(TName(NamedType(None, name, typeArgs, callee.pos)))
+      _ => None
+    }
+    _ => None
+  }
+}
+
+// Collected declarations and diagnostics. Each method returns Collected extended
+// with what it found.
+struct Collected {
+  structs: Map<String, StructInfo>
+  enums: Map<String, EnumInfo>
+  traits: Map<String, TraitInfo>
+  funcs: Map<String, FuncSig>
+  consts: Map<String, Type>
+  impls: List<ImplInfo>
+  diags: List<Diagnostic>
+}
+
+impl Collected {
+  func fail(code: String, message: String, pos: Pos, site: Site) -> Collected {
+    Collected(...self, diags: self.diags.append(Diagnostic(code, message, site.ctx.file, pos.line, pos.column)))
+  }
+
+  // --- diagnostics of written types ---
+
+  func typeProblem(t: TypeExpr, site: Site) -> Collected {
+    match toType(t, site.ctx) {
+      Ok(_) => self
+      Err(let d) => Collected(...self, diags: self.diags.append(d))
+    }
+  }
+
+  func typeProblems(list: Array<TypeExpr>, site: Site) -> Collected {
+    let! collected = self
+    for let t in list { collected = collected.typeProblem(t, site) }
+    collected
+  }
+
+  func optTypeProblem(t: Option<TypeExpr>, site: Site) -> Collected {
+    match t {
+      Some(let found) => self.typeProblem(found, site)
+      None => self
+    }
+  }
+
+  func boundProblems(named: NamedType, site: Site) -> Collected {
+    let checked = self.typeProblems(named.args, site)
+    match lookupUpper(named, site.ctx) {
+      None => checked
+      Some(let sym) => {
+        let want = site.ctx.arities.get(typeKey(sym), default: 0)
+        if want != named.args.size() {
+          checked.fail("E0301", "trait ${named.name} has ${want} type parameters, given: ${named.args.size()}", named.pos, site)
+        } else {
+          checked
+        }
+      }
+    }
+  }
+
+  func optBoundProblems(named: Option<NamedType>, site: Site) -> Collected {
+    match named {
+      Some(let found) => self.boundProblems(found, site)
+      None => self
+    }
+  }
+
+  func typeParamProblems(params: Array<TypeParam>, site: Site) -> Collected {
+    let! collected = self
+    for let param in params {
+      for let bound in param.bounds { collected = collected.boundProblems(bound, site) }
+    }
+    collected
+  }
+
+  func paramProblems(params: Array<Param>, site: Site) -> Collected {
+    let! collected = self
+    for let param in params { collected = collected.typeProblem(param.type, site) }
+    collected
+  }
+
+  func sigProblems(decl: FuncDecl, site: Site) -> Collected {
+    let inner = site.withParams(decl.typeParams)
+    let! checked = self.typeParamProblems(decl.typeParams, inner).paramProblems(decl.params, inner).optTypeProblem(decl.result, inner)
+    // Default values only at the end of the list: positional arguments then have no gaps.
+    let! optional = false
+    for let param in decl.params {
+      match {
+        when param.default != None => { optional = true }
+        when optional => { checked = checked.fail("E0324", "parameter ${param.name} has no default value, but stands after a parameter that has one", decl.pos, inner) }
+        _ => {}
+      }
+    }
+    checked
+  }
+
+  // --- declarations ---
+
+  func declaration(item: Item, site: Site) -> Collected {
+    match item {
+      IConst(_, let decl) => {
+        let written = match decl.type {
+          Some(let t) => Some(t)
+          None => constTypeExpr(decl.value)
+        }
+        let found = match decl.type {
+          Some(let t) => site.type(t)
+          None => site.constType(decl.value)
+        }
+        let checked = self.optTypeProblem(written, site)
+        Collected(...checked, consts: checked.consts.set("${site.path}:${decl.name}", found))
+      }
+      IFunc(_, let decl) => {
+        let checked = self.sigProblems(decl, site)
+        Collected(...checked, funcs: checked.funcs.set("${site.path}:${decl.name}", site.sig(decl)))
+      }
+      IStruct(_, let decl) => {
+        let inner = site.withParams(decl.typeParams)
+        let key = "${site.path}:${decl.name}"
+        let fields = decl.fields.map(field => FieldInfo(field.name, inner.type(field.type), field.default != None, isPub: field.isPub))
+        let! checked = self.typeParamProblems(decl.typeParams, inner)
+        for let field in decl.fields { checked = checked.typeProblem(field.type, inner) }
+        let info = StructInfo(...StructInfo(key, decl.name, decl.typeParams.map(param => param.name), fields, None), isFast: decl.isFast)
+        Collected(...checked, structs: checked.structs.set(key, info))
+      }
+      IEnum(_, let decl) => {
+        let inner = site.withParams(decl.typeParams)
+        let key = "${site.path}:${decl.name}"
+        let variants = decl.variants.map(variant => VariantInfo(variant.name, inner.types(variant.types)))
+        let! checked = self.typeParamProblems(decl.typeParams, inner)
+        for let variant in decl.variants { checked = checked.typeProblems(variant.types, inner) }
+        Collected(...checked, enums: checked.enums.set(key, EnumInfo(key, decl.name, decl.typeParams.map(param => param.name), variants)))
+      }
+      ITrait(_, let decl) => {
+        let inner = site.withParams(decl.typeParams)
+        let key = "${site.path}:${decl.name}"
+        let sigs = decl.sigs.map(one => inner.sig(one))
+        let statics = decl.statics.map(one => inner.sig(one))
+        let! checked = self.typeParamProblems(decl.typeParams, inner)
+        for let one in decl.sigs { checked = checked.sigProblems(one, inner) }
+        for let one in decl.statics { checked = checked.sigProblems(one, inner) }
+        Collected(...checked, traits: checked.traits.set(key, TraitInfo(key, decl.name, decl.typeParams.map(param => param.name), sigs, statics)))
+      }
+      IImpl(_) => self
+    }
+  }
+
+  func implDecl(decl: ImplDecl, site: Site) -> Collected {
+    let inner = site.withParams(decl.typeParams)
+    let traitRef = inner.optBound(decl.traitRef)
+    let target = inner.type(TName(decl.target))
+    let head = self.typeParamProblems(decl.typeParams, inner).optBoundProblems(decl.traitRef, inner).typeProblem(TName(decl.target), inner)
+    let! checked = head
+    for let member in decl.members {
+      checked = match member {
+        MFunc(let f) => checked.sigProblems(f, inner)
+        MStatic(let f) => {
+          let one = checked.sigProblems(f, inner)
+          // An impl of a trait holds only the static functions the trait declares (M74).
+          let declared = match traitRef {
+            Some(let bound) => match one.traits.find(bound.key) {
+              Some(let info) => info.statics.any(s => s.name == f.name)
+              None => true
+            }
+            None => true
+          }
+          if declared {
+            one
+          } else {
+            one.fail("E0322", "the trait has no static function ${f.name}; an impl of a trait contains only what the trait declares", f.pos, inner)
+          }
+        }
+        MInit(let params, _, let pos) => {
+          let one = checked.paramProblems(params, inner)
+          match one.structs.find(orEmpty(targetKey(target))) {
+            Some(let info) => Collected(...one, structs: one.structs.set(info.key, StructInfo(...info, initParams: Some(inner.paramInfos(params)))))
+            _ => one.fail("E0320", "init is allowed only in an impl for a struct", pos, inner)
+          }
+        }
+      }
+    }
+    // A method is called from other modules when it is pub (M191); those a trait declares
+    // are as public as the trait.
+    let none: List<FuncSig> = Empty
+    let! methods: List<FuncSig> = none
+    for let member in decl.members {
+      methods = match member {
+        MFunc(let f) => methods.append(FuncSig(...inner.sig(f), isPub: f.isPub || traitRef != None))
+        _ => methods
+      }
+    }
+    let! statics = none
+    for let member in decl.members {
+      statics = match member {
+        MStatic(let f) => statics.append(FuncSig(...inner.sig(f), isPub: f.isPub || traitRef != None))
+        _ => statics
+      }
+    }
+    let info = ImplInfo(site.path, inner.typeParamInfos(decl.typeParams), traitRef, target, Array.fromList(methods), Array.fromList(statics))
+    Collected(...checked, impls: checked.impls.append(info))
+  }
+
+  // impl Trait for T: exactly the trait's methods, with signatures after substituting Self.
+  func conformance(source: Source, site: Site) -> Collected {
+    let mine = Array.fromList(self.impls).filter(one => one.module == site.path)
+    let decls = implDecls(source.ast.items)
+    let! collected = self
+    for let pair in Array.zip(mine, decls) { collected = collected.conforms(pair.left, pair.right, site) }
+    collected
+  }
+
+  func conforms(info: ImplInfo, decl: ImplDecl, site: Site) -> Collected {
+    let bound = match info.traitRef {
+      Some(let found) => found
+      None => TraitBound("", [])
+    }
+    match self.traits.find(bound.key) {
+      None => self
+      Some(let wanted) when wanted.key == eqKey => self.fail("E0359", "Eq has no impl: a type has Eq when it has ==", decl.pos, site)
+      Some(let wanted) => {
+        // Self and the trait's parameters replaced by the types from the impl header.
+        let selfType = typeArgs(wanted.params, bound.args).set("Self", info.target)
+        let! matched = self
+        for let want in wanted.sigs {
+          matched = match info.methods.filter(m => m.name == want.name).at(0) {
+            None => matched.fail("E0312", "impl ${wanted.name} has no method ${want.name}", decl.pos, site)
+            Some(let found) => {
+              let sameParams = found.params == want.params.map(p => ParamInfo(p.name, substitute(p.type, selfType), p.isMut))
+              let sameResult = found.result == substitute(want.result, selfType)
+              if !sameParams || !sameResult || found.isAsync != want.isAsync || found.typeParams.size() != want.typeParams.size() {
+                matched.fail("E0312", "method ${want.name} has a different signature than in trait ${wanted.name}", found.pos, site)
+              } else {
+                matched
+              }
+            }
+          }
+        }
+        for let want in wanted.statics {
+          matched = match info.statics.filter(m => m.name == want.name).at(0) {
+            None => matched.fail("E0312", "impl ${wanted.name} has no static function ${want.name}", decl.pos, site)
+            Some(let found) => {
+              let sameParams = found.params == want.params.map(p => ParamInfo(p.name, substitute(p.type, selfType), p.isMut))
+              let sameResult = found.result == substitute(want.result, selfType)
+              if !sameParams || !sameResult || found.isAsync != want.isAsync || found.typeParams.size() != want.typeParams.size() {
+                matched.fail("E0312", "static function ${want.name} has a different signature than in trait ${wanted.name}", found.pos, site)
+              } else {
+                matched
+              }
+            }
+          }
+        }
+        let! collected = matched
+        for let found in info.methods {
+          collected = if wanted.sigs.filter(s => s.name == found.name).size() == 0 {
+            collected.fail("E0312", "trait ${wanted.name} has no method ${found.name}", found.pos, site)
+          } else {
+            collected
+          }
+        }
+        collected
+      }
+    }
+  }
+}
+
+// Methods of a type: impl numbers, and along the way repeated names (also with fields).
+struct MethodTable {
+  seen: Set<String>
+  methods: Map<String, Array<Int>>
+  diags: List<Diagnostic>
+}
+
+impl MethodTable {
+  // A static function from a trait impl: the same name may come back in an impl of the same trait
+  // with other arguments (impl From<A> for X and impl From<B> for X); the call then chooses
+  // by the argument type. With nothing else the name repeats.
+  func addShared(key: String, method: FuncSig, bound: TraitBound, fields: Array<String>, file: String) -> MethodTable {
+    let name = "${key}.${method.name}"
+    let exact = "${name}#${showType(TyCon(bound.key, bound.args))}"
+    let owner = "${name}#of ${bound.key}"
+    let other = self.seen.contains("${name}#trait") && !self.seen.contains(owner)
+    let diags = if self.seen.contains(name) || self.seen.contains(exact) || other || fields.filter(f => f == method.name).size() > 0 {
+      self.diags.append(Diagnostic("E0321", "the type already has a method, static function or field named ${method.name}", file, method.pos.line, method.pos.column))
+    } else {
+      self.diags
+    }
+    MethodTable(self.seen.add(exact).add(owner).add("${name}#trait"), self.methods, diags)
+  }
+
+  func add(key: String, method: FuncSig, fields: Array<String>, file: String) -> MethodTable {
+    let name = "${key}.${method.name}"
+    let diags = if self.seen.contains(name) || self.seen.contains("${name}#trait") || fields.filter(f => f == method.name).size() > 0 {
+      self.diags.append(Diagnostic("E0321", "the type already has a method, static function or field named ${method.name}", file, method.pos.line, method.pos.column))
+    } else {
+      self.diags
+    }
+    MethodTable(self.seen.add(name), self.methods, diags)
+  }
+
+  func listImpl(index: Int, info: ImplInfo, structs: Map<String, StructInfo>) -> MethodTable {
+    match targetKey(info.target) {
+      None => self
+      Some(let key) => {
+        let fields = match structs.find(key) {
+          Some(let found) => found.fields.map(f => f.name)
+          None => []
+        }
+        let listed = MethodTable(...self, methods: self.methods.set(key, self.methods.get(key, default: []).append(index)))
+        let! table = listed
+        for let method in info.methods { table = table.add(key, method, fields, "${info.module}.yolo") }
+        for let method in info.statics {
+          table = match info.traitRef {
+            Some(let bound) => table.addShared(key, method, bound, fields, "${info.module}.yolo")
+            None => table.add(key, method, fields, "${info.module}.yolo")
+          }
+        }
+        table
+      }
+    }
+  }
+}
+
+func implDecls(items: Array<Item>) -> Array<ImplDecl> {
+  items.filterMap(item => match item {
+    IImpl(let decl) => Some(decl)
+    _ => None
+  })
+}
+
+// Type parameters bound to the given arguments.
+func typeArgs(names: Array<String>, args: Array<Type>) -> Map<String, Type> {
+  let! map: Map<String, Type> = mapOf([])
+  for let pair in Array.zip(names, args) { map.set!(pair.left, pair.right) }
+  map
+}
+
+// Number of type parameters of every struct, enum and trait of the program.
+func typeArities(program: Program) -> Map<String, Int> {
+  let! arities = [":Array": 1, ":Vector": 1, ":Actor": 1, ":Future": 1]
+  for let source in program.sources {
+    for let item in source.ast.items {
+      arities = match item {
+        IStruct(_, let decl) => arities.set("${source.path}:${decl.name}", decl.typeParams.size())
+        IEnum(_, let decl) => arities.set("${source.path}:${decl.name}", decl.typeParams.size())
+        ITrait(_, let decl) => arities.set("${source.path}:${decl.name}", decl.typeParams.size())
+        _ => arities
+      }
+    }
+  }
+  arities
+}
+
+// Declarations together with errors: what could be collected serves tools also when
+// some declaration is invalid.
+pub struct Collection {
+  decls: Decls
+  diags: Array<Diagnostic>
+}
+
+pub func collectAll(program: Program) -> Collection {
+  let arities = typeArities(program)
+  let empty = Scope(mapOf([]), mapOf([]), mapOf([]))
+  let sites = program.sources.map(source => Site(
+    source.path,
+    TypeCtx(program.scopes.get(source.path, default: empty), program.owns, arities, setOf([]), source.file)
+  ))
+  let! builtins: List<ImplInfo> = Empty
+  for let info in builtinImpls() { builtins.append!(info) }
+  let start = Collected(
+    structs: mapOf([]), enums: mapOf([]), traits: mapOf([]), funcs: mapOf([]), consts: mapOf([]),
+    impls: builtins, diags: Empty
+  )
+  let! declared = start
+  for let pair in Array.zip(program.sources, sites) {
+    for let item in pair.left.ast.items { declared = declared.declaration(item, pair.right) }
+  }
+  let! implemented = declared
+  for let pair in Array.zip(program.sources, sites) {
+    for let item in pair.left.ast.items {
+      implemented = match item {
+          IImpl(let decl) => implemented.implDecl(decl, pair.right)
+          _ => implemented
+        }
+    }
+  }
+  let! done = implemented
+  for let pair in Array.zip(program.sources, sites) { done = done.conformance(pair.left, pair.right) }
+  // At the end, so that the impl numbers from the source stay the same: impls of trait objects.
+  let! withObjects = done.impls
+  for let key in done.traits.keys() {
+    match done.traits.find(key) {
+      Some(let info) when objectSafe(info) => withObjects.append!(objectImpl(info))
+      _ => {}
+    }
+  }
+  let impls = Array.fromList(withObjects)
+  let! table = MethodTable(setOf([]), mapOf([]), done.diags)
+  for let info in impls.enumerate() { table = table.listImpl(info.index, info.item, done.structs) }
+  Collection(Decls(done.structs, done.enums, done.traits, done.funcs, done.consts, impls, table.methods, arities), Array.fromList(table.diags))
+}
+
+pub func collect(program: Program) -> Result<Decls, Array<Diagnostic>> {
+  let found = collectAll(program)
+  match found.diags.size() { 0 => Ok(found.decls), _ => Err(found.diags) }
+}

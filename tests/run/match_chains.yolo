@@ -1,0 +1,51 @@
+// A match of many constants: the JIT jumps through a table (jit/opt/switch, M489).
+enum Op { Load, Store, Add, Sub, Mul, Div, Jump, Call, Ret, Halt }
+
+func cost(op: Op) -> Int {
+  match op {
+    Load => 3
+    Store => 4
+    Add => 1
+    Sub => 1
+    Mul => 5
+    Div => 20
+    Jump => 2
+    Call => 10
+    _ => 0
+  }
+}
+
+func named(n: Int) -> String {
+  match n {
+    0 => "zero"
+    1 => "one"
+    2 => "two"
+    3 => "three"
+    5 => "five"
+    8 => "eight"
+    13 => "thirteen"
+    _ => "other"
+  }
+}
+
+func step(n: Int, total!: Int) -> Unit {
+  match n {
+    10 => { total += 1 }
+    11 => { total += 10 }
+    12 => { total += 100 }
+    14 => { total *= 2 }
+    15 => { total -= 7 }
+    _ => {}
+  }
+}
+
+pub func main() -> Unit {
+  let ops = [Load, Store, Add, Sub, Mul, Div, Jump, Call, Ret, Halt]
+  let! sum = 0
+  for let op in ops { sum += cost(op) }
+  print("cost ${sum}")
+  print(Array.generate(16, i => named(i - 1)).join(" "))
+  let! total = 0
+  for let n in 8..18 { step(n, total!) }
+  print("total ${total}")
+}

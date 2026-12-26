@@ -1,0 +1,29 @@
+// Vector.at, slice and pasteWithin (M348): an element or None, a range as an array, and
+// a range moved within the vector, up or down, overlapping; a copy keeps its elements.
+import std/test.{expect}
+
+test "at and slice" {
+  let v: Vector<Int> = Vector.fromArray([0, 1, 2, 3, 4, 5, 6])
+  expect(v.at(0) == Some(0))
+  expect(v.at(6) == Some(6))
+  expect(v.at(7) == None)
+  expect(v.at(-1) == None)
+  expect(v.slice(2, 5) == [2, 3, 4])
+  expect(v.slice(3, 3).size() == 0)
+}
+
+test "paste within, up and down, overlapping" {
+  let! v: Vector<Int> = Vector.fromArray([0, 1, 2, 3, 4, 5, 6])
+  let kept = v.copy()
+  // Up, overlapping: the last element first.
+  Vector.pasteWithin(v!, 2, 0, 4)
+  expect(v.toArray() == [0, 1, 0, 1, 2, 3, 6])
+  expect(kept.toArray() == [0, 1, 2, 3, 4, 5, 6])
+  // Down, overlapping.
+  Vector.pasteWithin(v!, 0, 3, 7)
+  expect(v.toArray() == [1, 2, 3, 6, 2, 3, 6])
+  let! names: Vector<String> = Vector.fromArray(["a", "b", "c"])
+  Vector.pasteWithin(names!, 1, 0, 2)
+  expect(names.toArray() == ["a", "a", "b"])
+  expect(names.at(2) == Some("b"))
+}

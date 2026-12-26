@@ -1,0 +1,15 @@
+// M109: only a task that waits on forever() keeps the program alive. A bare future
+// nobody waits on, and a loser in first, do not: the program ends on its own.
+import std/task.{first, forever}
+import std/test.{expect}
+import std/time.{timeout}
+
+async func ready(n: Int) -> Int { n }
+
+test "a future waiting forever loses first and times out" {
+  let never: Future<Int> = forever()
+  let unused: Future<String> = forever()
+  expect((await first([never, ready(1)])) == 1)
+  expect((await first([ready(2), never])) == 2)
+  expect((await timeout(never, 10)) == None)
+}

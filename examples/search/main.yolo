@@ -1,0 +1,206 @@
+// Searches files for lines that contain a text, like a small grep -F.
+//
+//   search [options] <pattern> [paths...]
+//
+// Without paths it reads standard input ("-" also means standard input); with -r
+// and without paths it searches the current directory. Exit code: 0 when a line was
+// found, 1 when none was, 2 when a path could not be read (as in grep).
+import std/args
+import std/env
+import std/fs.{FsError, File, Directory, Other}
+import std/io
+import std/path
+import std/process.{ProcessError, NotFound}
+
+// What to look for and how to show it.
+struct Search {
+  pattern: String               // in lowercase with ignoreCase
+  ignoreCase: Bool
+  invert: Bool
+  numbers: Bool
+  countOnly: Bool
+  namesOnly: Bool
+  limit: Option<Int>            // the most matching lines taken from one source
+  withNames: Bool               // lines start with the source's name
+  recursive: Bool
+}
+
+// What searching gave: matching lines and paths that could not be searched.
+struct Outcome {
+  found: Int
+  failed: Int
+}
+
+impl Outcome {
+  func plus(other: Outcome) -> Outcome { Outcome(self.found + other.found, self.failed + other.failed) }
+}
+
+impl Search {
+  // Whether the line is one to show.
+  func matches(line: String) -> Bool {
+    let text = if self.ignoreCase { line.lower() } else { line }
+    text.contains(self.pattern) != self.invert
+  }
+
+  // Whether found lines are enough for one source.
+  func full(found: Int) -> Bool {
+    if self.namesOnly { found >= 1 } else { found >= (self.limit ?? found + 1) }
+  }
+
+  // Takes line number of source name; prints it when it matches and lines are shown.
+  func take(name: String, number: Int, line: String) -> Bool {
+    let matched = self.matches(line)
+    if matched && !self.countOnly && !self.namesOnly {
+      let prefix = if self.withNames { "${name}:" } else { "" }
+      let at = if self.numbers { "${number}:" } else { "" }
+      print("${prefix}${at}${line}")
+    }
+    matched
+  }
+
+  // The summary of a source after its last line: a count or the name.
+  func finish(name: String, found: Int) -> Outcome {
+    match {
+      when self.countOnly => print(if self.withNames { "${name}:${found}" } else { "${found}" })
+      when self.namesOnly && found > 0 => print(name)
+      _ => {}
+    }
+    Outcome(found, 0)
+  }
+
+  // Searches the lines of a text.
+  func inText(name: String, content: String) -> Outcome {
+    let lines = content.lines()
+    let! found = 0
+    for let i in 0..lines.size() while !self.full(found) {
+      if self.take(name, i + 1, lines.get(i)) { found += 1 }
+    }
+    self.finish(name, found)
+  }
+
+  // Searches standard input line by line, as it arrives.
+  async func inInput() -> Outcome {
+    let name = "(standard input)"
+    let! found = 0
+    let! number = 0
+    while await io.readLine() == Some(let line) && !self.full(found) {
+      number += 1
+      if self.take(name, number, line) { found += 1 }
+    }
+    self.finish(name, found)
+  }
+
+  // Searches a path: a file, or with recursive a directory and everything below it.
+  // Hidden names (starting with ".") inside a directory are skipped; a binary file
+  // (not valid UTF-8 or with a zero byte) is skipped, with a note when it was named.
+  async func inPath(name: String, named: Bool) -> Outcome {
+    match name {
+      "-" => await self.inInput()
+      _ => {
+        match await fs.kind(name) {
+          Err(let error) => failed("${error}")
+          Ok(Directory) => {
+            if self.recursive { await self.inDirectory(name) } else { failed("${name}: is a directory") }
+          }
+          Ok(_) => match await fs.read(name) {
+            Err(let error) => failed("${error}")
+            Ok(let bytes) => match utf8Decode(bytes) {
+              Some(let content) when !content.contains("\0") => self.inText(name, content)
+              _ => {
+                if named { printError("search: ${name}: binary file, skipped") }
+                Outcome(0, 0)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  async func inDirectory(name: String) -> Outcome {
+    match await fs.list(name) {
+      Err(let error) => failed("${error}")
+      Ok(let names) => {
+        let! total = Outcome(0, 0)
+        for let entry in names {
+          if !entry.startsWith(".") { total = total.plus(await self.inPath(path.join(name, entry), false)) }
+        }
+        total
+      }
+    }
+  }
+}
+
+// An error message on standard error; the path counts as failed.
+func failed(message: String) -> Outcome {
+  printError("search: ${message}")
+  Outcome(0, 1)
+}
+
+// Files tracked by git under the paths (all of them without paths).
+async func tracked(paths: Array<String>) -> Result<Array<String>, String> {
+  let listing = ["ls-files", "-z", "--"].concat(paths)
+  match await process.command("git", listing).output() {
+    Err(let error) => match error.kind {
+      NotFound => Err("git is not installed")
+      _ => Err("${error}")
+    }
+    Ok(let out) when !out.exit.success() => Err("git: ${(utf8Decode(out.stderr) ?? "").trim()}")
+    Ok(let out) => match utf8Decode(out.stdout) {
+      Some(let text) => Ok(text.split("\0").filter(one => one != ""))
+      None => Err("git: a file name is not valid UTF-8")
+    }
+  }
+}
+
+pub async func main() -> Unit {
+  let ignoreCase = args.flag("ignore-case", short: Some('i'), help: "ignore the case of ASCII letters")
+  let invert = args.flag("invert-match", short: Some('v'), help: "show lines that do not contain the pattern")
+  let numbers = args.flag("line-number", short: Some('n'), help: "show line numbers")
+  let countOnly = args.flag("count", short: Some('c'), help: "show only the number of matching lines")
+  let namesOnly = args.flag("files-with-matches", short: Some('l'), help: "show only the names of files with a match")
+  let limit = args.option("max-count", short: Some('m'), value: "N", help: "stop a file after N matching lines").parse(text => text.toInt())
+  let recursive = args.flag("recursive", short: Some('r'), help: "search directories and everything below them")
+  let git = args.flag("git", short: Some('g'), help: "search the files tracked by git (under the paths)")
+  let pattern = args.positional("pattern", help: "the text to look for")
+  let paths = args.rest("paths", help: "files to search; - or none: standard input")
+  let cli = args.command("search", [ignoreCase, invert, numbers, countOnly, namesOnly, limit, recursive, git, pattern, paths],
+    help: "Shows the lines of files that contain a text.", version: "search 1.0")
+  let options = cli.parseOrExit(env.args())
+
+  let sources = match options.rest(paths) {
+      let paths when options.flag(git) => match await tracked(paths) {
+       Ok(let files) => files
+       Err(let message) => {
+         printError("search: ${message}")
+         process.exit(2)
+         []
+       }
+     }
+     let paths when paths.size() > 0 => paths
+     _ when options.flag(recursive) => ["."]
+     _ => ["-"]
+  }
+
+  let search = Search(
+    pattern: if options.flag(ignoreCase) { options.value(pattern).lower() } else { options.value(pattern) },
+    ignoreCase: options.flag(ignoreCase),
+    invert: options.flag(invert),
+    numbers: options.flag(numbers),
+    countOnly: options.flag(countOnly),
+    namesOnly: options.flag(namesOnly),
+    limit: options.get(limit),
+    withNames: sources.size() > 1 || options.flag(recursive) || options.flag(git),
+    recursive: options.flag(recursive))
+
+  let! total = Outcome(0, 0)
+  for let source in sources {
+    total = total.plus(await search.inPath(source, true))
+  }
+
+  match {
+    when total.failed > 0 => process.exit(2)
+    when total.found == 0 => process.exit(1)
+    _ => {}
+  }
+}

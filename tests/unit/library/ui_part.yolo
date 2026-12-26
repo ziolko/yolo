@@ -1,0 +1,260 @@
+// A panel's update paints, sends and shows only the part it changed (M588), and the pixels are
+// those of a frame drawn whole.
+import std/ui.{Ui, el, text, span, field, surface}
+import std/ui/item.{Item, svg, canvas, box, line, virtual}
+import std/ui/painter.{Painter, Painted}
+import std/ui/defaults.{look}
+import std/ui/remote.{Sized, Taken, Did, Find, Blinked, Keyboard, Frame, Part, fromPainter}
+import std/toolhost.{isPart}
+import std/window.{MouseMoved, Picture, Point, Size}
+import std/json.{parse, JNull}
+import std/time
+import std/test.{expect}
+
+async func screenOf(css: String) -> Ui {
+  match await ui.headless(400, 300, 2, css) {
+    Ok(let screen) => screen
+    Err(let problem) => panic(problem)
+  }
+}
+
+func spark(step: Int) -> Item {
+  canvas("div#spark", 104.0, 22.0, [box(0.0, 0.0, 104.0, 22.0, 0xEEF2FFFF, radius: 4.0), line([2.0, 3.0, 50.0, (step * 5 % 19).toFloat(), 100.0, 18.0], 0x4F46E5FF)])
+}
+
+// A frame as [what of it was sent, whether what the painter has is what a whole drawing gives].
+struct Seen {
+  part: Option<Part>
+  same: Bool
+}
+
+struct Bench {
+  painter: Painter
+  app: Ui
+}
+
+let appCss = "#s { position: absolute; left: 7px; top: 11px; width: 400px; height: 300px }"
+
+async func benchOf(css: String, view: Item) -> Bench {
+  let! painter = Painter(await screenOf("${look} .view { line-height: 20px } ${css}"))
+  painter.listen!()
+  painter.came!(Sized(400, 300, 2))
+  painter.show!(view, 0)
+  let! app = await screenOf(appCss)
+  app.draw!(el("div", [surface("div#s", [])]))
+  let! bench = Bench(painter, app)
+  bench.sent!()
+  bench
+}
+
+impl Bench {
+  // The next frame goes to the app, which takes it.
+  func sent!() -> Option<Part> {
+    let part = self.carried!()
+    self.painter.came!(Taken)
+    part
+  }
+
+  func carried!() -> Option<Part> {
+    let frame = self.painter.frame!()?
+    let part = Part(frame.x, frame.y, frame.part.width, frame.part.height)
+    let of = Size(frame.width, frame.height)
+    if part.width == of.width && part.height == of.height { self.app.setPicture!("s", frame.part) } else { self.app.setPart!("s", frame.part, part.x, part.y, of) }
+    Some(part)
+  }
+
+  // Whether the painter's last frame, and the app's, are to the pixel what they are when all
+  // is drawn anew.
+  func same() -> Bool {
+    let painted = self.painter.ui.canvas.pixels
+    let! whole = self.painter
+    whole.ui.draw!(el("div.view", [whole.view]))
+    let shown = self.app.canvas.pixels
+    let! app = self.app
+    let c = whole.ui.canvas
+    app.setPicture!("s", Picture(c.width, c.height, Bytes.fromArray(c.pixels)))
+    app.draw!(el("div", [surface("div#s", [])]))
+    painted.size() > 0 && painted == c.pixels && shown == app.canvas.pixels
+  }
+}
+
+func words(n: Int) -> Array<Item> { Array.generate(n, i => el("div.flex.gap-3", [span("b", "Row ${i}"), span("div", "some words beside it")])) }
+
+test "an update sends the element's place only" {
+  let! b = await benchOf("", el("div", [text("Above"), spark(0), text("Below")]))
+  expect(b.painter.update!("spark", spark(1), 0))
+  let part = b.sent!()
+  expect(part.map(p => p.width * 1000 + p.height) == Some(208044))
+  expect(b.same())
+  // Nothing more to send.
+  expect(b.sent!() == None)
+}
+
+test "what lies behind and over the element is painted with it" {
+  let css = ".under { background: #ffe4e6; padding: 8px; box-shadow: 0 2px 8px #00000055; border-radius: 9px } .over { position: absolute; left: 60px; top: 24px; width: 80px; height: 30px; background: #00ff0055 } .out { position: absolute; left: 90px; top: 5px; width: 4px; height: 60px; background: red }"
+  let view = el("div.under", [spark(0), el("div.over", [el("div.out", []), text("words over it")]), text("Below")])
+  let! b = await benchOf(css, view)
+  for let i in 1..6 {
+    b.painter.update!("spark", spark(i), 0)
+    expect(b.sent!().map(p => p.height < 100) == Some(true))
+    expect(b.same())
+  }
+}
+
+test "an element under a tooltip" {
+  let page: (Int) -> Item = i => el("div", [spark(i), span("button", "Go").tip("A tooltip that is wide enough to lie over the picture above it").on("go")])
+  // At the bottom, so that the tooltip is above the button.
+  let! b = await benchOf(".view { justify-content: flex-end }", page(0))
+  let at = b.painter.ui.spot("go") ?? panic("no button")
+  b.painter.came!(Did(MouseMoved(at)))
+  b.sent!()
+  await time.sleep(450)
+  b.painter.came!(Blinked)
+  expect(b.sent!().map(p => p.width) == Some(800))
+  let tip = b.painter.ui.tipBox
+  let place = b.painter.ui.place("spark")
+  expect(tip.w > 0.0 && place.map(p => p.cut(tip).w > 0.0 && p.cut(tip).h > 0.0) == Some(true))
+  b.painter.update!("spark", spark(3), 0)
+  expect(b.sent!().map(p => p.height) == Some(44))
+  expect(b.painter.ui.tipBox == tip)
+  expect(b.same())
+}
+
+test "inside a scroller, partly out of sight, and out of it" {
+  let! b = await benchOf("", el("div#list", words(4).append(spark(0)).concat(words(30))).css("height: 160px; overflow: auto; border: 1px solid #888"))
+  b.painter.update!("spark", spark(1), 0)
+  expect(b.sent!().map(p => p.height) == Some(44))
+  expect(b.same())
+  let top = b.painter.ui.place("spark").map(p => p.y.toInt()) ?? 0
+  let edge = b.painter.ui.place("list").map(p => p.y.toInt()) ?? 0
+  b.painter.scrollTo!("list", top - edge + 12, 0)
+  expect(b.sent!().map(p => p.height) == Some(600))
+  b.painter.update!("spark", spark(2), 0)
+  let seen = b.sent!().map(p => p.height) ?? 0
+  expect(seen > 0 && seen < 44)
+  expect(b.same())
+  // Above the scroller's edge: nothing to send.
+  b.painter.scrollTo!("list", top - edge + 60, 0)
+  b.sent!()
+  b.painter.update!("spark", spark(3), 0)
+  expect(b.sent!() == None)
+  expect(b.same())
+  // Back in sight it is as it was updated.
+  b.painter.scrollTo!("list", 0, 0)
+  expect(b.sent!().map(p => p.height) == Some(600))
+  expect(b.same())
+}
+
+test "all of it when more than the element changed" {
+  let note: (String) -> Item = t => span("div#note", t)
+  let! b = await benchOf("", el("div.flex.flex-col", [note("one line"), spark(0), el("div.flex", [span("span#in", "a"), text("beside")])]))
+  // Taller: what is below moves.
+  b.painter.update!("note", span("div#note", "two lines").css("height: 60px"), 0)
+  expect(b.sent!().map(p => p.width * 1000 + p.height) == Some(800600))
+  expect(b.same())
+  // A new view, also with an update.
+  b.painter.show!(el("div", [spark(4), text("new")]), 0)
+  b.painter.update!("spark", spark(5), 0)
+  expect(b.sent!().map(p => p.width) == Some(800))
+  expect(b.same())
+}
+
+test "updates that wait for a frame to be taken go together" {
+  let wide = canvas("div#two", 50.0, 20.0, [box(0.0, 0.0, 50.0, 20.0, 0xFF0000FF)])
+  let! b = await benchOf("", el("div", [spark(0), wide, text("Below")]))
+  b.painter.update!("spark", spark(1), 0)
+  expect(b.carried!() != None)
+  b.painter.update!("spark", spark(2), 0)
+  b.painter.update!("two", canvas("div#two", 50.0, 20.0, [box(0.0, 0.0, 50.0, 20.0, 0x0000FFFF)]), 0)
+  expect(b.carried!() == None)
+  b.painter.came!(Taken)
+  expect(b.sent!().map(p => p.width * 1000 + p.height) == Some(208084))
+  expect(b.same())
+  // All of it became due meanwhile.
+  b.painter.update!("spark", spark(3), 0)
+  expect(b.carried!() != None)
+  b.painter.update!("spark", spark(4), 0)
+  b.painter.show!(el("div", [text("Up"), spark(4)]), 0)
+  b.painter.came!(Taken)
+  expect(b.sent!().map(p => p.width) == Some(800))
+  expect(b.same())
+  // Drawn to find something, and not sent then.
+  b.painter.update!("spark", spark(5), 0)
+  b.painter.came!(Find("go"))
+  b.painter.update!("spark", spark(6), 0)
+  expect(b.sent!().map(p => p.height) == Some(44))
+  expect(b.same())
+}
+
+test "any update is, to the pixel, a frame drawn whole" {
+  let css = ".card { border: 1px solid #ccc; border-radius: 8px; padding: 6px; box-shadow: 0 1px 6px #0004 } .tag { position: absolute; right: -6px; top: -5px; background: #0a0; color: white; padding: 1px 4px; border-radius: 9px } .slant { font-style: italic } .half { opacity: 0.5 }"
+  let kinds: Array<(Int) -> Item> = [
+    i => span("div#x", "Text number ${i}, slanted").cls("slant"),
+    i => el("div.card#x", [text("Card ${i}"), span("div.tag", "${i % 10}")]).css("position: relative; height: 40px"),
+    i => span("div#x", "words that do not fit in their box ${i}").css("width: 60px; height: 18px; white-space: nowrap"),
+    i => el("div#x", [spark(i)]).css("height: 30px; background: #abcdef80").cls("half"),
+    i => svg("div#x", 30.75, 20.75, `<svg viewBox="0 0 10 10"><path d="M0 0H10V10H${i % 9}Z" fill="#a0f"/></svg>`).css("margin: 0.25px 0 0 0.25px"),
+    i => field("input#x", "Type", value: "value ${i}"),
+    i => el("div#x", words(9)).css("height: 50px; overflow: auto; background: #${i % 9}ff"),
+    i => el("div#x", [span("b", "bold ${i}"), text(" and "), span("i", "not")]).css("padding: 3px; background: linear-gradient(red, blue)")
+  ]
+  let! parts = 0
+  for let kind in kinds.enumerate() {
+    let make = kind.item
+    let view = el("div.flex.flex-col.gap-1", [text("Over"), el("div.half", [make(0), span("div", "Under it, close").css("margin-top: -6px")]), virtual("div#v", 200.0, 900.0, 0.0, 0.0, [text("part")]).css("height: 40px")])
+    let! b = await benchOf(css, view)
+    for let i in 1..7 {
+      b.painter.update!("x", make(i), 0)
+      if i == 4 { b.painter.scrollTo!("v", 30, 0) }
+      let part = b.sent!()
+      if part.map(p => p.width < 800 || p.height < 600) == Some(true) { parts += 1 }
+      expect(b.same())
+    }
+  }
+  // Most of them did not draw everything.
+  expect(parts >= 30)
+}
+
+test "a blinking caret paints its field only" {
+  let view = el("div", [text("Above"), field("input.input#words", "Words"), field("input.input#other", "Other")].concat(words(8)))
+  let! b = await benchOf(".input { width: 200px; border: 1px solid #ccc; padding: 4px }", view)
+  // No field has the focus: nothing blinks.
+  b.painter.came!(Keyboard(true))
+  let first = b.sent!()
+  b.painter.came!(Blinked)
+  expect(b.sent!() == None)
+  b.painter.focus!("words", 0, false)
+  b.painter.setTexts!(mapOf([Entry("words", "some words")]))
+  let second = b.sent!()
+  for let i in 0..3 {
+    b.painter.came!(Blinked)
+    expect(b.sent!().map(p => p.height < 100 && p.width < 450) == Some(true))
+    expect(b.same())
+  }
+  // With an update at the same time, and with a new view.
+  b.painter.came!(Blinked)
+  b.painter.show!(el("div", [text("New"), field("input.input#words", "Words")]), 0)
+  expect(b.sent!().map(p => p.width) == Some(800))
+  expect(b.same())
+}
+
+test "the app takes a tool's part only where it can be" {
+  let! screen = await screenOf(appCss)
+  screen.draw!(el("div", [surface("div#s", [])]))
+  let dot = Picture(2, 2, Bytes.fromArray(Array.filled(16, 9.toByte())))
+  // No picture yet, another size, outside, and too few pixels.
+  screen.setPart!("s", dot, 0, 0, Size(20, 20))
+  screen.setPicture!("s", Picture(20, 20, Bytes.fromArray(Array.filled(1600, 200.toByte()))))
+  let before = screen.image()
+  screen.setPart!("s", dot, 0, 0, Size(40, 20))
+  for let at in [Point(-1, 0), Point(0, -1), Point(19, 0), Point(0, 19), Point(9223372036854775807, 0)] { screen.setPart!("s", dot, at.x, at.y, Size(20, 20)) }
+  screen.setPart!("s", Picture(5, 5, dot.pixels), 0, 0, Size(20, 20))
+  expect(screen.image().pixels == before.pixels)
+  screen.setPart!("s", dot, 18, 18, Size(20, 20))
+  expect(screen.image().pixels != before.pixels)
+  let most = 9223372036854775807
+  expect(isPart(Size(20, 20), Part(18, 18, 2, 2)))
+  for let part in [Part(-1, 0, 2, 2), Part(19, 0, 2, 2), Part(0, 0, 0, 2), Part(0, 0, 21, 2), Part(most, 0, 2, 2), Part(1, 0, most, 2), Part(0 - most, 0, most, 2)] { expect(!isPart(Size(20, 20), part)) }
+  expect(!isPart(Size(most, most), Part(0, 0, 2, 2)) && !isPart(Size(65535, 65535), Part(0, 0, 2, 2)))
+  expect(fromPainter(parse("{\"is\":\"frame\",\"at\":[8,9]}").ok() ?? JNull) == None)
+}

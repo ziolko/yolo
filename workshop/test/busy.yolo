@@ -1,0 +1,11 @@
+// A tool that shows a view and then computes without end: it hears nothing of the app.
+import std/grant
+import std/ui/item.{text}
+
+pub async func main() -> Result<Unit, String> {
+  let panel = (await grant.panel())?
+  await panel.show(text("Counting."))
+  let! n = 0
+  while n >= 0 { n = (n + 1) % 1000003 }
+  Ok(())
+}

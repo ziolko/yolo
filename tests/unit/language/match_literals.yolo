@@ -1,0 +1,49 @@
+// patterns: literal, name, _
+import std/test.{expect}
+
+func name(n: Int) -> String {
+  match n {
+    0 => "zero"
+    1 => "one"
+    -1 => "minus one"
+    _ => "many"
+  }
+}
+
+func yesNo(b: Bool) -> String {
+  if b {
+    "yes"
+  } else {
+    "no"
+  }
+}
+
+func language(code: String) -> String {
+  match code {
+    "pl" => "Polish"
+    "en" => "English"
+    let other => "unknown: ${other}"
+  }
+}
+
+test "number literals and the wildcard" {
+  expect(name(0) == "zero")
+  expect(name(1) == "one")
+  expect(name(-1) == "minus one")
+  expect(name(7) == "many")
+}
+
+test "if else on a bool" {
+  expect(yesNo(true) == "yes")
+  expect(yesNo(false) == "no")
+}
+
+test "string literals and a bound name" {
+  expect(language("pl") == "Polish")
+  expect(language("de") == "unknown: de")
+}
+
+test "a match on one line is an expression" {
+  let s: String = match 2 { 1 => "a", 2 => "b", _ => "c" }
+  expect(s == "b")
+}

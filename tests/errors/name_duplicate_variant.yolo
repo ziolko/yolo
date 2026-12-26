@@ -1,0 +1,10 @@
+enum Fruit { Apple, Orange }
+
+enum Color {
+  Red
+  Orange
+}
+
+pub func main() -> Unit {
+  print(1)
+}

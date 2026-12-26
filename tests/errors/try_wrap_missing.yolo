@@ -1,0 +1,15 @@
+enum LoadError {
+  Text(String)
+  Pair(Int, Int)
+}
+
+func parse() -> Result<Int, Int> { Err(1) }
+
+func load() -> Result<Int, LoadError> {
+  let n = parse()?
+  Ok(n)
+}
+
+pub func main() -> Unit {
+  print(1)
+}

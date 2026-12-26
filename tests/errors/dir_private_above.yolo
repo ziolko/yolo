@@ -1,0 +1,6 @@
+// What a directory declares without pub is seen from it and below, not from above (M615).
+import lib/upper.{reach}
+
+pub func main() -> Unit {
+  print("${reach()}")
+}

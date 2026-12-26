@@ -1,0 +1,7 @@
+import lib/hidden.{Mode}
+
+func pick() -> Mode { Fast }
+
+pub func main() -> Unit {
+  print(1)
+}

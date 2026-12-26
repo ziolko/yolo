@@ -1,0 +1,217 @@
+// Small HTTP server: std/net opens a port and starts a separate actor
+// (Session) for each connection.
+import httpd/http.{Request, Parsed, NeedMore, Bad, Ready, Response, parse, render, text}
+import httpd/text.{json}
+import httpd/html.{Node, document, h1, p, ul, li, a, b, code, href, title}
+import imgconv/convert.{formatOf, decode, encode}
+import std/image.{Image}
+import std/net/stream.{Connection, Handler}
+import std/net.{listen}
+import std/env.{args}
+import std/io.{readKey}
+import std/task.{forever}
+import std/time.{timeout}
+
+// Page with a form. The script sends the chosen file as the request body to /info
+// and /convert, the same routes curl uses.
+func page() -> String {
+  `
+  <!doctype html>
+  <meta charset="utf-8">
+  <title>Image converter</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; }
+    form { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; }
+    img { max-width: 100%; border: 1px solid #ccc; margin-top: 1rem; }
+    #status.error { color: #b00020; }
+  </style>
+  <h1>Image converter</h1>
+  <p>A server written in our language. Choose a PNG, QOI, BMP or PPM file:</p>
+  <form id="form">
+    <input type="file" id="file" required>
+    <label>to <select id="to">
+      <option>png</option><option>qoi</option><option>bmp</option><option>ppm</option>
+    </select></label>
+    <button>Convert</button>
+  </form>
+  <p id="status"></p>
+  <p><a id="download" hidden>Download result</a></p>
+  <img id="preview" hidden alt="conversion result">
+  <script>
+    const el = (id) => document.getElementById(id);
+    const say = (message, failed) => {
+      el('status').textContent = message;
+      el('status').className = failed ? 'error' : '';
+    };
+    el('form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const file = el('file').files[0];
+      const to = el('to').value;
+      el('download').hidden = true;
+      el('preview').hidden = true;
+      say('Converting…', false);
+      try {
+        const info = await fetch('/info', { method: 'POST', body: file });
+        if (!info.ok) { say(await info.text(), true); return; }
+        const facts = await info.json();
+        const started = performance.now();
+        const reply = await fetch('/convert?to=' + to, { method: 'POST', body: file });
+        if (!reply.ok) { say(await reply.text(), true); return; }
+        const blob = await reply.blob();
+        const took = Math.round(performance.now() - started);
+        const url = URL.createObjectURL(blob);
+        const name = file.name.replace(/[.][^.]*$/, '') + '.' + to;
+        el('download').href = url;
+        el('download').download = name;
+        el('download').textContent = 'Download ' + name;
+        el('download').hidden = false;
+        if (to === 'png' || to === 'bmp') {
+          el('preview').src = url;
+          el('preview').hidden = false;
+        }
+        say(facts.format.toUpperCase() + ' ' + facts.width + '×' + facts.height + ', ' + file.size + ' B → ' + to.toUpperCase() + ', ' + blob.size + ' B in ' + took + ' ms', false);
+      } catch (error) {
+        say('Could not connect to the server: ' + error.message, true);
+      }
+    });
+  </script>
+
+  `
+}
+
+func contentType(format: String) -> String {
+  match format {
+    "png" => "image/png"
+    "bmp" => "image/bmp"
+    "qoi" => "image/qoi"
+    _ => "image/x-portable-pixmap"
+  }
+}
+
+// Page built as a tree (httpd/html): a list of formats and a greeting from the name
+// parameter. Text from the request enters the tree as a plain String, so it cannot
+// inject tags.
+func formatRow(format: String, preferred: String) -> Node {
+  let mark = if format == preferred { Some(b([" (selected)"])) } else { None }
+  li([code([format]), " — ", contentType(format), mark], attrs: [title("format ${format}")])
+}
+
+func about(request: Request) -> Response {
+  let name = request.query.get("name", default: "world")
+  let preferred = request.query.get("to", default: "png")
+  let formats = ["png", "qoi", "bmp", "ppm"]
+  let page = document("About the server", [
+    h1(["Hello, ", name, "!"]),
+    p(["The server converts images between formats: ", formats.size(), "."]),
+    ul(formats.map(format => formatRow(format, preferred))),
+    p([a(["Back to the converter"], attrs: [href("/")])]),
+  ])
+  Response(200, "text/html; charset=utf-8", page.utf8())
+}
+
+func hello(request: Request) -> Response {
+  text(200, "Hello, ${request.query.get("name", default: "world")}!\n")
+}
+
+func info(request: Request) -> Response {
+  match decode(request.body) {
+    Err(let message) => text(422, "${message}\n")
+    Ok(let image) => {
+      let body = json`{"format":${formatOf(request.body)},"width":${image.width},"height":${image.height},"opaque":${image.isOpaque()}}\n`
+      Response(200, "application/json", body.utf8())
+    }
+  }
+}
+
+func convert(request: Request) -> Response {
+  let format = request.query.get("to", default: "png")
+  match decode(request.body) {
+    Err(let message) => text(422, "${message}\n")
+    Ok(let image) => match encode(image, format) {
+      Ok(let data) => Response(200, contentType(format), data)
+      Err(let message) => text(400, "${message}\n")
+    }
+  }
+}
+
+func route(request: Request) -> Response {
+  match request.method, request.path {
+    "GET", "/" => Response(200, "text/html; charset=utf-8", page().utf8())
+    "GET", "/hello" => hello(request)
+    "GET", "/about" => about(request)
+    "POST", "/info" => info(request)
+    "POST", "/convert" => convert(request)
+    _, "/" | _, "/hello" | _, "/about" | _, "/info" | _, "/convert" => text(405, "method ${request.method} is not supported here\n")
+    _, _ => text(404, "no page ${request.path}\n")
+  }
+}
+
+// Response to what has arrived on the connection so far; None when the request
+// is not complete yet.
+async func answer(input: Bytes) -> Option<Bytes> {
+  match parse(input) {
+    NeedMore => None
+    Bad(let message) => Some(render(text(400, "${message}\n")))
+    Ready(let request) => Some(render(route(request)))
+  }
+}
+
+// Handling of one connection; std/net starts it as a separate actor.
+// One connection is one request: we read until it is complete and respond;
+// std/net closes the connection. There is no state between calls, so the struct is empty.
+// How many milliseconds a connection may stay silent before the server closes it.
+let idleLimit: Int = 30000
+
+struct Session {}
+
+impl Handler for Session {
+  async func handle!(connection: Connection) -> Unit {
+    let limit = 70 * 1024 * 1024
+    let! received = Bytes.empty()
+    let! done = false
+    while !done {
+      // A connection silent for longer than the limit is closed.
+      let chunk = (await timeout(connection.read(65536), idleLimit)) ?? Bytes.empty()
+      received = Bytes.concat([received, chunk])
+      // A failure while handling gives a 500 response instead of a dropped connection.
+      let reply = match await answer(received).recover() {
+        Ok(let found) => found
+        Err(_) => Some(render(text(500, "server error\n")))
+      }
+      match reply {
+        Some(let data) => {
+          let sent = await connection.write(data)
+          done = true
+        }
+        // The other side finished before the end of the request, or the request is too large.
+        None => { done = chunk.size() == 0 || received.size() > limit }
+      }
+    }
+  }
+}
+
+// httpd [port]: listens on 127.0.0.1, on port 8080 by default; port 0 lets the system choose.
+// Waits for the Enter key. Without a keyboard (program without a terminal) it waits forever:
+// the server then runs until the process is killed.
+async func enter() -> Unit {
+  let! pressed = false
+  while !pressed {
+    match await readKey() {
+      Some(let key) => { pressed = key.toInt() == 10 }
+      None => await forever<Unit>()
+    }
+  }
+}
+
+pub async func main() -> Result<Unit, String> {
+  let port = match args().at(0) {
+    Some(let given) => given.toInt() ?? 8080
+    None => 8080
+  }
+  let server = listen("127.0.0.1", port, () => spawn Session()).mapErr(e => "${e}")?
+  print("server listening on http://127.0.0.1:${server.port()}/ (Enter stops)")
+  await enter()
+  server.close()
+  print("server stopped")
+  Ok(())
+}

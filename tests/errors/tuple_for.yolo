@@ -1,0 +1,6 @@
+pub func main() -> Unit {
+  let xs: Array<Int> = [1, 2]
+  for (i, x): Indexed<Int> in xs.enumerate() {
+    print(i + x)
+  }
+}

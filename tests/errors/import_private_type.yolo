@@ -1,0 +1,7 @@
+import lib/hidden
+
+func f(x: hidden.Inner) -> Int { 0 }
+
+pub func main() -> Unit {
+  print(1)
+}

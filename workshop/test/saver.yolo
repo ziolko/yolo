@@ -1,0 +1,43 @@
+// A test tool for Restarting (M614): told that its new code is about to start, it saves
+// what it holds in its own folder, and finds it again at its next start.
+import std/grant.{Folder, Clicked, Restarting, Closed}
+import std/json
+import std/time
+import std/ui/item.{el, span}
+
+struct Held { pub count: Int = 0 }
+
+let label: String = "red"
+
+// What happened, in the tool's own folder: a run's output is gone at its next start.
+async func note(store: Folder, words: String) -> Unit {
+  let before = (await store.readText("log.txt")).ok() ?? ""
+  let written = await store.writeText("log.txt", "${before}${words}\n")
+}
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  let store = (await grant.storage())?
+  let saved: Option<Held> = json.decode((await store.readText("held.json")).ok() ?? "")
+  let! held = saved ?? Held()
+  await note(store, "begun ${label} ${held.count}")
+  while true {
+    await panel.show(el("div.p-4", [span("div#count.text-2xl", "${label} ${held.count}"), span("button#add", "Add").on("add"), span("button#slow", "Slow").on("slow")]))
+    match await panel.next!() {
+      Clicked("add") => {
+        held = Held(count: held.count + 1)
+        await note(store, "${label} ${held.count}")
+      }
+      // From here on it takes longer over its end than YOLO waits.
+      Clicked("slow") => { held = Held(count: 0 - held.count) }
+      Restarting => {
+        if held.count < 0 { await time.sleep(60000) }
+        let written = await store.writeText("held.json", json.encode(held))
+        await note(store, "saved ${held.count}")
+      }
+      Closed => return Ok(())
+      _ => {}
+    }
+  }
+  Ok(())
+}

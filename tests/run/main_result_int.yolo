@@ -1,0 +1,13 @@
+// main can return Result<Unit, Int>: Err(code) ends the program with that exit code and
+// prints nothing; whoever made the code has told the reason (M262).
+func half(n: Int) -> Result<Int, Int> {
+  ensure(n % 2 == 0, 3)?
+  Ok(n / 2)
+}
+
+pub func main() -> Result<Unit, Int> {
+  print(half(8)?)
+  print(half(5)?)
+  print("we never get here")
+  Ok(())
+}

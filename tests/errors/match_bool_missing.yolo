@@ -1,0 +1,7 @@
+// A match on Bool beside other values must cover true and false (M122).
+pub func main() -> Unit {
+  let b = 1 > 0
+  match b, 2 {
+    true, _ => print("a")
+  }
+}

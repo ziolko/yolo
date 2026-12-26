@@ -1,0 +1,11 @@
+ok 1
+panic: boom 3
+failed: boom 3
+panic: message to an actor whose earlier message failed: boom 3
+failed: message to an actor whose earlier message failed: boom 3
+panic: index 5 out of bounds for array of size 2
+failed: index 5 out of bounds for array of size 2
+panic: boom 7
+relayed: boom 7
+panic: message to an actor whose earlier message failed: boom 7
+refused: message to an actor whose earlier message failed: boom 7

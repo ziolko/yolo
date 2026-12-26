@@ -1,0 +1,994 @@
+// Runtime functions written directly as intermediate representation nodes: operations that cannot
+// be written in the language (C31), and the interface with the host (R23).
+//
+// Fixed type numbers: 0 byte array (String and Bytes), 1 i32 array
+// (Array<Char>, Array<Byte>, Array<Bool>), 2 string array.
+// Fixed function numbers: see the list in runtimeFuncs.
+import compiler/ir.{Native, Add64, Const64, ValType, I32, I64, F64, Ref, Flat, Node, Const32, Null, Var, SetVar, Un, Bin, Pick, New, Read, Write, Fresh, At, SetAt, Len, Head, SetHead, CopyItems, MoveItems, Cast, Call, Scope, Repeat, When, Jump, JumpIf, Return, Trap, Do, Drop, Shared, IsNull, Zero32, Le32, Eq32, Ne32, Lt32, LtU32, Gt32, Ge32, GeU32, SameRef, Add32, Sub32, Mul32, And32, Or32, Shl32, ShrU32, GtU64, GeU64, Sub64, Narrow, NarrowIndex, Widen}
+
+pub let bytesType = 0
+pub let charsType = 1
+pub let stringsType = 2
+
+// Host functions (runtime/runtime.cpp) have the first numbers.
+pub let rtPrint = 0
+pub let rtPanic = 1
+pub let rtArgs = 2
+pub let rtProgram = 3
+pub let rtExit = 4
+pub let rtOutput = 5
+pub let rtListen = 6
+pub let rtPort = 7
+pub let rtAccept = 8
+pub let rtReceive = 9
+pub let rtSend = 10
+pub let rtClose = 11
+pub let rtWatch = 12
+pub let rtPoll = 13
+pub let rtReadStart = 14
+pub let rtWriteStart = 15
+pub let rtConnectStart = 16
+pub let rtDone = 17
+pub let rtBytes = 18
+pub let rtNumber = 19
+pub let rtError = 20
+pub let rtFail = 21
+pub let rtKeyboard = 22
+pub let rtSpawn = 23
+pub let rtPost = 24
+pub let rtReply = 25
+pub let rtMore = 26
+pub let rtImmortal = 27
+pub let rtTimer = 28
+pub let rtNow = 29
+pub let rtErrorKind = 30
+pub let rtListStart = 31
+pub let rtKindStart = 32
+pub let rtCreateDirStart = 33
+pub let rtRemoveStart = 34
+pub let rtRemoveAllStart = 35
+pub let rtOutputError = 36
+pub let rtEnv = 37
+pub let rtHome = 38
+pub let rtCurrentDir = 39
+pub let rtProcessStart = 40
+pub let rtInputLine = 41
+pub let rtInputSome = 42
+pub let rtInputEnded = 43
+pub let rtIntText = 44
+pub let rtFloatText = 45
+pub let rtParseFloat = 46
+pub let rtTlsConnectStart = 47
+pub let rtTerminalSize = 48
+pub let rtTerminalRaw = 49
+pub let rtTerminalRestore = 50
+pub let rtWindowOpen = 51
+pub let rtWindowShow = 52
+pub let rtWindowEventStart = 53
+pub let rtWindowTitle = 54
+pub let rtWindowClose = 55
+pub let rtWindowPointer = 56
+pub let rtWindowLayer = 57
+pub let rtRandom = 58
+pub let rtCopied = 59
+pub let rtFailure = 60
+pub let rtRethrow = 61
+pub let rtWindowClipboard = 62
+pub let rtPool = 63
+pub let rtSpawnIn = 64
+pub let rtCores = 65
+pub let rtRenameStart = 66
+pub let rtInfoStart = 67
+pub let rtChildStart = 68
+pub let rtChildWaitStart = 69
+pub let rtJitMemory = 70
+pub let rtJitWrite = 71
+pub let rtJitSymbol = 72
+pub let rtJitCall = 73
+pub let rtJitBecome = 74
+pub let rtAudioOpen = 75
+pub let rtAudioWriteStart = 76
+pub let rtAudioControl = 77
+pub let rtFolderStart = 78
+pub let rtGrantStart = 79
+pub let rtNumbers = 80
+pub let rtFloats = 81
+pub let rtGpuStart = 82
+pub let hostCount = 83
+pub let rtConcat = 83
+pub let rtJoin = 84
+pub let rtChars = 85
+pub let rtFromChars = 86
+pub let rtStrEq = 87
+pub let rtStrCmp = 88
+pub let rtBytesFromArray = 89
+pub let rtBytesNew = 90
+pub let rtBytesSet = 91
+pub let rtBytesLen = 92
+pub let rtBytesGet = 93
+pub let rtUtf8Valid = 94
+pub let rtInit = 95
+pub let rtCount = 96
+
+// Runtime function: parameters, result, local variables, body.
+pub struct RuntimeFunc {
+  index: Int
+  params: Array<ValType>
+  result: ValType
+  locals: Array<ValType>
+  body: Node
+  lends: Bool = false           // the result is borrowed from the first parameter (Body.lends)
+  apart: Bool = false           // never inlined (Body.apart)
+}
+
+func v(i: Int) -> Node { Var(i) }
+
+func c(n: Int) -> Node { Const32(n) }
+
+func add(a: Node, b: Node) -> Node { Bin(Add32, a, b) }
+
+func or(a: Node, b: Node) -> Node { Bin(Or32, a, b) }
+
+func below(a: Node, limit: Int) -> Node { Bin(LtU32, a, c(limit)) }
+
+func incr(index: Int, by: Int) -> Node { SetVar(index, add(v(index), c(by))) }
+
+// Loop over i from 0 to n: the counter and the bound are local variables.
+func count(i: Int, n: Int, body: Array<Node>) -> Node {
+  Do([
+    SetVar(i, c(0)),
+    Scope(None, [Repeat([JumpIf(1, Bin(Ge32, v(i), v(n))), Do(body), incr(i, 1), Jump(0)])])
+  ])
+}
+
+// Copy of the whole string piece at out[at].
+func paste(out: Int, at: Int, piece: Int) -> Node {
+  CopyItems(bytesType, bytesType, [v(out), v(at), v(piece), c(0), Len(v(piece))])
+}
+
+func concat() -> RuntimeFunc {
+  // 0 parts; 1 n, 2 i, 3 total, 4 out, 5 at, 6 piece
+  RuntimeFunc(rtConcat, [Ref(stringsType)], Ref(bytesType), [I32, I32, I32, Ref(bytesType), I32, Ref(bytesType)], Do([
+    SetVar(1, Len(v(0))),
+    count(2, 1, [SetVar(3, add(v(3), Len(At(stringsType, v(0), v(2)))))]),
+    SetVar(4, Fresh(bytesType, v(3))),
+    count(2, 1, [
+      SetVar(6, At(stringsType, v(0), v(2))),
+      paste(4, 5, 6),
+      SetVar(5, add(v(5), Len(v(6))))
+    ]),
+    v(4)
+  ]))
+}
+
+func join() -> RuntimeFunc {
+  // 0 parts, 1 sep; 2 n, 3 i, 4 total, 5 out, 6 at, 7 piece
+  RuntimeFunc(rtJoin, [Ref(stringsType), Ref(bytesType)], Ref(bytesType), [I32, I32, I32, Ref(bytesType), I32, Ref(bytesType)], Do([
+    SetVar(2, Len(v(0))),
+    // One part is the string itself, not a copy of it (M437).
+    When(None, Bin(Eq32, v(2), c(1)), [Return(At(stringsType, v(0), c(0)))], []),
+    count(3, 2, [SetVar(4, add(v(4), Len(At(stringsType, v(0), v(3)))))]),
+    When(None, Bin(Gt32, v(2), c(0)), [SetVar(4, add(v(4), Bin(Mul32, Len(v(1)), Bin(Sub32, v(2), c(1)))))], []),
+    SetVar(5, Fresh(bytesType, v(4))),
+    count(3, 2, [
+      When(None, Bin(Gt32, v(3), c(0)), [paste(5, 6, 1), SetVar(6, add(v(6), Len(v(1))))], []),
+      SetVar(7, At(stringsType, v(0), v(3))),
+      paste(5, 6, 7),
+      SetVar(6, add(v(6), Len(v(7))))
+    ]),
+    v(5)
+  ]))
+}
+
+// Six bits of the continuation byte at offset off relative to i (variable 2).
+func tail(off: Int, shift: Int) -> Node {
+  Bin(Shl32, Bin(And32, At(bytesType, v(0), add(v(2), c(off))), c(0x3F)), c(shift))
+}
+
+func lead(mask: Int, shift: Int) -> Node { Bin(Shl32, Bin(And32, v(6), c(mask)), c(shift)) }
+
+func chars() -> RuntimeFunc {
+  // 0 s; 1 n, 2 i, 3 count, 4 out, 5 k, 6 b, 7 cp
+  RuntimeFunc(rtChars, [Ref(bytesType)], Ref(charsType), [I32, I32, I32, Ref(charsType), I32, I32, I32], Do([
+    SetVar(1, Len(v(0))),
+    count(2, 1, [
+      SetVar(3, add(v(3), Bin(Ne32, Bin(And32, At(bytesType, v(0), v(2)), c(0xC0)), c(0x80))))
+    ]),
+    SetVar(4, Fresh(charsType, v(3))),
+    SetVar(2, c(0)),
+    Scope(None, [Repeat([
+      JumpIf(1, Bin(Ge32, v(2), v(1))),
+      SetVar(6, At(bytesType, v(0), v(2))),
+      When(None, below(v(6), 0x80), [SetVar(7, v(6)), incr(2, 1)], [
+        When(None, below(v(6), 0xE0), [SetVar(7, or(lead(0x1F, 6), tail(1, 0))), incr(2, 2)], [
+          When(None, below(v(6), 0xF0), [SetVar(7, or(or(lead(0x0F, 12), tail(1, 6)), tail(2, 0))), incr(2, 3)], [
+            SetVar(7, or(or(or(lead(0x07, 18), tail(1, 12)), tail(2, 6)), tail(3, 0))), incr(2, 4)
+          ])
+        ])
+      ]),
+      SetAt(charsType, v(4), v(5), v(7)),
+      incr(5, 1), Jump(0)
+    ])]),
+    v(4)
+  ]))
+}
+
+// Write of the byte (c >> shift) & mask | mark at out[at + off]; c is variable 6.
+func put(off: Int, shift: Int, mask: Int, mark: Int) -> Node {
+  SetAt(bytesType, v(4), add(v(5), c(off)), or(Bin(And32, Bin(ShrU32, v(6), c(shift)), c(mask)), c(mark)))
+}
+
+func fromChars() -> RuntimeFunc {
+  // 0 cs; 1 n, 2 i, 3 total, 4 out, 5 at, 6 c
+  let width = When(Some(I32), below(v(6), 0x80), [c(1)], [
+    When(Some(I32), below(v(6), 0x800), [c(2)], [
+      When(Some(I32), below(v(6), 0x10000), [c(3)], [c(4)])
+    ])
+  ])
+  RuntimeFunc(rtFromChars, [Ref(charsType)], Ref(bytesType), [I32, I32, I32, Ref(bytesType), I32, I32], Do([
+    SetVar(1, Len(v(0))),
+    count(2, 1, [SetVar(6, At(charsType, v(0), v(2))), SetVar(3, add(v(3), width))]),
+    SetVar(4, Fresh(bytesType, v(3))),
+    count(2, 1, [
+      SetVar(6, At(charsType, v(0), v(2))),
+      When(None, below(v(6), 0x80), [put(0, 0, 0x7F, 0), incr(5, 1)], [
+        When(None, below(v(6), 0x800), [put(0, 6, 0x1F, 0xC0), put(1, 0, 0x3F, 0x80), incr(5, 2)], [
+          When(None, below(v(6), 0x10000), [put(0, 12, 0x0F, 0xE0), put(1, 6, 0x3F, 0x80), put(2, 0, 0x3F, 0x80), incr(5, 3)], [
+            put(0, 18, 0x07, 0xF0), put(1, 12, 0x3F, 0x80), put(2, 6, 0x3F, 0x80), put(3, 0, 0x3F, 0x80), incr(5, 4)
+          ])
+        ])
+      ])
+    ]),
+    v(4)
+  ]))
+}
+
+func strEq() -> RuntimeFunc {
+  // 0 a, 1 b; 2 n, 3 i. The same string is equal at once: a long text kept and
+  // compared again is not read (M436).
+  // Then the lengths, and the bytes many at a time (memcmp, M437).
+  RuntimeFunc(rtStrEq, [Ref(bytesType), Ref(bytesType)], I32, [I32, I32], Do([
+    When(None, Bin(SameRef, v(0), v(1)), [Return(c(1))], []),
+    SetVar(2, Len(v(0))),
+    When(None, Bin(Ne32, v(2), Len(v(1))), [Return(c(0))], []),
+    When(None, Bin(Eq32, v(2), c(0)), [Return(c(1))], []),
+    Native("lang_same_bytes", I32, [v(0), v(1)])
+  ]))
+}
+
+// Whether bytes are valid UTF-8: shortest forms only, no surrogates, nothing above
+// U+10FFFF (M244). The bytes of a valid text are a String as they are.
+func utf8Valid() -> RuntimeFunc {
+  // 0 bytes; 1 n, 2 i, 3 byte, 4 bytes that follow, 5 lowest and 6 highest second byte, 7 k
+  let next = At(bytesType, v(0), v(2))
+  RuntimeFunc(rtUtf8Valid, [Ref(bytesType)], I32, [I32, I32, I32, I32, I32, I32, I32], Do([
+    SetVar(1, Len(v(0))),
+    SetVar(2, c(0)),
+    Scope(None, [Repeat([
+      JumpIf(1, Bin(Ge32, v(2), v(1))),
+      SetVar(3, next),
+      incr(2, 1),
+      When(None, below(v(3), 0x80), [], [
+        SetVar(5, c(0x80)),
+        SetVar(6, c(0xBF)),
+        When(None, below(v(3), 0xC2), [Return(c(0))], []),
+        When(None, below(v(3), 0xE0), [SetVar(4, c(1))], [
+          When(None, below(v(3), 0xF0), [
+            SetVar(4, c(2)),
+            When(None, Bin(Eq32, v(3), c(0xE0)), [SetVar(5, c(0xA0))], []),
+            When(None, Bin(Eq32, v(3), c(0xED)), [SetVar(6, c(0x9F))], [])
+          ], [
+            When(None, below(v(3), 0xF5), [], [Return(c(0))]),
+            SetVar(4, c(3)),
+            When(None, Bin(Eq32, v(3), c(0xF0)), [SetVar(5, c(0x90))], []),
+            When(None, Bin(Eq32, v(3), c(0xF4)), [SetVar(6, c(0x8F))], [])
+          ])
+        ]),
+        When(None, Bin(Gt32, add(v(2), v(4)), v(1)), [Return(c(0))], []),
+        SetVar(3, next),
+        When(None, or(Bin(LtU32, v(3), v(5)), Bin(Gt32, v(3), v(6))), [Return(c(0))], []),
+        incr(2, 1),
+        SetVar(4, Bin(Sub32, v(4), c(1))),
+        count(7, 4, [
+          When(None, Bin(Ne32, Bin(And32, At(bytesType, v(0), add(v(2), v(7))), c(0xC0)), c(0x80)), [Return(c(0))], [])
+        ]),
+        SetVar(2, add(v(2), v(4)))
+      ]),
+      Jump(0)
+    ])]),
+    c(1)
+  ]))
+}
+
+// String order: UTF-8 bytes in order, that is the order of code points.
+func strCmp() -> RuntimeFunc {
+  // 0 a, 1 b; 2 n, 3 i, 4 x, 5 y
+  RuntimeFunc(rtStrCmp, [Ref(bytesType), Ref(bytesType)], I32, [I32, I32, I32, I32], Do([
+    SetVar(2, Len(v(0))),
+    When(None, Bin(Lt32, Len(v(1)), v(2)), [SetVar(2, Len(v(1)))], []),
+    count(3, 2, [
+      SetVar(4, At(bytesType, v(0), v(3))),
+      SetVar(5, At(bytesType, v(1), v(3))),
+      When(None, Bin(Ne32, v(4), v(5)), [Return(Pick(c(-1), c(1), Bin(LtU32, v(4), v(5))))], [])
+    ]),
+    When(Some(I32), Bin(Lt32, Len(v(0)), Len(v(1))), [c(-1)], [Bin(Gt32, Len(v(0)), Len(v(1)))])
+  ]))
+}
+
+func bytesFromArray() -> RuntimeFunc {
+  // 0 a; 1 n, 2 i, 3 out
+  RuntimeFunc(rtBytesFromArray, [Ref(charsType)], Ref(bytesType), [I32, I32, Ref(bytesType)], Do([
+    SetVar(1, Len(v(0))),
+    SetVar(3, Fresh(bytesType, v(1))),
+    count(2, 1, [SetAt(bytesType, v(3), v(2), At(charsType, v(0), v(2)))]),
+    v(3)
+  ]))
+}
+
+// All runtime functions except the imports and init.
+pub func runtimeFuncs() -> Array<RuntimeFunc> {
+  [
+    concat(), join(), chars(), fromChars(), strEq(), strCmp(), bytesFromArray(), utf8Valid(),
+    RuntimeFunc(rtBytesNew, [I32], Ref(bytesType), [], Fresh(bytesType, v(0))),
+    // A write clears the hash kept in the header (lang_hash_bytes, M437).
+    RuntimeFunc(rtBytesSet, [Ref(bytesType), I32, I32], I32, [], Do([SetAt(bytesType, v(0), v(1), v(2)), SetHead(v(0), c(0)), c(0)])),
+    RuntimeFunc(rtBytesLen, [Ref(bytesType)], I32, [], Len(v(0))),
+    RuntimeFunc(rtBytesGet, [Ref(bytesType), I32], I32, [], At(bytesType, v(0), v(1)))
+  ]
+}
+
+// --- operations on an array of one type (type number arr, element item) ---
+
+func wide(n: Node) -> Node { Un(Widen, n) }
+
+func narrow(n: Node) -> Node { Un(Narrow, n) }
+// An index already checked against a size (NarrowIndex).
+func checked(n: Node) -> Node { Un(NarrowIndex, n) }
+
+// Failure "index out of range": the reported index and the size.
+func outside(index: Node, size: Node, panicIndex: Int) -> Array<Node> {
+  [Drop(Call(panicIndex, [index, wide(size)])), Trap]
+}
+
+// Checks the index (variable 1, i64) against the size of the array (variable 0).
+func checkIndex(panicIndex: Int) -> Node {
+  When(None, Bin(GeU64, v(1), wide(Len(v(0)))), outside(v(1), Len(v(0)), panicIndex), [])
+}
+
+func resultOf(item: ValType) -> ValType {
+  match item {
+    Ref(let index) => Ref(index)
+    Flat(let index) => Flat(index)
+    I64 => I64
+    F64 => F64
+    _ => I32
+  }
+}
+
+// get(a, i: i64) -> element
+pub func arrayGetFunc(index: Int, arr: Int, item: ValType, panicIndex: Int) -> RuntimeFunc {
+  RuntimeFunc(index, [Ref(arr), I64], resultOf(item), [], Do([
+    checkIndex(panicIndex),
+    At(arr, v(0), checked(v(1)))
+  ]))
+}
+
+// Bytes.slice(from, to): copy of the bytes from from to to (without to); a bad range is a failure.
+// 0 bytes, 1 from, 2 to, 3 result
+pub func bytesSliceFunc(index: Int, panicIndex: Int) -> RuntimeFunc {
+  RuntimeFunc(index, [Ref(bytesType), I64, I64], Ref(bytesType), [Ref(bytesType)], Do([
+    When(None, Bin(GtU64, v(2), wide(Len(v(0)))), outside(v(2), Len(v(0)), panicIndex), []),
+    When(None, Bin(GtU64, v(1), v(2)), outside(v(1), Len(v(0)), panicIndex), []),
+    SetVar(3, Fresh(bytesType, narrow(Bin(Sub64, v(2), v(1))))),
+    CopyItems(bytesType, bytesType, [v(3), c(0), v(0), narrow(v(1)), narrow(Bin(Sub64, v(2), v(1)))]),
+    v(3)
+  ]))
+}
+
+// --- Array<T>: flat, or a persistent trie once written while shared (M138, M139) ---
+// A box with the fields: 0 tail, 1 size, 2 the "shared" flag (M28), 3 root.
+// Flat (root null): the tail is the whole array, a buffer with spare room. A change
+// of an array nobody else holds keeps it flat. A change of a shared array of more than
+// 32 elements gives a box of its own in the other form, a trie: elements below
+// tailStart(size) lie in leaves of 32 under nodes with 32 slots, the rest (1 to 32) in
+// the tail. A trie node or leaf whose count is 1 belongs to one box only and is written
+// in place; otherwise the path to it is copied. The tail always belongs to one box: a
+// copy of the box copies it.
+
+// Types of an Array with elements item: the box, a leaf (and the tail), a node.
+pub struct BoxShape {
+  box: Int
+  arr: Int
+  node: Int
+  item: ValType
+}
+
+func boxCheck(box: Int, panicIndex: Int) -> Node {
+  When(None, Bin(GeU64, v(1), wide(Read(box, 1, v(0)))), outside(v(1), Read(box, 1, v(0)), panicIndex), [])
+}
+
+// Index of the first element in the tail; for size 0 a number above every index.
+func tailStart(size: Node) -> Node { Bin(Shl32, Bin(ShrU32, Bin(Sub32, size, c(1)), c(5)), c(5)) }
+
+func low5(x: Node) -> Node { Bin(And32, x, c(31)) }
+
+// The shift of a root over this many leaves (at least one) goes into variable out: 5 for
+// up to 32 leaves, 10 for up to 1024 and so on. It follows from the size, so the box
+// does not keep it.
+func shiftOf(leaves: Node, out: Int) -> Node {
+  Do([
+    SetVar(out, c(5)),
+    Scope(None, [Repeat([
+      JumpIf(1, Un(Zero32, Bin(LtU32, Bin(Shl32, c(1), v(out)), leaves))),
+      SetVar(out, add(v(out), c(5))),
+      Jump(0)
+    ])])
+  ])
+}
+
+// Index of the first element in the tail of the array in variable a: 0 when it is flat.
+func startOf(box: Int, a: Int) -> Node { Pick(c(0), tailStart(Read(box, 1, v(a))), Un(IsNull, Read(box, 3, v(a)))) }
+
+// Leaves under the root of an array of this size.
+func leavesOf(size: Node) -> Node { Bin(ShrU32, tailStart(size), c(5)) }
+
+// A copy of array x of type t (all its slots) in variable out.
+func copyInto(t: Int, x: Node, out: Int) -> Node {
+  Do([SetVar(out, Fresh(t, Len(x))), CopyItems(t, t, [v(out), c(0), x, c(0), Len(x)])])
+}
+
+// leaf(a, i: i32): the leaf or tail that holds element i (i < size); of a flat array, its buffer.
+pub func boxLeafFunc(index: Int, box: Int, arr: Int, node: Int) -> RuntimeFunc {
+  // 0 a, 1 i; 2 at, 3 level
+  RuntimeFunc(index, [Ref(box), I32], Ref(arr), [Ref(arr), I32], Do([
+    When(None, Bin(Ge32, v(1), startOf(box, 0)), [Return(Read(box, 0, v(0)))], []),
+    SetVar(2, Read(box, 3, v(0))),
+    shiftOf(leavesOf(Read(box, 1, v(0))), 3),
+    Scope(None, [Repeat([
+      JumpIf(1, Bin(Le32, v(3), c(0))),
+      SetVar(2, At(node, v(2), low5(Bin(ShrU32, v(1), v(3))))),
+      SetVar(3, Bin(Sub32, v(3), c(5))),
+      Jump(0)
+    ])]),
+    v(2)
+  ]))
+}
+
+// at(a, i: i32) of a trie: the element, from the tail or by a walk that takes no
+// references. The element is lent: the array keeps it. Apart from get and look, which
+// read a flat array's element themselves in a few instructions.
+pub func boxAtFunc(index: Int, box: Int, arr: Int, node: Int, item: ValType) -> RuntimeFunc {
+  // 0 a, 1 i; 2 at, 3 level
+  RuntimeFunc(...RuntimeFunc(index, [Ref(box), I32], resultOf(item), [Ref(arr), I32], Do([
+    When(None, Bin(Ge32, v(1), tailStart(Read(box, 1, v(0)))), [Return(At(arr, Read(box, 0, v(0)), low5(v(1))))], []),
+    SetVar(2, Read(box, 3, v(0))),
+    shiftOf(leavesOf(Read(box, 1, v(0))), 3),
+    Scope(None, [Repeat([
+      JumpIf(1, Bin(Le32, v(3), c(0))),
+      SetVar(2, At(node, v(2), low5(Bin(ShrU32, v(1), v(3))))),
+      SetVar(3, Bin(Sub32, v(3), c(5))),
+      Jump(0)
+    ])]),
+    At(arr, v(2), low5(v(1)))
+  ])), lends: true, apart: true)
+}
+
+// look(a, i): get without taking a reference (M212): the element is lent, and the caller
+// takes one only when it keeps the element past a change, as for a field it reads.
+pub func boxLookFunc(index: Int, box: Int, arr: Int, item: ValType, panicIndex: Int, at: Int) -> RuntimeFunc {
+  // 0 a, 1 i; 2 i as i32
+  RuntimeFunc(...RuntimeFunc(index, [Ref(box), I64], resultOf(item), [I32], Do([
+    boxCheck(box, panicIndex),
+    SetVar(2, checked(v(1))),
+    When(None, Un(IsNull, Read(box, 3, v(0))), [Return(At(arr, Read(box, 0, v(0)), v(2)))], []),
+    Call(at, [v(0), v(2)])
+  ])), lends: true)
+}
+
+// get(a, i): small enough to be inlined; an element of a flat array is read here, one of
+// a trie through at.
+pub func boxGetFunc(index: Int, box: Int, arr: Int, item: ValType, panicIndex: Int, at: Int) -> RuntimeFunc {
+  // 0 a, 1 i; 2 i as i32
+  RuntimeFunc(index, [Ref(box), I64], resultOf(item), [I32], Do([
+    boxCheck(box, panicIndex),
+    SetVar(2, checked(v(1))),
+    When(Some(resultOf(item)), Un(IsNull, Read(box, 3, v(0))), [At(arr, Read(box, 0, v(0)), v(2))], [Call(at, [v(0), v(2)])])
+  ]))
+}
+
+// Writes that pay for a flat copy of an array of this size (M185, M211): a write through
+// a trie costs about 5 ns more than a flat one; a copied element that is a plain number
+// about 0.15 ns, so one in 32 writes pays, and a few; one with references about 4 ns (a
+// retain now and a release when the old copy dies, each at another object), so about as
+// many writes as elements. `cheap`: the elements are copied without counting references.
+func worth(size: Node, cheap: Bool) -> Node {
+  if cheap { add(Bin(ShrU32, size, c(5)), c(4)) } else { add(size, c(4)) }
+}
+
+// A box of its own with the same elements, for a change of a shared array. A flat one of
+// more than 32 elements becomes a trie, unless it was written often enough since it was
+// made for a flat copy to pay (M185); otherwise the tail is copied and the trie shared.
+pub func boxCloneFunc(index: Int, box: Int, arr: Int, trie: Int, cheap: Bool) -> RuntimeFunc {
+  // 0 a; 1 tail
+  RuntimeFunc(index, [Ref(box)], Ref(box), [Ref(arr)], Do([
+    When(None, Un(IsNull, Read(box, 3, v(0))), [
+      When(None, Bin(Gt32, Read(box, 1, v(0)), c(32)), [
+        When(None, Bin(LtU32, Read(box, 4, v(0)), worth(Read(box, 1, v(0)), cheap)), [Return(Call(trie, [v(0)]))], [])
+      ], [])
+    ], []),
+    // LANG_COPIES=1 reports where copies are made (M217): the elements of the tail.
+    Drop(Call(rtCopied, [v(0), Un(Widen, Len(Read(box, 0, v(0))))])),
+    copyInto(arr, Read(box, 0, v(0)), 1),
+    New(box, [v(1), Read(box, 1, v(0)), c(0), Read(box, 3, v(0)), c(0)])
+  ]))
+}
+
+// path(a, i: i32) of a box of its own, i below the tail: copies the nodes on the way to
+// element i that other boxes hold too and gives the leaf, now of this box only.
+pub func boxPathFunc(index: Int, box: Int, arr: Int, node: Int) -> RuntimeFunc {
+  // 0 a, 1 i; 2 at, 3 level, 4 k, 5 fresh node, 6 fresh leaf
+  RuntimeFunc(index, [Ref(box), I32], Ref(arr), [Ref(node), I32, I32, Ref(node), Ref(arr)], Do([
+    When(None, Un(Shared, Read(box, 3, v(0))), [copyInto(node, Read(box, 3, v(0)), 5), Write(box, 3, v(0), v(5))], []),
+    SetVar(2, Read(box, 3, v(0))),
+    shiftOf(leavesOf(Read(box, 1, v(0))), 3),
+    Scope(None, [Repeat([
+      JumpIf(1, Bin(Le32, v(3), c(0))),
+      SetVar(4, low5(Bin(ShrU32, v(1), v(3)))),
+      When(None, Un(Shared, At(node, v(2), v(4))), [
+        When(None, Bin(Eq32, v(3), c(5)),
+          [copyInto(arr, At(node, v(2), v(4)), 6), SetAt(node, v(2), v(4), v(6))],
+          [copyInto(node, At(node, v(2), v(4)), 5), SetAt(node, v(2), v(4), v(5))])
+      ], []),
+      SetVar(2, At(node, v(2), v(4))),
+      SetVar(3, Bin(Sub32, v(3), c(5))),
+      Jump(0)
+    ])]),
+    v(2)
+  ]))
+}
+
+// insert(a, base: i32, leaf) of a box of its own: a full leaf goes in at index base (a
+// multiple of 32) under a root with room for it; missing nodes are made.
+pub func boxInsertFunc(index: Int, box: Int, arr: Int, node: Int) -> RuntimeFunc {
+  // 0 a, 1 base, 2 leaf; 3 at, 4 level, 5 k, 6 fresh
+  RuntimeFunc(index, [Ref(box), I32, Ref(arr)], I32, [Ref(node), I32, I32, Ref(node)], Do([
+    When(None, Un(Shared, Read(box, 3, v(0))), [copyInto(node, Read(box, 3, v(0)), 6), Write(box, 3, v(0), v(6))], []),
+    SetVar(3, Read(box, 3, v(0))),
+    // The shift after the leaf is in: the root has already grown if it had to.
+    shiftOf(add(Bin(ShrU32, v(1), c(5)), c(1)), 4),
+    Scope(None, [Repeat([
+      JumpIf(1, Bin(Le32, v(4), c(5))),
+      SetVar(5, low5(Bin(ShrU32, v(1), v(4)))),
+      When(None, Un(IsNull, At(node, v(3), v(5))),
+        [SetAt(node, v(3), v(5), Fresh(node, c(32)))],
+        [When(None, Un(Shared, At(node, v(3), v(5))), [copyInto(node, At(node, v(3), v(5)), 6), SetAt(node, v(3), v(5), v(6))], [])]),
+      SetVar(3, At(node, v(3), v(5))),
+      SetVar(4, Bin(Sub32, v(4), c(5))),
+      Jump(0)
+    ])]),
+    SetAt(node, v(3), low5(Bin(ShrU32, v(1), c(5))), v(2)),
+    c(0)
+  ]))
+}
+
+// spill(a) of a box of its own whose tail is full (size a multiple of 32): the tail goes into
+// the trie as a leaf; the root is made, or grows a level when it is full.
+pub func boxSpillFunc(index: Int, box: Int, node: Int, insert: Int) -> RuntimeFunc {
+  // 0 a; 1 n, 2 new root, 3 shift before
+  RuntimeFunc(index, [Ref(box)], I32, [I32, Ref(node), I32], Do([
+    SetVar(1, Read(box, 1, v(0))),
+    When(None, Un(IsNull, Read(box, 3, v(0))), [
+      SetVar(2, Fresh(node, c(32))), Write(box, 3, v(0), v(2))
+    ], [
+      shiftOf(Bin(ShrU32, Bin(Sub32, v(1), c(32)), c(5)), 3),
+      When(None, Bin(Gt32, Bin(ShrU32, v(1), c(5)), Bin(Shl32, c(1), v(3))), [
+        SetVar(2, Fresh(node, c(32))),
+        SetAt(node, v(2), c(0), Read(box, 3, v(0))),
+        Write(box, 3, v(0), v(2))
+      ], [])
+    ]),
+    Call(insert, [v(0), Bin(Sub32, v(1), c(32)), Read(box, 0, v(0))])
+  ]))
+}
+
+// append!(a, x): in place when nobody else sees the array, otherwise in a box of its own.
+// A flat array grows its buffer with spare room; a trie puts a full tail in as a leaf.
+pub func boxPushFunc(index: Int, shape: BoxShape, clone: Int, spill: Int) -> RuntimeFunc {
+  let box = shape.box
+  let arr = shape.arr
+  // 0 a, 1 x; 2 n, 3 in the tail, 4 new tail, 5 room
+  RuntimeFunc(index, [Ref(box), resultOf(shape.item)], Ref(box), [I32, I32, Ref(arr), I32], Do([
+    When(None, Read(box, 2, v(0)), [SetVar(0, Call(clone, [v(0)]))], []),
+    SetVar(2, Read(box, 1, v(0))),
+    When(None, Un(IsNull, Read(box, 3, v(0))), [
+      SetVar(3, v(2)),
+      When(None, Bin(Eq32, v(3), Len(Read(box, 0, v(0)))), [
+        SetVar(4, Fresh(arr, add(Bin(Shl32, v(3), c(1)), c(4)))),
+        // The old items are dropped by the write after: a sole holder's go along.
+        MoveItems(arr, [v(4), c(0), Read(box, 0, v(0)), c(0), v(3)]),
+        Write(box, 0, v(0), v(4))
+      ], [])
+    ], [
+      SetVar(3, Bin(Sub32, v(2), tailStart(v(2)))),
+      When(None, Bin(Eq32, v(3), c(32)), [
+        Drop(Call(spill, [v(0)])),
+        Write(box, 0, v(0), Fresh(arr, c(32))),
+        SetVar(3, c(0))
+      ], [])
+    ]),
+    SetAt(arr, Read(box, 0, v(0)), v(3), v(1)),
+    Write(box, 1, v(0), add(v(2), c(1))),
+    v(0)
+  ]))
+}
+
+// set!(a, i: i64, x): in place or in a box of its own, as in append!. The box counts its
+// writes (M185): a trie written through its paths often enough becomes flat again, and
+// the count tells the next clone which form pays. The write into a flat box of one
+// holder is inlined at the call; this is its rare way, kept out of line (M252).
+pub func boxPutFunc(index: Int, shape: BoxShape, panicIndex: Int, clone: Int, flat: Int) -> RuntimeFunc {
+  let box = shape.box
+  let arr = shape.arr
+  // 0 a, 1 i, 2 x; 3 i as i32
+  RuntimeFunc(...RuntimeFunc(index, [Ref(box), I64, resultOf(shape.item)], Ref(box), [I32], Do([
+    boxCheck(box, panicIndex),
+    When(None, Read(box, 2, v(0)), [SetVar(0, Call(clone, [v(0)]))], []),
+    SetVar(3, checked(v(1))),
+    Write(box, 4, v(0), add(Read(box, 4, v(0)), c(1))),
+    When(None, Un(IsNull, Read(box, 3, v(0))), [SetAt(arr, Read(box, 0, v(0)), v(3), v(2))], [
+      When(None, Bin(Ge32, v(3), tailStart(Read(box, 1, v(0)))),
+        [SetAt(arr, Read(box, 0, v(0)), low5(v(3)), v(2))],
+        [Drop(Call(flat, [v(0), v(3), v(2)]))])
+    ]),
+    v(0)
+  ])), apart: true)
+}
+
+// deep(a, i: i32, x) of a box of its own in the trie form, i below the tail: writes x at
+// i through the path. When the writes since the box was made pay for a copy, the array
+// becomes flat first (M185).
+pub func boxDeepFunc(index: Int, shape: BoxShape, path: Int, exact: Int, cheap: Bool) -> RuntimeFunc {
+  let box = shape.box
+  let arr = shape.arr
+  RuntimeFunc(index, [Ref(box), I32, resultOf(shape.item)], I32, [], Do([
+    When(None, Bin(GeU32, Read(box, 4, v(0)), worth(Read(box, 1, v(0)), cheap)), [
+      Write(box, 0, v(0), Call(exact, [v(0)])),
+      Write(box, 3, v(0), Null(shape.node)),
+      SetAt(arr, Read(box, 0, v(0)), v(1), v(2)),
+      Return(c(0))
+    ], []),
+    SetAt(arr, Call(path, [v(0), v(1)]), low5(v(1)), v(2)),
+    c(0)
+  ]))
+}
+
+// paste!(a, at: i64, source, from: i64, to: i64) for elements that are plain numbers
+// (M189): source's elements from..to land in a from at on. Two flat arrays are one block
+// move, right also when both are the same array; otherwise element by element, from the
+// end when the array's own elements move up. The writes count for the form (M185).
+pub func boxPasteFunc(index: Int, shape: BoxShape, panicPaste: Int, ops: Array<Int>) -> RuntimeFunc {
+  let box = shape.box
+  let arr = shape.arr
+  let clone = ops.get(0)
+  let get = ops.get(1)
+  let put = ops.get(2)
+  // 0 a, 1 at, 2 source, 3 from, 4 to; 5 n, 6 k, 7 i, 8 back
+  RuntimeFunc(index, [Ref(box), I64, Ref(box), I64, I64], Ref(box), [I32, I32, I32, I32], Do([
+    When(None, or(or(Bin(GtU64, v(4), wide(Read(box, 1, v(2)))), Bin(GtU64, v(3), v(4))),
+        or(Bin(GtU64, v(1), wide(Read(box, 1, v(0)))), Bin(GtU64, Bin(Sub64, v(4), v(3)), Bin(Sub64, wide(Read(box, 1, v(0))), v(1))))),
+      [Drop(Call(panicPaste, [v(1), v(3), v(4), wide(Read(box, 1, v(2))), wide(Read(box, 1, v(0)))])), Trap], []),
+    SetVar(5, narrow(Bin(Sub64, v(4), v(3)))),
+    When(None, Bin(Eq32, v(5), c(0)), [Return(v(0))], []),
+    SetVar(8, Bin(And32, Bin(SameRef, v(0), v(2)), Bin(GtU64, v(1), v(3)))),
+    When(None, Read(box, 2, v(0)), [SetVar(0, Call(clone, [v(0)])), SetVar(8, c(0))], []),
+    When(None, Bin(And32, Un(IsNull, Read(box, 3, v(0))), Un(IsNull, Read(box, 3, v(2)))), [
+      Write(box, 4, v(0), add(Read(box, 4, v(0)), v(5))),
+      CopyItems(arr, arr, [Read(box, 0, v(0)), narrow(v(1)), Read(box, 0, v(2)), narrow(v(3)), v(5)]),
+      Return(v(0))
+    ], []),
+    count(6, 5, [
+      SetVar(7, Pick(Bin(Sub32, Bin(Sub32, v(5), c(1)), v(6)), v(6), v(8))),
+      SetVar(0, Call(put, [v(0), Bin(Add64, v(1), wide(v(7))), Call(get, [v(2), Bin(Add64, v(3), wide(v(7)))])]))
+    ]),
+    v(0)
+  ]))
+}
+
+// filled(count: i64, x) for elements that are plain numbers (M188): a flat array with a
+// buffer of exactly count elements, written as one block.
+pub func boxFilledFunc(index: Int, shape: BoxShape, panicFilled: Int) -> RuntimeFunc {
+  let box = shape.box
+  let arr = shape.arr
+  // 0 count, 1 x; 2 n, 3 buffer, 4 i
+  RuntimeFunc(index, [I64, resultOf(shape.item)], Ref(box), [I32, Ref(arr), I32], Do([
+    When(None, Bin(GtU64, v(0), Const64(2147483647)), [Drop(Call(panicFilled, [v(0)])), Trap], []),
+    SetVar(2, narrow(v(0))),
+    SetVar(3, Fresh(arr, v(2))),
+    count(4, 2, [SetAt(arr, v(3), v(4), v(1))]),
+    New(box, [v(3), v(2), c(0), Null(shape.node), c(0)])
+  ]))
+}
+
+// fill!(a, from: i64, to: i64, x) for elements that are plain numbers (M187): a flat
+// array is written as one block, in place or in a box of its own; a trie element by
+// element through put. The writes count for the array's form (M185).
+pub func boxFillFunc(index: Int, shape: BoxShape, panicFill: Int, clone: Int, put: Int) -> RuntimeFunc {
+  let box = shape.box
+  let arr = shape.arr
+  // 0 a, 1 from, 2 to, 3 x; 4 i, 5 end, 6 buffer
+  RuntimeFunc(index, [Ref(box), I64, I64, resultOf(shape.item)], Ref(box), [I32, I32, Ref(arr)], Do([
+    When(None, or(Bin(GtU64, v(2), wide(Read(box, 1, v(0)))), Bin(GtU64, v(1), v(2))),
+      [Drop(Call(panicFill, [v(1), v(2), wide(Read(box, 1, v(0)))])), Trap], []),
+    SetVar(4, narrow(v(1))),
+    SetVar(5, narrow(v(2))),
+    When(None, Bin(Ge32, v(4), v(5)), [Return(v(0))], []),
+    When(None, Read(box, 2, v(0)), [SetVar(0, Call(clone, [v(0)]))], []),
+    When(None, Un(IsNull, Read(box, 3, v(0))), [
+      Write(box, 4, v(0), add(Read(box, 4, v(0)), Bin(Sub32, v(5), v(4)))),
+      SetVar(6, Read(box, 0, v(0))),
+      Scope(None, [Repeat([JumpIf(1, Bin(Ge32, v(4), v(5))), SetAt(arr, v(6), v(4), v(3)), incr(4, 1), Jump(0)])])
+    ], [
+      Scope(None, [Repeat([JumpIf(1, Bin(Ge32, v(4), v(5))), SetVar(0, Call(put, [v(0), wide(v(4)), v(3)])), incr(4, 1), Jump(0)])])
+    ]),
+    v(0)
+  ]))
+}
+
+// dropLast!(a): in place when nobody else sees the array, otherwise in a box of its own.
+// The slot of the last element is cleared (a buffer frees all its slots when it dies).
+// A trie whose tail holds one element becomes flat again: the copy costs as much as the
+// elements, and later calls work in place.
+pub func boxShrinkFunc(index: Int, shape: BoxShape, clone: Int, wrap: Int, exact: Int, empty: Node) -> RuntimeFunc {
+  let box = shape.box
+  let arr = shape.arr
+  // 0 a; 1 n, 2 in the tail
+  RuntimeFunc(index, [Ref(box)], Ref(box), [I32, I32], Do([
+    SetVar(1, Read(box, 1, v(0))),
+    When(None, Bin(Eq32, v(1), c(0)), [Return(v(0))], []),
+    When(None, Read(box, 2, v(0)), [SetVar(0, Call(clone, [v(0)]))], []),
+    When(None, Un(IsNull, Read(box, 3, v(0))), [SetVar(2, Bin(Sub32, v(1), c(1)))], [
+      SetVar(2, Bin(Sub32, Bin(Sub32, v(1), tailStart(v(1))), c(1))),
+      When(None, Bin(Eq32, v(2), c(0)), [
+        SetVar(0, Call(wrap, [Call(exact, [v(0)])])),
+        SetVar(2, Bin(Sub32, v(1), c(1)))
+      ], [])
+    ]),
+    SetAt(arr, Read(box, 0, v(0)), v(2), empty),
+    Write(box, 1, v(0), Bin(Sub32, v(1), c(1))),
+    v(0)
+  ]))
+}
+
+// dropLast(a) -> a new array without the last element (the same when empty)
+pub func boxDropLastFunc(index: Int, box: Int, clone: Int, shrink: Int) -> RuntimeFunc {
+  RuntimeFunc(index, [Ref(box)], Ref(box), [], Call(shrink, [Call(clone, [v(0)])]))
+}
+
+// append(a, x) -> a new array
+pub func boxAppendFunc(index: Int, box: Int, item: ValType, clone: Int, push: Int) -> RuntimeFunc {
+  // LANG_COPIES=1: the copy is append's own, not a holder's (-4, M239).
+  RuntimeFunc(index, [Ref(box), resultOf(item)], Ref(box), [], Do([Drop(Call(rtCopied, [v(0), Const64(-4)])), Call(push, [Call(clone, [v(0)]), v(1)])]))
+}
+
+// set(a, i: i64, x) -> a new array
+pub func boxSetFunc(index: Int, box: Int, item: ValType, panicIndex: Int, clone: Int, put: Int) -> RuntimeFunc {
+  RuntimeFunc(index, [Ref(box), I64, resultOf(item)], Ref(box), [], Do([
+    boxCheck(box, panicIndex),
+    Drop(Call(rtCopied, [v(0), Const64(-4)])),
+    Call(put, [Call(clone, [v(0)]), v(1), v(2)])
+  ]))
+}
+
+// A whole buffer as a flat array.
+pub func boxWrapFunc(index: Int, box: Int, node: Int, arr: Int) -> RuntimeFunc {
+  RuntimeFunc(index, [Ref(arr)], Ref(box), [], New(box, [v(0), Len(v(0)), c(0), Null(node), c(0)]))
+}
+
+// bytes(a) of an array of bytes: its elements as Bytes (M186). A flat array with no spare
+// room gives its own buffer (M188): the box gets the flag, so the array's next change
+// goes into a copy, and a write count that makes that copy flat (M185). The flag is the
+// lasting one (1): the one a holder's death clears (2) would let a write through. A box
+// that has it already is not written (it may be a constant other threads read).
+pub func boxBytesFunc(index: Int, box: Int, arr: Int, exact: Int) -> RuntimeFunc {
+  // 0 a; 1 buffer
+  RuntimeFunc(index, [Ref(box)], Ref(arr), [Ref(arr)], Do([
+    SetVar(1, Call(exact, [v(0)])),
+    When(None, Bin(SameRef, v(1), Read(box, 0, v(0))), [
+      When(None, Bin(Ne32, Read(box, 2, v(0)), c(1)), [Write(box, 2, v(0), c(1)), Write(box, 4, v(0), c(2147483647)), Drop(Call(rtCopied, [v(0), Const64(-2)]))], [])
+    ], []),
+    v(1)
+  ]))
+}
+
+// trie(a): a box of its own in the trie form with the elements of flat array a (more
+// than 32): leaves of 32 and a tail.
+pub func boxTrieFunc(index: Int, box: Int, arr: Int, node: Int, spill: Int) -> RuntimeFunc {
+  // 0 a; 1 out, 2 j, 3 n, 4 tail start, 5 piece
+  RuntimeFunc(index, [Ref(box)], Ref(box), [Ref(box), I32, I32, I32, Ref(arr)], Do([
+    SetVar(3, Read(box, 1, v(0))),
+    SetVar(1, New(box, [Fresh(arr, c(0)), c(0), c(0), Null(node), c(0)])),
+    SetVar(4, tailStart(v(3))),
+    Scope(None, [Repeat([
+      JumpIf(1, Bin(Ge32, v(2), v(4))),
+      SetVar(5, Fresh(arr, c(32))),
+      CopyItems(arr, arr, [v(5), c(0), Read(box, 0, v(0)), v(2), c(32)]),
+      When(None, Bin(Gt32, v(2), c(0)), [Drop(Call(spill, [v(1)]))], []),
+      Write(box, 0, v(1), v(5)),
+      Write(box, 1, v(1), add(v(2), c(32))),
+      SetVar(2, add(v(2), c(32))),
+      Jump(0)
+    ])]),
+    Drop(Call(spill, [v(1)])),
+    SetVar(5, Fresh(arr, c(32))),
+    CopyItems(arr, arr, [v(5), c(0), Read(box, 0, v(0)), v(4), Bin(Sub32, v(3), v(4))]),
+    Write(box, 0, v(1), v(5)),
+    Write(box, 1, v(1), v(3)),
+    v(1)
+  ]))
+}
+
+// A buffer of exactly the array's length, for runtime functions that read the length from the buffer.
+// With spare, a flat array gives its buffer as it is, longer than the array perhaps (M591).
+pub func boxExactFunc(index: Int, box: Int, arr: Int, leaf: Int, spare: Bool = false) -> RuntimeFunc {
+  // 0 a; 1 n, 2 out, 3 j, 4 m
+  RuntimeFunc(index, [Ref(box)], Ref(arr), [I32, Ref(arr), I32, I32], Do([
+    SetVar(1, Read(box, 1, v(0))),
+    When(None, Un(IsNull, Read(box, 3, v(0))), [
+      When(None, if spare { c(1) } else { Bin(Eq32, v(1), Len(Read(box, 0, v(0)))) }, [Return(Read(box, 0, v(0)))], []),
+      SetVar(2, Fresh(arr, v(1))),
+      CopyItems(arr, arr, [v(2), c(0), Read(box, 0, v(0)), c(0), v(1)]),
+      Return(v(2))
+    ], []),
+    SetVar(2, Fresh(arr, v(1))),
+    Scope(None, [Repeat([
+      JumpIf(1, Bin(Ge32, v(3), v(1))),
+      SetVar(4, Bin(Sub32, v(1), v(3))),
+      When(None, Bin(Gt32, v(4), c(32)), [SetVar(4, c(32))], []),
+      CopyItems(arr, arr, [v(2), v(3), Call(leaf, [v(0), v(3)]), c(0), v(4)]),
+      SetVar(3, add(v(3), c(32))),
+      Jump(0)
+    ])]),
+    v(2)
+  ]))
+}
+
+// Layout of List<T>.
+pub struct ListShape {
+  base: Int                     // base type of the enum
+  snoc: Int                     // type of the variant Snoc(List<T>, T)
+  emptyTag: Int                   // tag of the variant Empty
+}
+
+// Array.fromList(list) -> array.
+pub func fromListFunc(index: Int, arr: Int, list: ListShape) -> RuntimeFunc {
+  // 0 list; 1 n, 2 cur, 3 out, 4 node
+  let atEnd = JumpIf(1, Bin(Eq32, Read(list.base, 0, v(2)), c(list.emptyTag)))
+  RuntimeFunc(index, [Ref(list.base)], Ref(arr), [I32, Ref(list.base), Ref(arr), Ref(list.snoc)], Do([
+    SetVar(2, v(0)),
+    Scope(None, [Repeat([
+      atEnd, incr(1, 1),
+      SetVar(2, Read(list.snoc, 1, Cast(list.snoc, v(2)))), Jump(0)
+    ])]),
+    SetVar(3, Fresh(arr, v(1))),
+    SetVar(2, v(0)),
+    Scope(None, [Repeat([
+      atEnd, incr(1, -1),
+      SetVar(4, Cast(list.snoc, v(2))),
+      SetAt(arr, v(3), v(1), Read(list.snoc, 2, v(4))),
+      SetVar(2, Read(list.snoc, 1, v(4))), Jump(0)
+    ])]),
+    v(3)
+  ]))
+}
+
+// --- Vector<T>: one array object with its elements in it, never a trie (M336) ---
+// Len is the room; the word at byte 12 (Head) holds the size in its low 30 bits and the
+// "shared" flag (M28) in the top 2. Slots past the size are zero. A change of a vector
+// with the flag copies it whole; one without writes in place.
+
+let vecSizeMask: Int = 1073741823
+pub let vecFlagged: Int = 1073741824
+
+// A vector has one holder (M352): nothing sets the flag, so the word is the size.
+pub func vecSize(head: Node) -> Node { head }
+
+// Whether the word says "shared": a flag in the top bits makes it at least vecFlagged.
+pub func vecShared(head: Node) -> Node { Bin(GeU32, head, c(vecFlagged)) }
+
+// copy(v, extra: i32): a vector of its own with v's elements and room for extra more.
+pub func vecCopyFunc(index: Int, vec: Int) -> RuntimeFunc {
+  // 0 v, 1 room; 2 n, 3 fresh
+  RuntimeFunc(index, [Ref(vec), I32], Ref(vec), [I32, Ref(vec)], Do([
+    SetVar(2, vecSize(Head(v(0)))),
+    // LANG_COPIES=1 reports where copies are made (M217).
+    Drop(Call(rtCopied, [v(0), wide(v(2))])),
+    SetVar(3, Fresh(vec, add(v(2), v(1)))),
+    CopyItems(vec, vec, [v(3), c(0), v(0), c(0), v(2)]),
+    SetHead(v(3), v(2)),
+    v(3)
+  ]))
+}
+
+// grow(v) of a vector without the flag and with no room left: the same elements in a
+// larger object, taken over when nobody else counts v.
+pub func vecGrowFunc(index: Int, vec: Int) -> RuntimeFunc {
+  // 0 v; 1 n, 2 fresh
+  RuntimeFunc(index, [Ref(vec)], Ref(vec), [I32, Ref(vec)], Do([
+    SetVar(1, vecSize(Head(v(0)))),
+    When(None, Bin(GeU32, v(1), c(vecSizeMask / 2 - 2)), [Trap], []),
+    SetVar(2, Fresh(vec, add(Bin(Shl32, v(1), c(1)), c(4)))),
+    MoveItems(vec, [v(2), c(0), v(0), c(0), v(1)]),
+    SetHead(v(2), v(1)),
+    v(2)
+  ]))
+}
+
+// push(v, x): append! in the vector itself, in a copy when it has the flag, in a larger
+// one when it is full. The common way, room and no flag, is inlined at the call.
+pub func vecPushFunc(index: Int, vec: Int, item: ValType, copy: Int, grow: Int) -> RuntimeFunc {
+  // 0 v, 1 x; 2 n
+  RuntimeFunc(...RuntimeFunc(index, [Ref(vec), resultOf(item)], Ref(vec), [I32], Do([
+    SetVar(2, vecSize(Head(v(0)))),
+    When(None, vecShared(Head(v(0))),
+      [SetVar(0, Call(copy, [v(0), add(v(2), c(4))]))],
+      [When(None, Bin(Eq32, v(2), Len(v(0))), [SetVar(0, Call(grow, [v(0)]))], [])]),
+    SetAt(vec, v(0), v(2), v(1)),
+    SetHead(v(0), add(v(2), c(1))),
+    v(0)
+  ])), apart: true)
+}
+
+// put(v, i: i64, x): set! in the vector itself or, when it has the flag, in a copy.
+pub func vecPutFunc(index: Int, vec: Int, item: ValType, panicIndex: Int, copy: Int) -> RuntimeFunc {
+  // 0 v, 1 i, 2 x
+  RuntimeFunc(...RuntimeFunc(index, [Ref(vec), I64, resultOf(item)], Ref(vec), [], Do([
+    When(None, Bin(GeU64, v(1), wide(vecSize(Head(v(0))))), outside(v(1), vecSize(Head(v(0))), panicIndex), []),
+    When(None, vecShared(Head(v(0))), [SetVar(0, Call(copy, [v(0), c(0)]))], []),
+    SetAt(vec, v(0), checked(v(1)), v(2)),
+    v(0)
+  ])), apart: true)
+}
+
+// look(v, i): the element, lent by the vector (M212); small enough to be inlined.
+pub func vecLookFunc(index: Int, vec: Int, item: ValType, panicIndex: Int) -> RuntimeFunc {
+  // 0 v, 1 i
+  RuntimeFunc(...RuntimeFunc(index, [Ref(vec), I64], resultOf(item), [], Do([
+    When(None, Bin(GeU64, v(1), wide(vecSize(Head(v(0))))), outside(v(1), vecSize(Head(v(0))), panicIndex), []),
+    At(vec, v(0), checked(v(1)))
+  ])), lends: true)
+}
+
+// fill(v, from, to, x): fill! of elements without references: one check of the range and
+// of the flag (a copy when it is set), then a loop of plain writes.
+pub func vecFillFunc(index: Int, vec: Int, item: ValType, panicFill: Int, copy: Int) -> RuntimeFunc {
+  // 0 v, 1 from, 2 to, 3 x; 4 i, 5 end
+  RuntimeFunc(...RuntimeFunc(index, [Ref(vec), I64, I64, resultOf(item)], Ref(vec), [I32, I32], Do([
+    When(None, or(Bin(GtU64, v(2), wide(vecSize(Head(v(0))))), Bin(GtU64, v(1), v(2))),
+      [Drop(Call(panicFill, [v(1), v(2), wide(vecSize(Head(v(0))))])), Trap], []),
+    SetVar(4, checked(v(1))),
+    SetVar(5, checked(v(2))),
+    When(None, Bin(Ge32, v(4), v(5)), [Return(v(0))], []),
+    When(None, vecShared(Head(v(0))), [SetVar(0, Call(copy, [v(0), c(0)]))], []),
+    Scope(None, [Repeat([JumpIf(1, Bin(Ge32, v(4), v(5))), SetAt(vec, v(0), v(4), v(3)), incr(4, 1), Jump(0)])]),
+    v(0)
+  ])), apart: true)
+}
+
+// shrink(v): dropLast! in the vector itself or in a copy; an empty vector stays as it is.
+// empty: what the slot left gets, so that it holds no reference; None for items that
+// hold none, whose slot is left as it is (M356).
+pub func vecShrinkFunc(index: Int, vec: Int, copy: Int, empty: Option<Node>) -> RuntimeFunc {
+  // 0 v; 1 n
+  let clear = match empty {
+    Some(let value) => [SetAt(vec, v(0), Bin(Sub32, v(1), c(1)), value)]
+    None => []
+  }
+  RuntimeFunc(...RuntimeFunc(index, [Ref(vec)], Ref(vec), [I32], Do([
+    SetVar(1, vecSize(Head(v(0)))),
+    When(None, Bin(Eq32, v(1), c(0)), [Return(v(0))], []),
+    When(None, vecShared(Head(v(0))), [SetVar(0, Call(copy, [v(0), c(0)]))], [])
+  ].concat(clear).concat([
+    SetHead(v(0), Bin(Sub32, v(1), c(1))),
+    v(0)
+  ]))), apart: true)
+}

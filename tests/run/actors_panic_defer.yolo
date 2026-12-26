@@ -1,0 +1,94 @@
+// defer runs on every normal way out, and not on failure (M441): a failed actor is
+// never seen again, so its cleanup would be lost work.
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+struct Account { balance: Int = 100, held: Int = 0 }
+
+impl Account {
+  func state() -> String { "${self.balance}/${self.held}" }
+
+  func check(n: Int) -> Int {
+    defer { print("cleanup check ${n}") }
+    if n > 2 { panic("too much ${n}") }
+    n
+  }
+
+  // A failure skips the defer; the actor fails anyway (M323).
+  async func pay!(amount: Int, other: Actor<Account>) -> Int {
+    self.held += amount
+    defer { self.held -= amount }
+    let seen: String = await other->state()
+    self.balance -= amount
+    self.check(amount)
+  }
+
+  // Cleanup that waits with await is skipped by a failure too.
+  async func slow!(other: Actor<Account>) -> Int {
+    self.held += 7
+    defer {
+      let theirs: String = await other->state()
+      print("cleanup with await: ${theirs}")
+      self.held -= 7
+    }
+    let seen: String = await other->state()
+    self.balance -= 50
+    self.check(9)
+  }
+
+  // A failure carried through await skips defer too.
+  async func relay(other: Actor<Account>) -> Int {
+    defer { print("cleanup relay") }
+    let n: Int = await other->check(5)
+    n
+  }
+}
+
+func outer(n: Int) -> Int {
+  defer { print("outer") }
+  inner(n)
+}
+
+func inner(n: Int) -> Int {
+  defer { print("inner") }
+  10 / n
+}
+
+struct Calc {}
+
+impl Calc {
+  func run(n: Int) -> Int { outer(n) }
+}
+
+pub async func main() -> Unit {
+  let a = spawn Account()
+  let b = spawn Account()
+  print(await a->pay!(2, b))
+  print(await a->state())
+  let failed: Result<Int, String> = await a->pay!(5, b).recover()
+  print(isFailure(failed))
+  let gone: Result<String, String> = await a->state().recover()
+  print(isFailure(gone))
+  print(await b->state())
+  let x = spawn Account()
+  let y = spawn Account()
+  let relayed: Result<Int, String> = await x->relay(y).recover()
+  print(isFailure(relayed))
+  let s = spawn Account()
+  let t = spawn Account()
+  let slowed: Result<Int, String> = await s->slow!(t).recover()
+  print(isFailure(slowed))
+  print(await t->state())
+  let c = spawn Calc()
+  let r: Result<Int, String> = await c->run(0).recover()
+  print(isFailure(r))
+  let d = spawn Calc()
+  print(await d->run(5))
+  defer { print("cleanup main") }
+  panic("end")
+}

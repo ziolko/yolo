@@ -1,0 +1,15 @@
+func bump(n!: Int) -> Unit {
+  let add: (Int) -> Unit = by => {
+    n += by
+  }
+  add(1)
+  n += 1
+}
+
+func touch(n!: Int) -> Unit { n += 1 }
+
+pub func main() -> Unit {
+  let! n: Int = 0
+  bump(n!)
+  print(n)
+}

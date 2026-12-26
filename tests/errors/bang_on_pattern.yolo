@@ -1,0 +1,19 @@
+struct Counter {
+  count: Int
+}
+
+impl Counter {
+  func bump!() -> Unit {
+    self.count += 1
+  }
+
+  func value() -> Int { self.count }
+}
+
+pub func main() -> Unit {
+  let found: Option<Counter> = Some(Counter(0))
+  match found {
+    Some(let c) => c.bump!()
+    None => {}
+  }
+}

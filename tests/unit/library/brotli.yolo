@@ -1,0 +1,182 @@
+// std/compress/brotli: Brotli decoding. The fixtures in tests/fixtures/compress/brotli
+// are written by tools/brotli-fixtures.js: text.bin compressed by Node's zlib at every
+// quality and several window sizes, a stream with metadata, an uncompressed meta-block
+// and every dictionary transform (crafted.br, which Node decodes into crafted.out), and
+// small streams of the test data of google/brotli.
+import std/fs
+import std/test.{expect}
+import std/compress.{crc32, CompressError, Corrupt, TooLarge, Checksum, Unsupported}
+import std/compress/brotli.{brotliDecode}
+
+func hex(n: Int) -> String {
+  let digits = "0123456789abcdef".chars()
+  let! out: Array<Char> = []
+  for let i in 0..8 { out.append!(digits.get((n >> (28 - 4 * i)) & 15)) }
+  String.fromChars(out)
+}
+
+func kindOf(e: CompressError) -> String {
+  match e.kind {
+    Corrupt => "corrupt"
+    TooLarge => "too large"
+    Checksum => "checksum"
+    Unsupported => "unsupported"
+  }
+}
+
+func describe(result: Result<Bytes, CompressError>) -> String {
+  match result {
+    Ok(let data) => "${data.size()} bytes, crc ${hex(crc32(data))}"
+    Err(let e) => "${kindOf(e)}: ${e}"
+  }
+}
+
+// Whether the result is the expected bytes, and where it first differs if not.
+func compared(result: Result<Bytes, CompressError>, expected: Bytes) -> String {
+  match result {
+    Ok(let data) => {
+      let! first = -1
+      for let i in 0..data.size().min(expected.size()) while first < 0 {
+        if data.get(i) != expected.get(i) { first = i }
+      }
+      match {
+        when first >= 0 => "differs at byte ${first}"
+        when data.size() != expected.size() => "${data.size()} bytes instead of ${expected.size()}"
+        _ => "same ${data.size()} bytes"
+      }
+    }
+    Err(let e) => "${kindOf(e)}: ${e}"
+  }
+}
+
+async func fixture(name: String) -> Bytes {
+  match await fs.read("tests/fixtures/compress/brotli/${name}") {
+    Ok(let data) => data
+    Err(let e) => panic("${e}")
+  }
+}
+
+// The pseudo-random bytes of random-q5.br, as tools/brotli-fixtures.js makes them.
+func randomBytes(count: Int, seed: Int) -> Bytes {
+  let! out: Array<Byte> = []
+  let! x = seed
+  for _ in 0..count {
+    x = (x * 1103515245 + 12345) % 2147483648
+    out.append!(((x >> 16) & 255).toByte())
+  }
+  Bytes.fromArray(out)
+}
+
+// The 32-bit numbers of numbers-q11.br, little-endian.
+func numbers() -> Bytes {
+  let! out: Array<Byte> = []
+  for let i in 0..4000 {
+    let n = (i * 37 + (i * i) % 1009 - 500) & 0xFFFFFFFF
+    for let k in 0..4 { out.append!(((n >> (8 * k)) & 255).toByte()) }
+  }
+  Bytes.fromArray(out)
+}
+
+func flipped(data: Bytes, at: Int) -> Bytes {
+  let! all: Array<Byte> = []
+  for let b in data { all.append!(b) }
+  all.set!(at, (all.get(at).toInt() ^ 0x24).toByte())
+  Bytes.fromArray(all)
+}
+
+func bytesOf(values: Array<Int>) -> Bytes { Bytes.fromArray(values.map(b => b.toByte())) }
+
+// Streams of the google/brotli test data: empty, one byte, runs, a long distance.
+test "reference streams of google brotli" {
+  let! got: Array<String> = []
+  for let name in ["empty", "x", "10x10y", "64x", "ukkonooa", "quickfox", "quickfox_repeated", "zeros", "backward65536"] {
+    got.append!("${name}: ${describe(brotliDecode(await fixture("${name}.compressed"), 1 << 20))}")
+  }
+  expect(got == [
+    "empty: 0 bytes, crc 00000000",
+    "x: 1 bytes, crc b7b2364b",
+    "10x10y: 20 bytes, crc afd8538b",
+    "64x: 64 bytes, crc f22aab7b",
+    "ukkonooa: 119 bytes, crc 4447121f",
+    "quickfox: 43 bytes, crc 414fa339",
+    "quickfox_repeated: 176128 bytes, crc 9ab18ce5",
+    "zeros: 262144 bytes, crc e20eea22",
+    "backward65536: 65792 bytes, crc dc79acdc",
+  ])
+}
+
+// text.bin at every quality (0 to 11) and with small windows.
+test "text at every quality and small windows" {
+  let text = await fixture("text.bin")
+  let! names: Array<String> = []
+  for let q in 0..12 { names.append!("text-q${q}-w22") }
+  for let name in names.concat(["text-q5-w10", "text-q11-w10", "text-q11-w12", "text-q9-w14"]) {
+    expect(compared(brotliDecode(await fixture("${name}.br"), 1 << 20), text) == "same 16018 bytes")
+  }
+}
+
+test "random numbers and every dictionary transform" {
+  expect(compared(brotliDecode(await fixture("random-q5.br"), 1 << 20), randomBytes(6000, 1)) == "same 6000 bytes")
+  expect(compared(brotliDecode(await fixture("numbers-q11.br"), 1 << 20), numbers()) == "same 16000 bytes")
+  expect(compared(brotliDecode(await fixture("crafted.br"), 1 << 20), await fixture("crafted.out")) == "same 39893 bytes")
+}
+
+// Small streams written by hand.
+test "small streams written by hand" {
+  // Window 16, the last meta-block, empty.
+  expect(describe(brotliDecode(bytesOf([0x06]), 100)) == "0 bytes, crc 00000000")
+  // The same with bytes after it.
+  expect(describe(brotliDecode(bytesOf([0x06, 0x41, 0x42]), 100)) == "0 bytes, crc 00000000")
+  expect(describe(brotliDecode(Bytes.empty(), 100)) == "corrupt: brotli: data cut short")
+  // Window 17 with the reserved large-window code.
+  expect(describe(brotliDecode(bytesOf([0x11, 0x03]), 100)) == "corrupt: brotli: invalid window size")
+  // Padding bits after the last meta-block that are not zero.
+  expect(describe(brotliDecode(bytesOf([0x86]), 100)) == "corrupt: brotli: padding bits after the last meta-block are not zero")
+}
+
+test "output limit" {
+  let packed = await fixture("text-q11-w22.br")
+  expect(describe(brotliDecode(packed, 16017)) == "too large: brotli: output larger than the limit of 16017 bytes")
+  expect(describe(brotliDecode(packed, 16018)) == "16018 bytes, crc 701c23c4")
+  expect(describe(brotliDecode(await fixture("zeros.compressed"), 1000)) == "too large: brotli: output larger than the limit of 1000 bytes")
+}
+
+test "a stream cut short is an error" {
+  let packed = await fixture("text-q11-w22.br")
+  // A proper prefix of the stream is an error: every 5th, and the last 16.
+  let! decoded = 0
+  let! tried = 0
+  for let size in 0..packed.size() {
+    if size % 5 == 0 || size + 16 >= packed.size() {
+      tried += 1
+      match brotliDecode(packed.slice(0, size), 1 << 20) {
+        Ok(_) => { decoded += 1 }
+        Err(_) => {}
+      }
+    }
+  }
+  expect(decoded == 0)
+  expect(tried == 1046)
+  expect(describe(brotliDecode(packed.slice(0, packed.size() - 1), 1 << 20)) == "corrupt: brotli: data cut short")
+}
+
+// Damage at every 7th byte: an error or some data, never a failure or a hang.
+test "damaged streams give an error or data" {
+  let! got: Array<String> = []
+  for let name in ["text-q11-w22.br", "text-q1-w22.br", "crafted.br"] {
+    let data = await fixture(name)
+    let! failed = 0
+    let! total = 0
+    for let at in 0..data.size() {
+      if at % 7 == 0 {
+        total += 1
+        match brotliDecode(flipped(data, at), 1 << 20) {
+          Ok(_) => {}
+          Err(_) => { failed += 1 }
+        }
+      }
+    }
+    got.append!("${name}: ${failed} of ${total}")
+  }
+  expect(got == ["text-q11-w22.br: 519 of 738", "text-q1-w22.br: 662 of 974", "crafted.br: 666 of 1088"])
+}

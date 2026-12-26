@@ -1,0 +1,39 @@
+down w KeyW
+up w KeyW
+down W KeyW shift
+down Left ArrowLeft
+down Shift ShiftLeft shift
+down Command MetaLeft command
+down   Space
+nothing
+keys gone
+moved by 2.5, -0.5
+mouse freed
+ticked 123456789
+'a'
+'ą'
+Shift-'A'
+Cmd-'l'
+Ctrl-Alt-'x'
+Enter
+Shift-Up
+PageDown
+F5
+nothing
+down true 10,20
+up true 999,700
+scrolled -3,120 at 6,5
+resized 640x480
+closed
+moved 44,33
+left
+visible false
+visible true
+nothing
+2x1 51 102 153 255 51 102 153 255
+1x2 255 0 0 255 0 0 255 255
+0
+2x1 51 102 153 128 0 0 0 255
+true
+true
+true

@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let s: String = ["a"].join()
+  print(s)
+}

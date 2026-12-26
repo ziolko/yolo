@@ -1,0 +1,620 @@
+// jit/ll/parse: reads the LLVM IR text of one part of emit's output (M476).
+//
+// emit writes one instruction, global or function header a line, so a line is cut into
+// tokens and read on its own. A function is read in two passes over its lines: the
+// first numbers its values and blocks (a phi names values and blocks defined later),
+// the second reads the instructions.
+import std/sha.{Sha256, digest}
+import jit/ll/ir.{Ty, TVoid, TInt, TDouble, TPtr, TStruct, TArr, Val, VLocal, VInt, VNull, VZero, VSym, VAgg, VText, VAddr, Op, Inst, IBin, ICmp, FCmp, ICast, IFneg, ILoad, IStore, IAlloca, IGep, ICall, IPhi, ISelect, IExtract, IInsert, IAtomicAdd, ILanding, IBr, ICondBr, IRet, IResume, IUnreachable, Block, Func, Global, Part}
+
+// The tokens of a line: punctuation one by one (<{ and }> as one), a c"..." or "..."
+// whole, other runs up to a space or punctuation (names, numbers, words, labels).
+pub func tokens(line: String) -> Array<String> {
+  let chars = line.chars()
+  let! out: Array<String> = []
+  let! at = 0
+  let n = chars.size()
+  while at < n {
+    let c = chars.get(at)
+    match c {
+      ' ' | '\t' => {
+        at += 1
+      }
+      ';' => {
+        at = n
+      }
+      '<' | '}' | '{' | '[' | ']' | '(' | ')' | '>' | ',' | '=' | '*' => {
+        let next = chars.at(at + 1)
+        let pair = (c == '<' && next == Some('{')) || (c == '}' && next == Some('>'))
+        if pair {
+          out.append!(String.fromChars([c, next ?? ' ']))
+          at += 2
+        } else {
+          out.append!(String.fromChars([c]))
+          at += 1
+        }
+      }
+      '"' => {
+        let end = quoted(chars, at + 1)
+        out.append!(String.fromChars(chars.slice(at, end)))
+        at = end
+      }
+      'c' when chars.at(at + 1) == Some('"') => {
+        let end = quoted(chars, at + 2)
+        out.append!(String.fromChars(chars.slice(at, end)))
+        at = end
+      }
+      _ => {
+        let start = at
+        while at < n && !isBreak(chars.get(at)) { at += 1 }
+        out.append!(String.fromChars(chars.slice(start, at)))
+      }
+    }
+  }
+  out
+}
+
+// Past the closing quote of a string whose text starts at from.
+func quoted(chars: Array<Char>, from: Int) -> Int {
+  let! at = from
+  while at < chars.size() && chars.get(at) != '"' { at += 1 }
+  at + 1
+}
+
+func isBreak(c: Char) -> Bool {
+  match c {
+    ' ' | '\t' | '{' | '}' | '[' | ']' | '(' | ')' | '<' | '>' | ',' | '=' | '*' | ';' => true
+    _ => false
+  }
+}
+
+// A part: its functions and globals; declarations are left out (they are found by name).
+// hashed: each function with the hash of its text.
+pub func parsePart(text: String, hashed: Bool = false) -> Result<Part, String> {
+  let lines = text.lines()
+  let! funcs: Array<Func> = []
+  let! globals: Array<Global> = []
+  let! at = 0
+  while at < lines.size() {
+    let line = lines.get(at)
+    if line.startsWith("define ") {
+      let! end = at + 1
+      while end < lines.size() && lines.get(end) != "}" { end += 1 }
+      let header = tokens(line)
+      // A copy of a function of another part, there to be inlined: the part that has it defines it.
+      if !header.contains("available_externally") {
+        let made = function(header, lines.slice(at + 1, end)).mapErr(e => "${e}: ${line}")?
+        funcs.append!(if hashed { Func(...made, mark: digest(Sha256, lines.slice(at, end).join("\n").utf8())) } else { made })
+      }
+      at = end + 1
+    } else {
+      if line.startsWith("@") {
+        match global(tokens(line)).mapErr(e => "${e}: ${cut(line, 0, 200.min(line.byteSize()))}")? {
+          Some(let g) => globals.append!(g)
+          None => {}
+        }
+      }
+      at += 1
+    }
+  }
+  Ok(Part(funcs, globals))
+}
+
+// Parts of ASCII text by byte: from..to, without the first byte (a sigil), without the last (a colon).
+func cut(s: String, from: Int, to: Int) -> String { utf8Decode(s.utf8().slice(from, to)) ?? "" }
+func tail(s: String) -> String { cut(s, 1, s.byteSize()) }
+func chop(s: String) -> String { cut(s, 0, s.byteSize() - 1) }
+
+// --- reading tokens ---
+
+struct Reader {
+  toks: Array<String>
+  at: Int = 0
+  fail: String = ""
+}
+
+impl Reader {
+  func peek() -> String { self.toks.at(self.at) ?? "" }
+  func peekAt(n: Int) -> String { self.toks.at(self.at + n) ?? "" }
+  func next!() -> String {
+    let t = self.peek()
+    self.at += 1
+    t
+  }
+  func eat!(t: String) -> Bool {
+    if self.peek() == t {
+      self.at += 1
+      true
+    } else { false }
+  }
+  func want!(t: String) -> Unit {
+    if !self.eat!(t) && self.fail == "" { self.fail = "expected ${t}, found '${self.peek()}' at token ${self.at}" }
+  }
+  func done() -> Bool { self.at >= self.toks.size() }
+  func fault!(why: String) -> Unit { if self.fail == "" { self.fail = why } }
+}
+
+// Names of the function: values and blocks, by name, as numbered by the first pass.
+struct Names {
+  values: Map<String, Int>
+  blocks: Map<String, Int>
+}
+
+func readType!(r!: Reader) -> Ty {
+  let t = r.next!()
+  match t {
+    "void" => TVoid
+    "i1" => TInt(1)
+    "i8" => TInt(8)
+    "i32" => TInt(32)
+    "i64" => TInt(64)
+    "double" => TDouble
+    "ptr" => TPtr
+    "{" | "<{" => {
+      let close = if t == "{" { "}" } else { "}>" }
+      let! fields: Array<Ty> = []
+      while r.peek() != close && !r.done() {
+        fields.append!(readType!(r!))
+        r.eat!(",")
+      }
+      r.want!(close)
+      TStruct(fields, t == "<{")
+    }
+    "[" => {
+      let count = r.next!().toInt() ?? 0
+      r.want!("x")
+      let item = readType!(r!)
+      r.want!("]")
+      TArr(count, item)
+    }
+    _ => {
+      r.fault!("unknown type ${t}")
+      TVoid
+    }
+  }
+}
+
+// A value of a known type.
+func readVal!(r!: Reader, ty: Ty, names: Names) -> Val {
+  let t = r.next!()
+  match t {
+    "null" => VNull
+    "true" => VInt(1)
+    "false" => VInt(0)
+    "zeroinitializer" | "undef" | "poison" => VZero
+    "{" | "<{" => {
+      let close = if t == "{" { "}" } else { "}>" }
+      let! items: Array<Op> = []
+      while r.peek() != close && !r.done() {
+        items.append!(readOp!(r!, names))
+        r.eat!(",")
+      }
+      r.want!(close)
+      VAgg(items)
+    }
+    "[" => {
+      let! items: Array<Op> = []
+      while r.peek() != "]" && !r.done() {
+        items.append!(readOp!(r!, names))
+        r.eat!(",")
+      }
+      r.want!("]")
+      VAgg(items)
+    }
+    "ptrtoint" => {
+      r.want!("(")
+      r.want!("ptr")
+      let name = r.next!()
+      r.want!("to")
+      readType!(r!)
+      r.want!(")")
+      VAddr(tail(name))
+    }
+    _ => {
+      let first = t.chars().at(0)
+      match first {
+        Some('%') => match names.values.find(tail(t)) {
+          Some(let n) => VLocal(n)
+          None => {
+            r.fault!("unknown value ${t}")
+            VZero
+          }
+        }
+        Some('@') => VSym(tail(t))
+        Some('c') => VText(textBytes(t))
+        _ => VInt(number(t, ty))
+      }
+    }
+  }
+}
+
+func readOp!(r!: Reader, names: Names) -> Op {
+  let ty = readType!(r!)
+  Op(ty, readVal!(r!, ty, names))
+}
+
+// The bits of a number written in the text: an integer, or a double as hex bits or decimal.
+// An integer narrower than 64 bits is kept with zeros above its bits (see jit/arm64/gen).
+func number(t: String, ty: Ty) -> Int {
+  if t.startsWith("0x") { return hexOf(cut(t, 2, t.byteSize())) }
+  match ty {
+    TDouble => (t.toFloat() ?? 0.0).toBits()
+    TInt(1) => (t.toInt() ?? 0) & 1
+    TInt(8) => (t.toInt() ?? 0) & 0xFF
+    TInt(32) => (t.toInt() ?? 0) & 0xFFFFFFFF
+    _ => t.toInt() ?? 0
+  }
+}
+
+func hexOf(digits: String) -> Int {
+  let! n = 0
+  for let c in digits.chars() {
+    let d = match c {
+      _ when c >= '0' && c <= '9' => c.toInt() - '0'.toInt()
+      _ when c >= 'A' && c <= 'F' => c.toInt() - 'A'.toInt() + 10
+      _ when c >= 'a' && c <= 'f' => c.toInt() - 'a'.toInt() + 10
+      _ => 0
+    }
+    n = (n << 4) | d
+  }
+  n
+}
+
+// The bytes of c"...": characters as they are, \XX as hex.
+func textBytes(t: String) -> Bytes {
+  let chars = t.chars()
+  let! out: Array<Byte> = []
+  let! at = 2
+  let end = chars.size() - 1
+  while at < end {
+    let c = chars.get(at)
+    if c == '\\' && at + 2 < chars.size() {
+      out.append!(hexOf(String.fromChars(chars.slice(at + 1, at + 3))).toByte())
+      at += 3
+    } else {
+      let one = String.fromChars([c]).utf8()
+      for let i in 0..one.size() { out.append!(one.get(i)) }
+      at += 1
+    }
+  }
+  Bytes.fromArray(out)
+}
+
+// --- globals ---
+
+// None for a declaration (external: defined elsewhere).
+pub func global(toks: Array<String>) -> Result<Option<Global>, String> {
+  let! r = Reader(toks)
+  let name = r.next!()
+  r.want!("=")
+  let! local = false
+  let! external = false
+  while r.peek() != "global" && r.peek() != "constant" && !r.done() {
+    let word = r.next!()
+    if word == "private" || word == "internal" { local = true }
+    if word == "external" { external = true }
+  }
+  let constant = r.next!() == "constant"
+  if external { return Ok(None) }
+  let ty = readType!(r!)
+  let value = readVal!(r!, ty, Names(mapOf([]), mapOf([])))
+  if r.fail != "" { return Err(r.fail) }
+  Ok(Some(Global(tail(name), ty, value, local, constant: constant)))
+}
+
+// --- functions ---
+
+pub func function(header: Array<String>, body: Array<String>) -> Result<Func, String> {
+  let! r = Reader(header)
+  r.want!("define")
+  let! local = false
+  while !startsType(r.peek()) && !r.done() {
+    let word = r.next!()
+    if word == "internal" || word == "private" { local = true }
+  }
+  let result = readType!(r!)
+  let name = r.next!()
+  r.want!("(")
+  let! params: Array<Ty> = []
+  let! values: Map<String, Int> = mapOf([])
+  let! types: Array<Ty> = []
+  while r.peek() != ")" && !r.done() {
+    let ty = readType!(r!)
+    // Attributes before its name (noalias on a fast struct's place, M415).
+    while !r.peek().startsWith("%") && r.peek() != ")" && !r.done() { r.next!() }
+    let pname = r.next!()
+    values.set!(tail(pname), params.size())
+    params.append!(ty)
+    types.append!(ty)
+    r.eat!(",")
+  }
+  if r.fail != "" { return Err(r.fail) }
+  let! hint = 0
+  for let t in header {
+    if t == "alwaysinline" || t == "#2" { hint = 2 }
+    if t == "noinline" || t == "#1" || t == "#3" { hint = 1 }
+  }
+  // First pass: the values and blocks by name.
+  let lines = body.map(line => tokens(line)).filter(toks => toks.size() > 0)
+  let! blocks: Map<String, Int> = mapOf([])
+  let! count = params.size()
+  let! blockCount = 0
+  if lines.size() > 0 && !isLabel(lines.get(0)) {
+    blocks.set!("", 0)
+    blockCount = 1
+  }
+  for let toks in lines {
+    if isLabel(toks) {
+      let label = toks.get(0)
+      blocks.set!(chop(label), blockCount)
+      blockCount += 1
+    } else {
+      if toks.size() > 1 && toks.get(1) == "=" {
+        let v = toks.get(0)
+        values.set!(tail(v), count)
+        count += 1
+      }
+    }
+  }
+  let names = Names(values, blocks)
+  // Second pass: the instructions.
+  let! out: Array<Block> = []
+  let! current: Array<Inst> = []
+  let! currentName = ""
+  let! valueTypes = types.concat(Array.filled(count - params.size(), TVoid))
+  let! started = false
+  for let toks in lines {
+    if isLabel(toks) {
+      if started || current.size() > 0 { out.append!(Block(currentName, current)) }
+      let label = toks.get(0)
+      currentName = chop(label)
+      current = []
+      started = true
+    } else {
+      started = true
+      let! ir = Reader(toks)
+      let inst = instruction!(ir!, names, valueTypes!)
+      leftOver!(ir!)
+      if ir.fail != "" { return Err("${ir.fail} in ${toks.join(" ")}") }
+      current.append!(inst)
+    }
+  }
+  out.append!(Block(currentName, current))
+  Ok(Func(tail(name), result, params, out, count, valueTypes, local, hint: hint))
+}
+
+func startsType(t: String) -> Bool {
+  t == "void" || t == "i1" || t == "i8" || t == "i32" || t == "i64" || t == "double" || t == "ptr" || t == "{" || t == "<{"
+}
+
+func isLabel(toks: Array<String>) -> Bool {
+  toks.size() == 1 && toks.get(0).endsWith(":")
+}
+
+func blockOf!(r!: Reader, names: Names) -> Int {
+  r.want!("label")
+  let t = r.next!()
+  match names.blocks.find(tail(t)) {
+    Some(let b) => b
+    None => {
+      r.fault!("unknown block ${t}")
+      0
+    }
+  }
+}
+
+func instruction!(r!: Reader, names: Names, types!: Array<Ty>) -> Inst {
+  let! dst = -1
+  if r.peekAt(1) == "=" {
+    let t = r.next!()
+    dst = names.values.find(tail(t)) ?? -1
+    r.next!()
+  }
+  let op = r.next!()
+  let inst = match op {
+    "add" | "sub" | "mul" | "sdiv" | "srem" | "udiv" | "urem" | "and" | "or" | "xor" | "shl" | "lshr" | "ashr" | "fadd" | "fsub" | "fmul" | "fdiv" | "frem" => {
+      while r.peek() == "nsw" || r.peek() == "nuw" || r.peek() == "exact" { r.next!() }
+      let ty = readType!(r!)
+      let a = readVal!(r!, ty, names)
+      r.want!(",")
+      let b = readVal!(r!, ty, names)
+      types.set!(dst, ty)
+      IBin(dst, op, ty, a, b)
+    }
+    "icmp" => {
+      let pred = r.next!()
+      let ty = readType!(r!)
+      let a = readVal!(r!, ty, names)
+      r.want!(",")
+      let b = readVal!(r!, ty, names)
+      types.set!(dst, TInt(1))
+      ICmp(dst, pred, ty, a, b)
+    }
+    "fcmp" => {
+      let pred = r.next!()
+      readType!(r!)
+      let a = readVal!(r!, TDouble, names)
+      r.want!(",")
+      let b = readVal!(r!, TDouble, names)
+      types.set!(dst, TInt(1))
+      FCmp(dst, pred, a, b)
+    }
+    "zext" | "sext" | "trunc" | "sitofp" | "uitofp" | "fptosi" | "fptoui" | "bitcast" | "ptrtoint" | "inttoptr" => {
+      while r.peek() == "nsw" || r.peek() == "nuw" || r.peek() == "nneg" { r.next!() }
+      let from = readType!(r!)
+      let v = readVal!(r!, from, names)
+      r.want!("to")
+      let to = readType!(r!)
+      types.set!(dst, to)
+      ICast(dst, op, from, v, to)
+    }
+    "fneg" => {
+      readType!(r!)
+      let v = readVal!(r!, TDouble, names)
+      types.set!(dst, TDouble)
+      IFneg(dst, v)
+    }
+    "load" => {
+      r.eat!("atomic")
+      let ty = readType!(r!)
+      r.want!(",")
+      r.want!("ptr")
+      let p = readVal!(r!, TPtr, names)
+      types.set!(dst, ty)
+      ILoad(dst, ty, p)
+    }
+    "store" => {
+      r.eat!("atomic")
+      let v = readOp!(r!, names)
+      r.want!(",")
+      r.want!("ptr")
+      let p = readVal!(r!, TPtr, names)
+      IStore(v, p)
+    }
+    "alloca" => {
+      let ty = readType!(r!)
+      types.set!(dst, TPtr)
+      IAlloca(dst, ty)
+    }
+    "getelementptr" => {
+      r.eat!("inbounds")
+      let ty = readType!(r!)
+      r.want!(",")
+      r.want!("ptr")
+      let base = readVal!(r!, TPtr, names)
+      r.want!(",")
+      let index = readOp!(r!, names)
+      types.set!(dst, TPtr)
+      IGep(dst, ty, base, index)
+    }
+    "call" | "invoke" => {
+      while r.peek() == "tail" || r.peek() == "fastcc" { r.next!() }
+      let ty = readType!(r!)
+      let callee = readVal!(r!, TPtr, names)
+      r.want!("(")
+      let! args: Array<Op> = []
+      while r.peek() != ")" && !r.done() {
+        args.append!(readOp!(r!, names))
+        r.eat!(",")
+      }
+      r.want!(")")
+      let! normal = -1
+      let! unwind = -1
+      if op == "invoke" {
+        r.want!("to")
+        normal = blockOf!(r!, names)
+        r.want!("unwind")
+        unwind = blockOf!(r!, names)
+      }
+      if dst >= 0 { types.set!(dst, ty) }
+      ICall(dst, ty, callee, args, normal, unwind)
+    }
+    "phi" => {
+      let ty = readType!(r!)
+      let! vals: Array<Val> = []
+      let! froms: Array<Int> = []
+      while r.eat!("[") {
+        vals.append!(readVal!(r!, ty, names))
+        r.want!(",")
+        let b = r.next!()
+        froms.append!(names.blocks.find(tail(b)) ?? 0)
+        r.want!("]")
+        r.eat!(",")
+      }
+      types.set!(dst, ty)
+      IPhi(dst, ty, vals, froms)
+    }
+    "select" => {
+      readType!(r!)
+      let c = readVal!(r!, TInt(1), names)
+      r.want!(",")
+      let a = readOp!(r!, names)
+      r.want!(",")
+      let b = readOp!(r!, names)
+      types.set!(dst, a.ty)
+      ISelect(dst, a.ty, c, a.v, b.v)
+    }
+    "extractvalue" => {
+      let agg = readOp!(r!, names)
+      let path = indexes!(r!)
+      types.set!(dst, elementType(agg.ty, path))
+      IExtract(dst, agg.ty, agg.v, path)
+    }
+    "insertvalue" => {
+      let agg = readOp!(r!, names)
+      r.want!(",")
+      let item = readOp!(r!, names)
+      let path = indexes!(r!)
+      types.set!(dst, agg.ty)
+      IInsert(dst, agg.ty, agg.v, item, path)
+    }
+    "atomicrmw" => {
+      let kind = r.next!()
+      if kind != "add" { r.fault!("atomicrmw ${kind}") }
+      r.want!("ptr")
+      let p = readVal!(r!, TPtr, names)
+      r.want!(",")
+      let v = readOp!(r!, names)
+      types.set!(dst, v.ty)
+      IAtomicAdd(dst, v.ty, p, v.v)
+    }
+    "landingpad" => {
+      let ty = readType!(r!)
+      r.eat!("cleanup")
+      types.set!(dst, ty)
+      ILanding(dst)
+    }
+    "br" => if r.peek() == "label" { IBr(blockOf!(r!, names)) } else {
+      r.want!("i1")
+      let c = readVal!(r!, TInt(1), names)
+      r.want!(",")
+      let yes = blockOf!(r!, names)
+      r.want!(",")
+      let no = blockOf!(r!, names)
+      ICondBr(c, yes, no)
+    }
+    "ret" => if r.eat!("void") { IRet(Op(TVoid, VZero)) } else { IRet(readOp!(r!, names)) }
+    "resume" => {
+      readOp!(r!, names)
+      IResume
+    }
+    "unreachable" => IUnreachable
+    _ => {
+      r.fault!("unknown instruction ${op}")
+      IUnreachable
+    }
+  }
+  inst
+}
+
+// What may follow an instruction: its alignment, atomic ordering and metadata. Anything
+// else was not read, and the instruction would mean something else than it says.
+func leftOver!(r!: Reader) -> Unit {
+  while !r.done() {
+    let t = r.next!()
+    let fine = t == "," || t == "align" || t == "unordered" || t == "monotonic" || t == "seq_cst" || t == "acquire" || t == "release" || t.startsWith("!") || t.startsWith("#") || t.toInt() != None
+    if !fine { r.fault!("'${t}' not read") }
+  }
+}
+
+// ", 0, 1" after an aggregate.
+func indexes!(r!: Reader) -> Array<Int> {
+  let! out: Array<Int> = []
+  while r.peek() == "," && (r.peekAt(1).toInt() != None) {
+    r.next!()
+    out.append!(r.next!().toInt() ?? 0)
+  }
+  out
+}
+
+pub func elementType(ty: Ty, path: Array<Int>) -> Ty {
+  let! t = ty
+  for let i in path {
+    t = match t {
+      TStruct(let fields, _) => fields.at(i) ?? TVoid
+      TArr(_, let item) => item
+      _ => TVoid
+    }
+  }
+  t
+}

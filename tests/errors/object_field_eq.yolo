@@ -1,0 +1,18 @@
+trait Shape {
+  func area() -> Int
+}
+
+struct Circle { r: Int }
+
+impl Shape for Circle {
+  func area() -> Int { self.r }
+}
+
+struct Scene { main: Shape }
+
+pub func main() -> Unit {
+  let a = Scene(Circle(1))
+  let b = Scene(Circle(1))
+  print(a == b)
+  print("${a.main}")
+}

@@ -1,0 +1,5 @@
+func same<T: Eq + Eq>(a: T, b: T) -> Bool { a == b }
+
+pub func main() -> Unit {
+  print(same(1, 1))
+}

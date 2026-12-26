@@ -1,0 +1,8 @@
+// a compared value needs ==
+pub func main() -> Unit {
+  let f: (Int) -> Int = n => n
+  match Some(f) {
+    Some(f) => print("same")
+    _ => {}
+  }
+}

@@ -1,0 +1,5 @@
+// main returns Unit, Result<Unit, String> or Result<Unit, Int> (M262): an Int alone
+// would look like an exit code and be dropped.
+pub func main() -> Int {
+  3
+}

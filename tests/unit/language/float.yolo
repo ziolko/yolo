@@ -1,0 +1,35 @@
+// Float: 64 bits, no implicit conversions
+import std/test.{expect}
+
+test "arithmetic and comparison" {
+  let a = 1.5
+  let b = 2.0
+  let sum: Float = a + b
+  expect(sum == 3.5)
+  expect(a * b == 3.0)
+  expect(7.0 / 2.0 == 3.5)
+  expect(a < b)
+  expect(sqrt(16.0) == 4.0)
+}
+
+test "conversions are explicit" {
+  let n = 3
+  expect(n.toFloat() / 2.0 == 1.5)
+  let f = 2.75
+  expect(f.toInt() == 2)
+  expect(-f == -2.75)
+}
+
+// % on Float: the remainder of truncated division, with the sign of the left side.
+test "remainder takes the sign of the left side" {
+  expect(7.5 % 2.0 == 1.5)
+  expect(-7.5 % 2.0 == -1.5)
+  expect(7.5 % -2.0 == 1.5)
+  expect(2.75 % 1.0 == 0.75)
+}
+
+test "floats print with a fraction" {
+  expect("${1.5 + 2.0}" == "3.5")
+  expect("${1.5 * 2.0}" == "3.0")
+  expect("${sqrt(16.0)}" == "4.0")
+}

@@ -1,0 +1,88 @@
+// An actor in a module constant (a module-level let holding a spawn result): one for the whole
+// program, visible from every thread. It lives on the main thread.
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+struct Log {
+  lines: Int = 0
+  bytes: Int = 0
+}
+
+impl Log {
+  func write!(text: String) -> Int {
+    self.lines += 1
+    self.bytes += text.chars().size()
+    self.lines
+  }
+  func fail!(text: String) -> Int {
+    self.lines += 1
+    panic(text)
+  }
+  func stats() -> String { "${self.lines} lines, ${self.bytes} bytes" }
+}
+
+struct Tally { total: Int = 0 }
+
+impl Tally {
+  func add!(by: Int) -> Int {
+    self.total += by
+    self.total
+  }
+  func get() -> Int { self.total }
+}
+
+// Actors in a struct held by a constant.
+struct Services {
+  tally: Actor<Tally>
+  names: Array<String>
+}
+
+let log: Actor<Log> = spawn Log()
+let services: Services = Services(spawn Tally(), ["a", "b"])
+
+struct Worker { id: Int }
+
+impl Worker {
+  async func run(rounds: Int) -> Int {
+    let! sum = 0
+    for let i in 1..=rounds {
+      let line = await log->write!("worker ${self.id} in round ${i}")
+      sum += await services.tally->add!(i)
+    }
+    sum
+  }
+  // An actor from a constant passed on in a message is the same actor.
+  func same(other: Actor<Log>) -> Bool { other == log }
+  async func through(other: Actor<Tally>) -> Int { await other->get() }
+  async func logged() -> Bool {
+    let n = await log->write!("from worker ${self.id}")
+    n > 0
+  }
+}
+
+func triangle(n: Int) -> Int { n * (n + 1) / 2 }
+
+pub async func main() -> Unit {
+  let first = await log->write!("start")
+  let workers = [spawn Worker(1), spawn Worker(2), spawn Worker(3), spawn Worker(4), spawn Worker(5)]
+  let pending = workers.map(w => w->run(40))
+  let sums = await Future.all(pending)
+  print(sums.size())
+  print(await services.tally->get() == 5 * triangle(40))
+  print(await log->stats())
+  print(await workers.get(2)->same(log))
+  print(await workers.get(3)->through(services.tally) == 5 * triangle(40))
+  // A failed message fails the actor from the constant too (M323), from any thread.
+  let broken = await log->fail!("failure in the log").recover()
+  print(isFailure(broken))
+  let after: Result<Int, String> = await log->write!("end").recover()
+  print(isFailure(after))
+  let fromWorker: Result<Bool, String> = await workers.get(1)->logged().recover()
+  print(isFailure(fromWorker))
+  print(services.names.size())
+}

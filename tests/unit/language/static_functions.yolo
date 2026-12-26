@@ -1,0 +1,89 @@
+// static functions: static func in impl, call Type.function(...) (decision M7)
+import lib/geometry
+import std/test.{expect}
+
+struct Point { x: Int, y: Int }
+
+impl Point {
+  static func origin() -> Point { Point(0, 0) }
+  static func diagonal(n: Int) -> Point { Point(n, n) }
+  func plus(other: Point) -> Point { Point(self.x + other.x, self.y + other.y) }
+  func toString() -> String { "(${self.x}, ${self.y})" }
+}
+
+enum Shape { Circle(Float), Square(Float) }
+
+impl Shape {
+  static func unit() -> Shape { Circle(1.0) }
+  func name() -> String {
+    match self {
+      Circle(_) => "circle"
+      Square(_) => "square"
+    }
+  }
+}
+
+struct Box<T> { items: Array<T> }
+
+struct Both<A, B> {
+  left: Box<A>
+  right: Box<B>
+}
+
+impl<T> Box<T> {
+  static func empty() -> Box<T> { Box<T>([]) }
+  static func of(item: T) -> Box<T> { Box<T>([item]) }
+  static func pair<U>(first: T, second: U) -> Both<T, U> { Both<T, U>(Box.of(first), Box.of(second)) }
+  func size() -> Int { self.items.size() }
+  func add(item: T) -> Box<T> { Box<T>(self.items.append(item)) }
+}
+
+struct Counter { n: Int }
+
+impl Counter {
+  static func startingAt(n: Int) -> Counter { Counter(n) }
+  static func sum(a: Counter, b: Counter) -> Int { a.n + b.n }
+  func inc!() -> Unit { self.n += 1 }
+}
+
+impl Int {
+  static func parseOr(text: String, fallback: Int) -> Int {
+    match text.toInt() {
+      Some(let n) => n
+      None => fallback
+    }
+  }
+}
+
+test "static functions of a struct" {
+  expect(Point.origin().toString() == "(0, 0)")
+  expect(Point.diagonal(3).plus(Point.diagonal(n: 4)).toString() == "(7, 7)")
+}
+
+test "a static function of an enum" {
+  expect(Shape.unit().name() == "circle")
+}
+
+test "static functions of a generic struct" {
+  let empty: Box<String> = Box.empty()
+  expect(empty.size() == 0)
+  expect(empty.add("a").size() == 1)
+  let one: Box<Int> = Box.of(7)
+  expect(one.items.get(0) == 7)
+  let both: Both<Int, String> = Box.pair(1, "x")
+  expect(both.left.size() == 1)
+  expect(both.right.items.get(0) == "x")
+}
+
+test "static functions next to changing methods" {
+  let! c: Counter = Counter.startingAt(5)
+  c.inc!()
+  expect(Counter.sum(c, Counter.startingAt(10)) == 16)
+}
+
+test "static functions of built-in and imported types" {
+  expect(Int.parseOr("42", 0) + Int.parseOr("x", 1) == 43)
+  expect(geometry.Point.unit().x == 1)
+  let fromList: Array<Int> = Array.fromList(Snoc(Snoc(Empty, 1), 2))
+  expect(fromList == [1, 2])
+}

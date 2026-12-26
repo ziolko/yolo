@@ -1,0 +1,311 @@
+// Language server: state of the conversation with the editor (open files, check in
+// progress, sent diagnostics) and responses to requests. Runs as an actor; workers
+// check the files (lsp/worker.yolo).
+import std/json.{Json, JNull, JBool, JInt, JText, JList, JObject, Member, parse}
+import std/uri.{filePath}
+import std/task.{forever}
+import compiler/front.{loose, gather, fileOf, Typed}
+import lsp/analysis.{hoverAt, definitionAt, callAt, referencesAt, Spot, declared, prepare, completeAt}
+import lsp/project.{Project, Job, withoutEnding}
+import lsp/worker.{Worker, Outcome, Target, Hit, hitOf}
+import lsp/protocol.{send, reply, failure, publish, diagnosticJson, suggestionJson, hitJson}
+
+// Positions in the order of files from the list files (then the others), within a file
+// by line and column; the same position reported by two workers is kept once.
+func inOrder(files: Array<String>, hits: Array<Hit>) -> Array<Hit> {
+  let! names = files
+  for let hit in hits {
+    if !names.contains(hit.file) { names.append!(hit.file) }
+  }
+  names.flatMap(file => {
+    let! byPlace: Map<Int, Hit> = mapOf([])
+    for let hit in hits.filter(one => one.file == file) { byPlace.set!(hit.line * 1000000 + hit.start, hit) }
+    byPlace.keys().sorted().filterMap(key => byPlace.find(key))
+  })
+}
+
+// --- server ---
+
+// The last file that went through type checking: answers about types and
+// declarations come from it until something changes.
+struct Seen {
+  file: String
+  job: Job
+  sources: Map<String, String>
+  typed: Typed
+}
+
+// Column (from 1, in characters) for a position given in UTF-16 units.
+func columnOf(text: String, line: Int, character: Int) -> Int {
+  let chars = (text.split("\n").at(line - 1) ?? "").chars()
+  let! at = 0
+  let! passed = 0
+  while at < chars.size() && passed < character {
+    passed += if chars.get(at).toInt() > 65535 { 2 } else { 1 }
+    at += 1
+  }
+  at + 1
+}
+
+// The check in progress: the file and its version at the moment it was sent.
+struct Checking {
+  file: String
+  version: Int
+  result: Future<Outcome>
+}
+
+pub struct Server {
+  project: Project
+  workers: Array<Actor<Worker>>
+  versions: Map<String, Int> = mapOf([])           // file -> change number (grows on edit and close)
+  waiting: Array<String> = []                      // files waiting to be checked
+  checking: Option<Checking> = None
+  // The check result when nothing is being checked: a future that never arrives.
+  // One for the whole lifetime of the server.
+  idle: Future<Outcome> = forever()
+  shown: Map<String, Array<String>> = mapOf([])    // checked file -> files that were sent its errors
+  seen: Option<Seen> = None
+  running: Bool = true
+  asked: Bool = false                              // the editor asked to finish (shutdown)
+}
+
+impl Server {
+  func start!(id: Json, params: Json) -> Unit {
+    let folders = params.field("workspaceFolders").items()
+    let first = match folders.at(0) {
+      Some(let folder) => folder.field("uri").text()
+      None => None
+    }
+    let given = params.field("rootUri").text() ?? first ?? ""
+    let path = filePath(given) ?? ""
+    let root = path.stripSuffix("/") ?? path
+    self.project = Project(...self.project, root: root)
+    let sync = JObject([Member("openClose", JBool(true)), Member("change", JInt(1)), Member("save", JBool(true))])
+    let info = JObject([Member("name", JText("yolo-lsp"))])
+    let can = JObject([Member("textDocumentSync", sync), Member("hoverProvider", JBool(true)), Member("definitionProvider", JBool(true)), Member("referencesProvider", JBool(true)), Member("completionProvider", JObject([Member("triggerCharacters", JList([JText(".")]))]))])
+    send(reply(id, JObject([Member("capabilities", can), Member("serverInfo", info)])))
+  }
+
+  async func edit!(file: String, text: Option<String>) -> Unit {
+    match text {
+      Some(let shown) => self.project.put!(file, shown)
+      None => {}
+    }
+    self.seen = None
+    self.versions.set!(file, self.versions.get(file, default: 0) + 1)
+    if !self.waiting.contains(file) { self.waiting.append!(file) }
+    self.check!()
+  }
+
+  // Result of the check in progress; if none is running, a future that never arrives.
+  pub func checkResult() -> Future<Outcome> {
+    match self.checking {
+      Some(let check) => check.result
+      None => self.idle
+    }
+  }
+
+  // The next check, if none is in progress and something waits: sends the file
+  // to a worker. Changes that arrive meanwhile bump the file version and put it
+  // back in the queue. The server calls this itself when a file enters the queue
+  // (edit!) and when a check ends (checked!).
+  func check!() -> Unit {
+    match self.checking, self.waiting.at(0) {
+      None, Some(let file) => {
+        self.waiting = self.waiting.slice(1, self.waiting.size())
+        self.checking = Some(Checking(file, self.versions.get(file, default: 0), self.workers.get(0)->check(self.project, file)))
+      }
+      _, _ => {}
+    }
+  }
+
+  // A check result came back. If the file changed (or was closed) after it was
+  // sent, the result concerns the old text and is dropped; the new text waits in the queue.
+  pub func checked!(outcome: Outcome) -> Unit {
+    let current = match self.checking {
+      Some(let found) => found.version == self.versions.get(outcome.file, default: 0)
+      None => false
+    }
+    self.checking = None
+    if current { self.show!(outcome) }
+    self.check!()
+  }
+
+  // Sends diagnostics to every file they concern, and empty ones to those that
+  // had errors at the previous check.
+  func show!(outcome: Outcome) -> Unit {
+    let file = outcome.file
+    self.seen = Some(Seen(file, outcome.job, outcome.sources, outcome.typed))
+    let! byFile: Map<String, Array<Json>> = mapOf([])
+    byFile.set!(file, [])
+    for let old in self.shown.get(file, default: []) { byFile.set!(old, []) }
+    for let d in outcome.diags {
+      let module = withoutEnding(d.file)
+      let target = if outcome.sources.contains(module) { fileOf(outcome.job.root, self.project.std, module) } else { file }
+      let lines = outcome.sources.get(module, default: "").split("\n")
+      byFile.set!(target, byFile.get(target, default: []).append(diagnosticJson(lines, d)))
+    }
+    for let entry in byFile.entries() { send(publish(entry.key, entry.value)) }
+    self.shown.set!(file, byFile.entries().filter(entry => entry.value.size() > 0).map(entry => entry.key))
+  }
+
+  // The program after type checking for a file; None if the file has errors.
+  async func look!(file: String) -> Option<Seen> {
+    let stale = match self.seen {
+      Some(let seen) => seen.file != file
+      None => true
+    }
+    if stale {
+      let job = await self.project.locate(file)
+      let sources = await gather(job.root, self.project.std, job.entry, self.project.open)
+      self.seen = Some(Seen(file, job, sources, loose(sources, job.entry)))
+    }
+    self.seen
+  }
+
+  // Type of the word under the cursor.
+  async func hover!(id: Json, file: String, at: Json) -> Unit {
+    let line = (at.field("line").int() ?? 0) + 1
+    let result = match await self.look!(file) {
+      Some(let seen) => {
+        let text = seen.sources.get(seen.job.entry, default: "")
+        let column = columnOf(text, line, at.field("character").int() ?? 0)
+        let shown = match hoverAt(seen.typed, seen.job.entry, text, line, column), definitionAt(seen.typed, seen.job.entry, text, line, column) {
+          Some(let type), _ => Some(type)
+          // Function, method or type: the first line of the declaration.
+          None, Some(let spot) => Some(declared(seen.sources.get(spot.module, default: ""), spot.line))
+          None, None => callAt(seen.typed, seen.job.entry, text, line, column)
+        }
+        match shown {
+          Some(let found) => JObject([Member("contents", JObject([Member("kind", JText("markdown")), Member("value", JText("```yolo\n${found}\n```"))]))])
+          None => JNull
+        }
+      }
+      None => JNull
+    }
+    send(reply(id, result))
+  }
+
+  // Uses of the name under the cursor in this file and in what it imports.
+  async func uses!(id: Json, file: String, params: Json) -> Unit {
+    let at = params.field("position")
+    let line = (at.field("line").int() ?? 0) + 1
+    let withDeclaration = params.field("context").field("includeDeclaration").bool() ?? true
+    let result = match await self.look!(file) {
+      Some(let seen) => {
+        let text = seen.sources.get(seen.job.entry, default: "")
+        let found = referencesAt(seen.typed, seen.sources, seen.job.entry, line, columnOf(text, line, at.field("character").int() ?? 0))
+        let first = match found.target {
+          Some(let target) when withDeclaration => [target]
+          _ => []
+        }
+        let near = first.concat(found.uses).map(spot => hitJson(hitOf(self.project.std, seen.job, seen.sources, spot)))
+        let far = match found.target {
+          Some(let target) when !found.local => await self.elsewhere(seen, target)
+          _ => []
+        }
+        JList(near.concat(far))
+      }
+      None => JNull
+    }
+    send(reply(id, result))
+  }
+
+  // Declaration position of the word under the cursor.
+  async func define!(id: Json, file: String, at: Json) -> Unit {
+    let line = (at.field("line").int() ?? 0) + 1
+    let result = match await self.look!(file) {
+      Some(let seen) => {
+        let text = seen.sources.get(seen.job.entry, default: "")
+        match definitionAt(seen.typed, seen.job.entry, text, line, columnOf(text, line, at.field("character").int() ?? 0)) {
+          Some(let spot) => hitJson(hitOf(self.project.std, seen.job, seen.sources, spot))
+          None => JNull
+        }
+      }
+      None => JNull
+    }
+    send(reply(id, result))
+  }
+
+  // Uses of the declaration target in directory files that are not in the program seen.
+  // Workers split the files among themselves; results come back in file order.
+  async func elsewhere(seen: Seen, target: Spot) -> Array<Json> {
+    let std = self.project.std
+    let files = await self.project.files()
+    let covered = seen.typed.program.sources.map(source => fileOf(seen.job.root, std, source.path))
+    let goal = Target(fileOf(seen.job.root, std, target.module), target.line, target.column, target.name)
+    let count = self.workers.size()
+    let! pending: Array<Future<Array<Hit>>> = []
+    for let worker in self.workers.enumerate() {
+      let share = files.enumerate().filter(one => one.index % count == worker.index).map(one => one.item)
+      pending.append!(worker.item->uses(self.project, share, covered, goal))
+    }
+    let! hits: Array<Hit> = []
+    for let one in pending { hits = hits.concat(await one) }
+    inOrder(files, hits).map(hit => hitJson(hit))
+  }
+
+  // Completions at the cursor: the file text with a marker in place of the word being
+  // typed, checked without reporting errors.
+  async func complete(id: Json, file: String, at: Json) -> Unit {
+    let line = (at.field("line").int() ?? 0) + 1
+    let text = (await self.project.textOf(file)) ?? ""
+    let prepared = prepare(text, line, columnOf(text, line, at.field("character").int() ?? 0))
+    let job = await self.project.locate(file)
+    let sources = await gather(job.root, self.project.std, job.entry, self.project.open.set(file, prepared.text))
+    let found = completeAt(loose(sources, job.entry), sources, job.entry, prepared)
+    send(reply(id, JObject([Member("isIncomplete", JBool(false)), Member("items", JList(found.map(one => suggestionJson(one))))])))
+  }
+
+  func close!(file: String) -> Unit {
+    self.project.drop!(file)
+    self.seen = None
+    self.versions.set!(file, self.versions.get(file, default: 0) + 1)
+    self.waiting = self.waiting.filter(one => one != file)
+    for let old in self.shown.get(file, default: []) { send(publish(old, [])) }
+    self.shown.remove!(file)
+  }
+
+  func finish!(id: Json) -> Unit {
+    self.asked = true
+    send(reply(id, JNull))
+  }
+
+  pub func stop!() -> Unit { self.running = false }
+  pub func isRunning() -> Bool { self.running }
+  pub func wasAsked() -> Bool { self.asked }
+
+  async func dispatch!(message: Json) -> Unit {
+    let id = message.field("id")
+    let params = message.field("params")
+    let doc = params.field("textDocument")
+    let file = filePath(doc.field("uri").text() ?? "") ?? ""
+    let changes = params.field("contentChanges").items()
+    let method = message.field("method").text()
+    match (method ?? "") {
+      "initialize" => self.start!(id, params)
+      "textDocument/didOpen" => await self.edit!(file, doc.field("text").text())
+      "textDocument/didChange" => await self.edit!(file, (changes.at(changes.size() - 1) ?? JNull).field("text").text())
+      "textDocument/didSave" => await self.edit!(file, None)
+      "textDocument/didClose" => self.close!(file)
+      "textDocument/hover" => await self.hover!(id, file, params.field("position"))
+      "textDocument/definition" => await self.define!(id, file, params.field("position"))
+      "textDocument/references" => await self.uses!(id, file, params)
+      "textDocument/completion" => await self.complete(id, file, params.field("position"))
+      "shutdown" => self.finish!(id)
+      "exit" => self.stop!()
+      // An unknown request (has an id) gets an error; an unknown notification is ignored.
+      _ => {
+        if method != None && id != JNull { send(failure(id, -32601, "server does not know method ${method ?? ""}")) }
+      }
+    }
+  }
+
+  // Text that is not valid JSON is ignored.
+  pub async func handle!(text: String) -> Unit {
+    match parse(text) {
+      Ok(let message) => await self.dispatch!(message)
+      Err(_) => {}
+    }
+  }
+}

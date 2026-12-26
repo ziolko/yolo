@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let index = mapOf([])
+  print(index.size())
+}

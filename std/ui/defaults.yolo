@@ -1,0 +1,38 @@
+// std/ui/defaults: the styles every element starts from, before the program's sheet, and
+// those a tool's panel starts from. A module of its own so that what checks a view's
+// classes (std/ui/lint) can read them without the window.
+
+pub let defaults: String = `
+  div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, pre, blockquote, section, header, footer, main, nav, aside, article, form, table, tr, textarea, hr, details, summary { display: block }
+  span, b, strong, i, em, code, a, small, kbd, mark, label, sub, sup, img, s, u { display: inline }
+  b, strong, th { font-weight: bold }
+  i, em { font-style: italic }
+  code, kbd, pre, textarea.mono { font-family: monospace }
+  pre { white-space: pre-wrap }
+  h1 { font-size: 2em; font-weight: bold; margin: 0.6em 0 }
+  h2 { font-size: 1.5em; font-weight: bold; margin: 0.6em 0 }
+  h3 { font-size: 1.2em; font-weight: bold; margin: 0.5em 0 }
+  h4, h5, h6 { font-weight: bold; margin: 0.4em 0 }
+  p { margin: 0.5em 0 }
+  ul, ol { padding-left: 1.5em; margin: 0.5em 0 }
+  a { color: #2563eb; cursor: pointer }
+  s { text-decoration: line-through }
+  u { text-decoration: underline }
+  button { user-select: none; display: block; cursor: pointer; text-align: center }
+  hr { height: 1px; background: #e5e7eb; margin: 8px 0 }
+  textarea, input { display: block; white-space: pre-wrap; cursor: text }
+  .ui-tip { display: block; max-width: 280px; padding: 4px 8px; border-radius: 6px; background: #292524; color: white; font-size: 12px; line-height: 1.4; box-shadow: 0 2px 8px #00000033 }
+`
+
+// The look a view starts from. Every rule is for a tag alone, so any class or utility
+// class of the view's goes before it; class bare takes the frame off a field or a button.
+pub let look: String = `
+  .view { height: 100%; overflow: auto; background: white; color: #1c1917; font-size: 14px; line-height: 1.45; padding: ${room}px; display: flex; flex-direction: column; gap: 8px }
+  button { display: inline-block; padding: 6px 12px; border-radius: 7px; border: 1px solid #ddd8d0; background: white; font-size: 13px; cursor: pointer }
+  button:hover { opacity: 0.8 }
+  input, textarea { display: block; background: white; border: 1px solid #d6d1c8; border-radius: 7px; padding: 6px 9px; min-height: 20px }
+  .bare { background: transparent; border: none; border-radius: 0; padding: 0; min-height: 0 }
+`
+
+// The empty edge around a view, in CSS pixels.
+pub let room: Int = 20

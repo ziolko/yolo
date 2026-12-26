@@ -1,0 +1,81 @@
+// Creating and removing directories and files (M100).
+import std/fs.{createDir, remove, removeAll, write, kind, FileType, File, Directory, FsError, FsErrorKind, NotFound, Failed}
+import std/process.{command, Code}
+import std/test.{expect}
+
+// What of an error does not depend on the system: its kind and path.
+struct Failure {
+  kind: FsErrorKind
+  path: String
+}
+
+func brief<T>(result: Result<T, FsError>) -> Result<T, Failure> {
+  result.mapErr(e => Failure(e.kind, e.path))
+}
+
+// A fresh directory for one test; the first time it does not exist.
+async func fresh(name: String) -> String {
+  let root = "build/fs_dirs.tmp/${name}"
+  let before = await removeAll(root)
+  root
+}
+
+// Exit code of a helper program; -1 if it did not end with a code.
+async func run(args: Array<String>) -> Int {
+  match await command(args.get(0), args.slice(1, args.size())).status() {
+    Ok(Code(let code)) => code
+    _ => -1
+  }
+}
+
+test "create dir makes the missing parents" {
+  let root = await fresh("create")
+  // Missing directories on the way are created; an existing directory is not an error.
+  expect(brief(await createDir("${root}/a/b/c")) == Ok(()))
+  expect(brief(await kind("${root}/a/b/c")) == Ok(Directory))
+  expect(brief(await createDir("${root}/a/b/c")) == Ok(()))
+  expect(brief(await createDir("${root}/d/")) == Ok(()))
+  expect(brief(await write("${root}/a/file", "x".utf8())) == Ok(()))
+  // There is a file at the path: an error, not silent success.
+  expect(brief(await createDir("${root}/a/file")) == Err(Failure(Failed, "${root}/a/file")))
+  expect(brief(await createDir("${root}/a/file/x")) == Err(Failure(NotFound, "${root}/a/file/x")))
+  expect(brief(await createDir("")) == Err(Failure(NotFound, "")))
+}
+
+test "remove takes a file or an empty directory" {
+  let root = await fresh("remove")
+  (await createDir("${root}/a/b/c"))?
+  (await write("${root}/a/file", "x".utf8()))?
+  // remove takes a file or an empty directory; a non-empty one stays.
+  expect(brief(await remove("${root}/a")) == Err(Failure(Failed, "${root}/a")))
+  expect(brief(await remove("${root}/a/file")) == Ok(()))
+  expect(brief(await kind("${root}/a/file")) == Err(Failure(NotFound, "${root}/a/file")))
+  expect(brief(await remove("${root}/a/b/c")) == Ok(()))
+  expect(brief(await remove("${root}/missing")) == Err(Failure(NotFound, "${root}/missing")))
+}
+
+// removeAll removes a symlink, not what it points to, also with a trailing slash.
+test "remove all does not follow symlinks" {
+  let root = await fresh("links")
+  expect(brief(await createDir("${root}/keep")) == Ok(()))
+  expect(brief(await write("${root}/keep/important", "x".utf8())) == Ok(()))
+  expect(brief(await createDir("${root}/tree/sub")) == Ok(()))
+  expect(await run(["ln", "-s", "../keep", "${root}/tree/link"]) == 0)
+  expect(await run(["ln", "-s", "keep", "${root}/direct"]) == 0)
+  expect(brief(await removeAll("${root}/direct/")) == Ok(()))
+  expect(brief(await kind("${root}/direct")).mapErr(e => e.kind) == Err(NotFound))
+  expect(brief(await removeAll("${root}/tree")) == Ok(()))
+  expect(brief(await kind("${root}/tree")).mapErr(e => e.kind) == Err(NotFound))
+  expect(brief(await kind("${root}/keep/important")) == Ok(File))
+}
+
+test "remove all of a whole tree and of what is missing" {
+  let root = await fresh("all")
+  (await createDir("${root}/a/b"))?
+  (await write("${root}/a/file", "x".utf8()))?
+  expect(brief(await removeAll(root)) == Ok(()))
+  expect(brief(await kind(root)).mapErr(e => e.kind) == Err(NotFound))
+  expect(brief(await removeAll(root)) == Err(Failure(NotFound, root)))
+  expect(brief(await removeAll(".")) == Err(Failure(Failed, ".")))
+  expect(brief(await removeAll("")) == Err(Failure(Failed, "")))
+}

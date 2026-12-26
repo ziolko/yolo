@@ -1,0 +1,167 @@
+// A hash map: a key finds its value in a few steps however many there are, where Map
+// (a balanced tree in the prelude) compares about log2(n) keys through Ord. HashMap is
+// for many lookups of numbers and strings: interned names, ids of objects, caches. Map
+// stays the choice for keys in order and for a value that is shared and changed (each
+// change of a tree copies a path, of a HashMap its arrays when they are shared).
+//
+// The layout is the compact one of CPython's dict and Rust's indexmap: keys and values
+// in insertion order in two arrays, and a table of positions (open addressing, linear
+// probing) that finds them. entries() is in insertion order; remove! moves the last
+// entry into the removed one's place (indexmap's swap_remove).
+//
+//   import std/hash.{HashMap}
+//   let! ids: HashMap<String, Int> = HashMap.empty()
+//   ids.set!("a", 1)
+//   ids.find("a")        // Some(1)
+
+// A value's hash: equal values give equal hashes. HashMap mixes it further, so it need
+// not be spread well; for a struct, combine the hashes of its fields with `mix`.
+pub trait Hash {
+  func hash() -> Int
+}
+
+impl Hash for Int {
+  func hash() -> Int { self }
+}
+
+impl Hash for Char {
+  func hash() -> Int { self.toInt() }
+}
+
+impl Hash for Bool {
+  func hash() -> Int { if self { 1 } else { 0 } }
+}
+
+impl Hash for Byte {
+  func hash() -> Int { self.toInt() }
+}
+
+// FNV-1a over the UTF-8 bytes (64 bits; its multiplication wraps).
+impl Hash for String {
+  // Worked out once and kept with the string (M437), as Java and Python keep it: a key
+  // looked up again and again, or a long text hashed twice, costs nothing the next time.
+  func hash() -> Int { self.cachedHash() }
+}
+
+// Two hashes as one, in order: mix(mix(0, a.hash()), b.hash()) for a struct of a and b.
+pub func mix(seed: Int, hash: Int) -> Int { spread(seed * 31 + hash) }
+
+// The finalizer of MurmurHash3 (its multiplications wrap): keys that differ in a few
+// bits, as consecutive numbers do, land far apart; a weaker mix left long runs of
+// filled cells to probe through (the JS engine's property table, M211).
+func spread(key: Int) -> Int {
+  let! x = key ^ (key >>> 33)
+  x = x * (0 - 49064778989728563)
+  x = x ^ (x >>> 33)
+  x = x * (0 - 4265267296055464877)
+  x ^ (x >>> 33)
+}
+
+let free = -1
+
+pub struct HashMap<K, V> {
+  pub order: Array<K>      // the keys in insertion order
+  pub items: Array<V>      // their values
+  pub cells: Array<Int>    // position in keys and values, or free; a power of two long
+}
+
+impl<K: Hash + Eq, V> HashMap<K, V> {
+  pub static func empty() -> HashMap<K, V> { HashMap([], [], Array.filled(8, free)) }
+
+  // A map of the entries in order; for equal keys the last value wins.
+  pub static func of(entries: Array<Entry<K, V>>) -> HashMap<K, V> {
+    let! made: HashMap<K, V> = HashMap.empty()
+    for let entry in entries { made.set!(entry.key, entry.value) }
+    made
+  }
+
+  pub func size() -> Int { self.order.size() }
+
+  // The cell holding key's position, or the free cell where the search for it ended.
+  func cellOf(key: K) -> Int {
+    let mask = self.cells.size() - 1
+    let! at = spread(key.hash()) & mask
+    while self.cells.get(at) != free && self.order.get(self.cells.get(at)) != key { at = (at + 1) & mask }
+    at
+  }
+
+  pub func find(key: K) -> Option<V> {
+    let at = self.cells.get(self.cellOf(key))
+    if at == free { None } else { Some(self.items.get(at)) }
+  }
+
+  pub func contains(key: K) -> Bool { self.cells.get(self.cellOf(key)) != free }
+
+  // The value of key, or default when there is none.
+  pub func get(key: K, default: V) -> V { self.find(key) ?? default }
+
+  pub func set!(key: K, value: V) -> Unit {
+    let cell = self.cellOf(key)
+    let at = self.cells.get(cell)
+    if at != free {
+      self.items.set!(at, value)
+    } else {
+      self.cells.set!(cell, self.order.size())
+      self.order.append!(key)
+      self.items.append!(value)
+      // At most half the cells filled keeps the probe runs short.
+      if self.order.size() * 2 > self.cells.size() { self.rebuild!(self.cells.size() * 2) }
+    }
+  }
+
+  // Without key; the last entry takes its place in the order. Nothing changes when the
+  // key is not there.
+  pub func remove!(key: K) -> Unit {
+    let cell = self.cellOf(key)
+    let at = self.cells.get(cell)
+    if at != free {
+      self.vacate!(cell)
+      let last = self.order.size() - 1
+      if at != last {
+        self.cells.set!(self.cellOf(self.order.get(last)), at)
+        self.order.set!(at, self.order.get(last))
+        self.items.set!(at, self.items.get(last))
+      }
+      self.order.dropLast!()
+      self.items.dropLast!()
+    }
+  }
+
+  // Frees a cell without tombstones (backward-shift deletion): each later cell of the
+  // same run whose search starts at or before the hole moves into it, so every key is
+  // still found from its start without crossing a free cell.
+  func vacate!(cell: Int) -> Unit {
+    let mask = self.cells.size() - 1
+    let! hole = cell
+    let! next = (cell + 1) & mask
+    self.cells.set!(hole, free)
+    while self.cells.get(next) != free {
+      let home = spread(self.order.get(self.cells.get(next)).hash()) & mask
+      if ((next - home) & mask) >= ((next - hole) & mask) {
+        self.cells.set!(hole, self.cells.get(next))
+        self.cells.set!(next, free)
+        hole = next
+      }
+      next = (next + 1) & mask
+    }
+  }
+
+  pub func keys() -> Array<K> { self.order }
+
+  pub func values() -> Array<V> { self.items }
+
+  pub func entries() -> Array<Entry<K, V>> {
+    let! out: Array<Entry<K, V>> = []
+    for let i in 0..self.order.size() { out.append!(Entry(self.order.get(i), self.items.get(i))) }
+    out
+  }
+
+  // Every position anew in a table of `size` cells.
+  func rebuild!(size: Int) -> Unit {
+    self.cells = Array.filled(size, free)
+    for let i in 0..self.order.size() {
+      let cell = self.cellOf(self.order.get(i))
+      self.cells.set!(cell, i)
+    }
+  }
+}

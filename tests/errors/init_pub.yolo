@@ -1,0 +1,8 @@
+// init is as public as its type: pub does not stand before it (M191).
+struct Box { size: Int }
+
+impl Box {
+  pub init(size: Int) { self.size = size }
+}
+
+pub func main() -> Unit {}

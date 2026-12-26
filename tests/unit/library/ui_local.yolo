@@ -1,0 +1,58 @@
+// std/ui's parts with state of their own (M507): kept by id, changed by their own
+// elements without the program, drawn from the program's current data.
+import std/ui.{Ui, Action, el, span, text, local, Clicked}
+import std/ui/item.{Item}
+import std/window.{Event, MouseMoved, MouseDown, MouseUp, Point, LeftButton}
+import std/test.{expect}
+
+async func screenOf() -> Ui {
+  match await ui.headless(300, 200, 1, "") {
+    Ok(let screen) => screen
+    Err(let problem) => panic(problem)
+  }
+}
+
+func clickAt(at: Point) -> Array<Event> { [MouseMoved(at), MouseDown(LeftButton, at), MouseUp(LeftButton, at)] }
+
+// A card that opens and closes by itself; its title comes from the program.
+func card(title: String) -> Item {
+  local("card", s => el("div", [
+    span("div.toggle", if s.flag("open") { "Less" } else { "More" }).on(s.flip("open")),
+    span("div", title)
+  ].concat(if s.flag("open") { [span("div", "details").on("details")] } else { [] })
+   .concat([span("div", "tab ${s.get("tab", "why")}").on(s.set("tab", "how"))])))
+}
+
+func click(screen!: Ui, action: String) -> Array<Action> {
+  let at = screen.spot(action) ?? Point(-1, -1)
+  let! out: Array<Action> = []
+  for let event in clickAt(at) { out = out.concat(screen.handle!(event)) }
+  out
+}
+
+test "a part keeps its own state; the program sees none of its clicks" {
+  let! screen = await screenOf()
+  screen.draw!(el("div", [card("First"), span("div", "program").on("mine")]))
+  expect(screen.spot("details") == None)
+  let flip = screen.local("card").flip("open")
+  expect(click(screen!, flip).size() == 0)
+  expect(screen.dirty && screen.local("card").flag("open"))
+  // Drawn again with new data from the program: the state stays, the data is new.
+  screen.draw!(el("div", [card("Second"), span("div", "program").on("mine")]))
+  expect(screen.spot("details") != None)
+  // The program's own elements still say their actions, inside a part or outside.
+  expect(click(screen!, "details") == [Clicked("details")])
+  expect(click(screen!, "mine") == [Clicked("mine")])
+  // set: a value; flip again: closed.
+  let set = screen.local("card").set("tab", "how")
+  expect(click(screen!, set).size() == 0 && screen.local("card").get("tab") == "how")
+  expect(click(screen!, flip).size() == 0 && !screen.local("card").flag("open"))
+}
+
+test "a part's state is its id's: another id starts afresh" {
+  let! screen = await screenOf()
+  screen.draw!(el("div", [card("A")]))
+  let flipped = click(screen!, screen.local("card").flip("open"))
+  expect(screen.local("card").flag("open") && !screen.local("other").flag("open"))
+  expect(screen.local("other").number("n", fallback: 7) == 7)
+}

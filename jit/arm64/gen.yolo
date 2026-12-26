@@ -1,0 +1,2049 @@
+// jit/arm64/gen: one function of emit's LLVM IR as arm64 code (M476).
+//
+// The simplest code that is right: every value has a slot in the frame (8 bytes, or an
+// aggregate in its memory layout), each instruction loads its operands into scratch
+// registers, computes and stores its result. A value narrower than 64 bits is kept with
+// zeros above it (i1 as 0 or 1).
+//
+// The frame, from sp up: outgoing arguments past the registers, the value slots, the
+// allocas, the area for calls through lang_jit_call (io), the phi temporaries, constant
+// aggregate arguments, the address of a result in memory; x29 and x30 above it.
+//
+// Arguments and results go where LLVM puts them (jit/arm64/abi, M478), so generated code
+// and code compiled by LLVM can call each other; only failing differs. A function made
+// here that fails returns with x15 = 1 (0 otherwise), and the caller tests it after every
+// call: an invoke goes to its unwind block, a call fails too. Code compiled by LLVM (a C
+// function, a function of the program compiled ahead, anything called through a pointer)
+// fails by throwing: it is called through lang_jit_call (runtime.cpp), which catches the
+// failure, except the C functions that cannot fail, called directly. A pointer to a
+// function made here is a pointer to its stub (jit/link), which throws for it.
+import jit/ll/ir.{Ty, TVoid, TInt, TDouble, TPtr, TStruct, TArr, Val, VLocal, VInt, VNull, VZero, VSym, VAgg, VText, VAddr, Op, Inst, IBin, ICmp, FCmp, ICast, IFneg, ILoad, IStore, IAlloca, IGep, ICall, IPhi, ISelect, IExtract, IInsert, IAtomicAdd, ILanding, IBr, ICondBr, ISwitch, IRet, IResume, IUnreachable, Block, Func}
+import jit/ll/layout.{sizeOf, alignOf, aligned, offsetOf, placeOf, isScalar}
+import jit/arm64/enc
+import jit/arm64/stub.{stubTarget}
+import std/env
+import jit/opt/opt.{optimize}
+import jit/arm64/divide.{magicOf, powerOf}
+import jit/opt/show.{showFunc}
+import jit/opt/cfg.{defined, reads, localsOf, Defs, noDefs}
+import jit/arm64/regs.{Loc, LSlot, LX, LD, Allocation, allocate}
+import jit/arm64/abi.{Leaf, Place, InX, InD, OnStack, Arranged, arrange, leavesOf, inRegisters, resultPlaces}
+
+// Scratch registers.
+let x9 = 9
+let x10 = 10
+let x11 = 11
+let x15 = 15
+let x16 = 16
+let x17 = 17
+let d16 = 16
+let d17 = 17
+
+// What the code refers to by name, filled in when the program is laid out.
+struct Entry {
+  at: Int                       // the word
+  table: Int                    // the table's first word
+  label: Int
+}
+
+pub struct Fix {
+  pub at: Int                       // the instruction (its number in the function)
+  pub name: String
+}
+
+pub struct Code {
+  pub name: String
+  pub words: Array<Int>
+  pub calls: Array<Fix>             // bl to a function of the program
+  pub addrs: Array<Fix>             // four instructions (movAddr) that put the address of a name into a register
+  pub stack: Int = 0                // bytes of its arguments on the stack (for its stub)
+}
+
+// The io area of lang_jit_call: x0-x7, d0-d7, x8, the size of the stack arguments, then them.
+let ioX8: Int = 128
+let ioStackSize: Int = 136
+let ioStack: Int = 144
+
+// How the program around the function is: which names are C functions (not of the
+// program) and which of those cannot fail.
+pub struct World {
+  pub isExternal: Set<String>
+  pub safe: Set<String>
+  pub checked: Set<String> = setOf([])    // called directly through NAME_checked (M521)
+  pub bodies: Map<String, Func> = mapOf([])  // functions that may be inlined, by the name the part calls them (jit/opt/inline)
+  pub constants: Map<String, Op> = mapOf([]) // the values of `constant` globals of a number type, by the same names
+  pub probes: Probes = Probes()
+}
+
+// What the environment asks to be shown of the functions made, read once for a part's
+// functions and not for each: reading the environment makes a map of all of it (M627).
+//   JIT_PLAIN_FROM=name: functions from that name on (in name order) made as M478 made
+//   them, unoptimized and in memory; to find a function the passes get wrong.
+//   JIT_SHOW_FN=name, JIT_DUMP_FN=name: that function's code after the passes, its words.
+pub struct Probes {
+  pub plainFrom: String = ""
+  pub show: String = ""
+  pub dump: String = ""
+}
+
+pub func probes() -> Probes {
+  let all = env.all()
+  Probes(plainFrom: all.find("JIT_PLAIN_FROM") ?? "", show: all.find("JIT_SHOW_FN") ?? "", dump: all.find("JIT_DUMP_FN") ?? "")
+}
+
+struct Gen {
+  f: Func
+  world: World
+  words: Array<Int> = []
+  calls: Array<Fix> = []
+  addrs: Array<Fix> = []
+  slots: Array<Int> = []        // the offset of each value's slot from sp; -1: none
+  allocas: Array<Int> = []      // the offset of an alloca's memory; -1: not an alloca
+  io: Int = 0
+  temps: Int = 0
+  aggArgs: Int = 0              // aggregate arguments that are constants, made here for a call
+  retSlot: Int = 0
+  frame: Int = 0
+  labels: Array<Int> = []       // the position of each label (blocks first); -1 until placed
+  jumps: Array<Fix> = []        // b to a label: name is the label's number as text
+  failLabel: Int = 0
+  phis: Array<Array<Inst>> = [] // the phis of each block
+  error: String = ""
+  locs: Array<Loc> = []         // where each value lives (jit/arm64/regs)
+  around: Map<Int, Array<Int>> = mapOf([])  // values saved around a call (jit/arm64/regs), by instruction
+  at: Int = 0                   // the instruction being made, counted over the blocks
+  slotOf: Array<Int> = []       // the value whose slot each shares
+  defs: Defs = noDefs(0)        // the instruction defining each value
+  fused: Set<Int> = setOf([])   // comparisons made by the branch or select that reads them, right after
+  folded: Set<Int> = setOf([])  // geps by a constant made part of the address of the load, store or gep right after
+  cjumps: Array<Fix> = []       // b.cond, cbz, cbnz to a label
+  entries: Array<Entry> = []    // a jump table's words: a label's distance from the table
+  far: Bool = false             // conditional jumps as the opposite one over a b (M498)
+  stubs: Array<Stub> = []       // jumps with phi moves, made after the blocks
+  inStub: Bool = false
+  saved: Array<Int> = []        // callee-saved registers used: x, then d (as 32 + number)
+  saveAt: Int = 0
+}
+
+pub func generate(given: Func, world: World) -> Result<Code, String> {
+  let plainFrom = world.probes.plainFrom
+  let plain = plainFrom != "" && !(given.name < plainFrom)
+  let f = if plain { given } else { optimize(given, world.bodies, world.constants) }
+  if world.probes.show == f.name { print(showFunc(f)) }
+  let alloc = if plain { Allocation(Array.filled(f.values, LSlot), [], []) } else { allocate(f) }
+  // A conditional jump reaches 1 MB (2^18 words): in a function that may be longer (a
+  // few words a value), each is the opposite one over a b, which reaches 128 MB.
+  let far = f.values > 40000
+  let! g = Gen(f, world, locs: alloc.locs, slotOf: alloc.slotOf, saved: alloc.saved.concat(alloc.savedD.map(r => 32 + r)), around: alloc.around, far: far)
+  g.layout!()
+  g.prologue!()
+  for let b in f.blocks.enumerate() {
+    g.place!(b.index)
+    for let inst in b.item.insts {
+      g.inst!(b.index, inst)
+      g.stepped!()
+    }
+  }
+  g.outOfLine!()
+  g.place!(g.failLabel)
+  g.emit!(enc.movz(x15, 1, 0))
+  g.epilogue!()
+  g.patch!()
+  if g.error != "" { return Err("${f.name}: ${g.error}") }
+  if world.probes.dump == f.name { print("dump ${g.words.map(w => "${w}").join(" ")}") }
+  Ok(Code(f.name, g.words, g.calls, g.addrs, stack: arrange(f.params).stack))
+}
+
+func isLocal(v: Val) -> Bool {
+  match v {
+    VLocal(_) => true
+    _ => false
+  }
+}
+
+func slotSize(t: Ty) -> Int { aligned(sizeOf(t).max(8), 8) }
+
+// Whether a type goes in x registers (integers, addresses) in a call.
+func isInt(t: Ty) -> Bool {
+  match t {
+    TInt(_) | TPtr => true
+    _ => false
+  }
+}
+
+impl Gen {
+  func emit!(w: Int) -> Unit { self.words.append!(w) }
+  func emitAll!(ws: Array<Int>) -> Unit { for let w in ws { self.words.append!(w) } }
+  func fail!(why: String) -> Unit { if self.error == "" { self.error = why } }
+
+  // --- the frame ---
+
+  func layout!() -> Unit {
+    let f = self.f
+    let! out = 0
+    let! io = 0
+    let! phiMost = 0
+    let! aggs = 0
+    self.phis = f.blocks.map(b => b.insts.filter(i => match i {
+      IPhi(_, _, _, _) => true
+      _ => false
+    }))
+    for let b in f.blocks {
+      for let inst in b.insts {
+        match inst {
+          ICall(_, _, let callee, let args, _, _) => {
+            let stack = arrange(args.map(a => a.ty)).stack
+            if self.throughShim(callee) { io = io.max(ioStack + stack) } else { out = out.max(stack) }
+            if isIndirect(callee) { io = io.max(8) }
+            let! made = 0
+            for let a in args {
+              if !isScalar(a.ty) && !isLocal(a.v) { made += slotSize(a.ty) }
+            }
+            aggs = aggs.max(made)
+          }
+          IRet(let v) when !isScalar(v.ty) && !isLocal(v.v) => {
+            aggs = aggs.max(slotSize(v.ty))
+          }
+          _ => {}
+        }
+      }
+    }
+    for let p in self.phis {
+      let! sum = 0
+      for let inst in p {
+        match inst {
+          IPhi(_, let ty, _, _) => {
+            sum += slotSize(ty)
+          }
+          _ => {}
+        }
+      }
+      phiMost = phiMost.max(sum)
+    }
+    // A constant aggregate read in part is made in the temporaries too.
+    for let b in f.blocks {
+      for let inst in b.insts {
+        match inst {
+          IExtract(_, let ty, let agg, _) when !isLocal(agg) => {
+            phiMost = phiMost.max(slotSize(ty))
+          }
+          _ => {}
+        }
+      }
+    }
+    let! at = aligned(out, 16)
+    let! slots = Array.filled(f.values, -1)
+    let! allocas = Array.filled(f.values, -1)
+    // A slot only for what is kept in memory: a value without a register, an aggregate,
+    // one saved around calls (M485; frames were a slot per value).
+    let! saved = Array.filled(f.values, false)
+    for let one in self.around.entries() {
+      for let v in one.value { saved.set!(v, true) }
+    }
+    // Only values still defined: the passes of jit/opt drop instructions, not their numbers
+    // (M490: half a function's numbers, each with a slot, made frames of 10 KB).
+    let! made = Array.filled(f.values, false)
+    for let p in 0..f.params.size() { made.set!(p, true) }
+    for let b in f.blocks {
+      for let inst in b.insts {
+        let d = defined(inst)
+        if d >= 0 { made.set!(d, true) }
+      }
+    }
+    for let v in 0..f.values {
+      let ty = f.types.get(v)
+      let shares = self.slotOf.size() > 0 && self.slotOf.get(v) != v
+      let kept = match self.locs.get(v) {
+        LSlot => true
+        _ => saved.get(v) || !isScalar(ty)
+      }
+      if !(ty == TVoid) && !shares && kept && made.get(v) {
+        slots.set!(v, at)
+        at += slotSize(ty)
+      }
+    }
+    // A phi's web in memory: one slot (jit/arm64/regs sharedSlots).
+    if self.slotOf.size() > 0 {
+      for let v in 0..f.values {
+        if self.slotOf.get(v) != v { slots.set!(v, slots.get(self.slotOf.get(v))) }
+      }
+    }
+    for let b in f.blocks {
+      for let inst in b.insts {
+        match inst {
+          IAlloca(let dst, let ty) => {
+            at = aligned(at, alignOf(ty).max(8))
+            allocas.set!(dst, at)
+            at += aligned(sizeOf(ty).max(8), 8)
+          }
+          _ => {}
+        }
+      }
+    }
+    self.io = at
+    at += aligned(io, 16)
+    self.temps = at
+    at += phiMost
+    self.aggArgs = at
+    at += aggs
+    self.retSlot = at
+    at += 8
+    self.saveAt = at
+    at += 8 * self.saved.size()
+    self.frame = aligned(at, 16)
+    self.slots = slots
+    self.allocas = allocas
+    self.labels = Array.filled(f.blocks.size() + 1, -1)
+    self.failLabel = f.blocks.size()
+    // What reads each value, and where.
+    self.defs = noDefs(f.values)
+    let! uses = Array.filled(f.values, 0)
+    for let b in f.blocks {
+      for let inst in b.insts {
+        let d = defined(inst)
+        if d >= 0 { self.defs.set!(d, inst) }
+        for let v in reads(inst) { uses.set!(v, uses.get(v) + 1) }
+      }
+    }
+    for let b in f.blocks {
+      for let i in 0..(b.insts.size() - 1).max(0) {
+        let one = b.insts.get(i)
+        let next = b.insts.get(i + 1)
+        let d = defined(one)
+        if d >= 0 && uses.get(d) == 1 {
+          match one, next {
+            ICmp(_, _, _, _, _), ICondBr(VLocal(let c), _, _) when c == d => self.fused.add!(d)
+            FCmp(_, _, _, _), ICondBr(VLocal(let c), _, _) when c == d => self.fused.add!(d)
+            ICmp(_, _, _, _, _), ISelect(_, _, VLocal(let c), _, _) when c == d => self.fused.add!(d)
+            FCmp(_, _, _, _), ISelect(_, _, VLocal(let c), _, _) when c == d => self.fused.add!(d)
+            IGep(_, _, _, Op(_, VInt(_))), ILoad(_, _, VLocal(let p)) when p == d => self.folded.add!(d)
+            IGep(_, _, _, Op(_, VInt(_))), IStore(let v, VLocal(let p)) when p == d && v.v != VLocal(d) => self.folded.add!(d)
+            IGep(_, _, _, Op(_, VInt(_))), IGep(_, _, VLocal(let p), Op(_, VInt(_))) when p == d => self.folded.add!(d)
+            // A byte offset scaled right before the gep that adds it: one add of the index
+            // shifted, or a madd (M495).
+            IBin(_, let op, TInt(64), VLocal(_), VInt(let k)), IGep(_, TInt(8), let base, Op(TInt(64), VLocal(let p))) when p == d && base != VLocal(d) && ((op == "shl" && k >= 0 && k < 64) || (op == "mul" && k > 0)) => self.folded.add!(d)
+            _, _ => {}
+          }
+        }
+      }
+    }
+  }
+
+  func newLabel!() -> Int {
+    self.labels.append!(-1)
+    self.labels.size() - 1
+  }
+
+  func place!(label: Int) -> Unit { self.labels.set!(label, self.words.size()) }
+
+  func jump!(label: Int) -> Unit {
+    self.jumps.append!(Fix(self.words.size(), "${label}"))
+    self.emit!(enc.b(0))
+  }
+
+  func patch!() -> Unit {
+    for let j in self.jumps {
+      let target = self.labels.get(j.name.toInt() ?? 0)
+      if target < 0 { self.fail!("a jump to a label never placed") }
+      self.words.set!(j.at, enc.b(target - j.at))
+    }
+    for let e in self.entries {
+      let target = self.labels.get(e.label)
+      if target < 0 { self.fail!("a jump to a label never placed") }
+      self.words.set!(e.at, ((target - e.table) * 4) & 0xFFFFFFFF)
+    }
+    for let j in self.cjumps {
+      let target = self.labels.get(j.name.toInt() ?? 0)
+      if target < 0 { self.fail!("a jump to a label never placed") }
+      let off = target - j.at
+      if off >= 262144 || off < 0 - 262144 { self.fail!("a conditional jump too far: ${off} words, at ${j.at} to label ${j.name}, ${self.words.size()} words") }
+      self.words.set!(j.at, self.words.get(j.at) | ((off & 0x7FFFF) << 5))
+    }
+  }
+
+  func prologue!() -> Unit {
+    self.emit!(enc.stpPre(enc.fp, enc.lr, enc.sp, -16))
+    self.emit!(enc.addImm(true, enc.fp, enc.sp, 0, false))
+    self.subSp!(self.frame)
+    self.saves!(true)
+    let f = self.f
+    let arranged = arrange(f.params)
+    for let p in 0..f.params.size() {
+      let slot = self.slots.get(p)
+      let leaves = arranged.leaves.get(p)
+      for let one in arranged.places.get(p).enumerate() {
+        let leaf = leaves.get(one.index)
+        let size = sizeOf(leaf.ty).max(1)
+        match one.item {
+          InX(let r) => {
+            // Code compiled by LLVM leaves the bits above a narrow value as they were.
+            self.narrow!(r, leaf.ty)
+            if isScalar(f.params.get(p)) { self.result!(p, r) } else { self.storeTo!(size, r, enc.sp, slot + leaf.offset) }
+          }
+          InD(let r) => if isScalar(f.params.get(p)) { self.resultD!(p, r) } else { self.storeD!(r, slot + leaf.offset) }
+          OnStack(let at) => {
+            self.loadFrom!(size, x9, enc.fp, 16 + at)
+            if isScalar(f.params.get(p)) { self.result!(p, x9) } else { self.storeTo!(size, x9, enc.sp, slot + leaf.offset) }
+          }
+        }
+      }
+    }
+    if !isScalar(f.result) && !(f.result == TVoid) && !inRegisters(f.result) { self.storeTo!(8, 8, enc.sp, self.retSlot) }
+  }
+
+  func subSp!(n: Int) -> Unit {
+    if n >= 4096 { self.emit!(enc.subImm(true, enc.sp, enc.sp, n >> 12, true)) }
+    if n % 4096 != 0 || n == 0 { self.emit!(enc.subImm(true, enc.sp, enc.sp, n & 0xFFF, false)) }
+  }
+
+  // The registers the callee keeps that the function uses, stored (or loaded back): two
+  // of a kind at once, from x29 (the save area is at the top of the frame, M491).
+  func saves!(store: Bool) -> Unit {
+    let! i = 0
+    while i < self.saved.size() {
+      let r = self.saved.get(i)
+      let at = self.saveAt + 8 * i
+      let paired = i + 1 < self.saved.size() && (r >= 32) == (self.saved.get(i + 1) >= 32) && at - self.frame >= 0 - 512
+      if paired {
+        let r2 = self.saved.get(i + 1)
+        let off = at - self.frame
+        self.emit!(match store, r >= 32 {
+          true, true => enc.stpD(r - 32, r2 - 32, enc.fp, off)
+          true, false => enc.stp(r, r2, enc.fp, off)
+          false, true => enc.ldpD(r - 32, r2 - 32, enc.fp, off)
+          false, false => enc.ldp(r, r2, enc.fp, off)
+        })
+        i += 2
+      } else {
+        match store, r >= 32 {
+          true, true => self.storeD!(r - 32, at)
+          true, false => self.storeSlot!(r, at)
+          false, true => self.loadD!(r - 32, at)
+          false, false => self.loadSlot!(r, at)
+        }
+        i += 1
+      }
+    }
+  }
+
+  func epilogue!() -> Unit {
+    self.saves!(false)
+    self.emit!(enc.addImm(true, enc.sp, enc.fp, 0, false))
+    self.emit!(enc.ldpPost(enc.fp, enc.lr, enc.sp, 16))
+    self.emit!(enc.ret)
+  }
+
+  // --- memory at a base register plus an offset ---
+
+  func loadFrom!(size: Int, rt: Int, base: Int, off: Int) -> Unit {
+    if enc.reaches(size, off) { self.emit!(enc.ldr(size, rt, base, off)) } else {
+      self.addressOf!(x17, base, off)
+      self.emit!(enc.ldr(size, rt, x17, 0))
+    }
+  }
+
+  func storeTo!(size: Int, rt: Int, base: Int, off: Int) -> Unit {
+    if enc.reaches(size, off) { self.emit!(enc.str(size, rt, base, off)) } else {
+      self.addressOf!(x17, base, off)
+      self.emit!(enc.str(size, rt, x17, 0))
+    }
+  }
+
+  // rd = base + off (base may be sp).
+  func addressOf!(rd: Int, base: Int, off: Int) -> Unit {
+    if off >= 0 && off < 16777216 {
+      if off >= 4096 {
+        self.emit!(enc.addImm(true, rd, base, off >> 12, true))
+        if off & 0xFFF != 0 { self.emit!(enc.addImm(true, rd, rd, off & 0xFFF, false)) }
+      } else {
+        self.emit!(enc.addImm(true, rd, base, off, false))
+      }
+    } else {
+      self.emitAll!(enc.movImm(rd, off))
+      if base == enc.sp {
+        self.emit!(enc.addImm(true, x16, enc.sp, 0, false))
+        self.emit!(enc.add(true, rd, x16, rd))
+      } else {
+        self.emit!(enc.add(true, rd, base, rd))
+      }
+    }
+  }
+
+  func loadSlot!(rt: Int, slot: Int) -> Unit {
+    if slot < 0 { self.fail!("a value with no slot read from memory") }
+    self.loadFrom!(8, rt, enc.sp, slot)
+  }
+  func storeSlot!(rt: Int, slot: Int) -> Unit {
+    if slot < 0 { self.fail!("a value with no slot written to memory") }
+    self.storeTo!(8, rt, enc.sp, slot)
+  }
+
+  func storeD!(rt: Int, slot: Int) -> Unit {
+    if slot < 0 { self.fail!("a value with no slot in memory") }
+    if enc.reaches(8, slot) { self.emit!(enc.strD(rt, enc.sp, slot)) } else {
+      self.addressOf!(x17, enc.sp, slot)
+      self.emit!(enc.strD(rt, x17, 0))
+    }
+  }
+
+  func loadD!(rt: Int, slot: Int) -> Unit {
+    if slot < 0 { self.fail!("a value with no slot in memory") }
+    if enc.reaches(8, slot) { self.emit!(enc.ldrD(rt, enc.sp, slot)) } else {
+      self.addressOf!(x17, enc.sp, slot)
+      self.emit!(enc.ldrD(rt, x17, 0))
+    }
+  }
+
+  // Copies size bytes from base+from to base2+to (x9 is used).
+  func copy!(fromBase: Int, from: Int, toBase: Int, to: Int, size: Int) -> Unit {
+    if (fromBase == enc.sp && from < 0) || (toBase == enc.sp && to < 0) { self.fail!("a value with no slot copied") }
+    let! done = 0
+    while done < size {
+      let left = size - done
+      let step = stepOf(left)
+      self.loadFrom!(step, x9, fromBase, from + done)
+      self.storeTo!(step, x9, toBase, to + done)
+      done += step
+    }
+  }
+
+  func zero!(base: Int, off: Int, size: Int) -> Unit {
+    let! done = 0
+    while done < size {
+      let left = size - done
+      let step = stepOf(left)
+      self.storeTo!(step, enc.zr, base, off + done)
+      done += step
+    }
+  }
+
+  // --- operands ---
+
+  // A scalar operand into a register.
+  func get!(rd: Int, v: Val) -> Unit {
+    match v {
+      VLocal(let n) => {
+        let a = self.allocas.get(n)
+        if a >= 0 { self.addressOf!(rd, enc.sp, a) } else {
+          match self.locs.get(n) {
+            LX(let r) => if r != rd { self.emit!(enc.mov(true, rd, r)) }
+            LD(let r) => self.emit!(enc.fmovToX(rd, r))
+            LSlot => self.loadSlot!(rd, self.slots.get(n))
+          }
+        }
+      }
+      VInt(let k) => self.emitAll!(enc.movImm(rd, k))
+      VNull | VZero => self.emit!(enc.movz(rd, 0, 0))
+      VSym(let name) | VAddr(let name) => self.addr!(rd, name)
+      _ => self.fail!("an aggregate where a number was wanted")
+    }
+  }
+
+  func addr!(rd: Int, name: String) -> Unit {
+    self.addrs.append!(Fix(self.words.size(), name))
+    self.emitAll!(enc.movAddr(rd, 0))
+  }
+
+  // An aggregate operand written into memory at base+off, in its layout.
+  func put!(v: Val, ty: Ty, base: Int, off: Int) -> Unit {
+    match v {
+      VLocal(let n) => self.copy!(enc.sp, self.slots.get(n), base, off, sizeOf(ty))
+      VZero | VNull => self.zero!(base, off, sizeOf(ty))
+      VAgg(let items) => {
+        for let item in items.enumerate() {
+          let at = off + offsetOf(ty, item.index)
+          self.putOp!(item.item, base, at)
+        }
+      }
+      VText(let bytes) => {
+        for let i in 0..bytes.size() {
+          self.emitAll!(enc.movImm(x11, bytes.get(i).toInt()))
+          self.storeTo!(1, x11, base, off + i)
+        }
+      }
+      _ => {
+        if isScalar(ty) {
+          self.get!(x11, v)
+          self.storeTo!(sizeOf(ty), x11, base, off)
+        } else { self.fail!("an aggregate value of an unknown form") }
+      }
+    }
+  }
+
+  // One value of a known type into memory at base+off.
+  func putOp!(op: Op, base: Int, off: Int) -> Unit {
+    if isScalar(op.ty) {
+      self.get!(x11, op.v)
+      self.storeTo!(sizeOf(op.ty), x11, base, off)
+    } else {
+      self.put!(op.v, op.ty, base, off)
+    }
+  }
+
+  // The canonical form of a narrow integer in a register: zeros above its bits.
+  func narrow!(rd: Int, ty: Ty) -> Unit {
+    match ty {
+      TInt(1) => self.emit!(enc.and1(rd, rd))
+      TInt(8) => self.emit!(enc.uxtb(rd, rd))
+      TInt(32) => self.emit!(enc.mov(false, rd, rd))
+      _ => {}
+    }
+  }
+
+  // A value's bits from register rd (an x register) into its place.
+  func result!(dst: Int, rd: Int) -> Unit {
+    match self.locs.get(dst) {
+      LX(let r) => if r != rd { self.emit!(enc.mov(true, r, rd)) }
+      LD(let r) => self.emit!(enc.fmovToD(r, rd))
+      LSlot => self.storeSlot!(rd, self.slots.get(dst))
+    }
+  }
+
+  // A double from d register dd into its place.
+  func resultD!(dst: Int, dd: Int) -> Unit {
+    match self.locs.get(dst) {
+      LD(let r) => if r != dd { self.emit!(enc.fmovD(r, dd)) }
+      LX(let r) => self.emit!(enc.fmovToX(r, dd))
+      LSlot => self.storeD!(dd, self.slots.get(dst))
+    }
+  }
+
+  // A double operand into d register dd.
+  func getD!(dd: Int, v: Val) -> Unit {
+    match v {
+      VLocal(let n) => match self.locs.get(n) {
+        LD(let r) => if r != dd { self.emit!(enc.fmovD(dd, r)) }
+        LX(let r) => self.emit!(enc.fmovToD(dd, r))
+        LSlot => self.loadD!(dd, self.slots.get(n))
+      }
+      VZero | VNull | VInt(0) => self.emit!(enc.fmovToD(dd, enc.zr))
+      VInt(let bits) when enc.fmovImm8(bits) >= 0 => self.emit!(enc.fmovImm(dd, enc.fmovImm8(bits)))
+      _ => {
+        self.get!(x16, v)
+        self.emit!(enc.fmovToD(dd, x16))
+      }
+    }
+  }
+
+  // --- instructions ---
+
+  // The register holding a scalar operand: its own, or scratch filled with it.
+  func src!(v: Val, scratch: Int) -> Int {
+    match v {
+      VLocal(let n) when self.allocas.get(n) < 0 => match self.locs.get(n) {
+        LX(let r) => r
+        _ => {
+          self.get!(scratch, v)
+          scratch
+        }
+      }
+      _ => {
+        self.get!(scratch, v)
+        scratch
+      }
+    }
+  }
+
+  // The register a result is computed into: its own, or scratch (then stored by done!).
+  func target(dst: Int, scratch: Int) -> Int {
+    match self.locs.get(dst) {
+      LX(let r) => r
+      _ => scratch
+    }
+  }
+
+  func done!(dst: Int, reg: Int) -> Unit {
+    match self.locs.get(dst) {
+      LX(let r) when r == reg => {}
+      _ => self.result!(dst, reg)
+    }
+  }
+
+  // The same for doubles, in d registers.
+  func srcD!(v: Val, scratch: Int) -> Int {
+    match v {
+      VLocal(let n) => match self.locs.get(n) {
+        LD(let r) => r
+        _ => {
+          self.getD!(scratch, v)
+          scratch
+        }
+      }
+      _ => {
+        self.getD!(scratch, v)
+        scratch
+      }
+    }
+  }
+
+  func targetD(dst: Int, scratch: Int) -> Int {
+    match self.locs.get(dst) {
+      LD(let r) => r
+      _ => scratch
+    }
+  }
+
+  func doneD!(dst: Int, reg: Int) -> Unit {
+    match self.locs.get(dst) {
+      LD(let r) when r == reg => {}
+      _ => self.resultD!(dst, reg)
+    }
+  }
+
+  // Zeros above the bits of a narrow result.
+  func narrowSmall!(rd: Int, ty: Ty) -> Unit {
+    match ty {
+      TInt(1) => self.emit!(enc.and1(rd, rd))
+      TInt(8) => self.emit!(enc.uxtb(rd, rd))
+      _ => {}
+    }
+  }
+
+  // Where a pointer operand points: a base register and an offset (an alloca's place in
+  // the frame, a gep by a constant folded in).
+  func address!(p: Val, scratch: Int) -> At {
+    match p {
+      VLocal(let n) when self.allocas.get(n) >= 0 => At(enc.sp, self.allocas.get(n))
+      VLocal(let n) when self.folded.contains(n) => match self.defs.find(n) {
+        Some(IGep(_, let ty, let base, Op(_, VInt(let k)))) => {
+          let inner = self.address!(base, scratch)
+          At(inner.reg, inner.off + k * sizeOf(ty))
+        }
+        _ => At(self.src!(p, scratch), 0)
+      }
+      _ => At(self.src!(p, scratch), 0)
+    }
+  }
+
+  func loadDFrom!(dd: Int, base: Int, off: Int) -> Unit {
+    if enc.reaches(8, off) { self.emit!(enc.ldrD(dd, base, off)) } else {
+      self.addressOf!(x17, base, off)
+      self.emit!(enc.ldrD(dd, x17, 0))
+    }
+  }
+
+  func storeDTo!(dd: Int, base: Int, off: Int) -> Unit {
+    if enc.reaches(8, off) { self.emit!(enc.strD(dd, base, off)) } else {
+      self.addressOf!(x17, base, off)
+      self.emit!(enc.strD(dd, x17, 0))
+    }
+  }
+
+  // An integer comparison: the flags set, and the condition that holds when it is true.
+  func compare!(pred: String, ty: Ty, a: Val, b: Val) -> Int {
+    let wide = ty == TInt(64) || ty == TPtr
+    let signed = pred == "slt" || pred == "sle" || pred == "sgt" || pred == "sge"
+    let small = ty == TInt(8) || ty == TInt(1)
+    let! ra = self.src!(a, x9)
+    if signed && small {
+      self.emit!(enc.sxtb(x9, ra))
+      ra = x9
+    }
+    // The constant as the comparison sees it.
+    let k = match b {
+      VInt(let n) => match {
+        when signed && ty == TInt(8) && n >= 128 => Some(n - 256)
+        when signed && ty == TInt(1) && n == 1 => Some(0 - 1)
+        when !wide && ty == TInt(32) && n >= 2147483648 && signed => Some(n - 4294967296)
+        _ => Some(n)
+      }
+      VNull | VZero => Some(0)
+      _ => None
+    }
+    match k {
+      Some(let n) when n >= 0 && n < 4096 => self.emit!(enc.cmpImm(wide, ra, n))
+      Some(let n) when n > 0 && n & 0xFFF == 0 && n >> 12 < 4096 => self.emit!(enc.cmpImmHi(wide, ra, n >> 12))
+      Some(let n) when n < 0 && n > 0 - 4096 => self.emit!(enc.cmnImm(wide, ra, 0 - n))
+      _ => {
+        let! rb = self.src!(b, x10)
+        if signed && small {
+          self.emit!(enc.sxtb(x10, rb))
+          rb = x10
+        }
+        self.emit!(enc.cmp(wide, ra, rb))
+      }
+    }
+    match pred {
+      "eq" => enc.eq
+      "ne" => enc.ne
+      "slt" => enc.lt
+      "sle" => enc.le
+      "sgt" => enc.gt
+      "sge" => enc.ge
+      "ult" => enc.lo
+      "ule" => enc.ls
+      "ugt" => enc.hi
+      _ => enc.hs
+    }
+  }
+
+  func compareF!(pred: String, a: Val, b: Val) -> Int {
+    let da = self.srcD!(a, d16)
+    let db = self.srcD!(b, d17)
+    self.emit!(enc.fcmp(da, db))
+    match pred {
+      "oeq" => enc.eq
+      "une" => enc.ne
+      "ogt" => enc.gt
+      "oge" => enc.ge
+      "olt" => enc.mi
+      "ole" => enc.ls
+      "ord" => enc.vc
+      "uno" => enc.vs
+      "ult" => enc.lt
+      "ule" => enc.le
+      "ugt" => enc.hi
+      "uge" => enc.pl
+      _ => {
+        self.fail!("fcmp ${pred}")
+        enc.eq
+      }
+    }
+  }
+
+  // The flags of a fused comparison (one read only by the instruction after it).
+  func flagsOf!(c: Val) -> Int {
+    match c {
+      VLocal(let n) => match self.defs.find(n) {
+        Some(ICmp(_, let pred, let ty, let a, let b)) => self.compare!(pred, ty, a, b)
+        Some(FCmp(_, let pred, let a, let b)) => self.compareF!(pred, a, b)
+        _ => {
+          self.fail!("a fused comparison that is not one")
+          enc.ne
+        }
+      }
+      _ => enc.ne
+    }
+  }
+
+  // A fused comparison of an integer or pointer with 0 (eq or ne): what it tests.
+  func zeroTest(c: Val) -> Option<ZeroTest> {
+    match c {
+      VLocal(let n) when self.fused.contains(n) => match self.defs.find(n) {
+        Some(ICmp(_, let pred, let ty, let a, let b)) when (pred == "eq" || pred == "ne") && (b == VInt(0) || b == VNull) && isLocal(a) => match ty {
+          TInt(64) | TPtr => Some(ZeroTest(a, pred == "eq", true))
+          TInt(_) => Some(ZeroTest(a, pred == "eq", false))
+          _ => None
+        }
+        _ => None
+      }
+      _ => None
+    }
+  }
+
+  func isFused(c: Val) -> Bool {
+    match c {
+      VLocal(let n) => self.fused.contains(n)
+      _ => false
+    }
+  }
+
+  func inst!(block: Int, inst: Inst) -> Unit {
+    match inst {
+      IBin(let dst, let op, let ty, let a, let b) => if !self.folded.contains(dst) { self.binary!(dst, op, ty, a, b) }
+      ICmp(let dst, let pred, let ty, let a, let b) => {
+        if self.fused.contains(dst) { return }
+        let cond = self.compare!(pred, ty, a, b)
+        let t = self.target(dst, x9)
+        self.emit!(enc.cset(t, cond))
+        self.done!(dst, t)
+      }
+      FCmp(let dst, let pred, let a, let b) => {
+        if self.fused.contains(dst) { return }
+        let cond = self.compareF!(pred, a, b)
+        let t = self.target(dst, x9)
+        self.emit!(enc.cset(t, cond))
+        self.done!(dst, t)
+      }
+      ICast(let dst, let kind, let from, let v, let to) => self.cast!(dst, kind, from, v, to)
+      IFneg(let dst, let v) => {
+        let s = self.srcD!(v, d16)
+        let t = self.targetD(dst, d16)
+        self.emit!(enc.fneg(t, s))
+        self.doneD!(dst, t)
+      }
+      ILoad(let dst, let ty, let p) => {
+        let at = self.address!(p, x10)
+        match {
+          when ty == TDouble => {
+            let t = self.targetD(dst, d16)
+            self.loadDFrom!(t, at.reg, at.off)
+            self.doneD!(dst, t)
+          }
+          when isScalar(ty) => {
+            let t = self.target(dst, x9)
+            self.loadFrom!(sizeOf(ty), t, at.reg, at.off)
+            if ty == TInt(1) { self.emit!(enc.and1(t, t)) }
+            self.done!(dst, t)
+          }
+          _ => self.copy!(at.reg, at.off, enc.sp, self.slots.get(dst), sizeOf(ty))
+        }
+      }
+      IStore(let v, let p) => {
+        let at = self.address!(p, x10)
+        match {
+          when v.ty == TDouble => match v.v {
+            VLocal(let n) => match self.locs.get(n) {
+              LD(let r) => self.storeDTo!(r, at.reg, at.off)
+              _ => {
+                let s = self.src!(v.v, x11)
+                self.storeTo!(8, s, at.reg, at.off)
+              }
+            }
+            _ => {
+              let s = self.srcZero!(v.v, x11)
+              self.storeTo!(8, s, at.reg, at.off)
+            }
+          }
+          when isScalar(v.ty) => {
+            let s = self.srcZero!(v.v, x11)
+            self.storeTo!(sizeOf(v.ty), s, at.reg, at.off)
+          }
+          _ => self.put!(v.v, v.ty, at.reg, at.off)
+        }
+      }
+      IAlloca(_, _) => {}
+      IGep(let dst, let ty, let base, let index) => {
+        if self.folded.contains(dst) { return }
+        let size = sizeOf(ty)
+        let t = self.target(dst, x9)
+        match index.v {
+          VInt(let k) => {
+            let at = self.address!(base, x10)
+            self.addressOf!(t, at.reg, at.off + k * size)
+          }
+          VLocal(let n) when size == 1 && self.folded.contains(n) => {
+            let rb = self.src!(base, x10)
+            match self.defs.find(n) {
+              Some(IBin(_, "shl", _, let x, VInt(let k))) => {
+                let rx = self.src!(x, x11)
+                self.emit!(enc.addShifted(true, t, rb, rx, k))
+              }
+              Some(IBin(_, _, _, let x, VInt(let k))) => {
+                let rx = self.src!(x, x11)
+                let sh = if k == 1 { 0 } else { powerOf(k) }
+                if sh >= 0 {
+                  self.emit!(enc.addShifted(true, t, rb, rx, sh))
+                } else {
+                  self.emitAll!(enc.movImm(x16, k))
+                  self.emit!(enc.madd(true, t, rx, x16, rb))
+                }
+              }
+              _ => self.fail!("folded index")
+            }
+          }
+          _ => {
+            let rb = self.src!(base, x10)
+            let! ri = self.src!(index.v, x11)
+            if index.ty == TInt(32) {
+              self.emit!(enc.sxtw(x11, ri))
+              ri = x11
+            }
+            match shiftOf(size) {
+              Some(let s) => self.emit!(enc.addShifted(true, t, rb, ri, s))
+              None => {
+                self.emitAll!(enc.movImm(x16, size))
+                self.emit!(enc.madd(true, t, ri, x16, rb))
+              }
+            }
+          }
+        }
+        self.done!(dst, t)
+      }
+      ICall(let dst, let ty, let callee, let args, let normal, let unwind) => self.call!(block, dst, ty, callee, args, normal, unwind)
+      IPhi(_, _, _, _) => {}
+      ISelect(let dst, let ty, let c, let a, let b) => {
+        match {
+          when ty == TDouble => {
+            let cond = self.condOf!(c)
+            let da = self.srcD!(a, d16)
+            let db = self.srcD!(b, d17)
+            let t = self.targetD(dst, d16)
+            self.emit!(enc.fcsel(t, da, db, cond))
+            self.doneD!(dst, t)
+          }
+          when isScalar(ty) => {
+            let cond = self.condOf!(c)
+            let ra = self.srcZero!(a, x9)
+            let rb = self.srcZero!(b, x10)
+            let t = self.target(dst, x9)
+            self.emit!(enc.csel(true, t, ra, rb, cond))
+            self.done!(dst, t)
+          }
+          _ => {
+            let no = self.newLabel!()
+            let end = self.newLabel!()
+            self.get!(x11, c)
+            self.condJump!(enc.cbz(true, x11, 0), no)
+            self.put!(a, ty, enc.sp, self.slots.get(dst))
+            self.jump!(end)
+            self.place!(no)
+            self.put!(b, ty, enc.sp, self.slots.get(dst))
+            self.place!(end)
+          }
+        }
+      }
+      IExtract(let dst, let ty, let agg, let path) => {
+        let at = placeOf(ty, path)
+        let from = match agg {
+          VLocal(let n) => self.slots.get(n) + at.offset
+          _ => {
+            // A constant aggregate: made in the temporaries, the part read from there.
+            self.put!(agg, ty, enc.sp, self.temps)
+            self.temps + at.offset
+          }
+        }
+        match {
+          when at.ty == TDouble => {
+            let t = self.targetD(dst, d16)
+            self.loadDFrom!(t, enc.sp, from)
+            self.doneD!(dst, t)
+          }
+          when isScalar(at.ty) => {
+            let t = self.target(dst, x9)
+            self.loadFrom!(sizeOf(at.ty), t, enc.sp, from)
+            if at.ty == TInt(1) { self.emit!(enc.and1(t, t)) }
+            self.done!(dst, t)
+          }
+          _ => self.copy!(enc.sp, from, enc.sp, self.slots.get(dst), sizeOf(at.ty))
+        }
+      }
+      IInsert(let dst, let ty, let agg, let item, let path) => {
+        let slot = self.slots.get(dst)
+        let at = placeOf(ty, path)
+        self.put!(agg, ty, enc.sp, slot)
+        self.putOp!(item, enc.sp, slot + at.offset)
+      }
+      IAtomicAdd(let dst, let ty, let p, let v) => {
+        let rp = self.src!(p, x11)
+        let rv = self.src!(v, x10)
+        let t = self.target(dst, x9)
+        self.emit!(enc.ldadd(ty == TInt(64), rv, t, rp))
+        self.done!(dst, t)
+      }
+      ILanding(let dst) => self.zero!(enc.sp, self.slots.get(dst), 16)
+      IBr(let to) => self.branchTo!(block, to)
+      ICondBr(let c, let yes, let no) => {
+        // The base of the jump taken when c holds (b.cond or cbnz), its operand set first.
+        let taken = match self.zeroTest(c) {
+          Some(let z) => {
+            // A value compared with 0: cbz or cbnz on it, no flags.
+            let r = self.src!(z.v, x9)
+            if z.eq { enc.cbz(z.wide, r, 0) } else { enc.cbnz(z.wide, r, 0) }
+          }
+          None => if self.isFused(c) { enc.bcond(self.flagsOf!(c), 0) } else {
+            let r = self.src!(c, x9)
+            enc.cbnz(false, r, 0)
+          }
+        }
+        let movesYes = self.hasMoves(block, yes)
+        let movesNo = self.hasMoves(block, no)
+        match {
+          when !movesYes && yes == block + 1 => {
+            self.condJump!(inverted(taken), self.entryOf!(block, no))
+            self.branchTo!(block, yes)
+          }
+          when !movesYes => {
+            self.condJump!(taken, yes)
+            self.branchTo!(block, no)
+          }
+          when !movesNo => {
+            self.condJump!(inverted(taken), no)
+            self.branchTo!(block, yes)
+          }
+          _ => {
+            self.condJump!(taken, self.entryOf!(block, yes))
+            self.branchTo!(block, no)
+          }
+        }
+      }
+      ISwitch(let v, let ty, let low, let cases, let otherwise) => {
+        // The value less the lowest case indexes a table after the br of each case's
+        // distance from the table (M499: one jump, not a br to a b); past its end
+        // (unsigned, so below the lowest too) the way otherwise.
+        let wide = ty == TInt(64)
+        let r = self.src!(v, x9)
+        if low != 0 { self.emit!(enc.subImm(wide, x16, r, low, false)) } else { self.emit!(enc.mov(wide, x16, r)) }
+        self.emit!(enc.cmpImm(wide, x16, cases.size() - 1))
+        self.condJump!(enc.bcond(enc.hi, 0), self.entryOf!(block, otherwise))
+        self.emit!(enc.adr(x17, 16))
+        self.emit!(enc.ldrswScaled(x16, x17, x16))
+        self.emit!(enc.add(true, x17, x17, x16))
+        self.emit!(enc.br(x17))
+        let table = self.words.size()
+        for let to in cases {
+          self.entries.append!(Entry(self.words.size(), table, self.entryOf!(block, to)))
+          self.emit!(0)
+        }
+      }
+      IRet(let v) => {
+        match v.ty {
+          TVoid => {}
+          TDouble => self.getD!(0, v.v)
+          _ => match {
+            when isScalar(v.ty) => self.get!(0, v.v)
+            when inRegisters(v.ty) && leafValues(v.v, v.ty).size() > 0 => {
+              // Made of its fields: each into its register, no copy in memory.
+              let vals = leafValues(v.v, v.ty)
+              let! intoX: Array<ToX> = []
+              for let one in resultPlaces(v.ty).enumerate() {
+                let leaf = leavesOf(v.ty).get(one.index)
+                match one.item {
+                  InD(let r) => self.getD!(r, vals.get(one.index))
+                  InX(let r) => intoX.append!(ToX(r, Op(leaf.ty, vals.get(one.index)), 0 - 1, leaf))
+                  _ => {}
+                }
+              }
+              self.intoX!(intoX)
+            }
+            when inRegisters(v.ty) => {
+              let slot = self.aggregateAt!(v, self.aggArgs)
+              let leaves = leavesOf(v.ty)
+              for let one in resultPlaces(v.ty).enumerate() {
+                let leaf = leaves.get(one.index)
+                match one.item {
+                  InD(let r) => self.loadDFrom!(r, enc.sp, slot + leaf.offset)
+                  InX(let r) => self.loadFrom!(sizeOf(leaf.ty).max(1), r, enc.sp, slot + leaf.offset)
+                  _ => {}
+                }
+              }
+            }
+            _ => {
+              self.loadSlot!(x10, self.retSlot)
+              self.put!(v.v, v.ty, x10, 0)
+            }
+          }
+        }
+        self.emit!(enc.movz(x15, 0, 0))
+        self.epilogue!()
+      }
+      IResume => self.jump!(self.failLabel)
+      IUnreachable => self.emit!(enc.brk)
+    }
+  }
+
+  // A scalar operand that may be read as the zero register when it is 0 (stores, csel).
+  func srcZero!(v: Val, scratch: Int) -> Int {
+    match v {
+      VInt(0) | VNull | VZero => enc.zr
+      _ => self.src!(v, scratch)
+    }
+  }
+
+  // The condition under which an i1 holds: the flags of a fused comparison, or its register tested.
+  func condOf!(c: Val) -> Int {
+    if self.isFused(c) { return self.flagsOf!(c) }
+    let r = self.src!(c, x16)
+    self.emit!(enc.cmpImm(false, r, 0))
+    enc.ne
+  }
+
+  func cast!(dst: Int, kind: String, from: Ty, v: Val, to: Ty) -> Unit {
+    match kind {
+      "sitofp" | "uitofp" => {
+        let! r = self.src!(v, x9)
+        if from == TInt(32) && kind == "sitofp" {
+          self.emit!(enc.sxtw(x9, r))
+          r = x9
+        }
+        let t = self.targetD(dst, d16)
+        self.emit!(if kind == "sitofp" { enc.scvtf(t, r) } else { enc.ucvtf(t, r) })
+        self.doneD!(dst, t)
+      }
+      "fptosi" | "fptoui" => {
+        let d = self.srcD!(v, d16)
+        let t = self.target(dst, x9)
+        self.emit!(if kind == "fptosi" { enc.fcvtzs(t, d) } else { enc.fcvtzu(t, d) })
+        self.narrow!(t, to)
+        self.done!(dst, t)
+      }
+      "bitcast" when to == TDouble => {
+        let r = self.src!(v, x9)
+        let t = self.targetD(dst, d16)
+        self.emit!(enc.fmovToD(t, r))
+        self.doneD!(dst, t)
+      }
+      "bitcast" when from == TDouble => {
+        let d = self.srcD!(v, d16)
+        let t = self.target(dst, x9)
+        self.emit!(enc.fmovToX(t, d))
+        self.done!(dst, t)
+      }
+      "sext" => {
+        let r = self.src!(v, x9)
+        let t = self.target(dst, x9)
+        match from {
+          TInt(32) => self.emit!(enc.sxtw(t, r))
+          TInt(8) => self.emit!(enc.sxtb(t, r))
+          TInt(1) => self.emit!(enc.sub(true, t, enc.zr, r))
+          _ => if t != r { self.emit!(enc.mov(true, t, r)) }
+        }
+        self.narrow!(t, to)
+        self.done!(dst, t)
+      }
+      "zext" | "trunc" | "bitcast" | "ptrtoint" | "inttoptr" => {
+        let r = self.src!(v, x9)
+        let t = self.target(dst, x9)
+        // A value is kept with zeros above its bits: widening moves it, narrowing masks it.
+        match to {
+          TInt(32) when kind == "trunc" => self.emit!(enc.mov(false, t, r))
+          TInt(8) when kind == "trunc" => self.emit!(enc.uxtb(t, r))
+          TInt(1) when kind == "trunc" => self.emit!(enc.and1(t, r))
+          _ => if t != r { self.emit!(enc.mov(true, t, r)) }
+        }
+        self.done!(dst, t)
+      }
+      _ => self.fail!("cast ${kind}")
+    }
+  }
+
+  // --- jumps ---
+
+  // The phi moves a jump from block `from` to block `to` needs.
+  func movesOf(from: Int, to: Int) -> Array<Move> {
+    let! out: Array<Move> = []
+    for let inst in self.phis.get(to) {
+      match inst {
+        IPhi(let dst, let ty, let vals, let froms) => match froms.indexWhere(x => x == from) {
+          Some(let k) => {
+            let v = vals.get(k)
+            let same = match v {
+              VLocal(let n) => samePlace(self.locs, self.slots, n, dst)
+              _ => false
+            }
+            if !same { out.append!(Move(dst, ty, v)) }
+          }
+          None => {}
+        }
+        _ => {}
+      }
+    }
+    out
+  }
+
+  func hasMoves(from: Int, to: Int) -> Bool { self.movesOf(from, to).size() > 0 }
+
+  // Where a jump from `from` to `to` lands: the block, or a stub with its moves, made at the end.
+  func entryOf!(from: Int, to: Int) -> Int {
+    if !self.hasMoves(from, to) { return to }
+    let label = self.newLabel!()
+    self.stubs.append!(Stub(label, from, to))
+    label
+  }
+
+  // Into block `to` from block `from`, as the last thing block `from` does: the phi
+  // moves, then the jump (none to the next block).
+  func branchTo!(from: Int, to: Int) -> Unit {
+    self.moves!(self.movesOf(from, to))
+    if to != from + 1 || self.inStub { self.jump!(to) }
+  }
+
+  // The same in the middle of a block.
+  func jumpEdge!(from: Int, to: Int) -> Unit {
+    self.moves!(self.movesOf(from, to))
+    self.jump!(to)
+  }
+
+  // Phi moves at once: each written only once nothing still to be moved reads its place,
+  // a cycle broken through x16. Aggregates go through the temporaries.
+  func moves!(all: Array<Move>) -> Unit {
+    if all.size() == 0 { return }
+    // Aggregates first, slot to slot: through the temporaries only when one of them reads
+    // another's slot. They use no register a scalar move reads.
+    let aggs = all.filter(m => !isScalar(m.ty))
+    if aggs.size() > 0 {
+      let dsts = aggs.map(m => m.dst)
+      let placed = self.locs
+      let at = self.slots
+      let crossed = aggs.any(m => valuesIn(m.v).any(n => dsts.any(d => samePlace(placed, at, n, d))))
+      if crossed { self.movesThroughMemory!(aggs) } else {
+        for let m in aggs { self.put!(m.v, m.ty, enc.sp, self.slots.get(m.dst)) }
+      }
+    }
+    let locs = self.locs
+    let slots = self.slots
+    let! pending = all.filter(m => isScalar(m.ty)).map(m => Pending(m.dst, m.ty, Some(m.v)))
+    while pending.size() > 0 {
+      let! pick = -1
+      for let i in 0..pending.size() {
+        if pick < 0 {
+          let d = pending.get(i).dst
+          let read = pending.enumerate().any(o => o.index != i && readsPlaceOf(locs, slots, o.item.src, d))
+          if !read { pick = i }
+        }
+      }
+      if pick < 0 {
+        // A cycle: the place the first move writes is read by another; its value goes to
+        // x16, and the moves reading it read x16.
+        let d0 = pending.get(0).dst
+        self.get!(x16, VLocal(d0))
+        pending = pending.map(o => if readsPlaceOf(locs, slots, o.src, d0) { Pending(o.dst, o.ty, None) } else { o })
+        pick = 0
+      }
+      let m = pending.get(pick)
+      match m.src {
+        Some(let v) => match self.locs.get(m.dst) {
+          LX(let r) => self.get!(r, v)
+          LD(let r) => self.getD!(r, v)
+          LSlot => {
+            let s = self.srcZero!(v, x9)
+            self.storeSlot!(s, self.slots.get(m.dst))
+          }
+        }
+        None => self.result!(m.dst, x16)
+      }
+      pending = pending.enumerate().filter(e => e.index != pick).map(e => e.item)
+    }
+  }
+
+
+
+  // The old way, for aggregates: all sources into the temporaries, then into place.
+  func movesThroughMemory!(all: Array<Move>) -> Unit {
+    let! at = self.temps
+    let! places: Array<Int> = []
+    for let m in all {
+      if isScalar(m.ty) {
+        self.get!(x9, m.v)
+        self.storeSlot!(x9, at)
+      } else {
+        self.put!(m.v, m.ty, enc.sp, at)
+      }
+      places.append!(at)
+      at += slotSize(m.ty)
+    }
+    for let m in all.enumerate() {
+      if isScalar(m.item.ty) {
+        self.loadSlot!(x9, places.get(m.index))
+        self.result!(m.item.dst, x9)
+      } else {
+        self.copy!(enc.sp, places.get(m.index), enc.sp, self.slots.get(m.item.dst), slotSize(m.item.ty))
+      }
+    }
+  }
+
+  // The jumps with phi moves, after the blocks (a stub's moves may make more stubs: none do).
+  func outOfLine!() -> Unit {
+    self.inStub = true
+    let! k = 0
+    while k < self.stubs.size() {
+      let one = self.stubs.get(k)
+      self.place!(one.label)
+      self.branchTo!(one.from, one.to)
+      k += 1
+    }
+  }
+
+  // A conditional jump (b.cond, cbz, cbnz: base has the rest of the instruction) to a label.
+  func condJump!(base: Int, label: Int) -> Unit {
+    if self.far {
+      self.emit!(enc.opposite(base, 2))
+      self.jump!(label)
+      return
+    }
+    self.cjumps.append!(Fix(self.words.size(), "${label}"))
+    self.emit!(base)
+  }
+
+  // n / d or n % d for a constant d >= 2, without sdiv: for i32 on n widened with its sign.
+  func divideBy!(dst: Int, ty: Ty, a: Val, d: Int, remainder: Bool) -> Unit {
+    let! n = self.src!(a, x9)
+    if ty == TInt(32) {
+      self.emit!(enc.sxtw(x9, n))
+      n = x9
+    }
+    let k = powerOf(d)
+    if k > 0 {
+      // Rounded toward 0: n + (d - 1) when n is negative, then shifted.
+      self.emit!(enc.asrImm(true, x16, n, 63))
+      self.emit!(enc.lsrImm(true, x16, x16, 64 - k))
+      self.emit!(enc.add(true, x16, n, x16))
+      self.emit!(enc.asrImm(true, x16, x16, k))
+    } else {
+      let m = magicOf(d)
+      self.emitAll!(enc.movImm(x16, m.multiplier))
+      self.emit!(enc.smulh(x16, n, x16))
+      if m.addsDividend { self.emit!(enc.add(true, x16, x16, n)) }
+      if m.shift > 0 { self.emit!(enc.asrImm(true, x16, x16, m.shift)) }
+      self.emit!(enc.lsrImm(true, x17, n, 63))
+      self.emit!(enc.add(true, x16, x16, x17))
+    }
+    let t = self.target(dst, x9)
+    if remainder {
+      self.emitAll!(enc.movImm(x17, d))
+      self.emit!(enc.msub(true, t, x16, x17, n))
+    } else {
+      self.emit!(enc.mov(true, t, x16))
+    }
+    // An i32 is kept with zeros above its bits.
+    if ty == TInt(32) { self.emit!(enc.mov(false, t, t)) }
+    self.done!(dst, t)
+  }
+
+  func binary!(dst: Int, op: String, ty: Ty, a: Val, b: Val) -> Unit {
+    if ty == TDouble {
+      if op == "frem" {
+        self.saveAround!()
+        self.getD!(0, a)
+        self.getD!(1, b)
+        self.addr!(x16, "fmod")
+        self.emit!(enc.blr(x16))
+        self.resultD!(dst, 0)
+        self.restoreAround!()
+        return
+      }
+      let da = self.srcD!(a, d16)
+      let db = self.srcD!(b, d17)
+      let t = self.targetD(dst, d16)
+      self.emit!(match op {
+        "fadd" => enc.fadd(t, da, db)
+        "fsub" => enc.fsub(t, da, db)
+        "fmul" => enc.fmul(t, da, db)
+        _ => enc.fdiv(t, da, db)
+      })
+      self.doneD!(dst, t)
+      return
+    }
+    let wide = ty == TInt(64) || ty == TPtr
+    let width = if wide { 64 } else { 32 }
+    let k = match b {
+      VInt(let n) => Some(n)
+      VNull | VZero => Some(0)
+      _ => None
+    }
+    // A signed division (or remainder) by a constant: a multiply (jit/arm64/divide).
+    match op, k {
+      "sdiv", Some(let d) when d >= 2 && d < (1 << 62) && (wide || ty == TInt(32)) => {
+        self.divideBy!(dst, ty, a, d, false)
+        return
+      }
+      "srem", Some(let d) when d >= 2 && d < (1 << 62) && (wide || ty == TInt(32)) => {
+        self.divideBy!(dst, ty, a, d, true)
+        return
+      }
+      _, _ => {}
+    }
+    // With a constant: the forms that take it in the instruction.
+    match op, k {
+      "add", Some(let n) when n >= 0 && n < 4096 => {
+        let ra = self.src!(a, x9)
+        let t = self.target(dst, x9)
+        self.emit!(enc.addImm(wide, t, ra, n, false))
+        self.narrowSmall!(t, ty)
+        self.done!(dst, t)
+        return
+      }
+      "sub", Some(let n) when n >= 0 && n < 4096 => {
+        let ra = self.src!(a, x9)
+        let t = self.target(dst, x9)
+        self.emit!(enc.subImm(wide, t, ra, n, false))
+        self.narrowSmall!(t, ty)
+        self.done!(dst, t)
+        return
+      }
+      "and", Some(let n) when enc.logicalImm(wide, n) >= 0 => {
+        let ra = self.src!(a, x9)
+        let t = self.target(dst, x9)
+        self.emit!(enc.andImm(wide, t, ra, enc.logicalImm(wide, n)))
+        self.done!(dst, t)
+        return
+      }
+      "or", Some(let n) when enc.logicalImm(wide, n) >= 0 => {
+        let ra = self.src!(a, x9)
+        let t = self.target(dst, x9)
+        self.emit!(enc.orrImm(wide, t, ra, enc.logicalImm(wide, n)))
+        self.done!(dst, t)
+        return
+      }
+      "xor", Some(let n) when enc.logicalImm(wide, n) >= 0 => {
+        let ra = self.src!(a, x9)
+        let t = self.target(dst, x9)
+        self.emit!(enc.eorImm(wide, t, ra, enc.logicalImm(wide, n)))
+        self.done!(dst, t)
+        return
+      }
+      // A multiplication by a power of two is a shift (an index scaled to its item).
+      "mul", Some(let n) when n > 1 && powerOf(n) > 0 && powerOf(n) < width => {
+        let ra = self.src!(a, x9)
+        let t = self.target(dst, x9)
+        self.emit!(enc.lslImm(wide, t, ra, powerOf(n)))
+        self.narrowSmall!(t, ty)
+        self.done!(dst, t)
+        return
+      }
+      "shl", Some(let n) when n > 0 && n < width => {
+        let ra = self.src!(a, x9)
+        let t = self.target(dst, x9)
+        self.emit!(enc.lslImm(wide, t, ra, n))
+        self.narrowSmall!(t, ty)
+        self.done!(dst, t)
+        return
+      }
+      "lshr", Some(let n) when n > 0 && n < width => {
+        let ra = self.src!(a, x9)
+        let t = self.target(dst, x9)
+        self.emit!(enc.lsrImm(wide, t, ra, n))
+        self.done!(dst, t)
+        return
+      }
+      "ashr", Some(let n) when n > 0 && n < width && !(ty == TInt(8)) && !(ty == TInt(1)) => {
+        let ra = self.src!(a, x9)
+        let t = self.target(dst, x9)
+        self.emit!(enc.asrImm(wide, t, ra, n))
+        self.done!(dst, t)
+        return
+      }
+      _, _ => {}
+    }
+    let! ra = self.src!(a, x9)
+    let! rb = self.src!(b, x10)
+    let small = ty == TInt(8) || ty == TInt(1)
+    if small && (op == "sdiv" || op == "srem" || op == "ashr") {
+      self.emit!(enc.sxtb(x9, ra))
+      ra = x9
+      if op != "ashr" {
+        self.emit!(enc.sxtb(x10, rb))
+        rb = x10
+      }
+    }
+    let t = self.target(dst, x9)
+    match op {
+      "add" => self.emit!(enc.add(wide, t, ra, rb))
+      "sub" => self.emit!(enc.sub(wide, t, ra, rb))
+      "mul" => self.emit!(enc.mul(wide, t, ra, rb))
+      "sdiv" => self.emit!(enc.sdiv(wide, t, ra, rb))
+      "udiv" => self.emit!(enc.udiv(wide, t, ra, rb))
+      "srem" => {
+        self.emit!(enc.sdiv(wide, x11, ra, rb))
+        self.emit!(enc.msub(wide, t, x11, rb, ra))
+      }
+      "urem" => {
+        self.emit!(enc.udiv(wide, x11, ra, rb))
+        self.emit!(enc.msub(wide, t, x11, rb, ra))
+      }
+      "and" => self.emit!(enc.and(wide, t, ra, rb))
+      "or" => self.emit!(enc.orr(wide, t, ra, rb))
+      "xor" => self.emit!(enc.eor(wide, t, ra, rb))
+      "shl" => self.emit!(enc.lslv(wide, t, ra, rb))
+      "lshr" => self.emit!(enc.lsrv(wide, t, ra, rb))
+      "ashr" => self.emit!(enc.asrv(wide, t, ra, rb))
+      _ => self.fail!("binary ${op}")
+    }
+    // and, or and xor of values kept with zeros above their bits keep them so.
+    if small && op != "and" && op != "or" && op != "xor" { self.narrowSmall!(t, ty) }
+    self.done!(dst, t)
+  }
+
+  // --- calls ---
+
+  // Whether a call goes through lang_jit_call: code compiled by LLVM, which throws.
+  func throughShim(callee: Val) -> Bool {
+    match callee {
+      VSym(let n) => self.world.isExternal.contains(n) && !self.world.safe.contains(n) && !self.world.checked.contains(n) && !n.startsWith("llvm.") && !specialNames.contains(n)
+      // A pointer leads to a stub of a function made here (the program takes no C
+      // function's address): called past the stub, as a function made here (M521).
+      _ => false
+    }
+  }
+
+  // Where an aggregate operand lies in the frame: its slot, or a copy of a constant made at `spare`.
+  func aggregateAt!(op: Op, spare: Int) -> Int {
+    match op.v {
+      VLocal(let n) => self.slots.get(n)
+      _ => {
+        self.put!(op.v, op.ty, enc.sp, spare)
+        spare
+      }
+    }
+  }
+
+  // A leaf of an argument into register rd, as bits (a double's too).
+  func leaf!(rd: Int, a: Op, slot: Int, leaf: Leaf) -> Unit {
+    if isScalar(a.ty) { self.get!(rd, a.v) } else { self.loadFrom!(sizeOf(leaf.ty).max(1), rd, enc.sp, slot + leaf.offset) }
+  }
+
+  // The arguments where they go: shim: into the io area; otherwise into the registers and
+  // the outgoing stack.
+  func arguments!(args: Array<Op>, shim: Bool) -> Unit {
+    let arranged = arrange(args.map(a => a.ty))
+    let! spare = self.aggArgs
+    let! slots: Array<Int> = []
+    // An aggregate made of values (a key, a span) passed as those values, each where it
+    // goes, not through memory (M494).
+    let! flat: Array<Array<Op>> = []
+    for let a in args.enumerate() {
+      let parts = if isScalar(a.item.ty) || isLocal(a.item.v) { [] } else { flatLeaves(a.item.ty, a.item.v) ?? [] }
+      flat.append!(if parts.size() == arranged.leaves.get(a.index).size() { parts } else { [] })
+    }
+    for let a in args.enumerate().map(e => if flat.get(e.index).size() > 0 { Op(TInt(64), VInt(0)) } else { e.item }) {
+      if !isScalar(a.ty) && !isLocal(a.v) {
+        slots.append!(self.aggregateAt!(a, spare))
+        spare += slotSize(a.ty)
+      } else {
+        slots.append!(if isScalar(a.ty) { -1 } else { self.aggregateAt!(a, 0) })
+      }
+    }
+    // Into x registers last, all at once: a value may be in one of them (see regs).
+    let! intoX: Array<ToX> = []
+    for let one in args.enumerate() {
+      let leaves = arranged.leaves.get(one.index)
+      let parts = flat.get(one.index)
+      for let p in arranged.places.get(one.index).enumerate() {
+        let leaf = leaves.get(p.index)
+        let size = sizeOf(leaf.ty).max(1)
+        let op = if parts.size() > 0 { parts.get(p.index) } else { one.item }
+        match p.item, shim {
+          InX(let r), false => intoX.append!(ToX(r, op, slots.get(one.index), leaf))
+          InD(let r), false => {
+            self.leaf!(x9, op, slots.get(one.index), leaf)
+            self.emit!(enc.fmovToD(r, x9))
+          }
+          OnStack(let at), false => {
+            self.leaf!(x9, op, slots.get(one.index), leaf)
+            self.storeTo!(size, x9, enc.sp, at)
+          }
+          InX(let r), true => {
+            self.leaf!(x9, op, slots.get(one.index), leaf)
+            self.storeSlot!(x9, self.io + 8 * r)
+          }
+          InD(let r), true => {
+            self.leaf!(x9, op, slots.get(one.index), leaf)
+            self.storeSlot!(x9, self.io + 64 + 8 * r)
+          }
+          OnStack(let at), true => {
+            self.leaf!(x9, op, slots.get(one.index), leaf)
+            self.storeTo!(size, x9, enc.sp, self.io + ioStack + at)
+          }
+        }
+      }
+    }
+    self.intoX!(intoX)
+    if shim {
+      self.emitAll!(enc.movImm(x9, arranged.stack))
+      self.storeSlot!(x9, self.io + ioStackSize)
+    }
+  }
+
+  // Leaves into x registers, as parallel moves: first those from values in argument
+  // registers (a cycle broken through x16), then the rest, which read none of them.
+  func intoX!(all: Array<ToX>) -> Unit {
+    let! moves: Array<RegMove> = []
+    let! rest: Array<ToX> = []
+    for let t in all {
+      let from = if isScalar(t.op.ty) { self.argRegisterOf(t.op.v) } else { 0 - 1 }
+      if from < 0 { rest.append!(t) } else {
+        if from != t.r { moves.append!(RegMove(t.r, from)) }
+      }
+    }
+    while moves.size() > 0 {
+      let! pick = 0 - 1
+      for let m in moves.enumerate() {
+        if pick < 0 && !moves.any(o => o.from == m.item.to) { pick = m.index }
+      }
+      if pick < 0 {
+        // A cycle: what the first move overwrites, into x16 for the moves that read it.
+        let r = moves.get(0).to
+        self.emit!(enc.mov(true, x16, r))
+        moves = moves.map(o => if o.from == r { RegMove(o.to, x16) } else { o })
+        pick = 0
+      }
+      let m = moves.get(pick)
+      self.emit!(enc.mov(true, m.to, m.from))
+      moves = moves.enumerate().filter(o => o.index != pick).map(o => o.item)
+    }
+    for let t in rest { self.leaf!(t.r, t.op, t.slot, t.leaf) }
+  }
+
+  // The argument register (x0-x8) a value is in, or -1.
+  func argRegisterOf(v: Val) -> Int {
+    match v {
+      VLocal(let k) => match self.locs.get(k) {
+        LX(let r) when r <= 8 => r
+        _ => 0 - 1
+      }
+      _ => 0 - 1
+    }
+  }
+
+  // The result of a call into its slot: from the registers, or (shim) from the io area.
+  func results!(dst: Int, ty: Ty, shim: Bool) -> Unit {
+    if dst < 0 || ty == TVoid { return }
+    let slot = self.slots.get(dst)
+    if isScalar(ty) {
+      match ty == TDouble, shim {
+        true, false => self.resultD!(dst, 0)
+        true, true => {
+          // The bits, into the value's place (a d register, or its slot).
+          self.loadSlot!(x9, self.io + 64)
+          self.result!(dst, x9)
+        }
+        false, false => {
+          self.narrow!(0, ty)
+          self.result!(dst, 0)
+        }
+        false, true => {
+          self.loadSlot!(x9, self.io)
+          self.narrow!(x9, ty)
+          self.result!(dst, x9)
+        }
+      }
+      return
+    }
+    if !inRegisters(ty) { return }
+    let leaves = leavesOf(ty)
+    for let p in resultPlaces(ty).enumerate() {
+      let leaf = leaves.get(p.index)
+      let size = sizeOf(leaf.ty).max(1)
+      match p.item, shim {
+        InX(let r), false => self.storeTo!(size, r, enc.sp, slot + leaf.offset)
+        InD(let r), false => self.storeD!(r, slot + leaf.offset)
+        InX(let r), true => {
+          self.loadSlot!(x9, self.io + 8 * r)
+          self.storeTo!(size, x9, enc.sp, slot + leaf.offset)
+        }
+        InD(let r), true => {
+          self.loadSlot!(x9, self.io + 64 + 8 * r)
+          self.storeSlot!(x9, slot + leaf.offset)
+        }
+        _, _ => {}
+      }
+    }
+  }
+
+  func call!(block: Int, dst: Int, ty: Ty, callee: Val, args: Array<Op>, normal: Int, unwind: Int) -> Unit {
+    let name = match callee {
+      VSym(let n) => n
+      _ => ""
+    }
+    self.saveAround!()
+    if name.startsWith("llvm.") {
+      self.intrinsic!(dst, name, args)
+      self.restoreAround!()
+      self.after!(block, normal, unwind, false)
+      return
+    }
+    match name {
+      "lang_throw" => {
+        self.emit!(enc.movz(x15, 1, 0))
+        self.failed!(block, unwind)
+        return
+      }
+      "__cxa_begin_catch" => {
+        if dst >= 0 { self.result!(dst, enc.zr) }
+        self.after!(block, normal, unwind, false)
+        return
+      }
+      "__cxa_end_catch" => {
+        self.after!(block, normal, unwind, false)
+        return
+      }
+      _ => {}
+    }
+    if name != "" && self.world.isExternal.contains(name) && self.world.safe.contains(name) {
+      self.direct!(dst, ty, name, args, false)
+      self.restoreAround!()
+      self.after!(block, normal, unwind, false)
+      return
+    }
+    if name != "" && self.world.isExternal.contains(name) && self.world.checked.contains(name) {
+      self.direct!(dst, ty, "${name}_checked", args, true)
+      self.restoreAround!()
+      self.condJump!(enc.cbnz(true, x15, 0), self.failTarget!(block, unwind))
+      if normal >= 0 { self.branchTo!(block, normal) }
+      return
+    }
+    let shim = self.throughShim(callee)
+    // Through a pointer: the pointer into the io slot before the arguments take the registers.
+    if isIndirect(callee) {
+      self.get!(x9, callee)
+      self.storeSlot!(x9, self.io)
+    }
+    self.arguments!(args, shim)
+    let inMemory = dst >= 0 && !isScalar(ty) && !(ty == TVoid) && !inRegisters(ty)
+    if shim {
+      if inMemory {
+        self.addressOf!(x9, enc.sp, self.slots.get(dst))
+        self.storeSlot!(x9, self.io + ioX8)
+      }
+      // The callee's address last: reading it may need a register an argument is in.
+      match callee {
+        VSym(let n) => self.addr!(0, n)
+        _ => self.get!(0, callee)
+      }
+      self.addressOf!(1, enc.sp, self.io)
+      self.addr!(x16, "lang_jit_call")
+      self.emit!(enc.blr(x16))
+      self.emit!(enc.mov(true, x15, 0))
+    } else {
+      if inMemory { self.addressOf!(8, enc.sp, self.slots.get(dst)) }
+      if isIndirect(callee) {
+        self.loadSlot!(x16, self.io)
+        self.emit!(enc.addImm(true, x16, x16, stubTarget, false))
+        self.emit!(enc.ldr(8, x16, x16, 0))
+        self.emit!(enc.blr(x16))
+      } else {
+        self.calls.append!(Fix(self.words.size(), name))
+        self.emit!(enc.bl(0))
+      }
+    }
+    // Back before the failure is tested: the unwind block may read them.
+    self.restoreAround!()
+    self.condJump!(enc.cbnz(true, x15, 0), self.failTarget!(block, unwind))
+    self.results!(dst, ty, shim)
+    if normal >= 0 { self.branchTo!(block, normal) }
+  }
+
+  // The values in registers a callee may change that are live across this call: into
+  // their slots before it, and back after (x12-x14 and d18-d31 only, which neither the
+  // arguments nor the results use).
+  func stepped!() -> Unit { self.at += 1 }
+
+  func saveAround!() -> Unit {
+    for let v in self.around.find(self.at) ?? [] {
+      match self.locs.get(v) {
+        LX(let r) => self.storeSlot!(r, self.slots.get(v))
+        LD(let r) => self.storeD!(r, self.slots.get(v))
+        LSlot => {}
+      }
+    }
+  }
+  func restoreAround!() -> Unit {
+    for let v in self.around.find(self.at) ?? [] {
+      match self.locs.get(v) {
+        LX(let r) => self.loadSlot!(r, self.slots.get(v))
+        LD(let r) => self.loadD!(r, self.slots.get(v))
+        LSlot => {}
+      }
+    }
+  }
+
+  // Where a failure goes: the unwind block (through a stub for its phis), or out.
+  func failTarget!(block: Int, unwind: Int) -> Int { if unwind >= 0 { self.entryOf!(block, unwind) } else { self.failLabel } }
+
+  // After a failure (x15 = 1): to the unwind block, or out of the function.
+  func failed!(block: Int, unwind: Int) -> Unit {
+    if unwind >= 0 { self.jumpEdge!(block, unwind) } else { self.jump!(self.failLabel) }
+  }
+
+  // After a call that did not fail: an invoke goes on to its normal block; tested: the
+  // call may have failed (x15).
+  func after!(block: Int, normal: Int, unwind: Int, tested: Bool) -> Unit {
+    if tested { self.condJump!(enc.cbnz(true, x15, 0), self.failTarget!(block, unwind)) }
+    if normal >= 0 { self.branchTo!(block, normal) }
+  }
+
+  // A C function that cannot fail, called as C calls it.
+  // checked: a NAME_checked wrapper, whose failure comes in x1 and goes to x15 at once,
+  // before the result is put where it may take x1.
+  func direct!(dst: Int, ty: Ty, name: String, args: Array<Op>, checked: Bool) -> Unit {
+    let! ints = 0
+    let! doubles = 0
+    let! intoX: Array<ToX> = []
+    for let a in args {
+      if a.ty == TDouble {
+        self.get!(x9, a.v)
+        self.emit!(enc.fmovToD(doubles, x9))
+        doubles += 1
+      } else {
+        intoX.append!(ToX(ints, a, 0 - 1, Leaf(0, a.ty)))
+        ints += 1
+      }
+    }
+    self.intoX!(intoX)
+    self.addr!(x16, name)
+    self.emit!(enc.blr(x16))
+    if checked { self.emit!(enc.mov(true, x15, 1)) }
+    if dst >= 0 {
+      if ty == TDouble { self.emit!(enc.fmovToX(x9, 0)) } else {
+        self.emit!(enc.mov(true, x9, 0))
+        self.narrow!(x9, ty)
+      }
+      self.result!(dst, x9)
+    }
+  }
+
+  func intrinsic!(dst: Int, name: String, args: Array<Op>) -> Unit {
+    match name {
+      "llvm.expect.i1" => {
+        self.get!(x9, args.get(0).v)
+        self.result!(dst, x9)
+      }
+      "llvm.memcpy.p0.p0.i64" => self.direct!(-1, TVoid, "memcpy", args.slice(0, 3), false)
+      "llvm.memmove.p0.p0.i64" => self.direct!(-1, TVoid, "memmove", args.slice(0, 3), false)
+      "llvm.memset.p0.i64" => self.direct!(-1, TVoid, "memset", args.slice(0, 3), false)
+      "llvm.sqrt.f64" => {
+        let s = self.srcD!(args.get(0).v, d16)
+        let t = self.targetD(dst, d16)
+        self.emit!(enc.fsqrt(t, s))
+        self.doneD!(dst, t)
+      }
+      "llvm.fabs.f64" => {
+        let s = self.srcD!(args.get(0).v, d16)
+        let t = self.targetD(dst, d16)
+        self.emit!(enc.fabs(t, s))
+        self.doneD!(dst, t)
+      }
+      "llvm.trap" => self.emit!(enc.brk)
+      "llvm.fptosi.sat.i64.f64" => {
+        let s = self.srcD!(args.get(0).v, d16)
+        let t = self.target(dst, x9)
+        self.emit!(enc.fcvtzs(t, s))
+        self.done!(dst, t)
+      }
+      "llvm.frameaddress.p0" => {
+        // Into its register at once (the stack check of each function reads it).
+        let t = self.target(dst, x9)
+        self.emit!(enc.mov(true, t, enc.fp))
+        self.done!(dst, t)
+      }
+      _ => self.fail!("intrinsic ${name}")
+    }
+  }
+}
+
+// A call through a pointer rather than to a name.
+func isIndirect(callee: Val) -> Bool {
+  match callee {
+    VSym(_) => false
+    _ => true
+  }
+}
+
+// Names call! handles itself.
+let specialNames: Array<String> = ["lang_throw", "__cxa_begin_catch", "__cxa_end_catch"]
+
+// The widest move that fits in what is left of a copy.
+func stepOf(left: Int) -> Int {
+  match {
+    when left >= 8 => 8
+    when left >= 4 => 4
+    _ => 1
+  }
+}
+
+struct At {
+  reg: Int
+  off: Int
+}
+
+// A leaf of an argument for an x register: the register, the argument, its slot (an
+// aggregate), the leaf.
+struct ToX {
+  r: Int
+  op: Op
+  slot: Int
+  leaf: Leaf
+}
+
+// A comparison with 0 a branch makes as cbz (eq) or cbnz: the value, and its width.
+struct ZeroTest {
+  v: Val
+  eq: Bool
+  wide: Bool
+}
+
+// A move between registers.
+struct RegMove {
+  to: Int
+  from: Int
+}
+
+// A phi move: the phi's value, its type, the value it takes.
+struct Move {
+  dst: Int
+  ty: Ty
+  v: Val
+}
+
+// A move not yet made; src None: what x16 holds.
+struct Pending {
+  dst: Int
+  ty: Ty
+  src: Option<Val>
+}
+
+// A jump that needs phi moves, made out of line.
+struct Stub {
+  label: Int
+  from: Int
+  to: Int
+}
+
+// Whether a move's source reads the place of value d.
+// The scalar values of an aggregate made of its fields, in the order of its leaves; empty
+// when it is not one (a value in memory).
+func leafValues(v: Val, ty: Ty) -> Array<Val> {
+  if isScalar(ty) { return [v] }
+  match v {
+    VZero => leavesOf(ty).map(l => VZero)
+    VAgg(let items) => {
+      let! out: Array<Val> = []
+      for let item in items {
+        let inner = leafValues(item.v, item.ty)
+        if inner.size() == 0 && leavesOf(item.ty).size() > 0 { return [] }
+        out = out.concat(inner)
+      }
+      out
+    }
+    _ => []
+  }
+}
+
+// The values an operand reads (an aggregate of values: each of them).
+func valuesIn(v: Val) -> Array<Int> {
+  let! out: Array<Int> = []
+  localsOf(v, out!)
+  out
+}
+
+func readsPlaceOf(locs: Array<Loc>, slots: Array<Int>, src: Option<Val>, d: Int) -> Bool {
+  match src {
+    Some(VLocal(let n)) => samePlace(locs, slots, n, d)
+    _ => false
+  }
+}
+
+// Whether two values are in one place: a register, or a slot they share.
+func samePlace(locs: Array<Loc>, slots: Array<Int>, a: Int, b: Int) -> Bool {
+  if a == b { return true }
+  match locs.get(a), locs.get(b) {
+    LSlot, LSlot => slots.get(a) >= 0 && slots.get(a) == slots.get(b)
+    _, _ => locs.get(a) == locs.get(b)
+  }
+}
+
+// The jump taken when the condition does not hold (b.cond's opposite, cbz for cbnz).
+func inverted(base: Int) -> Int {
+  if base & 0xFF000010 == 0x54000000 { base ^ 1 } else { base ^ 0x01000000 }
+}
+
+// log2 of a power of two up to 8, for an index scaled in an add.
+func shiftOf(size: Int) -> Option<Int> {
+  match size {
+    1 => Some(0)
+    2 => Some(1)
+    4 => Some(2)
+    8 => Some(3)
+    _ => None
+  }
+}
+
+// The scalar leaves of an aggregate made of values, in the order arm64/abi lays them out;
+// None when a part is an aggregate value of its own.
+func flatLeaves(ty: Ty, v: Val) -> Option<Array<Op>> {
+  if isScalar(ty) { return Some([Op(ty, v)]) }
+  match v {
+    VAgg(let items) => {
+      let! out: Array<Op> = []
+      for let item in items {
+        match flatLeaves(item.ty, item.v) {
+          Some(let parts) => { for let part in parts { out.append!(part) } }
+          None => return None
+        }
+      }
+      Some(out)
+    }
+    VZero => Some(leavesOf(ty).map(l => Op(l.ty, VInt(0))))
+    _ => None
+  }
+}

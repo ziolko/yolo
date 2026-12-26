@@ -1,0 +1,58 @@
+// The icon of a tool that wants attention (M601): what a step of its pulse paints.
+import std/jsonrpc.{peer}
+import std/test.{expect}
+import std/ui.{Ui, headless}
+import workshop/app.{App}
+import workshop/place.{Place}
+import workshop/store.{Tool}
+import workshop/view.{view, styles, iconOf}
+
+func calling() -> App {
+  let! app = App("/tmp/Tools", Place("jit", "scene", "guides", "", ""), peer(), tools: [Tool("one", "One"), Tool("two", "Two")], current: "two")
+  app.started!("one")
+  app.started!("two")
+  app.called!("one", true)
+  app
+}
+
+async func screen() -> Ui {
+  match await headless(1000, 700, 2, styles()) {
+    Ok(let made) => made
+    Err(let e) => panic(e)
+  }
+}
+
+test "a step of the pulse paints the icon alone, as painting all of it would" {
+  for let narrow in [false, true] {
+    let app = App(...calling(), narrow: narrow)
+    let! stepped = await screen()
+    stepped.draw!(view(app, 0, 0))
+    let still = stepped.image()
+    let part = stepped.redraw!(view(app, 0, 5), [iconOf("one")]) ?? panic("all of it was painted")
+    let! whole = await screen()
+    whole.draw!(view(app, 0, 5))
+    expect(stepped.image() == whole.image() && stepped.image() != still)
+    expect(part.right - part.left <= 100 && part.bottom - part.top <= 100)
+  }
+}
+
+test "a tool calls until it takes that back or ends, however often it asked" {
+  let! app = calling()
+  app.called!("one", true)
+  expect(app.calling() == ["one"])
+  app.called!("one", false)
+  expect(app.calling() == [])
+  app.called!("one", true)
+  app.finished!("one", "Ended with code 1.")
+  expect(app.calling() == [])
+  app.started!("one")
+  expect(!app.isCalling("one"))
+}
+
+test "where nothing may move, the dot says it" {
+  let! usual = await screen()
+  usual.draw!(view(calling(), 0, 0))
+  let! calm = await screen()
+  calm.draw!(view(App(...calling(), calm: true), 0, 0))
+  expect(usual.image() != calm.image())
+}

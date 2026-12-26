@@ -1,0 +1,119 @@
+// String methods that programs kept writing by hand (M220): stripPrefix and stripSuffix,
+// trimStart and trimEnd, words, splitOnceLast, padStart and padEnd; Array.truncate!; and
+// std/hash: HashMap against Map on the same random changes.
+import std/hash.{HashMap, Hash, mix}
+import std/test.{expect}
+
+struct Point { x: Int, y: Int }
+
+// A fixed sequence of numbers below limit (a linear congruential generator).
+struct Steps { state: Int }
+
+impl Steps {
+  func below!(limit: Int) -> Int {
+    self.state = self.state * 6364136223846793005 + 1442695040888963407
+    ((self.state >>> 33) % limit)
+  }
+}
+
+impl Hash for Point {
+  func hash() -> Int { mix(mix(0, self.x), self.y) }
+}
+
+test "strip prefix and suffix" {
+  expect("--name".stripPrefix("--") == Some("name"))
+  expect("name".stripPrefix("--") == None)
+  expect("a.yolo".stripSuffix(".yolo") == Some("a"))
+  expect("żółw".stripPrefix("ż") == Some("ółw"))
+}
+
+test "trim" {
+  expect("  a b \t\n".trimStart() == "a b \t\n")
+  expect(" \t a b  ".trimEnd() == " \t a b")
+  expect("  ".trim() == "")
+  expect("ünï ".trim() == "ünï")
+}
+
+test "words" {
+  expect("  one two\tthree\n\nfour ".words() == ["one", "two", "three", "four"])
+  expect("".words().size() == 0)
+  expect("   ".words().size() == 0)
+  expect("żó ł".words() == ["żó", "ł"])
+}
+
+test "split once last and split" {
+  expect("dir/sub/file.tar.gz".splitOnceLast(".") == Some(Split("dir/sub/file.tar", "gz")))
+  expect("a/b/c".splitOnceLast("/") == Some(Split("a/b", "c")))
+  expect("abc".splitOnceLast("/") == None)
+  expect("a--b--c".splitOnceLast("--") == Some(Split("a--b", "c")))
+  expect("a,b,,c".split(",").size() == 4)
+  expect("x::y::".split("::") == ["x", "y", ""])
+  expect("k=v=w".splitOnce("=") == Some(Split("k", "v=w")))
+  expect("abc".split("") == ["a", "b", "c"])
+}
+
+test "pad" {
+  expect("7".padStart(3, '0') == "007")
+  expect("ab".padEnd(4) == "ab  ")
+  expect("żó".padStart(4, '.') == "..żó")
+  expect("long".padStart(2) == "long")
+  expect("x".padStart(-1) == "x")
+}
+
+test "truncate" {
+  let! stack = [1, 2, 3, 4, 5]
+  stack.truncate!(2)
+  expect(stack == [1, 2])
+  stack.truncate!(10)
+  stack.truncate!(-3)
+  expect(stack.size() == 0)
+}
+
+// HashMap and Map given the same changes agree after each.
+test "hash map agrees with map on random changes" {
+  let! hashed: HashMap<Int, Int> = HashMap.empty()
+  let! tree: Map<Int, Int> = mapOf([])
+  let! random = Steps(7)
+  for let step in 0..20000 {
+    let key = random.below!(500) - 250
+    if random.below!(3) == 0 {
+      hashed.remove!(key)
+      tree.remove!(key)
+    } else {
+      hashed.set!(key, step)
+      tree.set!(key, step)
+    }
+    if step % 97 == 0 {
+      let probe = random.below!(600) - 300
+      expect(hashed.find(probe) == tree.find(probe))
+      expect(hashed.size() == tree.size())
+    }
+  }
+  let sorted = hashed.entries().sortedBy(e => e.key)
+  expect(sorted.map(e => e.key) == tree.keys())
+  expect(sorted.map(e => e.value) == tree.entries().map(e => e.value))
+  expect(hashed.size() == 316)
+}
+
+// Insertion order; a removal moves the last entry into the hole.
+test "hash map order and removal" {
+  let! names: HashMap<String, Int> = HashMap.of([Entry("a", 1), Entry("b", 2), Entry("c", 3), Entry("a", 4)])
+  expect(names.keys() == ["a", "b", "c"])
+  expect(names.values() == [4, 2, 3])
+  expect(names.get("z", default: 0) == 0)
+  expect(names.contains("b"))
+  names.remove!("a")
+  names.remove!("nothing")
+  expect(names.keys() == ["c", "b"])
+  expect(names.find("c") == Some(3))
+  expect(names.find("a") == None)
+}
+
+test "hash map with struct keys" {
+  let! points: HashMap<Point, String> = HashMap.empty()
+  points.set!(Point(1, 2), "p")
+  points.set!(Point(2, 1), "q")
+  expect(points.find(Point(1, 2)) == Some("p"))
+  expect(points.find(Point(2, 1)) == Some("q"))
+  expect(points.find(Point(1, 1)) == None)
+}

@@ -1,0 +1,15 @@
+// The last value in a Unit block is ignored, but a Result must not be lost (M29).
+func risky() -> Result<Int, String> { Ok(1) }
+
+func ignoresInt() -> Unit { 5 }
+
+func dropsResult() -> Unit { risky() }
+
+func dropsInIf(yes: Bool) -> Unit {
+  if yes { risky() }
+}
+
+func dropsInLambda() -> Unit {
+  let f: (Int) -> Unit = x => risky()
+  f(1)
+}

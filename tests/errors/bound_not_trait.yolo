@@ -1,0 +1,5 @@
+func top<T: Int>(a: T) -> T { a }
+
+pub func main() -> Unit {
+  print(top<Int>(1))
+}

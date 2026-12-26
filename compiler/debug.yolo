@@ -1,0 +1,383 @@
+// Entry points for the JS tools (tools/tree.js): tokens and the syntax tree as text.
+import compiler/diagnostic.{Diagnostic}
+import compiler/lexer.{tokenize}
+import compiler/form.{formProblems, Limits}
+import compiler/parser.{parseModule, parseFragment, Part, PartImport, PartItem, PartStmt}
+import compiler/ast.{TypeExpr, TName, TFunc, NamedType, Expr, EInt, EFloat, EChar, EStr, EBool, EUnit, EName, EUpper, ESelf, EArray, EMap, EBlock, EMatch, EIf, ELambda, EBinary, EUnary, ECall, EMember, ETry, EReturn, ESpawn, EAwait, EAsync, ECopy, ETest, StrPiece, PieceText, PieceExpr, Arg, Arm, Pattern, PWild, PBind, PInt, PChar, PStr, PBool, PVariant, PArray, Block, Stmt, SLet, SDefer, SFor, SAssign, SSet, SExpr, LetStmt, RangeEnd, ForPattern, ForWild, ForBind, ForMatch, TypeParam, Param, FuncDecl, ImplMember, MInit, MFunc, MStatic, Item, IConst, IFunc, IStruct, IEnum, ITrait, IImpl, Import}
+import compiler/token.{Token, StrPart, IntLit, FloatLit, CharLit, StrLit, Lower, Upper, Keyword, Op, Newline, Eof, Text, Interp}
+import std/io.{readAll, write}
+import std/env.{args}
+import std/process.{exit}
+
+func spaceMark(tok: Token) -> String {
+  if tok.space {
+    " s"
+  } else {
+    ""
+  }
+}
+
+// Token dump lines appended to before.
+func dumpTokens(tokens: Array<Token>, indent: String, before: List<String>) -> List<String> {
+  let! out = before
+  for let tok in tokens {
+    let at = "${indent}${tok.line}:${tok.column}"
+    match tok.kind {
+      IntLit(let n) => { out.append!("${at} int ${n}${spaceMark(tok)}") }
+      FloatLit(let text) => { out.append!("${at} float ${text}${spaceMark(tok)}") }
+      CharLit(let c) => { out.append!("${at} char ${c.toInt()}${spaceMark(tok)}") }
+      Lower(let name) => { out.append!("${at} lower ${name}${spaceMark(tok)}") }
+      Upper(let name) => { out.append!("${at} upper ${name}${spaceMark(tok)}") }
+      Keyword(let name) => { out.append!("${at} kw ${name}${spaceMark(tok)}") }
+      Op(let text) => { out.append!("${at} op ${text}${spaceMark(tok)}") }
+      Newline => { out.append!("${at} nl") }
+      Eof => { out.append!("${at} eof") }
+      StrLit(let parts) => {
+        out.append!("${at} str${spaceMark(tok)}")
+        for let part in parts {
+          match part {
+            Text(let text) => {
+              let codes = text.chars().map(c => "${c.toInt()}")
+              out.append!("${indent}  text ${codes.join(" ")}")
+            }
+            Interp(let inner) => {
+              out.append!("${indent}  interp")
+              out = dumpTokens(inner, "${indent}    ", out)
+            }
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+// Input: source in UTF-8. Output: one line per token or an error line.
+func lexDump(input: Bytes) -> Bytes {
+  let! out: List<String> = Empty
+  match utf8Decode(input) {
+    None => { out.append!("error E0000 0:0") }
+    Some(let source) => match tokenize(source, "input") {
+      Ok(let tokens) => { out = dumpTokens(tokens, "", out) }
+      Err(let d) => { out.append!("error ${d.code} ${d.line}:${d.column}") }
+    }
+  }
+  Array.fromList(out).join("\n").utf8()
+}
+
+// --- syntax tree dump (tools/test-parser.js) ---
+
+func opt(text: Option<String>) -> String {
+  match text {
+    Some(let s) => s
+    None => "-"
+  }
+}
+
+func flag(on: Bool, name: String) -> String {
+  if on {
+    name
+  } else {
+    "-"
+  }
+}
+
+func codes(text: String) -> String {
+  text.chars().map<String>(c => " ${c.toInt()}").join("")
+}
+
+func showTypes(types: Array<TypeExpr>) -> String {
+  types.map<String>(t => showType(t)).join(" ")
+}
+
+func showNamed(t: NamedType) -> String {
+  let prefix = match t.qualifier {
+    Some(let q) => "${q}."
+    None => ""
+  }
+  let args = t.args.map<String>(a => " ${showType(a)}").join("")
+  "(T ${prefix}${t.name}${args})"
+}
+
+func showType(t: TypeExpr) -> String {
+  match t {
+    TName(let named) => showNamed(named)
+    TFunc(let params, let marks, let result) => {
+      let shown = Array.zip(params, marks).map(p => if p.right { "(M ${showType(p.left)})" } else { showType(p.left) })
+      "(TF (${shown.join(" ")}) ${showType(result)})"
+    }
+  }
+}
+
+func showOptType(t: Option<TypeExpr>) -> String {
+  match t {
+    Some(let found) => showType(found)
+    None => "-"
+  }
+}
+
+func showOptExpr(e: Option<Expr>) -> String {
+  match e {
+    Some(let found) => showExpr(found)
+    None => "-"
+  }
+}
+
+func showExprs(items: Array<Expr>) -> String {
+  items.map<String>(e => " ${showExpr(e)}").join("")
+}
+
+func showPiece(piece: StrPiece) -> String {
+  match piece {
+    PieceText(let text) => " (text${codes(text)})"
+    PieceExpr(let e) => " ${showExpr(e)}"
+  }
+}
+
+func showArg(arg: Arg) -> String { "(arg${flagMark(arg.isMut)} ${opt(arg.name)} ${showExpr(arg.value)})" }
+
+func flagMark(isMut: Bool) -> String {
+  if isMut { "!" } else { "" }
+}
+
+func showArm(arm: Arm) -> String {
+  let alternatives = arm.alternatives.map<String>(row => " (alt${showPatterns(row)})").join("")
+  " (arm@${arm.pos.line}${alternatives} ${showOptExpr(arm.guard)} ${showExpr(arm.body)})"
+}
+
+func showExpr(e: Expr) -> String {
+  let at = "@${e.pos.line}"
+  match e.kind {
+    EInt(let n) => "(int${at} ${n})"
+    EFloat(let text) => "(float${at} ${text})"
+    EChar(let c) => "(char${at} ${c.toInt()})"
+    EStr(let pieces) => "(str${at}${pieces.map<String>(p => showPiece(p)).join("")})"
+    EBool(let b) => "(bool${at} ${b})"
+    EUnit => "(unit${at})"
+    EName(let name) => "(name${at} ${name})"
+    EUpper(let name) => "(upper${at} ${name})"
+    ESelf => "(self${at})"
+    EArray(let items) => "(array${at}${showExprs(items)})"
+    EMap(let entries) => "(map${at}${entries.map<String>(en => " (${showExpr(en.key)} ${showExpr(en.value)})").join("")})"
+    EBlock(let body) => showBlock(body)
+    EMatch(let scrutinees, let arms) => "(match${at}${showExprs(scrutinees)}${arms.map<String>(a => showArm(a)).join("")})"
+    EIf(let condition, let body, let otherwise) => "(if${at} ${showExpr(condition)} ${showBlock(body)} ${showOptExpr(otherwise)})"
+    ELambda(let params, let changed, let body) => {
+      let shown = params.map(p => "${p}${flagMark(changed.any(c => c == p))}")
+      "(lambda${at} (${shown.join(" ")}) ${showExpr(body)})"
+    }
+    EBinary(let op, let left, let right) => "(bin${at} ${op} ${showExpr(left)} ${showExpr(right)})"
+    EUnary(let op, let operand) => "(un${at} ${op} ${showExpr(operand)})"
+    ETest(let subject, let p) => "(test${at} ${showExpr(subject)} ${showPattern(p)})"
+    ECall(let callee, let typeArgs, let args) => "(call${at} ${showExpr(callee)} (${showTypes(typeArgs)}) (${args.map<String>(a => showArg(a)).join(" ")}))"
+    EMember(let target, let name, let arrow) => "(${if arrow { "send" } else { "member" }}${at} ${showExpr(target)} ${name})"
+    ETry(let inner) => "(try${at} ${showExpr(inner)})"
+    EReturn(let inner) => "(return${at} ${showExpr(inner)})"
+    ESpawn(let inner, None) => "(spawn${at} ${showExpr(inner)})"
+    ESpawn(let inner, Some(let pool)) => "(spawn${at} ${showExpr(inner)} in ${showExpr(pool)})"
+    EAsync(let inner) => "(async${at} ${showExpr(inner)})"
+    EAwait(let inner) => "(await${at} ${showExpr(inner)})"
+    ECopy(let callee, let typeArgs, let base, let fields) => "(copy${at} ${showExpr(callee)} (${showTypes(typeArgs)}) ${showExpr(base)}${fields.map<String>(f => " (${f.name} ${showExpr(f.value)})").join("")})"
+  }
+}
+
+func showPatterns(items: Array<Pattern>) -> String {
+  items.map<String>(p => " ${showPattern(p)}").join("")
+}
+
+func showPattern(p: Pattern) -> String {
+  match p {
+    PWild => "_"
+    PBind(let name) => "(bind ${name})"
+    PInt(let n) => "(pint ${n})"
+    PChar(let c) => "(pchar ${c.toInt()})"
+    PStr(let text) => "(pstr${codes(text)})"
+    PBool(let b) => "(pbool ${b})"
+    PVariant(let qualifier, let name, let fields, let pos) => "(pvariant@${pos.line} ${opt(qualifier)} ${name}${showPatterns(fields)})"
+    PArray(let front, let rest, let back, let pos) => {
+      let tail = match rest {
+        Some(let r) => " (rest ${showPattern(r)})${showPatterns(back)}"
+        None => ""
+      }
+      "(parray@${pos.line}${showPatterns(front)}${tail})"
+    }
+  }
+}
+
+func showForPattern(p: ForPattern) -> String {
+  match p {
+    ForWild => "_"
+    ForBind(let name) => name
+    ForMatch(let p) => showPattern(p)
+  }
+}
+
+func showBlock(b: Block) -> String {
+  "(block@${b.pos.line}${b.stmts.map<String>(s => " ${showStmt(s)}").join("")})"
+}
+
+func showLet(tag: String, decl: LetStmt) -> String {
+  "(${tag}@${decl.pos.line} ${decl.name} ${showOptType(decl.type)} ${showExpr(decl.value)})"
+}
+
+func showRange(range: Option<RangeEnd>) -> String {
+  match range {
+    None => "-"
+    Some(let r) => "(range ${flag(r.inclusive, "incl")} ${showOptExpr(r.end)})"
+  }
+}
+
+func showStmt(s: Stmt) -> String {
+  match s {
+    SLet(let decl) => showLet(if decl.changes { "let!" } else { "let" }, decl)
+    SDefer(let body, let pos) => "(defer@${pos.line} ${showBlock(body)})"
+    SFor(let f) => "(for@${f.pos.line} ${showForPattern(f.pattern)} ${showOptType(f.type)} ${showExpr(f.source)} ${showRange(f.range)} ${showOptExpr(f.condition)} ${showBlock(f.body)})"
+    SAssign(let name, let op, let value, let pos) => "(assign@${pos.line} ${name} ${op} ${showExpr(value)})"
+    SSet(let name, let op, let value, let pos) => "(set@${pos.line} ${name} ${op} ${showExpr(value)})"
+    SExpr(let e) => showExpr(e)
+  }
+}
+
+func showTypeParams(params: Array<TypeParam>) -> String {
+  let shown = params.map(p => {
+    let bound = match p.bounds.size() { 0 => "-", _ => p.bounds.map(b => showNamed(b)).join(" + ") }
+    "(tp ${p.name} ${bound})"
+  })
+  "(${shown.join(" ")})"
+}
+
+func showParams(params: Array<Param>) -> String {
+  let shown = params.map(p => match p.default {
+    Some(let value) => "(param${flagMark(p.isMut)} ${p.name} ${showType(p.type)} ${showExpr(value)})"
+    None => "(param${flagMark(p.isMut)} ${p.name} ${showType(p.type)})"
+  })
+  "(${shown.join(" ")})"
+}
+
+func showFunc(visibility: String, f: FuncDecl) -> String {
+  let body = match f.body {
+    Some(let b) => showBlock(b)
+    None => "-"
+  }
+  let mark = if f.isAsync { "+async" } else { "" }
+  "(func@${f.pos.line} ${visibility}${mark} ${f.name} ${showTypeParams(f.typeParams)} ${showParams(f.params)} ${showOptType(f.result)} ${body})"
+}
+
+func showMember(m: ImplMember) -> String {
+  match m {
+    MInit(let params, let body, let pos) => " (init@${pos.line} ${showParams(params)} ${showBlock(body)})"
+    MFunc(let f) => " ${showFunc("-", f)}"
+    MStatic(let f) => " ${showFunc("static", f)}"
+  }
+}
+
+func showItem(item: Item) -> String {
+  match item {
+    IConst(let isPub, let decl) => showLet("const ${flag(isPub, "pub")}", decl)
+    IFunc(let isPub, let f) => showFunc(flag(isPub, "pub"), f)
+    IStruct(let isPub, let s) => {
+      let fields = s.fields.map<String>(f => " (field@${f.pos.line} ${if f.isPub { "pub " } else { "" }}${f.name} ${showType(f.type)} ${showOptExpr(f.default)})").join("")
+      "(struct@${s.pos.line} ${flag(isPub, "pub")} ${s.name} ${showTypeParams(s.typeParams)}${fields})"
+    }
+    IEnum(let isPub, let e) => {
+      let variants = e.variants.map<String>(v => " (variant@${v.pos.line} ${v.name}${v.types.map<String>(t => " ${showType(t)}").join("")})").join("")
+      "(enum@${e.pos.line} ${flag(isPub, "pub")} ${e.name} ${showTypeParams(e.typeParams)}${variants})"
+    }
+    ITrait(let isPub, let t) => "(trait@${t.pos.line} ${flag(isPub, "pub")} ${t.name} ${showTypeParams(t.typeParams)}${t.sigs.map<String>(sig => " ${showFunc("-", sig)}").join("")}${t.statics.map<String>(sig => " ${showFunc("static", sig)}").join("")})"
+    IImpl(let decl) => {
+      let traitRef = match decl.traitRef {
+        Some(let t) => showNamed(t)
+        None => "-"
+      }
+      "(impl@${decl.pos.line} ${showTypeParams(decl.typeParams)} ${traitRef} ${showNamed(decl.target)}${decl.members.map<String>(m => showMember(m)).join("")})"
+    }
+  }
+}
+
+func showImport(decl: Import) -> String {
+  let names = match decl.names {
+    Some(let found) => found.map<String>(n => " ${n}").join("")
+    None => " *"
+  }
+  "(import@${decl.pos.line} ${decl.path.join("/")}${names})"
+}
+
+// Input: source in UTF-8. Output: one line per import and declaration
+// or an error line.
+func parseDump(input: Bytes) -> Bytes {
+  let lines = match utf8Decode(input) {
+    None => ["error E0000 0:0"]
+    Some(let source) => match tokenize(source, "input") {
+      Err(let d) => ["error ${d.code} ${d.line}:${d.column}"]
+      Ok(let tokens) => match parseModule(tokens, "input") {
+        Err(let d) => ["error ${d.code} ${d.line}:${d.column}"]
+        Ok(let module) => module.imports.map(decl => showImport(decl)).concat(module.items.map(item => showItem(item)))
+      }
+    }
+  }
+  lines.join("\n").utf8()
+}
+
+// Like parseDump, but the input is a fragment: imports, declarations and statements
+// in any order. The error line also contains the message.
+func fragmentDump(input: Bytes) -> Bytes {
+  let lines = match utf8Decode(input) {
+    None => ["error E0000 0:0 input is not UTF-8"]
+    Some(let source) => match tokenize(source, "input") {
+      Err(let d) => ["error ${d.code} ${d.line}:${d.column} ${d.message}"]
+      Ok(let tokens) => match parseFragment(tokens, "input") {
+        Err(let d) => ["error ${d.code} ${d.line}:${d.column} ${d.message}"]
+        Ok(let parts) => parts.map(part => match part {
+          PartImport(let decl) => showImport(decl)
+          PartItem(let item) => showItem(item)
+          PartStmt(let one) => showStmt(one)
+        })
+      }
+    }
+  }
+  lines.join("\n").utf8()
+}
+
+// Form rule violations at the given thresholds, for tools/test-form.js.
+// Input: three bytes (thresholds for depth, parameter count, block length)
+// and source in UTF-8. Output: one line "CODE line message" per violation.
+func formDump(input: Bytes) -> Bytes {
+  let limits = Limits(input.get(0).toInt(), input.get(1).toInt(), input.get(2).toInt())
+  let! rest: Array<Byte> = []
+  for let i in 3..input.size() {
+    rest.append!(input.get(i))
+  }
+  let lines = match utf8Decode(Bytes.fromArray(rest)) {
+    None => ["error E0000 0:0"]
+    Some(let source) => match tokenize(source, "input") {
+      Err(let d) => ["error ${d.code} ${d.line}:${d.column}"]
+      Ok(let tokens) => match parseModule(tokens, "input") {
+        Err(let d) => ["error ${d.code} ${d.line}:${d.column}"]
+        Ok(let module) => Array.fromList(formProblems(module.items, "input", limits, Empty)).map(d => "${d.code} ${d.line} ${d.message}")
+      }
+    }
+  }
+  lines.join("\n").utf8()
+}
+
+// debug <lexDump|parseDump|fragmentDump|formDump>: input from standard input,
+// result to standard output (tools/tree.js).
+pub async func main() -> Unit {
+  let input = await readAll()
+  let out = match args().at(0) {
+    Some("lexDump") => Some(lexDump(input))
+    Some("parseDump") => Some(parseDump(input))
+    Some("fragmentDump") => Some(fragmentDump(input))
+    Some("formDump") => Some(formDump(input))
+    _ => None
+  }
+  match out {
+    Some(let data) => {
+      let sent = write(data)
+    }
+    None => {
+      print("usage: debug <lexDump|parseDump|fragmentDump|formDump> < input")
+      exit(2)
+    }
+  }
+}

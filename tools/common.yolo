@@ -1,0 +1,85 @@
+// What the tools share (M456): where the repository and the compiler are, the runtime
+// built once, and running many jobs at once.
+import std/fs
+import std/env
+import std/path
+import std/process
+import std/random
+import std/sha.{Sha256, digest}
+
+// The repository: the tools program is build/tools in it.
+pub func root() -> String { path.parent(path.parent(env.executable())) }
+
+// The compiler the tools use: --with, else YOLO_COMPILER, else build/compiler.
+pub func compilerOf(given: Option<String>) -> String {
+  given ?? env.get("YOLO_COMPILER") ?? "${root()}/build/compiler"
+}
+
+// The optimization level programs are built with: YOLO_OPT, else -O2.
+pub func optimization() -> String { env.get("YOLO_OPT") ?? "-O2" }
+
+// A file's text; None when it cannot be read.
+pub async func textOf(file: String) -> Option<String> {
+  (await fs.read(file)).ok().map(bytes => String.fromUtf8(bytes) ?? "")
+}
+
+// Bytes as lower-case hex digits.
+pub func hex(bytes: Bytes) -> String {
+  let digits = "0123456789abcdef".chars()
+  let! out: Array<Char> = []
+  for let i in 0..bytes.size() {
+    let b = bytes.get(i).toInt()
+    out.append!(digits.get(b >> 4))
+    out.append!(digits.get(b & 15))
+  }
+  String.fromChars(out)
+}
+
+// What a program wrote on its error output, as text.
+pub func errorsOf(output: process.Output) -> String { String.fromUtf8(output.stderr) ?? "" }
+
+// The first lines of a text, joined with " | ": a short reason for a report.
+pub func firstLines(text: String, count: Int) -> String {
+  let lines = text.trim().split("\n")
+  lines.slice(0, lines.size().min(count)).join(" | ")
+}
+
+// runtime/runtime.cpp compiled with clang++ and these flags. The object's name holds
+// a hash of the source and the flags, so a changed runtime gets a new object and an
+// object that exists is up to date.
+pub async func runtimeObject(flags: Array<String>) -> Result<String, String> {
+  let source = "${root()}/runtime/runtime.cpp"
+  let text = (await fs.read(source)).mapErr(error => error.toString())?
+  let key = hex(digest(Sha256, Bytes.concat([text, flags.join(" ").utf8()])).slice(0, 8))
+  let object = "${root()}/build/runtime-${key}.o"
+  if (await fs.kind(object)).ok() == Some(fs.File) { return Ok(object) }
+  // Several runs may build it at once: each writes its own file and moves it in place.
+  let fresh = "${object}.${random.bits()}"
+  let made = (await process.command("clang++", flags.concat(["-std=c++17", "-c", "-o", fresh, source])).output()).mapErr(error => error.toString())?
+  ensure(made.exit.success(), "clang++ runtime: ${firstLines(errorsOf(made), 12)}")?
+  (await fs.rename(fresh, object)).mapErr(error => error.toString())?
+  Ok(object)
+}
+
+// job(0) ... job(count - 1), at most `workers` at once; the results in that order.
+pub async func eachOf<T>(count: Int, workers: Int, job: async (Int) -> T) -> Array<T> {
+  let lanes = workers.max(1).min(count.max(1))
+  let! running: Array<Future<Array<T>>> = []
+  for let lane in 0..lanes { running.append!(laneOf(lane, lanes, count, job)) }
+  let! done: Array<Array<T>> = []
+  for let one in running { done.append!(await one) }
+  let! results: Array<T> = []
+  for let i in 0..count { results.append!(done.get(i % lanes).get(i / lanes)) }
+  results
+}
+
+// One lane of eachOf: the jobs lane, lane + lanes, ... one after another.
+async func laneOf<T>(lane: Int, lanes: Int, count: Int, job: async (Int) -> T) -> Array<T> {
+  let! results: Array<T> = []
+  let! at = lane
+  while at < count {
+    results.append!(await job(at))
+    at += lanes
+  }
+  results
+}

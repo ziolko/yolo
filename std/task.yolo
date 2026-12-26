@@ -1,0 +1,91 @@
+// Tasks.
+
+// A future of any type that never arrives (the "never" state). A task after
+// `await forever()` does not go on, and its own future also gets the "never" state:
+// it passes through all waiters, like a failure. Waiting costs nothing: such tasks
+// disappear from memory. forever() by itself does not keep the program alive. When the
+// program has nothing left to do and main waits on "never", the program waits forever,
+// until process.exit, a signal or an error ends it (M109, M110).
+pub func forever<T>() -> Future<T> { hostNever() }
+
+// Waits until the first of the futures has a result and returns it. The other tasks
+// keep running; first stops waiting for them and leaves nothing attached to them.
+// If several are ready at once, the earlier one in the list wins. A failure of the one
+// that finished first passes to the waiter. first skips "never" futures; if all are
+// "never", the result is "never" too. An empty list is a failure.
+pub async func first<T>(futures: Array<Future<T>>) -> T {
+  if futures.size() == 0 { panic("first: empty list of futures") }
+  let! at = -1
+  while at < 0 {
+    let! open = 0
+    for let f in futures { if !hostGone(f) { open += 1 } }
+    if open == 0 { let never: T = await forever() }
+    // Any change wakes the signal: a result, a failure or "never". After "never" first
+    // keeps waiting for the others.
+    let signal = hostSleep(-1)
+    for let f in futures { if !hostGone(f) { hostAttach(f, signal) } }
+    await signal
+    for let f in futures { hostDetach(f, signal) }
+    for let i in 0..futures.size() {
+      if at < 0 && hostFilled(futures.get(i)) { at = i }
+    }
+  }
+  await futures.get(at)
+}
+
+// Whether a future has its outcome already: a result, a failure or "never" (M329).
+// It does not wait, and nothing of the result is taken: a task that hands work to
+// another actor goes on with its own and looks now and then whether the work is done.
+pub func settled<T>(future: Future<T>) -> Bool { hostFilled(future) || hostGone(future) }
+
+// Threads of their own for some actors (M448): `spawn Reader() in pictures` puts the
+// actor on one of the pool's threads, in turn, and nothing else goes there. Work that
+// is long and heavy (decoding pictures, say) then never holds up the actors on the
+// shared threads, where `spawn` without a pool puts them, nor the main thread, which
+// keeps none. A pool's threads are added to the shared ones (one for each core),
+// as Erlang's dirty schedulers are; they stay for the whole program, so a program makes
+// its pools once, at the start. With LANG_THREADS=1 a pool has no threads and its
+// actors stay where `spawn` would put them.
+pub struct Pool {
+  pub number: Int                   // the runtime's
+}
+
+pub func pool(threads: Int) -> Pool { Pool(hostPool(threads)) }
+
+// A signal that a job is not wanted any more (M179). Whoever starts the job makes one
+// with cancelSignal() and passes it along; `signal->cancel!()` says the job may stop,
+// and the job asks `await signal->isCancelled()` wherever it is able to stop, then
+// ends by itself with what it has. Nothing else happens: no task is interrupted, and
+// only code that was given the signal and asks can see it. One signal may be passed
+// to many jobs and to other actors.
+// A job that waits (for the network, say) waits for `signal->cancelled!()` at the same
+// time, with first, and stops waiting when that comes (M446): as JavaScript's
+// AbortSignal does for fetch, and Go's ctx.Done(). std/http takes a signal so.
+pub struct CancelSignal {
+  pub cancelled: Bool
+  pub gate: Option<Future<Unit>> = None   // what cancelled! waits on, made by its first call
+}
+
+impl CancelSignal {
+  // Once: cancelling again changes nothing, and there is no way back.
+  pub func cancel!() -> Unit {
+    self.cancelled = true
+    if self.gate == Some(let gate) { hostWake(gate) }
+  }
+
+  pub func isCancelled() -> Bool { self.cancelled }
+
+  // Comes when the signal is cancelled; at once when it already is. Each call waits
+  // in the signal until then, so a signal that is never cancelled keeps them: one for
+  // each job it was given to, not one for each time a job looks.
+  pub async func cancelled!() -> Unit {
+    if !self.cancelled {
+      let gate = self.gate ?? hostSleep(-1)
+      self.gate = Some(gate)
+      await gate
+    }
+  }
+}
+
+// A new signal, not cancelled.
+pub func cancelSignal() -> Actor<CancelSignal> { spawn CancelSignal(false) }

@@ -1,0 +1,375 @@
+// std/ui/grid and its boxes (M640): track lists read, items placed, tracks sized, and a
+// grid of elements laid out on a headless screen.
+import std/math
+import std/ui.{Ui, el, span}
+import std/ui/item.{Item}
+import std/ui/layout.{Box, kidsOf}
+import std/ui/grid.{Track, Template, Wanted, Area, Need, Fixed, Percent, Fr, Content, MinContent, MaxContent, At, Span, AnyLine, Named, areasOf, resolved, templateOf, tracksOf, lineOf, explicit, place, sized}
+import std/test.{expect}
+
+func px(text: String) -> Option<Float> {
+  let n = text.stripSuffix("px") ?? text
+  n.toFloat() ?? n.toInt().map(i => i.toFloat())
+}
+
+func rounded(sizes: Array<Float>) -> Array<Int> { sizes.map(s => math.round(s).toInt()) }
+
+func cells(areas: Array<Area>) -> Array<String> { areas.map(a => "${a.col},${a.row} ${a.cols}x${a.rows}") }
+
+test "a track list is read: lengths, shares, minmax, repeat and line names" {
+  let t = templateOf("[side] 200px [main] 1fr auto minmax(50px, 2fr) fit-content(120px)", px)
+  expect(t.before == [Track(Fixed(200.0), Fixed(200.0)), Track(Content, Fr(1.0)), Track(Content, Content), Track(Fixed(50.0), Fr(2.0)), Track(Content, MaxContent, cap: Some(120.0))])
+  expect(templateOf("repeat(3, minmax(0, 1fr))", px).before == [Track(Fixed(0.0), Fr(1.0)), Track(Fixed(0.0), Fr(1.0)), Track(Fixed(0.0), Fr(1.0))])
+  expect(templateOf("repeat(2, 10px 20px) 50%", px).before.size() == 5)
+  expect(tracksOf("min-content max-content", px) == [Track(MinContent, MinContent), Track(MaxContent, MaxContent)])
+  expect(templateOf("none", px).before.size() == 0)
+}
+
+test "auto-fill repeats its tracks as often as fits, at least once" {
+  let t = templateOf("repeat(auto-fill, minmax(100px, 1fr))", px)
+  expect(t.repeated.size() == 1 && !t.fit)
+  expect(explicit(t, Some(350.0), 10.0).size() == 3)
+  expect(explicit(t, Some(320.0), 10.0).size() == 3)
+  expect(explicit(t, Some(319.0), 10.0).size() == 2)
+  expect(explicit(t, Some(40.0), 10.0).size() == 1)
+  expect(explicit(t, None, 10.0).size() == 1)
+  expect(explicit(templateOf("50px repeat(auto-fit, 100px) 50px", px), Some(420.0), 0.0).size() == 5)
+}
+
+test "a line is a number, a span or anywhere" {
+  expect(lineOf("2") == At(2) && lineOf("-1") == At(-1) && lineOf("span 3") == Span(3))
+  expect(lineOf("auto") == AnyLine && lineOf("0") == AnyLine && lineOf("Header") == Named("header"))
+}
+
+test "items go row by row into the first free cells" {
+  let any = Wanted()
+  expect(cells(place([any, any, any, any, any], 3, 0, false, false)) == ["0,0 1x1", "1,0 1x1", "2,0 1x1", "0,1 1x1", "1,1 1x1"])
+  // One over two columns does not fit at the end of a row: it starts the next.
+  let wide = Wanted(colStart: Span(2), colEnd: Span(2))
+  expect(cells(place([any, any, wide, any], 3, 0, false, false)) == ["0,0 1x1", "1,0 1x1", "0,1 2x1", "2,1 1x1"])
+  // Dense: the hole it left is filled by what comes after.
+  expect(cells(place([any, any, wide, any], 3, 0, false, true)) == ["0,0 1x1", "1,0 1x1", "0,1 2x1", "2,0 1x1"])
+  // No columns named: one column.
+  expect(cells(place([any, any], 0, 0, false, false)) == ["0,0 1x1", "0,1 1x1"])
+}
+
+test "items that say where they are go there, and the others around them" {
+  let any = Wanted()
+  let corner = Wanted(colStart: At(3), rowStart: At(1))
+  let full = Wanted(colStart: At(1), colEnd: At(-1), rowStart: At(2))
+  expect(cells(place([any, corner, any, full, any], 3, 0, false, false)) == ["0,0 1x1", "2,0 1x1", "1,0 1x1", "0,1 3x1", "0,2 1x1"])
+  // Its column only: the first row from the cursor on where that column is free.
+  let third = Wanted(colStart: At(3))
+  expect(cells(place([any, third, third], 3, 0, false, false)) == ["0,0 1x1", "2,0 1x1", "2,1 1x1"])
+  // A span that ends at a line; a place past the named columns makes more.
+  expect(cells(place([Wanted(colStart: Span(2), colEnd: At(4))], 3, 0, false, false)) == ["1,0 2x1"])
+  expect(cells(place([Wanted(colStart: At(5))], 3, 0, false, false)) == ["4,0 1x1"])
+  expect(cells(place([Wanted(rowStart: At(1), rowEnd: Span(2)), any, any], 2, 0, false, false)) == ["0,0 1x2", "1,0 1x1", "1,1 1x1"])
+}
+
+test "grid-auto-flow: column fills column by column" {
+  let any = Wanted()
+  expect(cells(place([any, any, any], 0, 2, true, false)) == ["0,0 1x1", "0,1 1x1", "1,0 1x1"])
+}
+
+test "tracks: lengths as they are, shares of what is left, auto by content" {
+  let none: Array<Need> = []
+  expect(rounded(sized(tracksOf("1fr 1fr 1fr", px), none, 0.0, 300.0, Some(300.0), true)) == [100, 100, 100])
+  expect(rounded(sized(tracksOf("100px 1fr 2fr", px), none, 10.0, 420.0, Some(420.0), true)) == [100, 100, 200])
+  expect(rounded(sized(tracksOf("25% 1fr", px), none, 0.0, 400.0, Some(400.0), true)) == [100, 300])
+  // auto: as wide as its content; with room left, the auto tracks share it when they stretch.
+  let needs = [Need(0, 1, 30.0, 80.0), Need(1, 1, 20.0, 40.0)]
+  expect(rounded(sized(tracksOf("auto auto", px), needs, 0.0, 200.0, Some(200.0), false)) == [80, 40])
+  expect(rounded(sized(tracksOf("auto auto", px), needs, 0.0, 200.0, Some(200.0), true)) == [120, 80])
+  // Too little room for all they like: what there is beyond the least is shared.
+  expect(rounded(sized(tracksOf("auto auto", px), needs, 0.0, 70.0, Some(70.0), true)) == [40, 30])
+  expect(rounded(sized(tracksOf("min-content max-content", px), needs, 0.0, 500.0, Some(500.0), true)) == [30, 40])
+}
+
+test "a share is no less than its content, unless minmax(0, 1fr) says so" {
+  let needs = [Need(0, 1, 150.0, 150.0), Need(1, 1, 10.0, 10.0), Need(2, 1, 10.0, 10.0)]
+  expect(rounded(sized(tracksOf("1fr 1fr 1fr", px), needs, 0.0, 300.0, Some(300.0), true)) == [150, 75, 75])
+  expect(rounded(sized(tracksOf("repeat(3, minmax(0, 1fr))", px), needs, 0.0, 300.0, Some(300.0), true)) == [100, 100, 100])
+}
+
+test "tracks as wide as their content: every share is as large as the largest needs" {
+  let needs = [Need(0, 1, 20.0, 60.0), Need(1, 1, 20.0, 90.0)]
+  expect(rounded(sized(tracksOf("1fr 1fr", px), needs, 0.0, math.infinity, None, true)) == [90, 90])
+  expect(rounded(sized(tracksOf("1fr 1fr", px), needs, 0.0, 0.0, None, true)) == [20, 20])
+  expect(rounded(sized(tracksOf("auto 50px", px), needs, 0.0, math.infinity, None, true)) == [60, 50])
+}
+
+test "an item over several tracks widens them when they are too narrow for it" {
+  let needs = [Need(0, 1, 20.0, 20.0), Need(0, 2, 100.0, 100.0)]
+  expect(rounded(sized(tracksOf("auto auto", px), needs, 10.0, math.infinity, None, false)) == [55, 35])
+}
+
+// --- boxes ---
+
+async func laid(view: Item) -> Ui {
+  let! screen: Ui = match await ui.headless(400, 400, 1, "") {
+    Ok(let s) => s
+    Err(let problem) => panic(problem)
+  }
+  screen.draw!(view)
+  screen
+}
+
+func find(box: Box, id: String) -> Option<Box> {
+  if box.node.id == id { return Some(box) }
+  for let kid in kidsOf(box) {
+    match find(kid, id) {
+      Some(let found) => return Some(found)
+      None => {}
+    }
+  }
+  None
+}
+
+// "x y w h" of the element with this id.
+func at(screen: Ui, id: String) -> String {
+  let b = screen.root.map(r => find(r, id)).flat() ?? panic("no box ${id}")
+  "${math.round(b.x).toInt()} ${math.round(b.y).toInt()} ${math.round(b.w).toInt()} ${math.round(b.h).toInt()}"
+}
+
+// An item with content `w` by `h`.
+func cell(spec: String, w: Int, h: Int) -> Item { el(spec, [el("div", []).css("width: ${w}px; height: ${h}px")]) }
+
+test "grid-cols-3 puts nine cells in three rows of three" {
+  let! kids: Array<Item> = []
+  for let i in 0..9 { kids.append!(cell("button#c${i}", 20, 30)) }
+  let screen = await laid(el("div", [el("div#g.grid.grid-cols-3.gap-2", kids).css("width: 316px")]))
+  expect(at(screen, "c0") == "0 0 100 30" && at(screen, "c1") == "108 0 100 30" && at(screen, "c2") == "216 0 100 30")
+  expect(at(screen, "c3") == "0 38 100 30" && at(screen, "c8") == "216 76 100 30")
+  expect(at(screen, "g") == "0 0 316 106")
+}
+
+test "a grid among centred items is as wide as its columns need" {
+  let! kids: Array<Item> = []
+  for let i in 0..4 { kids.append!(cell("div#c${i}", 40 + i * 10, 20)) }
+  let screen = await laid(el("div.flex.flex-col.items-center", [el("div#g.grid.grid-cols-2.gap-x-4.gap-y-1", kids)]))
+  // Equal shares: each column as wide as the widest cell.
+  expect(at(screen, "g") == "122 0 156 44")
+  expect(at(screen, "c0") == "122 0 70 20" && at(screen, "c1") == "208 0 70 20" && at(screen, "c3") == "208 24 70 20")
+}
+
+test "a row is as tall as its tallest cell, and the cells stretch to it or are aligned in it" {
+  let screen = await laid(el("div", [el("div#g.grid", [
+    cell("div#a", 10, 20), cell("div#b", 10, 60), cell("div#c.self-center", 10, 20), cell("div#d.self-end.justify-self-end", 10, 20)
+  ]).css("grid-template-columns: 100px 100px 100px 100px")]))
+  expect(at(screen, "a") == "0 0 100 60" && at(screen, "b") == "100 0 100 60")
+  expect(at(screen, "c") == "200 20 100 20" && at(screen, "d") == "390 40 10 20")
+}
+
+test "place-items-center centres each cell in its area" {
+  let screen = await laid(el("div", [el("div#g.grid.grid-cols-2.place-items-center", [cell("div#a", 20, 10), cell("div#b", 40, 30)]).css("width: 200px")]))
+  expect(at(screen, "a") == "40 10 20 10" && at(screen, "b") == "130 0 40 30")
+}
+
+test "col-span, row-span and the lines an item names" {
+  let screen = await laid(el("div", [el("div#g.grid.grid-cols-3", [
+    cell("div#head.col-span-full", 10, 20),
+    cell("div#side.row-span-2", 10, 10),
+    cell("div#a.col-span-2", 10, 30),
+    cell("div#b.col-start-3", 10, 30)
+  ]).css("width: 300px")]))
+  expect(at(screen, "head") == "0 0 300 20")
+  expect(at(screen, "side") == "0 20 100 60")
+  expect(at(screen, "a") == "100 20 200 30" && at(screen, "b") == "200 50 100 30")
+}
+
+test "a grid with a height shares it among its rows" {
+  let screen = await laid(el("div", [el("div#g.grid", [cell("div#a", 10, 10), cell("div#b", 10, 10), cell("div#c", 10, 10)]).css("height: 300px; grid-template-rows: 50px 1fr 2fr")]))
+  expect(at(screen, "a") == "0 0 400 50" && at(screen, "b") == "0 50 400 83" && at(screen, "c") == "0 133 400 167")
+  // Rows by content in a taller grid: the usual align-content stretches the auto rows.
+  let auto = await laid(el("div", [el("div#g.grid", [cell("div#a", 10, 10), cell("div#b", 10, 30)]).css("height: 100px")]))
+  expect(at(auto, "a") == "0 0 400 40" && at(auto, "b") == "0 40 400 60")
+  let packed = await laid(el("div", [el("div#g.grid.content-center.gap-2", [cell("div#a", 10, 10), cell("div#b", 10, 30)]).css("height: 100px")]))
+  expect(at(packed, "a") == "0 26 400 10" && at(packed, "b") == "0 44 400 30")
+}
+
+test "auto-fit columns: as many as fit, sharing the width" {
+  let screen = await laid(el("div", [el("div#g.grid.gap-2", [cell("div#a", 10, 10), cell("div#b", 10, 10), cell("div#c", 10, 10), cell("div#d", 10, 10)]).css("grid-template-columns: repeat(auto-fit, minmax(120px, 1fr))")]))
+  // 400 wide: three columns of 128 with gaps of 8.
+  expect(at(screen, "a") == "0 0 128 10" && at(screen, "c") == "272 0 128 10" && at(screen, "d") == "0 18 128 10")
+  let few = await laid(el("div", [el("div#g.grid", [cell("div#a", 10, 10), cell("div#b", 10, 10)]).css("grid-template-columns: repeat(auto-fit, minmax(100px, 1fr))")]))
+  expect(at(few, "a") == "0 0 200 10" && at(few, "b") == "200 0 200 10")
+}
+
+test "grid-auto-rows, grid-flow-col and justify-content" {
+  let rows = await laid(el("div", [el("div#g.grid.grid-cols-2", [cell("div#a", 10, 10), cell("div#b", 10, 10), cell("div#c", 10, 10)]).css("grid-auto-rows: 40px")]))
+  expect(at(rows, "c") == "0 40 200 40" && at(rows, "g") == "0 0 400 80")
+  let cols = await laid(el("div", [el("div#g.grid.grid-rows-2.grid-flow-col.justify-center", [cell("div#a", 30, 10), cell("div#b", 30, 10), cell("div#c", 50, 10)])]))
+  expect(at(cols, "a") == "160 0 30 10" && at(cols, "b") == "160 10 30 10" && at(cols, "c") == "190 0 50 10")
+}
+
+test "an inline grid and an inline flex box are as wide as what is in them" {
+  let screen = await laid(el("div", [
+    el("div", [el("div#g.inline-grid.grid-cols-2", [cell("div#a", 30, 10), cell("div#b", 50, 10)])]),
+    el("div", [el("div#f.inline-flex.gap-2", [cell("div#c", 30, 10), cell("div#d", 50, 10)])])
+  ]))
+  expect(at(screen, "g").endsWith(" 100 10"))
+  expect(at(screen, "f").endsWith(" 88 10"))
+}
+
+// --- flex ---
+
+test "flex-wrap goes on in a new line when the items do not fit" {
+  let! kids: Array<Item> = []
+  for let i in 0..5 { kids.append!(cell("div#c${i}", 100, 20 + i * 10)) }
+  let screen = await laid(el("div", [el("div#f.flex.flex-wrap.gap-x-4.gap-y-2", kids).css("width: 340px")]))
+  expect(at(screen, "c0") == "0 0 100 40" && at(screen, "c2") == "232 0 100 40")
+  expect(at(screen, "c3") == "0 48 100 60" && at(screen, "c4") == "116 48 100 60")
+  expect(at(screen, "f") == "0 0 340 108")
+  // Without wrap they stay in one line, each no narrower than what is in it.
+  let one = await laid(el("div", [el("div#f.flex", kids).css("width: 340px")]))
+  expect(at(one, "c4") == "400 0 100 60")
+}
+
+test "the lines of a wrapping row share its height, or are packed by align-content" {
+  let kids = [cell("div#a", 150, 20), cell("div#b", 150, 20), cell("div#c", 150, 20)]
+  let shared = await laid(el("div", [el("div#f.flex.flex-wrap", kids).css("width: 300px; height: 100px")]))
+  expect(at(shared, "a") == "0 0 150 50" && at(shared, "c") == "0 50 150 50")
+  let packed = await laid(el("div", [el("div#f.flex.flex-wrap.content-end.items-start", kids).css("width: 300px; height: 100px")]))
+  expect(at(packed, "a") == "0 60 150 20" && at(packed, "c") == "0 80 150 20")
+  let turned = await laid(el("div", [el("div#f.flex.flex-wrap-reverse.content-start", kids).css("width: 300px; height: 100px")]))
+  expect(at(turned, "c") == "0 0 150 20" && at(turned, "a") == "0 20 150 20")
+}
+
+test "order, row-reverse and col-reverse change where the items go, not what they are" {
+  let kids = [cell("div#a.order-last", 50, 10), cell("div#b", 60, 10), cell("div#c.order-first", 70, 10)]
+  let ordered = await laid(el("div", [el("div.flex", kids)]))
+  expect(at(ordered, "c") == "0 0 70 10" && at(ordered, "b") == "70 0 60 10" && at(ordered, "a") == "130 0 50 10")
+  let plain = [cell("div#a", 50, 10), cell("div#b", 60, 20)]
+  let back = await laid(el("div", [el("div.flex.flex-row-reverse.gap-2", plain)]))
+  expect(at(back, "a") == "350 0 50 20" && at(back, "b") == "282 0 60 20")
+  let start = await laid(el("div", [el("div.flex.flex-row-reverse.justify-end", plain)]))
+  expect(at(start, "b") == "0 0 60 20" && at(start, "a") == "60 0 50 20")
+  let up = await laid(el("div", [el("div.flex.flex-col-reverse.items-start", plain).css("height: 100px")]))
+  expect(at(up, "a") == "0 90 50 10" && at(up, "b") == "0 70 60 20")
+}
+
+test "justify-evenly, and auto margins along a column" {
+  let even = await laid(el("div", [el("div.flex.justify-evenly", [cell("div#a", 100, 10), cell("div#b", 100, 10)])]))
+  expect(at(even, "a") == "67 0 100 10" && at(even, "b") == "233 0 100 10")
+  let pushed = await laid(el("div", [el("div.flex.flex-col", [cell("div#a", 10, 10), cell("div#b.mt-auto", 10, 10)]).css("height: 200px")]))
+  expect(at(pushed, "b") == "0 190 400 10")
+  let middle = await laid(el("div", [el("div.flex", [cell("div#a.my-auto", 10, 10), cell("div#b", 10, 50)]).css("height: 100px")]))
+  expect(at(middle, "a") == "0 45 10 10")
+}
+
+test "a flex container made taller by min-height shares out that height" {
+  let screen = await laid(el("div", [el("div#f.flex.flex-col.justify-center", [cell("div#a", 10, 20)]).css("min-height: 100px")]))
+  expect(at(screen, "f") == "0 0 400 100" && at(screen, "a") == "0 40 400 20")
+  let grown = await laid(el("div", [el("div#f.flex.items-center", [cell("div#a", 10, 20), cell("div#b.self-stretch", 10, 20)]).css("min-height: 100px")]))
+  expect(at(grown, "a") == "0 40 10 20" && at(grown, "b") == "10 0 10 100")
+}
+
+test "items-baseline puts texts of different sizes on one line" {
+  let screen = await laid(el("div", [el("div.flex.items-baseline", [span("div#big", "Big").css("font-size: 40px; line-height: 40px"), span("div#small", "small").css("font-size: 10px; line-height: 10px")])]))
+  let big = screen.root.map(r => find(r, "big")).flat() ?? panic("no big")
+  let small = screen.root.map(r => find(r, "small")).flat() ?? panic("no small")
+  // The small text hangs lower: its top is below the big one's, its bottom above.
+  expect(small.y > big.y + 15.0 && small.y + small.h < big.y + big.h)
+}
+
+test "aspect-square makes the cells of a board as tall as they are wide" {
+  let! kids: Array<Item> = []
+  for let i in 0..9 { kids.append!(el("button#c${i}.aspect-square", [])) }
+  let screen = await laid(el("div", [el("div#g.grid.grid-cols-3.gap-2", kids).css("width: 316px")]))
+  expect(at(screen, "c0") == "0 0 100 100" && at(screen, "c4") == "108 108 100 100" && at(screen, "c8") == "216 216 100 100")
+  expect(at(screen, "g") == "0 0 316 316")
+  let wide = await laid(el("div", [el("div#v.aspect-video", []).css("width: 320px"), el("div#s.size-10", [])]))
+  expect(at(wide, "v") == "0 0 320 180" && at(wide, "s") == "0 180 40 40")
+}
+
+test "space-y and space-x put room between an element's children" {
+  let screen = await laid(el("div", [
+    el("div.space-y-2", [cell("div#a", 10, 10), cell("div#b", 10, 10), cell("div#c.mt-0", 10, 10)]),
+    el("div.flex.space-x-4", [cell("div#d", 10, 10), cell("div#e", 10, 10)])
+  ]))
+  expect(at(screen, "a") == "0 0 400 10" && at(screen, "b") == "0 18 400 10" && at(screen, "c") == "0 28 400 10")
+  expect(at(screen, "d") == "0 38 10 10" && at(screen, "e") == "26 38 10 10")
+}
+
+test "h-screen and vh are of the window" {
+  let screen = await laid(el("div", [el("div#a.h-screen.w-[50vw]", []), el("div#b", []).css("height: 25vh; min-height: 10dvh")]))
+  expect(at(screen, "a") == "0 0 200 400" && at(screen, "b") == "0 400 400 100")
+  let centred = await laid(el("div", [el("div#c.min-h-screen.flex.items-center.justify-center", [cell("div#d", 40, 20)])]))
+  expect(at(centred, "d") == "180 190 40 20")
+}
+
+test "a column that wraps goes on in a new column when its height is full" {
+  let! kids: Array<Item> = []
+  for let i in 0..5 { kids.append!(cell("div#c${i}", 40 + i * 10, 40)) }
+  let screen = await laid(el("div", [el("div#f.flex.flex-col.flex-wrap.content-start.gap-x-4.gap-y-2", kids).css("height: 100px")]))
+  // Two fit in 100 with a gap of 8; each column is as wide as its widest item.
+  expect(at(screen, "c0") == "0 0 50 40" && at(screen, "c1") == "0 48 50 40")
+  expect(at(screen, "c2") == "66 0 70 40" && at(screen, "c3") == "66 48 70 40" && at(screen, "c4") == "152 0 80 40")
+  expect(at(screen, "f") == "0 0 400 100")
+  // The usual align-content: what is left of the width is shared by the columns.
+  let shared = await laid(el("div", [el("div#f.flex.flex-col.flex-wrap", kids).css("height: 100px; width: 300px")]))
+  expect(at(shared, "c0") == "0 0 83 40" && at(shared, "c2") == "83 0 103 40" && at(shared, "c4") == "187 0 113 40")
+  // Without a height there is nothing to fill: one column.
+  let one = await laid(el("div", [el("div#f.flex.flex-col.flex-wrap", kids)]))
+  expect(at(one, "c4") == "0 160 400 40")
+}
+
+test "named lines and areas are looked up" {
+  let columns = templateOf("[full-start] 20px [content-start side] 1fr [content-end] 20px [full-end]", px)
+  expect(columns.before.size() == 3 && columns.names.find("content-start") == Some(1) && columns.names.find("full-end") == Some(3))
+  let areas = areasOf("\"head head\" \"side main\" \". main\"")
+  expect(areas.find("head") == Some(Area(0, 2, 0, 1)) && areas.find("main") == Some(Area(1, 1, 1, 2)) && areas.find(".") == None)
+  let rows = templateOf("auto", px)
+  // An area's name: its edges. A line's name: that line, also by -start and -end.
+  expect(resolved(Wanted(colStart: Named("main"), colEnd: Named("main"), rowStart: Named("main"), rowEnd: Named("main")), columns, rows, areas) == Wanted(colStart: At(2), colEnd: At(3), rowStart: At(2), rowEnd: At(4)))
+  expect(resolved(Wanted(colStart: Named("content"), colEnd: Named("content")), columns, rows, mapOf([])) == Wanted(colStart: At(2), colEnd: At(3)))
+  expect(resolved(Wanted(colStart: Named("side"), colEnd: Named("full-end")), columns, rows, mapOf([])) == Wanted(colStart: At(2), colEnd: At(4)))
+  expect(resolved(Wanted(colStart: Named("nothing")), columns, rows, mapOf([])) == Wanted())
+}
+
+test "a page laid out by named areas" {
+  let page = "display: grid; height: 300px; grid-template-columns: 100px 1fr; grid-template-rows: 40px 1fr 30px; grid-template-areas: \"head head\" \"side main\" \"foot foot\""
+  let screen = await laid(el("div", [el("div#g", [
+    el("div#main", []).css("grid-area: main"), el("div#foot", []).css("grid-area: foot"),
+    el("div#head", []).css("grid-area: head"), el("div#side", []).css("grid-area: side")
+  ]).css(page)]))
+  expect(at(screen, "head") == "0 0 400 40" && at(screen, "side") == "0 40 100 230")
+  expect(at(screen, "main") == "100 40 300 230" && at(screen, "foot") == "0 270 400 30")
+  // The shorthand: each row's text with its height, then the columns.
+  let short = await laid(el("div", [el("div#g", [
+    el("div#b", []).css("grid-area: b"), el("div#a", []).css("grid-area: a")
+  ]).css("display: grid; grid-template: \"a a\" 50px \"b .\" 70px / 1fr 3fr")]))
+  expect(at(short, "a") == "0 0 400 50" && at(short, "b") == "0 50 100 70")
+}
+
+test "items placed by the names of lines" {
+  let screen = await laid(el("div", [el("div#g", [
+    el("div#wide", [el("div", []).css("height: 10px")]).css("grid-column: full"),
+    el("div#text", [el("div", []).css("height: 10px")]).css("grid-column: content"),
+    el("div#last", [el("div", []).css("height: 10px")]).css("grid-column: content-start / full-end")
+  ]).css("display: grid; grid-template-columns: [full-start] 50px [content-start] 1fr [content-end] 50px [full-end]")]))
+  expect(at(screen, "wide") == "0 0 400 10" && at(screen, "text") == "50 10 300 10" && at(screen, "last") == "50 20 350 10")
+}
+
+test "a subgrid's columns are those of the grid it is in, sized by the items of all" {
+  let screen = await laid(el("div", [el("div#g.grid.gap-x-4", [
+    el("div#a.grid.grid-cols-subgrid.col-span-2", [cell("div#al", 30, 10), cell("div#av", 20, 10)]),
+    el("div#b.grid.grid-cols-subgrid.col-span-2.px-2", [cell("div#bl", 70, 10), cell("div#bv", 20, 10)])
+  ]).css("grid-template-columns: auto 1fr")]))
+  // The first column is as wide as the widest label and the padding of its row: 78.
+  expect(at(screen, "al") == "0 0 78 10" && at(screen, "av") == "94 0 306 10")
+  expect(at(screen, "bl") == "8 10 70 10" && at(screen, "bv") == "94 10 298 10")
+  expect(at(screen, "b") == "0 10 400 10")
+}
+
+test "a subgrid's rows are those of the grid it is in: cards whose parts line up" {
+  let screen = await laid(el("div", [el("div#g.grid.grid-cols-2.gap-2", [
+    el("div#a", [cell("div#at", 10, 20), cell("div#ab", 10, 50), cell("div#af", 10, 10)]).css("display: grid; grid-template-rows: subgrid; grid-row: span 3"),
+    el("div#b", [cell("div#bt", 10, 40), cell("div#bb", 10, 30), cell("div#bf", 10, 10)]).css("display: grid; grid-template-rows: subgrid; grid-row: span 3; padding: 5px")
+  ])]))
+  // Rows: 45 (40 and the padding above it), 50, 15; gaps of 8.
+  expect(at(screen, "a") == "0 0 196 126" && at(screen, "b") == "204 0 196 126")
+  expect(at(screen, "at") == "0 0 196 45" && at(screen, "ab") == "0 53 196 50" && at(screen, "af") == "0 111 196 15")
+  expect(at(screen, "bt") == "209 5 186 40" && at(screen, "bb") == "209 53 186 50" && at(screen, "bf") == "209 111 186 10")
+}

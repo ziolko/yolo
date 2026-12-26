@@ -1,0 +1,60 @@
+// std/toolhost.confined (M596): what a program run for a tool can touch, with real programs, in a
+// folder of the home directory, which is closed to them but for what is opened.
+import std/env
+import std/fs
+import std/toolhost.{confined, Reach}
+import std/test.{expect}
+
+func place() -> String { "${env.homeDir() ?? ""}/.lang-test-confined-${env.get("LANG_TEST_MARK") ?? "0"}" }
+
+async func made(at: String) -> Unit {
+  let old = await fs.removeAll(at)
+  for let folder in ["read", "write", "temp", "outside", "read/app", "read/app/own"] { let one = await fs.createDir("${at}/${folder}") }
+  for let file in ["read/r", "outside/o", "read/app/secret", "read/app/own/mine"] { let one = await fs.write("${at}/${file}", "text of ${file}\n".utf8()) }
+}
+
+// What a shell line prints there, errors included.
+async func said(at: String, line: String) -> String {
+  let reach = Reach(read: ["${at}/read"], write: ["${at}/write", "${at}/read/app/own"], temp: "${at}/temp", hidden: "${at}/read/app")
+  match await confined("sh", ["-c", line], "${at}/write", reach) {
+    Ok(let command) => match await command.mergeErrors().start() {
+      Ok(let child) => {
+        let! all = ""
+        let! more = true
+        while more {
+          let got = await child.stream.read(65536)
+          more = got.size() > 0
+          all = "${all}${String.fromUtf8(got) ?? ""}"
+        }
+        all.trim()
+      }
+      Err(let e) => "${e}"
+    }
+    Err(let e) => e
+  }
+}
+
+test "a confined program has the folders it was given and nothing else of the person's" {
+  let at = place()
+  await made(at)
+  // What it may.
+  expect(await said(at, "cat ../read/r; echo x > new; cat new; echo t > $TMPDIR/t && cat $TMPDIR/t") == "text of read/r\nx\nt")
+  expect(await said(at, "cat ../read/app/own/mine; echo y > ../read/app/own/y && cat ../read/app/own/y") == "text of read/app/own/mine\ny")
+  expect(await said(at, "git init -q . && git -c user.name=T -c user.email=t@example.org commit -q --allow-empty -m one && git log --format=%s") == "one")
+  // What it may not: each line would print something else outside the sandbox.
+  for let line in ["cat ../outside/o", "ls ../outside", "ls ~", "echo x > ../read/new", "echo x > ../outside/new", "cat ../read/app/secret", "ln ../outside/o l && cat l", "ln -s ../outside/o s; cat s", "ls /Users", "ls /private/tmp", "mv ../read/r ."] {
+    expect((await said(at, line)).contains("not permitted"))
+  }
+  expect((await said(at, "sh -c 'python3 --version >/dev/null 2>&1; cat ../outside/o'")).contains("not permitted"))
+  expect(await said(at, "/usr/bin/curl -sS -m 3 http://127.0.0.1:9/ 2>&1 | grep -c 'connect'") == "1")
+  expect(await said(at, "/usr/bin/pbpaste | wc -c | tr -d ' '") == "0")
+  expect((await fs.list("${at}/outside")).ok() == Some(["o"]))
+  expect((await fs.list("${at}/read")).ok().map(l => l.sorted()) == Some(["app", "r"]))
+  let gone = await fs.removeAll(at)
+}
+
+test "a program that is not there, or a folder that is not, is said" {
+  let missing = await confined("no-such-program-here", [], "", Reach(temp: "/private/tmp"))
+  expect(missing.map(_ => 0) == Err("no-such-program-here: program not found"))
+  expect((await confined("ls", [], "", Reach(read: ["/no/such/folder"], temp: "/private/tmp"))).map(_ => 0) == Err(_))
+}

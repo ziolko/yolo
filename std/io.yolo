@@ -1,0 +1,82 @@
+// Standard input and output of the program. print writes text with a line ending.
+
+// Everything from standard input, up to its end.
+pub async func readAll() -> Bytes {
+  let! parts: Array<Bytes> = []
+  let! ended = false
+  while !ended {
+    match hostInputSome(65536) {
+      Some(let bytes) => {
+        match bytes.size() { 0 => { ended = true }, _ => parts.append!(bytes) }
+      }
+      None => await hostReady(0, false)
+    }
+  }
+  Bytes.concat(parts)
+}
+
+// The next line of standard input without its "\n" or "\r\n"; None: input has ended
+// (M120). The last line may lack "\n". A line has no length limit, and bytes that are
+// not valid UTF-8 become U+FFFD (exact bytes: read). Every input function (read,
+// readAll, readLine, readKey) takes from one buffer, so they can be mixed.
+//   let! line = await io.readLine()
+//   while line != None {
+//     ...
+//     line = await io.readLine()
+//   }
+pub async func readLine() -> Option<String> {
+  // The runtime reads only what is already there; until a whole line has arrived
+  // this task waits for input in the thread's task loop (no background thread).
+  let! line: Option<Bytes> = hostInputLine()
+  while line == None && hostInputEnded() == 0 {
+    await hostReady(0, false)
+    line = hostInputLine()
+  }
+  match line {
+    Some(let bytes) => utf8Decode(bytes)   // always Some: the runtime made the line valid
+    None => None
+  }
+}
+
+// Waits for data on standard input and returns at most limit bytes, as many as have
+// arrived. Empty bytes: input has ended. For programs that talk over input and output,
+// like the language server. One call need not return a whole message: whoever waits
+// for a given number of bytes calls read until it has them.
+// limit must be positive: otherwise empty bytes could not be told apart from end of input.
+pub async func read(limit: Int) -> Bytes {
+  if limit < 1 { panic("io.read: limit must be positive, got ${limit}") }
+  let! got: Option<Bytes> = hostInputSome(limit)
+  while got == None {
+    await hostReady(0, false)
+    got = hostInputSome(limit)
+  }
+  got ?? Bytes.empty()
+}
+
+// Waits for one key and returns its byte, without waiting for Enter and without echo
+// (Esc is 27, Enter 10; arrows and function keys give several bytes, the first is 27).
+// None: there is no keyboard, because input is not a terminal in the foreground.
+pub async func readKey() -> Option<Byte> {
+  match hostKeyboard() {
+    0 => None
+    _ => {
+      let! got: Option<Bytes> = hostInputSome(1)
+      while got == None {
+        await hostReady(0, false)
+        got = hostInputSome(1)
+      }
+      match got {
+        Some(let bytes) => bytes.at(0)   // None: input has ended
+        None => None
+      }
+    }
+  }
+}
+
+// Bytes to standard output, without a line ending; false if it failed.
+// Writes right away, like print: output is buffered and does not block.
+pub func write(data: Bytes) -> Bool { hostOutput(data) }
+
+// Bytes to standard error, without a line ending; false if it failed (M116).
+// Whatever waits in the standard output buffer is written first.
+pub func writeError(data: Bytes) -> Bool { hostOutputError(data) }

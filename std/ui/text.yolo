@@ -1,0 +1,331 @@
+// std/ui/text: the fonts std/ui draws with, measuring text and the pictures of its
+// letters (M468). A face is a number: sans regular, bold, italic, bold italic, then
+// the same for monospace; a character a face lacks is looked up in the spare fonts.
+//
+// Families by name (M623): `font-family: Georgia, serif` in a style. The machine's fonts
+// are looked for by name when a style first asks (Ui.loadFonts!), and until they are
+// there the text is drawn in the usual face. A family's faces have the numbers from
+// familyBase on, four each. Only TrueType outlines are read (std/font): a family with
+// CFF outlines, as many of the newest are, stays the usual face.
+
+import std/image.{Image}
+import std/svg
+import std/fs
+import std/font.{Font, Bitmap}
+import std/math
+
+// The machine's fonts and what was measured and drawn with them.
+pub struct Fonts {
+  pub faces: Array<Font>            // 8: sans r, b, i, bi; mono r, b, i, bi
+  pub spares: Array<Font>
+  pub widths: Map<String, Float>    // a word's width at a size, by "face:size:word"
+  pub inked: Map<Int, Bitmap>       // a letter's picture, by inkKey
+  pub drawn: Map<String, Image> = mapOf([])   // SVG pictures at a size, in a color (svgOf)
+  pub families: Array<Family> = []            // those styles named, found on this machine (M623)
+}
+
+// A family a style named: the list as the style has it (style.familyOf), and its regular, bold,
+// italic and bold italic.
+pub struct Family {
+  pub name: String
+  pub faces: Array<Font>
+}
+
+// The number of the first face of the first family.
+let familyBase = 100
+
+// A font file and the face in it.
+struct Source {
+  path: String
+  face: Int
+}
+
+let sansSources: Array<Array<Source>> = [
+  [Source("/System/Library/Fonts/HelveticaNeue.ttc", 0), Source("/System/Library/Fonts/HelveticaNeue.ttc", 1), Source("/System/Library/Fonts/HelveticaNeue.ttc", 2), Source("/System/Library/Fonts/HelveticaNeue.ttc", 3)],
+  [Source("/System/Library/Fonts/Helvetica.ttc", 0), Source("/System/Library/Fonts/Helvetica.ttc", 1), Source("/System/Library/Fonts/Helvetica.ttc", 2), Source("/System/Library/Fonts/Helvetica.ttc", 3)],
+  [Source("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0), Source("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0), Source("/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf", 0), Source("/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf", 0)]
+]
+
+let monoSources: Array<Array<Source>> = [
+  [Source("/System/Library/Fonts/Menlo.ttc", 0), Source("/System/Library/Fonts/Menlo.ttc", 1), Source("/System/Library/Fonts/Menlo.ttc", 2), Source("/System/Library/Fonts/Menlo.ttc", 3)],
+  [Source("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0), Source("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", 0), Source("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf", 0), Source("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf", 0)]
+]
+
+// In this order. The first four are as they were before M623, so what was drawn then is
+// drawn the same. The rest are the machine's fonts that have characters those lack, most
+// first (measured on macOS 15: the four cover 41 657 characters, Heiti adds 14 613, the
+// others up to a few hundred each). They are mapped, so one nobody needs costs its opening:
+// well under a millisecond. Letters are not joined or reordered: Arabic and the Indian
+// scripts are drawn letter by letter, left to right.
+let spareSources: Array<Source> = [
+  Source("/System/Library/Fonts/Apple Symbols.ttf", 0),
+  Source("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
+  Source("/System/Library/Fonts/Menlo.ttc", 0),
+  Source("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+  Source("/System/Library/Fonts/STHeiti Medium.ttc", 1),
+  Source("/System/Library/Fonts/Supplemental/Songti.ttc", 6),
+  Source("/System/Library/Fonts/NotoSansMyanmar.ttc", 6),
+  Source("/System/Library/Fonts/SFArabic.ttf", 0),
+  Source("/System/Library/Fonts/Supplemental/Khmer Sangam MN.ttf", 0),
+  Source("/System/Library/Fonts/SFNS.ttf", 0),
+  Source("/System/Library/Fonts/CJKSymbolsFallback.ttc", 0),
+  Source("/System/Library/Fonts/Supplemental/Sinhala Sangam MN.ttc", 0),
+  Source("/System/Library/Fonts/Supplemental/Tahoma.ttf", 0),
+  Source("/System/Library/Fonts/AquaKana.ttc", 0),
+  Source("/System/Library/Fonts/Supplemental/Kailasa.ttc", 0),
+  Source("/System/Library/Fonts/Supplemental/Malayalam Sangam MN.ttc", 0),
+  Source("/System/Library/Fonts/NotoSansKannada.ttc", 3),
+  Source("/System/Library/Fonts/Supplemental/Telugu Sangam MN.ttc", 0),
+  Source("/System/Library/Fonts/NotoSansOriya.ttc", 0),
+  Source("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", 0),
+  Source("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0)
+]
+
+// Where the machine keeps its fonts.
+let fontFolders: Array<String> = ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts", "/usr/share/fonts/truetype", "/usr/share/fonts/opentype"]
+
+// A name as file names have it: its letters and digits.
+func plain(name: String) -> String { String.fromChars(name.lower().chars().filter(c => c.isAsciiLetter() || c.isAsciiDigit())) }
+
+// The faces of the first family of a list (style.familyOf) this machine has: regular, bold,
+// italic, bold italic, each the nearest there is. The files whose names begin as the
+// family's does are opened, and their own word for the family decides.
+pub async func familyFaces(list: String) -> Option<Array<Font>> {
+  let! files: Array<String> = []
+  for let folder in fontFolders {
+    let names: Array<String> = (await fs.list(folder)).ok() ?? []
+    for let name in names { files.append!("${folder}/${name}") }
+  }
+  for let family in list.split(",") {
+    let wanted = plain(family)
+    let! found: Array<Font> = []
+    for let path in files.filter(f => wanted != "" && plain(f.split("/").last() ?? "").startsWith(wanted) && (f.endsWith(".ttf") || f.endsWith(".ttc") || f.endsWith(".otf"))) {
+      match await fs.mapped(path) {
+        Ok(let data) => {
+          for let face in 0..font.count(data).min(64) {
+            match font.open(data, face: face) {
+              Ok(let f) when f.family.lower() == family => found.append!(f)
+              _ => {}
+            }
+          }
+        }
+        Err(_) => {}
+      }
+    }
+    let upright = found.filter(f => !f.italic)
+    if upright.size() > 0 {
+      let regular = nearest(upright, 400) ?? found.get(0)
+      let bold = nearest(upright.filter(f => f.weight >= 600), 700) ?? regular
+      let slanted = found.filter(f => f.italic)
+      let italic = nearest(slanted, 400) ?? regular
+      return Some([regular, bold, italic, nearest(slanted.filter(f => f.weight >= 600), 700) ?? (if bold.weight >= 600 { bold } else { italic })])
+    }
+  }
+  None
+}
+
+// The families of these lists that the machine has.
+pub async func familiesFor(lists: Array<String>) -> Array<Family> {
+  let! out: Array<Family> = []
+  for let list in lists {
+    match await familyFaces(list) {
+      Some(let faces) => out.append!(Family(list, faces))
+      None => {}
+    }
+  }
+  out
+}
+
+// The font whose weight is nearest to one asked for.
+func nearest(fonts: Array<Font>, weight: Int) -> Option<Font> {
+  let! best: Option<Font> = None
+  for let f in fonts {
+    if best.map(b => (f.weight - weight).abs() < (b.weight - weight).abs()) ?? true { best = Some(f) }
+  }
+  best
+}
+
+// Every file the fonts may come from, read: those that are not there are left out.
+async func filesOf(paths: Array<String>) -> Map<String, Bytes> {
+  let! files: Map<String, Bytes> = mapOf([])
+  for let path in paths {
+    if !files.contains(path) {
+      // Mapped, not read (M620): megabytes of which a text uses little, the same in every
+      // program that draws.
+      match await fs.mapped(path) {
+        Ok(let data) => files.set!(path, data)
+        Err(_) => {}
+      }
+    }
+  }
+  files
+}
+
+func opened(source: Source, files: Map<String, Bytes>) -> Option<Font> {
+  match files.find(source.path) {
+    Some(let data) => font.open(data, face: source.face).ok()
+    None => None
+  }
+}
+
+// The four faces of the first family whose files are all there.
+func familyOf(choices: Array<Array<Source>>, files: Map<String, Bytes>) -> Array<Font> {
+  for let family in choices {
+    let found = family.filterMap(source => opened(source, files))
+    if found.size() == 4 { return found }
+  }
+  []
+}
+
+// The machine's fonts. Err when it has none std/ui knows.
+pub async func systemFonts() -> Result<Fonts, String> {
+  let all = sansSources.concat(monoSources).flatMap(f => f).concat(spareSources)
+  let files = await filesOf(all.map(s => s.path))
+  let sans = familyOf(sansSources, files)
+  let mono = familyOf(monoSources, files)
+  ensure(sans.size() == 4, "no sans-serif font found (Helvetica Neue, Helvetica or DejaVu Sans)")?
+  let spares = spareSources.filterMap(source => opened(source, files))
+  Ok(Fonts(sans.concat(if mono.size() == 4 { mono } else { sans }), spares, mapOf([]), mapOf([])))
+}
+
+// The face for a style.
+pub func faceOf(bold: Bool, italic: Bool, mono: Bool) -> Int {
+  (if mono { 4 } else { 0 }) + (if bold { 1 } else { 0 }) + (if italic { 2 } else { 0 })
+}
+
+// A letter: which font (the face, or 8 + a spare) and its glyph.
+pub struct Letter {
+  pub font: Int
+  pub glyph: Int
+}
+
+// The font whose 0-based number is `at`: faces first, then spares, then the families'.
+func fontAt(fonts: Fonts, at: Int) -> Font {
+  match {
+    when at < 8 => fonts.faces.get(at)
+    when at < familyBase => fonts.spares.get(at - 8)
+    _ => fonts.families.get((at - familyBase) / 4).faces.get((at - familyBase) % 4)
+  }
+}
+
+impl Fonts {
+  // The letter for a character in a face, from a spare when the face lacks it.
+  // The face for a style: of its family when the machine has it and it was looked for,
+  // else the usual one.
+  pub func faceFor(family: String, bold: Bool, italic: Bool, mono: Bool) -> Int {
+    if family == "" { return faceOf(bold, italic, mono) }
+    match self.families.enumerate().find(f => f.item.name == family) {
+      Some(let known) => familyBase + 4 * known.index + (if bold { 1 } else { 0 }) + (if italic { 2 } else { 0 })
+      None => faceOf(bold, italic, mono)
+    }
+  }
+
+  // With a family found for a list of names; what was measured is measured again.
+  pub func withFamily(name: String, faces: Array<Font>) -> Fonts {
+    Fonts(...self, families: self.families.append(Family(name, faces)), widths: mapOf([]))
+  }
+
+  pub func letter(face: Int, c: Char) -> Letter {
+    match fontAt(self, face).glyph(c) {
+      Some(let g) => return Letter(face, g)
+      None => {}
+    }
+    for let spare in self.spares.enumerate() {
+      match spare.item.glyph(c) {
+        Some(let g) => return Letter(8 + spare.index, g)
+        None => {}
+      }
+    }
+    Letter(face, 0)
+  }
+
+  // How far the pen moves after a letter at a size, in pixels.
+  pub func advance(letter: Letter, size: Float) -> Float {
+    let f = fontAt(self, letter.font)
+    f.advance(letter.glyph).toFloat() * f.scale(size)
+  }
+
+  // The width of a text on one line, measured letter by letter with kerning.
+  pub func measure(face: Int, size: Float, text: String) -> Float {
+    let! width = 0.0
+    let! before = Letter(-1, 0)
+    for let c in text.chars() {
+      let l = self.letter(face, c)
+      if l.font == before.font {
+        let f = fontAt(self, l.font)
+        width += f.kerning(before.glyph, l.glyph).toFloat() * f.scale(size)
+      }
+      width += if c == '\t' { self.advance(self.letter(face, ' '), size) * 4.0 } else { self.advance(l, size) }
+      before = l
+    }
+    width
+  }
+
+  // The width of a word, remembered.
+  pub func width!(face: Int, size: Float, word: String) -> Float {
+    let key = "${face}:${size}:${word}"
+    match self.widths.find(key) {
+      Some(let w) => w
+      None => {
+        let w = self.measure(face, size, word)
+        if self.widths.size() > 200000 { self.widths = mapOf([]) }
+        self.widths.set!(key, w)
+        w
+      }
+    }
+  }
+
+  // The widths of each character's place: where the caret stands before each one, and
+  // after the last (size + 1 numbers, the first 0).
+  pub func stops(face: Int, size: Float, text: String) -> Array<Float> {
+    let! out = [0.0]
+    let! width = 0.0
+    for let c in text.chars() {
+      width += if c == '\t' { self.advance(self.letter(face, ' '), size) * 4.0 } else { self.advance(self.letter(face, c), size) }
+      out.append!(width)
+    }
+    out
+  }
+
+  // The ascent and descent of a face at a size, in pixels (descent above 0).
+  pub func ascent(face: Int, size: Float) -> Float {
+    let f = fontAt(self, face)
+    f.ascent.toFloat() * f.scale(size)
+  }
+
+  pub func descent(face: Int, size: Float) -> Float {
+    let f = fontAt(self, face)
+    f.descent.abs().toFloat() * f.scale(size)
+  }
+
+  // The picture of a letter at a size in device pixels, remembered.
+  pub func ink!(letter: Letter, size: Float) -> Bitmap {
+    let key = (letter.font * 70000 + letter.glyph) * 4096 + (size * 8.0).toInt().clamp(0, 4095)
+    match self.inked.find(key) {
+      Some(let picture) => picture
+      None => {
+        let picture = fontAt(self, letter.font).render(letter.glyph, size)
+        if self.inked.size() > 20000 { self.inked = mapOf([]) }
+        self.inked.set!(key, picture)
+        picture
+      }
+    }
+  }
+}
+
+impl Fonts {
+  // An SVG picture in device pixels; drawn once for each size and color. What was drawn is
+  // forgotten when there is much of it (a picture that changes with every frame).
+  pub func svgOf!(text: String, width: Int, height: Int, color: Int) -> Option<Image> {
+    let key = "${width} ${height} ${color} ${text}"
+    match self.drawn.find(key) {
+      Some(let image) => Some(image)
+      None => {
+        let image = svg.read(text)?.render(width, height, color: color)
+        if self.drawn.size() >= 200 { self.drawn = mapOf([]) }
+        self.drawn.set!(key, image)
+        Some(image)
+      }
+    }
+  }
+}

@@ -1,0 +1,5 @@
+// A plain function used as async (M114) must have the same types.
+pub async func main() -> Unit {
+  let g: async (Int) -> Int = n => "string ${n}"
+  print(await g(1))
+}

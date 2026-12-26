@@ -1,0 +1,9 @@
+struct Point { x: Int, y: Int }
+
+impl Point {
+  func sum() -> Int { x + self.y }
+}
+
+pub func main() -> Unit {
+  print(Point(1, 2).sum())
+}

@@ -1,0 +1,5 @@
+func unwrap(x: Some) -> Int { 0 }
+
+pub func main() -> Unit {
+  print(1)
+}

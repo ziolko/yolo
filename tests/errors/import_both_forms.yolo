@@ -1,0 +1,6 @@
+import lib/hidden
+import lib/hidden.{open}
+
+pub func main() -> Unit {
+  print(open())
+}

@@ -1,0 +1,3 @@
+pub func main() -> Unit {
+  for let b: Byte in "text" { print("x") }
+}

@@ -1,0 +1,20 @@
+// Every broken declaration reports its own syntax error (M103).
+func good() -> Int { 1 }
+
+func bad(a Int) -> Int { a }
+
+struct Point {
+  x: Int
+  y Int
+}
+
+func alsoGood() -> Int { 2 }
+
+func worse() -> Int {
+  let = 3
+  1
+}
+
+pub func main() -> Unit {
+  print(good() + )
+}

@@ -1,0 +1,340 @@
+// std/ui/item: what a program describes on the screen (M468): elements with a tag,
+// an id, classes, an inline style, an action and children, and text; std/ui reads them
+// from markup too. Pure (no window): a tool builds its panel's view from here
+// (std/grant.panel, M531).
+
+// A line from one point to another that leaves and arrives level, an S curve as in a
+// mind map or a flow chart, drawn by the element behind its children. Points are in
+// CSS pixels from the element's top left corner; x1 is right of x0.
+pub struct Curve {
+  pub x0: Float
+  pub y0: Float
+  pub x1: Float
+  pub y1: Float
+  pub color: Int = 0x00000060       // 0xRRGGBBAA
+  pub width: Float = 1.5
+}
+
+pub enum Item {
+  Elem(Element)
+  Words(String)
+  Part(String, (Local) -> Item)  // a part with state of its own, kept by std/ui under its id (M507)
+}
+
+// The state of a part of the view (M507), as React's useState: named texts std/ui
+// keeps under the part's id from frame to frame, changed by the part's own elements
+// (`.on(s.flip("open"))`, `.on(s.set("tab", "why"))`) without the program. The
+// program's data comes into the part's view as any closure's captures, fresh every
+// frame; only what the person did to the part is kept.
+pub struct Local {
+  pub id: String
+  pub values: Map<String, String> = mapOf([])
+}
+
+impl Local {
+  // A flag: false until flipped.
+  pub func flag(name: String) -> Bool { self.values.find(name) == Some("1") }
+
+  // A text; `fallback` until set.
+  pub func get(name: String, fallback: String = "") -> String { self.values.find(name) ?? fallback }
+
+  // A number; `fallback` until set.
+  pub func number(name: String, fallback: Int = 0) -> Int { self.values.find(name).map(v => v.toInt()).flat() ?? fallback }
+
+  // The action that flips a flag, for an element's .on.
+  pub func flip(name: String) -> String { "${localMark}${self.id}\t${name}\tflip" }
+
+  // The action that sets a value, for an element's .on.
+  pub func set(name: String, value: String) -> String { "${localMark}${self.id}\t${name}\tset\t${value}" }
+
+  // The state after one of its actions (as flip and set make them).
+  pub func after(action: String) -> Local {
+    let parts = action.split("\t")
+    let name = parts.at(2) ?? ""
+    let! values = self.values
+    match parts.at(3) ?? "" {
+      "flip" => values.set!(name, if self.flag(name) { "" } else { "1" })
+      "set" => values.set!(name, parts.slice(4, parts.size()).join("\t"))
+      _ => {}
+    }
+    Local(self.id, values: values)
+  }
+}
+
+// How a part's own actions begin: "local", then the part's id, the name, the change.
+pub let localMark = "local\t"
+
+// The part an action of a part's own belongs to; None for the program's actions.
+pub func partOf(action: String) -> Option<String> {
+  if !action.startsWith(localMark) { return None }
+  action.split("\t").at(1)
+}
+
+// Where the mouse is while an element is dragged on (onDrag, M562): x, y in CSS pixels from
+// the element's top left corner (below 0 or past its size when the mouse has left it), its
+// width and height, and whether the button was let go (the last of a drag).
+pub struct Drag {
+  pub x: Float
+  pub y: Float
+  pub width: Float
+  pub height: Float
+  pub done: Bool = false
+}
+
+// Where the mouse is on an element that asks (onHover, M569): x, y in CSS pixels from the
+// element's top left corner, its width and height, and whether the mouse has left it (the
+// last of a hover; then x and y are where it was last seen).
+pub struct Hover {
+  pub x: Float
+  pub y: Float
+  pub width: Float
+  pub height: Float
+  pub done: Bool = false
+}
+
+pub struct Element {
+  pub tag: String
+  pub id: String = ""
+  pub classes: Array<String> = []
+  pub style: String = ""            // declarations, as the style attribute holds them
+  pub action: String = ""           // what a click on it says (Clicked)
+  pub menu: String = ""             // what the right button on it says (Clicked)
+  pub drag: String = ""             // what holding the left button on it and moving says (Dragged)
+  pub hover: String = ""            // what the mouse over it says, no button held (Hovered)
+  pub double: String = ""           // what a double click on it says (Clicked), in place of the action
+  pub field: Bool = false           // a text field: its text is std/ui's, under its id
+  pub value: Option<String> = None  // the field's text as the program has it (see field)
+  pub keys: Array<String> = []      // keys the field leaves to the program (Item.keys)
+  pub surface: Bool = false         // a place another program paints (surface)
+  pub scene: Bool = false           // a place the graphics card paints, seen through the view (std/scene.view, M607)
+  pub placeholder: String = ""      // shown in an empty field
+  pub tip: String = ""              // a tooltip (title)
+  pub children: Array<Item> = []
+  pub curves: Array<Curve> = []     // lines drawn behind the children
+  pub shapes: Array<Shape> = []     // a canvas's drawing, behind the children (canvas)
+  pub svg: String = ""              // an SVG picture's text, as large as the element (svg)
+}
+
+// --- a canvas's drawing (M531) ---
+
+pub enum Form {
+  Lines                         // a line through the points: x0, y0, x1, y1, ...
+  Rectangle                     // x, y, width, height; round corners of `radius`
+  Circle                        // centre x, y and the radius
+}
+
+// One shape, in CSS pixels from the canvas's top left corner; colours 0xRRGGBBAA, 0 for
+// none.
+pub struct Shape {
+  pub form: Form
+  pub at: Array<Float>
+  pub fill: Int = 0
+  pub stroke: Int = 0
+  pub width: Float = 1.0            // the stroke's
+  pub radius: Float = 0.0           // a box's corners
+}
+
+pub func line(points: Array<Float>, color: Int, width: Float = 1.5) -> Shape { Shape(Lines, points, stroke: color, width: width) }
+
+pub func box(x: Float, y: Float, w: Float, h: Float, fill: Int, stroke: Int = 0, width: Float = 1.0, radius: Float = 0.0) -> Shape {
+  Shape(Rectangle, [x, y, w, h], fill: fill, stroke: stroke, width: width, radius: radius)
+}
+
+pub func circle(x: Float, y: Float, r: Float, fill: Int, stroke: Int = 0, width: Float = 1.0) -> Shape { Shape(Circle, [x, y, r], fill: fill, stroke: stroke, width: width) }
+
+// A text placed on a canvas: its left top corner at x, y.
+pub struct Label {
+  pub x: Float
+  pub y: Float
+  pub words: String
+  pub color: Int = 0x1C1917FF
+  pub size: Float = 12.0
+  pub bold: Bool = false
+}
+
+// A canvas `width` by `height` CSS pixels with shapes drawn in order, and labels over
+// them. spec as el's ("div.chart#sales").
+pub func canvas(spec: String, width: Float, height: Float, shapes: Array<Shape>, labels: Array<Label> = []) -> Item {
+  let e = elementOf(spec, labels.map(l => Elem(Element("span", style: "position: absolute; left: ${l.x}px; top: ${l.y}px; white-space: nowrap; color: ${hex(l.color)}; font-size: ${l.size}px${if l.bold { "; font-weight: bold" } else { "" }}", children: [Words(l.words)]))))
+  Elem(Element(...e, style: "position: relative; flex-shrink: 0; width: ${width}px; height: ${height}px;${e.style}", shapes: shapes))
+}
+
+// An SVG picture (std/svg) `width` by `height` CSS pixels, keeping its shape in the middle;
+// text is the picture's own, <svg viewBox="0 0 24 24">...</svg>. currentColor in it is the
+// element's color. Nothing is drawn for a text that is no SVG.
+pub func svg(spec: String, width: Float, height: Float, text: String) -> Item {
+  let e = elementOf(spec, [])
+  Elem(Element(...e, style: "flex-shrink: 0; width: ${width}px; height: ${height}px;${e.style}", svg: text))
+}
+
+// A colour as CSS writes it: #rrggbbaa.
+func hex(color: Int) -> String {
+  let digits = "0123456789abcdef".chars()
+  let! out: Array<Char> = []
+  for let i in 0..8 { out.append!(digits.get((color >> ((7 - i) * 4)) & 15)) }
+  "#${String.fromChars(out)}"
+}
+
+// --- building elements (std/ui offers the same under its own name) ---
+
+// An element from "tag.class.other#id" and its children.
+pub func el(spec: String, children: Array<Item>) -> Item { Elem(elementOf(spec, children)) }
+
+// Text.
+pub func text(words: String) -> Item { Words(words) }
+
+// An element holding one text: span("b", "bold words").
+pub func span(spec: String, words: String) -> Item { el(spec, [text(words)]) }
+
+// A text field; spec must give an id ("textarea#prompt"), under which its text is
+// kept. Enter says Submitted(id); Shift-Enter starts a new line.
+//
+// With value the program says what the text is (M544): the field takes it when it differs
+// from the value in the view before, so a view drawn again does not undo what is being
+// typed. Keep the value in the state and follow Changed. Without value the text is the
+// person's, and changes otherwise only by setText.
+pub func field(spec: String, placeholder: String, value: String = unset) -> Item {
+  let e = elementOf(spec, [])
+  Elem(Element(...e, field: true, placeholder: placeholder, value: if value == unset { None } else { Some(value) }))
+}
+
+// Stands for a field without a value; no text a person can type.
+pub let unset = "\u{0}"
+
+// A scroller over content too large to build (M544), 100 000 rows of a sheet: it scrolls
+// over width by height CSS pixels, of which the program builds the part in sight, children,
+// placed with their top left corner at left, top. The program hears where it is scrolled
+// to (Scrolled) and builds the next part; a few rows more than are in sight are seen while
+// it does. spec must give an id.
+pub func virtual(spec: String, width: Float, height: Float, left: Float, top: Float, children: Array<Item>) -> Item {
+  let part = el("div", children).css("position: absolute; left: ${left}px; top: ${top}px")
+  el(spec, [el("div", [part]).css("position: relative; flex-shrink: 0; width: ${width}px; height: ${height}px")]).css("overflow: auto")
+}
+
+// A place another program paints (M544): std/ui draws there the last picture given with
+// setPicture!, or the children until there is one, and hands over what the person does
+// there (OnSurface). spec must give an id.
+pub func surface(spec: String, children: Array<Item>) -> Item { Elem(Element(...elementOf(spec, children), surface: true)) }
+
+// An element from a short form: "div.message.mine#last" (tag, then classes and an id,
+// in any order after the tag; div when it starts with . or #).
+pub func elementOf(spec: String, children: Array<Item>) -> Element {
+  let! tag: Array<Char> = []
+  let! id: Array<Char> = []
+  let! classes: Array<String> = []
+  let! word: Array<Char> = []
+  let! kind = 't'
+  for let c in spec.chars().append('.') {
+    // A blank ends a name as a dot does: what follows is a class ("div.row big" as "div.row.big").
+    if c == '.' || c == '#' || c == ' ' {
+      match kind {
+        't' => { tag = word }
+        '#' => { id = word }
+        _ => { if word.size() > 0 { classes.append!(String.fromChars(word)) } }
+      }
+      kind = if c == ' ' { '.' } else { c }
+      word = []
+    } else {
+      word.append!(c)
+    }
+  }
+  let name = String.fromChars(tag)
+  Element(if name == "" { "div" } else { name }, id: String.fromChars(id), classes: classes, children: children)
+}
+
+impl Item {
+  // The element with an action: a click on it (or on what is inside without an
+  // action of its own) says Clicked(action).
+  pub func on(action: String) -> Item {
+    match self {
+      Elem(let e) => Elem(Element(...e, action: action))
+      _ => self
+    }
+  }
+
+  // The element with an action for the right button (M555), on it or on what is inside: a
+  // press says Clicked(action). Elsewhere the right button does nothing.
+  pub func onMenu(action: String) -> Item {
+    match self {
+      Elem(let e) => Elem(Element(...e, menu: action))
+      _ => self
+    }
+  }
+
+  // The element that can be dragged on (M562), as a slider's track or a canvas: pressing
+  // the left button on it, or on what is inside, says Dragged(action, where), then every
+  // move while the button is down, wherever the mouse goes, and the release, in place of a
+  // click.
+  pub func onDrag(action: String) -> Item {
+    match self {
+      Elem(let e) => Elem(Element(...e, drag: action))
+      _ => self
+    }
+  }
+
+  // The element that hears of the mouse over it (M569), as a chart with a tooltip: with
+  // the mouse on it, or on what is inside, comes Hovered(action, where), when it enters
+  // and at every move, and once more with done when it leaves, also when the element is
+  // gone from under it. Of elements inside each other the innermost hears. It takes
+  // nothing: clicks, selection and :hover are as without it.
+  pub func onHover(action: String) -> Item {
+    match self {
+      Elem(let e) => Elem(Element(...e, hover: action))
+      _ => self
+    }
+  }
+
+  // The element with an action for a double click (M544): the first click says the
+  // element's own action, if any, the second Clicked(action).
+  pub func onDouble(action: String) -> Item {
+    match self {
+      Elem(let e) => Elem(Element(...e, double: action))
+      _ => self
+    }
+  }
+
+  // The field that leaves these keys to the program (KeyPressed, a tool's Key) in place of
+  // acting on them (M544): .keys(["Left", "Right", "Delete"]); names as std/ui.keyName gives
+  // them.
+  pub func keys(names: Array<String>) -> Item {
+    match self {
+      Elem(let e) => Elem(Element(...e, keys: names))
+      _ => self
+    }
+  }
+
+  // The element with declarations added to its inline style.
+  pub func css(declarations: String) -> Item {
+    match self {
+      Elem(let e) => Elem(Element(...e, style: "${e.style};${declarations}"))
+      _ => self
+    }
+  }
+
+  // The element with a class, or several separated by spaces (utility classes, M506:
+  // .cls("px-2.5 py-1 bg-[#f8f6f2]"), which el's "tag.class" cannot hold), when
+  // `enabled` holds.
+  pub func cls(name: String, enabled: Bool = true) -> Item {
+    match self {
+      Elem(let e) when enabled => Elem(Element(...e, classes: e.classes.concat(name.words())))
+      _ => self
+    }
+  }
+
+  // The element with lines drawn behind its children.
+  pub func curves(lines: Array<Curve>) -> Item {
+    match self {
+      Elem(let e) => Elem(Element(...e, curves: e.curves.concat(lines)))
+      _ => self
+    }
+  }
+
+  // The element with a tooltip: shown when the mouse rests on it (M579), gone when the mouse
+  // leaves, a button or a key is pressed, or something scrolls. The class ui-tip styles it.
+  pub func tip(text: String) -> Item {
+    match self {
+      Elem(let e) => Elem(Element(...e, tip: text))
+      _ => self
+    }
+  }
+}

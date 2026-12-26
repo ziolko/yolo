@@ -1,0 +1,502 @@
+// Assignments to local names (SPEC, "Local variables"; decisions M17 and M18).
+// You can assign to a let name from the function body. A closure copies values,
+// so a name it uses must not change after the closure is created:
+//   E0340 a closure uses a name that changes later, or changes it itself,
+//   E0342 assignment to a name that is not a let from the function body.
+// A call of a method with ! in its name (x.method!()) and an argument with ! (f(x!)) count
+// as an assignment to x. Added:
+//   E0343 a method with ! in its name changes nothing,
+//   E0346 the same value changed twice in one call,
+//   E0347 a name declared with let! never changes,
+//   E0365 a struct or array is read for a call before an argument changes what it was
+//         read from: the call would get a copy of all of it (M213).
+// Only a name declared with let! can be changed; a plain let is constant.
+// "Later" is counted in execution order: a defer body runs at the end
+// of its block, and an assignment in the same loop as the closure runs
+// in the next iteration.
+import compiler/ast.{Pos, Expr, FieldInit, Arg, MapEntry, StrPiece, EInt, EFloat, EChar, EStr, EBool, EUnit, EName, EUpper, ESelf, EArray, EMap, EBlock, EMatch, EIf, ELambda, EBinary, EUnary, ECall, EMember, ETry, EReturn, ESpawn, EAwait, EAsync, ECopy, ETest, PieceText, PieceExpr, Arm, Pattern, PWild, PBind, PInt, PChar, PStr, PBool, PVariant, PArray, patternParts, conditionNames, optionalNames, patternBound, Block, Stmt, SLet, SDefer, SFor, SAssign, SSet, SExpr, ForStmt, ForWild, ForBind, ForMatch, Param, FuncDecl, Field, ImplMember, MInit, MFunc, MStatic, Item, IConst, IFunc, IStruct, IEnum, ITrait, IImpl}
+import compiler/diagnostic.{Diagnostic}
+import compiler/resolve.{Program, Source}
+import compiler/check.{isBang, Notes, Use, RSend}
+import compiler/types.{Type, TyCon}
+import compiler/awaits.{touchesIn}
+
+// A let declaration in the function body.
+struct Decl {
+  id: Int           // event number of the declaration; tells apart two names with the same text
+  loops: Int        // how many loops enclose the declaration
+  closures: Int     // how many closures enclose the declaration
+}
+
+enum Binding {
+  Fixed             // parameter, name from a pattern, loop variable
+  Changeable(Decl)  // let! from the function body
+  Plain(Int)        // let without !: constant; the declaration's line number goes into the message
+  Borrowed(Decl)    // parameter with ! or self in a method with !: the new value returns to the caller
+}
+
+// The name a place starts with: x in x.a.b, self in self.field.
+// A value read for a call before its other arguments (Flow.readBefore).
+struct EarlyRead {
+  value: Expr
+  what: String          // "the receiver" or "an argument"
+  root: String
+  pos: Pos
+}
+
+func rootOf(e: Expr) -> Option<String> {
+  match e.kind {
+    EName(let name) => Some(name)
+    ESelf => Some("self")
+    EMember(let inner, _, _) => rootOf(inner)
+    _ => None
+  }
+}
+
+// A place in a function: visible names and the loops and closures enclosing it.
+struct Scope {
+  names: Map<String, Binding>
+  loops: Array<Int>   // numbers of the enclosing loops, from the outermost
+  closures: Int
+}
+
+// A closure used a let name from outside itself.
+struct Capture {
+  decl: Decl
+  name: String
+  pos: Pos
+  at: Int             // event number
+  loops: Array<Int>
+}
+
+// An assignment to a let name.
+struct Change {
+  decl: Int
+  line: Int
+  at: Int
+  loops: Array<Int>
+}
+
+// A let! declaration that must be changed at least once.
+struct Declared {
+  id: Int
+  name: String
+  pos: Pos
+}
+
+// A defer body postponed to the end of the block, together with the place where it stands.
+struct Deferred {
+  body: Block
+  scope: Scope
+}
+
+// Whether the assignment runs after the closure is created.
+func changesLater(change: Change, capture: Capture) -> Bool {
+  let sameLoop = match capture.loops.at(capture.decl.loops), change.loops.at(capture.decl.loops) {
+    Some(let a), Some(let b) => a == b
+    _, _ => false
+  }
+  change.decl == capture.decl.id && (change.at > capture.at || sameLoop)
+}
+
+func fixed(names: Map<String, Binding>, added: Array<String>) -> Map<String, Binding> {
+  let! all = names
+  for let name in added { all.set!(name, Fixed) }
+  all
+}
+
+func patternNames(p: Pattern, names: Map<String, Binding>) -> Map<String, Binding> {
+  match p {
+    PBind(let name) => names.set(name, Fixed)
+    PVariant(_, _, _, _) | PArray(_, _, _, _) => {
+      let! all = names
+      for let item in patternParts(p) { all = patternNames(item, all) }
+      all
+    }
+    PWild | PInt(_) | PChar(_) | PStr(_) | PBool(_) => names
+  }
+}
+
+// Events of one function in execution order and the errors found.
+// Each method returns a new value with its own appended.
+struct Flow {
+  next: Int
+  captures: List<Capture>
+  changes: List<Change>
+  diags: List<Diagnostic>
+  file: String
+  selfChanges: Int      // how many times the function changes self
+  declared: List<Declared>
+  sends: Set<Int>       // calls through Actor<T>: a message does not change the name
+  types: Map<Int, Type> = mapOf([])   // of expressions, from the checker
+  structs: Set<String> = setOf([])    // keys of struct types
+}
+
+impl Flow {
+  func fail(code: String, message: String, pos: Pos) -> Flow {
+    Flow(...self, diags: self.diags.append(Diagnostic(code, message, self.file, pos.line, pos.column)))
+  }
+
+  // A rejected attempt at a change is also a change: let! does not get a second E0347 error.
+  func attempted(decl: Decl) -> Flow {
+    let! kept: List<Declared> = Empty
+    for let one in Array.fromList(self.declared) {
+      if one.id != decl.id { kept.append!(one) }
+    }
+    Flow(...self, declared: kept)
+  }
+
+  func name(text: String, pos: Pos, scope: Scope) -> Flow {
+    match scope.names.find(text) {
+      Some(Changeable(let decl)) | Some(Borrowed(let decl)) when scope.closures > decl.closures => {
+        Flow(...self, next: self.next + 1, captures: self.captures.append(Capture(decl, text, pos, self.next, scope.loops)))
+      }
+      _ => self
+    }
+  }
+
+  func assign(text: String, pos: Pos, scope: Scope) -> Flow {
+    match scope.names.find(text) {
+      Some(Changeable(let decl)) => if scope.closures > decl.closures {
+        self.fail("E0340", "a closure cannot change ${text}: it is a name from outside the closure, and the closure has only its value", pos).attempted(decl)
+      } else {
+        Flow(...self, next: self.next + 1, changes: self.changes.append(Change(decl.id, pos.line, self.next, scope.loops)))
+      }
+      Some(Borrowed(let decl)) => match {
+        when scope.closures > decl.closures => self.fail("E0340", "a closure cannot change ${text}: it is a name from outside the closure, and the closure has only its value", pos)
+        _ => {
+          let own = match text { "self" => 1, _ => 0 }
+          Flow(...self, next: self.next + 1, changes: self.changes.append(Change(decl.id, pos.line, self.next, scope.loops)), selfChanges: self.selfChanges + own)
+        }
+      }
+      Some(Plain(let line)) => self.fail("E0342", "${text} is constant: to change it, declare it with let! (line ${line})", pos)
+      _ => self.fail("E0342", "cannot assign to ${text}: you can assign to a let name from the body of this function or to a self.field", pos)
+    }
+  }
+
+  // In-place update of a value: a call of a method with ! or an argument with !.
+  func mutate(place: Expr, scope: Scope) -> Flow {
+    let root = rootOf(place) ?? ""
+    match scope.names.find(root) {
+      Some(Changeable(let decl)) | Some(Borrowed(let decl)) => match {
+        when scope.closures > decl.closures => self.fail("E0340", "a closure cannot change ${root}: it is a name from outside the closure, and the closure has only its value", place.pos).attempted(decl)
+        _ => {
+          let own = match root { "self" => 1, _ => 0 }
+          Flow(...self, next: self.next + 1, changes: self.changes.append(Change(decl.id, place.pos.line, self.next, scope.loops)), selfChanges: self.selfChanges + own)
+        }
+      }
+      Some(Plain(let line)) => self.fail("E0342", "${root} is constant: to change it, declare it with let! (line ${line})", place.pos)
+      _ => match root {
+        "" => self.fail("E0342", "a method with ! changes the value it is called on, and the result of the expression has no name: store it in a let first", place.pos)
+        "self" => self.fail("E0342", "self changes only in a method with ! in its name or in init", place.pos)
+        _ => self.fail("E0342", "${root} cannot be changed: you can change a let name from the body of this function, a parameter with ! or an own field", place.pos)
+      }
+    }
+  }
+
+  // Assignment self.field = value.
+  func fieldChange(pos: Pos, scope: Scope) -> Flow {
+    match scope.names.find("self") {
+      Some(Borrowed(let decl)) => if scope.closures > decl.closures {
+        self.fail("E0340", "a closure cannot change self: it has only its value", pos)
+      } else {
+        Flow(...self, next: self.next + 1, changes: self.changes.append(Change(decl.id, pos.line, self.next, scope.loops)), selfChanges: self.selfChanges + 1)
+      }
+      _ => self
+    }
+  }
+
+  func call(callee: Expr, args: Array<Arg>, scope: Scope) -> Flow {
+    let receiver = match callee.kind {
+      EMember(let target, let name, _) when isBang(name) && !self.sends.contains(callee.id) => [target]
+      _ => []
+    }
+    let places = receiver.concat(args.filter(arg => arg.isMut).map(arg => arg.value))
+    let roots = places.map(place => rootOf(place) ?? "")
+    let twice = roots.enumerate().any(entry => entry.item != "" && roots.slice(0, entry.index).any(earlier => earlier == entry.item))
+    let! flow = self.expr(callee, scope).exprs(args.map(arg => arg.value), scope)
+    for let place in places { flow = flow.mutate(place, scope) }
+    match twice, self.readBefore(callee, args) {
+      true, _ => flow.fail("E0346", "the same value is changed twice in one call", callee.pos)
+      _, Some(let read) => {
+        let changer = if read.what == "the receiver" { "an argument" } else { "a later argument" }
+        flow.fail("E0365", "${read.what} is read from ${read.root} before ${changer} changes ${read.root}, so the call would get a copy of all of it; give that argument a name first (let x = ...) and pass the name", read.pos)
+      }
+      _, None => flow
+    }
+  }
+
+  // A struct or array read for the call before an argument that changes what it was read
+  // from (E0365): the receiver of a method without ! and the ordinary arguments are
+  // computed in order, and a value computed earlier must not see a later change, so it
+  // gets the shared flag and the change copies it whole, as self.get(self.name!(x)) copied
+  // a whole engine (Rust refuses such a call too: E0502).
+  func readBefore(callee: Expr, args: Array<Arg>) -> Option<EarlyRead> {
+    let receiver = match callee.kind {
+      EMember(let target, let name, _) when !isBang(name) && !self.sends.contains(callee.id) => [EarlyRead(target, "the receiver", "", target.pos)]
+      _ => []
+    }
+    let reads = receiver.concat(args.filter(arg => !arg.isMut).map(arg => EarlyRead(arg.value, "an argument", "", arg.value.pos)))
+    let! found: Option<EarlyRead> = None
+    for let read in reads while found == None {
+      let root = rootOf(read.value) ?? ""
+      let from = if read.what == "the receiver" { 0 } else { (args.indexWhere(arg => arg.value.id == read.value.id) ?? args.size()) + 1 }
+      let later = args.slice(from.min(args.size()), args.size())
+      let changed = later.any(arg => (arg.isMut && rootOf(arg.value) == Some(root)) || touchesIn(arg.value, root))
+      if root != "" && changed && self.copiedWhole(read.value) { found = Some(EarlyRead(...read, root: root)) }
+    }
+    found
+  }
+
+  // Whether a value is one the shared flag makes a change copy: a struct or an array.
+  func copiedWhole(e: Expr) -> Bool {
+    match self.types.find(e.id) {
+      Some(TyCon(let key, _)) => key == ":Array" || key == ":Vector" || self.structs.contains(key)
+      _ => false
+    }
+  }
+
+  func exprs(list: Array<Expr>, scope: Scope) -> Flow {
+    let! flow = self
+    for let e in list { flow = flow.expr(e, scope) }
+    flow
+  }
+
+  func optional(e: Option<Expr>, scope: Scope) -> Flow {
+    match e {
+      Some(let found) => self.expr(found, scope)
+      None => self
+    }
+  }
+
+  func expr(e: Expr, scope: Scope) -> Flow {
+    match e.kind {
+      EInt(_) | EFloat(_) | EChar(_) | EBool(_) | EUnit | EUpper(_) => self
+      ESelf => self.name("self", e.pos, scope)
+      EName(let name) => self.name(name, e.pos, scope)
+      EStr(let pieces) => {
+        let! flow = self
+        for let piece in pieces {
+          match piece {
+            PieceExpr(let inner) => { flow = flow.expr(inner, scope) }
+            PieceText(_) => {}
+          }
+        }
+        flow
+      }
+      EArray(let items) => self.exprs(items, scope)
+      EMap(let entries) => {
+        let! flow = self
+        for let entry in entries { flow = flow.expr(entry.key, scope).expr(entry.value, scope) }
+        flow
+      }
+      EBlock(let block) => self.block(block, scope)
+      EMatch(let subjects, let arms) => {
+        let! flow = self.exprs(subjects, scope)
+        for let arm in arms { flow = flow.arm(arm, scope) }
+        flow
+      }
+      EIf(let condition, let then, let other) => self.expr(condition, scope).block(then, Scope(...scope, names: fixed(scope.names, conditionNames(condition)))).optional(other, scope)
+      ELambda(let params, let changed, let body) => {
+        // A closure parameter with ! is a name in its body that may be changed.
+        let! names = fixed(scope.names, params)
+        let! flow = self
+        for let name in changed {
+          names.set!(name, Borrowed(Decl(flow.next, 0, scope.closures + 1)))
+          flow = Flow(...flow, next: flow.next + 1)
+        }
+        flow.expr(body, Scope(names, scope.loops, scope.closures + 1))
+      }
+      // The right side of && sees the names of tests on the left (M149).
+      EBinary("&&", let left, let right) => self.expr(left, scope).expr(right, Scope(...scope, names: fixed(scope.names, conditionNames(left))))
+      EBinary(_, let left, let right) => self.expr(left, scope).expr(right, scope)
+      ETest(let subject, _) => self.expr(subject, scope)
+      EUnary(_, let inner) | ETry(let inner) | EReturn(let inner) | ESpawn(let inner, None) | EAwait(let inner) | EAsync(let inner) => self.expr(inner, scope)
+      ESpawn(let inner, Some(let pool)) => {
+        self.expr(inner, scope)
+        self.expr(pool, scope)
+      }
+      EMember(let object, _, _) => self.expr(object, scope)
+      ECall(let callee, _, let args) => self.call(callee, args, scope)
+      ECopy(let callee, _, let base, let fields) => self.expr(callee, scope).expr(base, scope).exprs(fields.map(field => field.value), scope)
+    }
+  }
+
+  // All alternatives of an arm bind the same names, so the first one is enough.
+  func arm(one: Arm, scope: Scope) -> Flow {
+    let! names = scope.names
+    for let p in one.alternatives.get(0) { names = patternNames(p, names) }
+    let inner = Scope(...scope, names: names)
+    self.optional(one.guard, inner).expr(one.body, Scope(...inner, names: fixed(names, optionalNames(one.guard))))
+  }
+
+  // The source and the range end are computed once, before the loop; the condition and the body in every iteration.
+  func forStmt(loop: ForStmt, scope: Scope) -> Flow {
+    let end = match loop.range {
+      Some(let range) => range.end
+      None => None
+    }
+    let before = self.expr(loop.source, scope).optional(end, scope)
+    let bound = match loop.pattern {
+      ForWild => []
+      ForBind(let name) => [name]
+      ForMatch(let p) => patternBound(p)
+    }
+    let inner = Scope(fixed(scope.names, bound), scope.loops.append(before.next), scope.closures)
+    Flow(...before, next: before.next + 1).optional(loop.condition, inner).block(loop.body, Scope(...inner, names: fixed(inner.names, optionalNames(loop.condition))))
+  }
+
+  func block(body: Block, outer: Scope) -> Flow {
+    let! flow = self
+    let! scope = outer
+    let! deferred: Array<Deferred> = []
+    for let stmt in body.stmts {
+      match stmt {
+        SLet(let decl) => {
+          flow = flow.expr(decl.value, scope)
+          let binding = if decl.changes {
+            Changeable(Decl(flow.next, scope.loops.size(), scope.closures))
+          } else {
+            Plain(decl.pos.line)
+          }
+          let declared = if decl.changes {
+            flow.declared.append(Declared(flow.next, decl.name, decl.pos))
+          } else {
+            flow.declared
+          }
+          scope = Scope(...scope, names: scope.names.set(decl.name, binding))
+          flow = Flow(...flow, next: flow.next + 1, declared: declared)
+        }
+        SDefer(let inner, _) => { deferred = [Deferred(inner, scope)].concat(deferred) }
+        SFor(let loop) => { flow = flow.forStmt(loop, scope) }
+        SAssign(_, _, let value, let pos) => { flow = flow.expr(value, scope).fieldChange(pos, scope) }
+        SSet(let name, _, let value, let pos) => { flow = flow.expr(value, scope).assign(name, pos, scope) }
+        SExpr(let e) => { flow = flow.expr(e, scope) }
+      }
+    }
+    // Defer bodies run on exit from the block, the last one first.
+    for let one in deferred { flow = flow.block(one.body, one.scope) }
+    flow
+  }
+
+  // End of the function: closures whose name changes after they are created.
+  func settle() -> Flow {
+    let changes = Array.fromList(self.changes)
+    let! flow = Flow(...self, captures: Empty, changes: Empty, selfChanges: 0, declared: Empty)
+    for let one in Array.fromList(self.declared) {
+      if !changes.any(change => change.decl == one.id) {
+        flow = flow.fail("E0347", "${one.name} is declared with let!, but never changes: use let", one.pos)
+      }
+    }
+    for let capture in Array.fromList(self.captures) {
+      match changes.filter(change => changesLater(change, capture)).at(0) {
+        Some(let change) => {
+          flow = flow.fail("E0340", "the closure uses ${capture.name}, and ${capture.name} changes later (line ${change.line}): copy the value to a separate let before the closure", capture.pos)
+        }
+        None => {}
+      }
+    }
+    flow
+  }
+
+  // Function body; names are the names known before the parameters (self in a method with !).
+  func body(params: Array<Param>, body: Block, names: Map<String, Binding>) -> Flow {
+    let! all = names
+    let! flow = self
+    for let param in params {
+      all.set!(param.name, if param.isMut { Borrowed(Decl(flow.next, 0, 0)) } else { Fixed })
+      flow = Flow(...flow, next: flow.next + 1)
+    }
+    flow.block(body, Scope(all, [], 0))
+  }
+
+  func function(params: Array<Param>, body: Block) -> Flow {
+    self.body(params, body, mapOf([])).settle()
+  }
+
+  func optFunction(decl: FuncDecl) -> Flow {
+    match decl.body {
+      Some(let body) => self.function(decl.params, body)
+      None => self
+    }
+  }
+
+  // self in a method with ! and in init is a value updated in place.
+  func withSelf() -> Map<String, Binding> {
+    ["self": Borrowed(Decl(self.next, 0, 0))]
+  }
+
+  func method(decl: FuncDecl, body: Block, fromTrait: Bool) -> Flow {
+    match {
+      when isBang(decl.name) => {
+        let walked = Flow(...self, next: self.next + 1).body(decl.params, body, self.withSelf())
+        if walked.selfChanges == 0 && !fromTrait {
+          walked.fail("E0343", "method ${decl.name} has ! in its name, but changes nothing in self: remove ! from the name", decl.pos).settle()
+        } else {
+          walked.settle()
+        }
+      }
+      _ => self.function(decl.params, body)
+    }
+  }
+
+  func member(one: ImplMember, fromTrait: Bool) -> Flow {
+    match one {
+      MInit(let params, let body, _) => Flow(...self, next: self.next + 1).body(params, body, self.withSelf()).settle()
+      MStatic(let f) => self.optFunction(f)
+      MFunc(let f) => match f.body {
+        Some(let body) => self.method(f, body, fromTrait)
+        None => self
+      }
+    }
+  }
+
+  func value(e: Expr) -> Flow {
+    self.expr(e, Scope(mapOf([]), [], 0)).settle()
+  }
+
+  func item(one: Item) -> Flow {
+    match one {
+      IFunc(_, let decl) => self.optFunction(decl)
+      IConst(_, let decl) => self.value(decl.value)
+      IStruct(_, let decl) => {
+        let! flow = self
+        for let field in decl.fields {
+          match field.default {
+            Some(let e) => { flow = flow.value(e) }
+            None => {}
+          }
+        }
+        flow
+      }
+      IImpl(let decl) => {
+        let! flow = self
+        for let member in decl.members { flow = flow.member(member, decl.traitRef != None) }
+        flow
+      }
+      IEnum(_, _) | ITrait(_, _) => self
+    }
+  }
+}
+
+pub func checkFlow(program: Program, notes: Map<String, Notes>) -> Result<Unit, Array<Diagnostic>> {
+  let! diags: List<Diagnostic> = Empty
+  for let source in program.sources {
+    let! sends: Set<Int> = setOf([])
+    for let ref in notes.get(source.path, default: Notes(mapOf([]), mapOf([]), mapOf([]), mapOf([]), setOf([]))).refs.entries() {
+      match ref.value {
+        RSend(_, _) => { sends.add!(ref.key) }
+        _ => {}
+      }
+    }
+    let types = notes.get(source.path, default: Notes(mapOf([]), mapOf([]), mapOf([]), mapOf([]), setOf([]))).types
+    let! flow = Flow(...Flow(0, Empty, Empty, diags, source.file, 0, Empty, sends), types: types, structs: setOf(program.fields.keys()))
+    for let item in source.ast.items { flow = flow.item(item) }
+    diags = flow.diags
+  }
+  if diags.isEmpty() {
+    Ok(())
+  } else {
+    Err(Array.fromList(diags))
+  }
+}

@@ -1,0 +1,144 @@
+// Paths as strings (M119). POSIX only: the separator is "/". Every function works on
+// the text alone and never touches the disk, so symbolic links are not resolved.
+//
+// join always appends: join("/srv", "/etc") is "/srv/etc", so a path given by a
+// user cannot replace the base (in Rust and Python's pathlib it would). When an
+// absolute path should win, use resolve.
+
+// Components of the path without empty ones and ".": "/usr//lib/./x" gives
+// ["/", "usr", "lib", "x"]; an absolute path starts with "/". ".." stays.
+pub func parts(path: String) -> Array<String> {
+  let! found: Array<String> = []
+  if isAbsolute(path) { found.append!("/") }
+  for let part in path.split("/") {
+    if part != "" && part != "." { found.append!(part) }
+  }
+  found
+}
+
+// Whether the path starts with "/".
+pub func isAbsolute(path: String) -> Bool { path.startsWith("/") }
+
+// part appended to base with one "/" between them; slashes at the start of part do not
+// make it absolute. An empty base gives part, an empty part gives base.
+//   path.join("a/b", "c.txt")   // "a/b/c.txt"
+pub func join(base: String, part: String) -> String {
+  let tail = withoutLeading(part)
+  match {
+    when base == "" => part
+    when tail == "" => base
+    when base.endsWith("/") => "${base}${tail}"
+    _ => "${base}/${tail}"
+  }
+}
+
+// path when it is absolute, otherwise path joined to base.
+//   path.resolve(env.currentDir(), given)
+pub func resolve(base: String, path: String) -> String {
+  if isAbsolute(path) { path } else { join(base, path) }
+}
+
+// The last component: "/usr/lib/libc.so.6" gives "libc.so.6", "dir/" gives "dir";
+// "/" and "" give "".
+pub func name(path: String) -> String {
+  let cs = withoutTrailing(path).chars()
+  let start = lastSlash(cs) + 1
+  String.fromChars(cs.slice(start, cs.size()))
+}
+
+// The path without its last component: "/usr/lib/" gives "/usr", "/file" and "/" give
+// "/", a name without a directory gives ".".
+pub func parent(path: String) -> String {
+  let cs = withoutTrailing(path).chars()
+  let at = lastSlash(cs)
+  match {
+    when at < 0 => if isAbsolute(path) { "/" } else { "." }
+    _ => {
+      let head = withoutTrailing(String.fromChars(cs.slice(0, at)))
+      match head { "" => "/", _ => head }
+    }
+  }
+}
+
+// The extension of the name with its dot: "archive.tar.gz" gives ".gz". A dot at the
+// start of the name does not begin an extension: ".bashrc" gives "" (as in Node,
+// Python and Elixir). stem(path) + ext(path) == name(path).
+pub func ext(path: String) -> String {
+  let cs = name(path).chars()
+  let at = extStart(cs)
+  String.fromChars(cs.slice(at, cs.size()))
+}
+
+// The name without its extension: "archive.tar.gz" gives "archive.tar".
+pub func stem(path: String) -> String {
+  let cs = name(path).chars()
+  String.fromChars(cs.slice(0, extStart(cs)))
+}
+
+// The path with the extension of its name replaced by extension, which is "" (removes
+// the extension) or starts with a dot.
+//   path.withExt("notes.txt", ".md")   // "notes.md"
+pub func withExt(path: String, extension: String) -> String {
+  if extension != "" && !extension.startsWith(".") { panic("path.withExt: the extension must start with a dot, got \"${extension}\"") }
+  let base = withoutTrailing(path)
+  let cs = base.chars()
+  let cut = cs.size() - ext(base).chars().size()
+  "${String.fromChars(cs.slice(0, cut))}${extension}"
+}
+
+// The path without "." components, doubled slashes and a slash at the end, with each
+// ".." removing the component before it (like Go's Clean). ".." at the start of a
+// relative path stays; after "/" it is dropped. An empty result is ".".
+//   path.normalize("a/./b/../c//d/")   // "a/c/d"
+pub func normalize(path: String) -> String {
+  let absolute = isAbsolute(path)
+  let! kept: Array<String> = []
+  for let part in path.split("/") {
+    match {
+      when part == ".." => {
+        match {
+          when kept.size() > 0 && kept.at(kept.size() - 1) != Some("..") => { kept = kept.slice(0, kept.size() - 1) }
+          when !absolute => kept.append!(part)
+          _ => {}
+        }
+      }
+      when part != "" && part != "." => kept.append!(part)
+      _ => {}
+    }
+  }
+  let body = kept.join("/")
+  match { when absolute => "/${body}", when body == "" => ".", _ => body }
+}
+
+func withoutLeading(text: String) -> String {
+  let cs = text.chars()
+  let! start = 0
+  while start < cs.size() && cs.at(start) == Some('/') { start = start + 1 }
+  String.fromChars(cs.slice(start, cs.size()))
+}
+
+// Without slashes at the end, but "/" stays "/".
+func withoutTrailing(text: String) -> String {
+  let cs = text.chars()
+  let! end = cs.size()
+  while end > 1 && cs.at(end - 1) == Some('/') { end = end - 1 }
+  String.fromChars(cs.slice(0, end))
+}
+
+// Index of the last "/", -1 when there is none.
+func lastSlash(cs: Array<Char>) -> Int {
+  let! found = -1
+  for let i in 0..cs.size() {
+    if cs.at(i) == Some('/') { found = i }
+  }
+  found
+}
+
+// Index where the extension of the name starts; the size of the name when there is none.
+func extStart(cs: Array<Char>) -> Int {
+  let! found = cs.size()
+  for let i in 1..cs.size() {
+    if cs.at(i) == Some('.') { found = i }
+  }
+  found
+}

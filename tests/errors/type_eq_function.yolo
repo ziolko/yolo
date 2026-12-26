@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let f: (Int) -> Int = x => x
+  print(f == f)
+}

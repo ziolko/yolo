@@ -1,0 +1,99 @@
+// YOLO: the person's own small tools, written by an AI agent in YOLO and run on
+// this computer under the tool sandbox. Tools are listed on the left;
+// the agent builds the one chosen (over the Agent Client Protocol); Run starts it under
+// the JIT, and what it asks for (a folder, a site, a program) is asked of the person,
+// whose answers are remembered (workshop/store). A tool can be published in a Git
+// repository and added from one (workshop/git).
+//
+//   YOLO [--home DIR] [--agent "COMMAND"]   the window; tools in DIR (~/YOLO, workshop/place)
+//   YOLO ... --script FILE [--pick DIR]     headless, driven by a script (tests): a
+//                                               folder asked for is DIR, not a picker
+//
+// The agent is the one the person chose: Claude Code, Codex or Antigravity (workshop/agents),
+// where YOLO finds it or where YOLO_CLAUDE, YOLO_CODEX or YOLO_ANTIGRAVITY says; unless --agent
+// or the YOLO_AGENT variable gives the command of another, one that speaks the Agent Client
+// Protocol.
+
+import std/env
+import std/fs
+import std/process
+import std/ui
+import workshop/app.{Front, appOf}
+import workshop/place.{Place}
+import workshop/sharing.{Sharer}
+import workshop/store
+import workshop/view.{styles}
+import workshop/scripted
+import workshop/input.{Run}
+import workshop/session.{Session, Options}
+import workshop/agents
+
+
+pub async func main() -> Unit {
+  let args = env.args()
+  let! options = Options(await place.homeOf(env.homeDir() ?? "."), env.get("YOLO_AGENT") ?? "")
+  let! i = 0
+  while i < args.size() {
+    let value = args.at(i + 1) ?? ""
+    match args.get(i) {
+      "--home" => { options = Options(...options, home: value) }
+      "--agent" => { options = Options(...options, agent: value) }
+      "--script" => { options = Options(...options, script: Some(value)) }
+      "--pick" => { options = Options(...options, pick: value) }
+      "--picture" => { options = Options(...options, picture: value) }
+      _ => {
+        print("usage: YOLO [--home DIR] [--agent \"COMMAND\"] [--script FILE [--pick DIR] [--picture FILE]]")
+        return
+      }
+    }
+    i += 2
+  }
+  let script = match options.script {
+    Some(let file) => match await fs.read(file) {
+      Ok(let bytes) => Some(scripted.linesOf(String.fromUtf8(bytes) ?? ""))
+      Err(let problem) => {
+        print("YOLO: ${file}: ${problem}")
+        return
+      }
+    }
+    None => None
+  }
+  await run(options, await place.placeOf(env.executable()), script)
+}
+
+async func run(options: Options, at: Place, script: Option<Array<String>>) -> Unit {
+  let home = options.home
+  let tools = await store.load(home)
+  let opened = match script {
+    Some(_) => await ui.headless(1280, 820, 2, styles())
+    None => await ui.open("YOLO", 1280, 820, styles())
+  }
+  let! screen = match opened {
+    Ok(let u) => u
+    Err(let problem) => {
+      print("YOLO: ${problem}")
+      process.exit(1)
+      return
+    }
+  }
+  match screen.window, await fs.read(at.icon) {
+    Some(let w), Ok(let png) => w.setIcon(png)
+    _, _ => {}
+  }
+  let! app = appOf(home, at, tools)
+  app.show!(await store.grantsOf(home, app.current))
+  let settings = await store.settingsOf(home)
+  app.autoSet!(settings.auto)
+  app.chatAutoSet!(settings.chatAuto)
+  app.narrowSet!(settings.narrow)
+  app.wishesSet!(settings.wishes)
+  if options.agent == "" { app.agentSet!(agents.byId(settings.agent)) } else { app.agentGiven!(agents.other(options.agent)) }
+  screen.focusOn!("prompt")
+  let made = await fs.createDir(home)
+  let sharer = Sharer(home, at.version)
+  // The tool open at the start runs in the first turn.
+  let! session = Session(options, at, home, script, Front(app, screen), sharer, kept: settings.agent, starting: [Run(app.current)], commands: script ?? [])
+  await session.begin!()
+  await session.serve!()
+  process.exit(0)
+}

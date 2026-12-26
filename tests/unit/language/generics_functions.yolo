@@ -1,0 +1,40 @@
+// generic functions and methods; an explicit type argument when it does not follow from context
+import std/test.{expect}
+
+func identity<T>(x: T) -> T { x }
+
+func pick<T>(flag: Bool, a: T, b: T) -> T {
+  if flag {
+    a
+  } else {
+    b
+  }
+}
+
+struct Two<A> { first: A, second: A }
+
+func mapTwo<A, B>(p: Two<A>, f: (A) -> B) -> Two<B> { Two<B>(f(p.first), f(p.second)) }
+
+func none<T>() -> Option<T> { None }
+
+struct Box<T> { value: T }
+
+impl<T> Box<T> {
+  func map<U>(f: (T) -> U) -> Box<U> { Box<U>(f(self.value)) }
+  func get() -> T { self.value }
+}
+
+test "generic functions take their type from the arguments" {
+  expect(identity(5) == 5)
+  expect(identity("text") == "text")
+  expect(pick(false, 1, 2) == 2)
+  let lens: Two<Int> = mapTwo(Two<String>("ab", "cde"), s => s.chars().size())
+  expect(lens.first == 2)
+  expect(lens.second == 3)
+}
+
+test "an explicit type argument when the context does not give it" {
+  expect(none<Int>() == None)
+  let b = Box<Int>(20)
+  expect(b.map<String>(n => "value ${n + 1}").get() == "value 21")
+}

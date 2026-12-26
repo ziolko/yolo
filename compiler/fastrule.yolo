@@ -1,0 +1,959 @@
+// The rules of one holder (M342, M352). A fast struct and a Vector have one holder at
+// a time, so the compiler writes through them in place with no test of a shared flag
+// (lower.yolo: isFast, flagged). So does any value whose type holds one, such as
+// Option<Code> or Array<Code>. These rules keep a second holder out:
+//   E0410 a fast value is only read through: its fields, its methods, an argument (a
+//         borrow for the call, with or without !). Where a value is kept (a let, a
+//         field, a result, a collection, a message), it must be a new one: a call's
+//         result, a constructor, or a local read for the last time, which hands its
+//         value over (M66). A field of self may be taken (let x = self.field) when the
+//         same block gives it a new value (self.field = ...) before self is used again:
+//         nothing between uses self, ?, await or defer. Names a pattern binds are
+//         borrowed, as parameters are. get, at, first and last of an Array or a Vector
+//         give a read through, not a new value.
+//   E0411 a closure holds a fast value it did not make: it may outlive the holder.
+//   E0412 a generic function or method gets a fast type for a type parameter only when
+//         its body keeps one holder of that parameter's values: the body is checked as
+//         if the parameter were a fast struct (its summary, computed once and only for
+//         parameters some call gives a fast type). The methods of Array and Vector that
+//         are built in or known are not summarized: get, at, first, last and size read,
+//         append! and set! take their value over, pop! and dropLast! hand one out; any
+//         other built-in one copies the elements. A trait object never holds a fast value.
+//   E0413 only a fast struct has a field of a fast type: an ordinary struct is shared
+//         freely, and its holders would share the field.
+//   E0414 one call does not both change a fast value and read it: the read would see
+//         the change, which an ordinary value hides by copying. Nor does it read one
+//         and then await: during the wait other messages may change the actor's state.
+//         Nor does a loop over a fast value change it in its body.
+import compiler/ast.{Pos, Expr, Field, EInt, EFloat, EChar, EStr, EBool, EUnit, EName, EUpper, ESelf, EArray, EMap, EBlock, EMatch, EIf, ELambda, EBinary, EUnary, ECall, EMember, ETry, EReturn, ESpawn, EAwait, EAsync, ECopy, ETest, PieceExpr, PieceText, Block, FieldInit, Stmt, SLet, SDefer, SFor, SAssign, SSet, SExpr, Arg, FuncDecl, MFunc, MStatic, MInit, IImpl, IFunc, IStruct, IEnum, IConst, Item, Pattern, PBind, patternParts, ForBind, ForMatch, ForWild}
+import compiler/resolve.{Program}
+import compiler/types.{Decls, Type, TyCon, TyFunc, TyParam, FuncSig, substitute}
+import compiler/check.{Notes, Use, RFunc, RStatic, RBound, RMethod, RSend, RStruct, RVariant}
+import compiler/diagnostic.{Diagnostic}
+import compiler/awaits.{overlaps, touchesPathBlock, pathOf}
+import compiler/lastuse.{lastReads}
+import compiler/lower.{matchType, keyOf}
+
+pub func checkFast(program: Program, decls: Decls, notes: Map<String, Notes>) -> Array<Diagnostic> {
+  let fast: Set<String> = setOf(decls.structs.entries().filter(entry => entry.value.isFast).map(entry => entry.key)).add(":Vector")
+  let bodies = callables(program, decls)
+  // Summaries (E0412): "callable|parameter" -> why the body keeps a second holder of
+  // the parameter's values, "" when it does not. A round checks the program and the
+  // summaries some call needs, with the table of the round before; it starts with
+  // every summary clean and ends when nothing changes.
+  let! table: Map<String, String> = mapOf([])
+  let! needed: Set<String> = setOf([])
+  let! out: Array<Diagnostic> = []
+  let! settled = false
+  while !settled {
+    let found = programFast(program, decls, notes, fast, table)
+    let! next: Map<String, String> = mapOf([])
+    let! more = needed.addAll(found.filter(one => one.code == "need").map(one => one.message))
+    let! queue = more.toArray()
+    let! at = 0
+    while at < queue.size() {
+      let key = queue.get(at)
+      at += 1
+      let parts = key.split("|")
+      let summary = match bodies.find(parts.get(0)) {
+        Some(let home) => {
+          let rule = FastRule(home.file, fast, setOf([parts.get(1)]), notes.get(home.path, default: noNotes()), decls, table)
+          rule.function(home.decl)
+        }
+        None => [Diagnostic("E0412", "it has no body to check", "", 0, 0)]
+      }
+      let wrong = summary.filter(one => one.code != "need")
+      // Once unsafe, a summary keeps its first reason: reasons quote each other, and
+      // around a cycle of calls they would grow without end.
+      next.set!(key, match table.find(key), wrong.at(0) {
+        Some(let before), _ when before != "" => before
+        _, Some(let first) => "${first.file}:${first.line}: ${first.message}"
+        _, None => ""
+      })
+      for let one in summary {
+        if one.code == "need" && !more.contains(one.message) {
+          more = more.add(one.message)
+          queue.append!(one.message)
+        }
+      }
+    }
+    let before = table
+    settled = more.size() == needed.size() && next.size() == before.size() && next.entries().all(entry => before.find(entry.key) == Some(entry.value))
+    table = next
+    needed = more
+    out = found.filter(one => one.code != "need")
+  }
+  out
+}
+
+func noNotes() -> Notes { Notes(mapOf([]), mapOf([]), mapOf([]), mapOf([]), setOf([])) }
+
+// The rules on every function of the program, with the summaries in table.
+func programFast(program: Program, decls: Decls, notes: Map<String, Notes>, fast: Set<String>, table: Map<String, String>) -> Array<Diagnostic> {
+  let! out: Array<Diagnostic> = []
+  for let source in program.sources {
+    let rule = FastRule(source.file, fast, setOf([]), notes.get(source.path, default: noNotes()), decls, table)
+    for let item in source.ast.items {
+      out = out.concat(match item {
+        IFunc(_, let decl) => rule.function(decl)
+        IImpl(let decl) => decl.members.flatMap(member => match member {
+          MFunc(let decl) => rule.function(decl)
+          MStatic(let decl) => rule.function(decl)
+          MInit(_, let body, _) => rule.block(body, Keep, Outside, [])
+        })
+        IStruct(_, let decl) when !decl.isFast => match decls.structs.find("${source.path}:${decl.name}") {
+          Some(let info) => Array.zip(decl.fields, info.fields).filter(pair => holds(fast, setOf([]), pair.right.type)).flatMap(pair => rule.wrong("E0413", pair.left.pos, "${decl.name}.${pair.left.name} holds a fast struct or a Vector: only a fast struct has such a field"))
+          None => []
+        }
+        IEnum(_, let decl) => match decls.enums.find("${source.path}:${decl.name}") {
+          Some(let info) when info.variants.any(variant => variant.types.any(t => holds(fast, setOf([]), t))) => rule.wrong("E0413", decl.pos, "${decl.name} holds a fast struct or a Vector: only a fast struct has such a field")
+          _ => []
+        }
+        _ => []
+      })
+    }
+  }
+  out
+}
+
+// A function with a body that a summary may check.
+struct Home {
+  path: String
+  file: String
+  decl: FuncDecl
+}
+
+// The functions with bodies: "f:module:name" for a function, "i:impl:name" for a
+// method or static function of impl number impl in Decls.impls (built-in ones first,
+// then the sources' in order, as lowering counts them).
+func callables(program: Program, decls: Decls) -> Map<String, Home> {
+  let! out: Map<String, Home> = mapOf([])
+  let! index = decls.impls.filter(info => info.module == "").size()
+  for let source in program.sources {
+    for let item in source.ast.items {
+      match item {
+        IFunc(_, let decl) => { out.set!("f:${source.path}:${decl.name}", Home(source.path, source.file, decl)) }
+        IImpl(let decl) => {
+          for let member in decl.members {
+            match member {
+              MFunc(let one) => { out.set!("i:${index}:${one.name}", Home(source.path, source.file, one)) }
+              MStatic(let one) => { out.set!("i:${index}:${one.name}", Home(source.path, source.file, one)) }
+              _ => {}
+            }
+          }
+          index += 1
+        }
+        _ => {}
+      }
+    }
+  }
+  out
+}
+
+// Whether a type is a fast struct, a Vector, a type parameter taken as fast, or holds
+// one in its arguments. An actor's reference does not hold its state: the actor is that
+// state's one holder.
+func holds(fast: Set<String>, assumed: Set<String>, t: Type) -> Bool {
+  match t {
+    TyCon(":Actor", _) => false
+    TyCon(let key, let args) => fast.contains(key) || args.any(arg => holds(fast, assumed, arg))
+    TyParam(let name) => assumed.contains(name)
+    _ => false
+  }
+}
+
+// Methods of Array and Vector whose effect on the elements is known (E0412).
+func knownMethod(name: String) -> Bool {
+  ["size", "isEmpty", "get", "at", "first", "last", "append!", "set!", "dropLast!", "pop!", "empty"].contains(name)
+}
+
+// The names a pattern binds.
+func patternNames(p: Pattern) -> Array<String> {
+  match p {
+    PBind(let name) => [name]
+    _ => patternParts(p).flatMap(part => patternNames(part))
+  }
+}
+
+// The names patterns bind anywhere in a block or an expression: they are borrowed.
+func boundIn(body: Block) -> Array<String> {
+  body.stmts.flatMap(stmt => match stmt {
+    SLet(let decl) => boundOf(decl.value)
+    SDefer(let inner, _) => boundIn(inner)
+    SFor(let loop) => {
+      let names = match loop.pattern {
+        ForBind(let name) => [name]
+        ForMatch(let pattern) => patternNames(pattern)
+        ForWild => []
+      }
+      let test = match loop.condition {
+        Some(let condition) => boundOf(condition)
+        None => []
+      }
+      names.concat(boundOf(loop.source)).concat(test).concat(boundIn(loop.body))
+    }
+    SAssign(_, _, let value, _) | SSet(_, _, let value, _) => boundOf(value)
+    SExpr(let e) => boundOf(e)
+  })
+}
+
+func boundOf(e: Expr) -> Array<String> {
+  match e.kind {
+    EMatch(let subjects, let arms) => subjects.flatMap(subject => boundOf(subject)).concat(arms.flatMap(arm => {
+      let guard = match arm.guard {
+        Some(let test) => boundOf(test)
+        None => []
+      }
+      arm.alternatives.flatMap(alternative => alternative.flatMap(p => patternNames(p))).concat(guard).concat(boundOf(arm.body))
+    }))
+    ETest(let inner, let pattern) => boundOf(inner).concat(patternNames(pattern))
+    EBlock(let body) => boundIn(body)
+    EIf(let condition, let body, let otherwise) => {
+      let rest = match otherwise {
+        Some(let other) => boundOf(other)
+        None => []
+      }
+      boundOf(condition).concat(boundIn(body)).concat(rest)
+    }
+    ELambda(_, _, let body) => boundOf(body)
+    EStr(let pieces) => pieces.flatMap(piece => match piece {
+      PieceExpr(let inner) => boundOf(inner)
+      PieceText(_) => []
+    })
+    EArray(let items) => items.flatMap(item => boundOf(item))
+    EMap(let entries) => entries.flatMap(entry => boundOf(entry.key).concat(boundOf(entry.value)))
+    EBinary(_, let left, let right) => boundOf(left).concat(boundOf(right))
+    EUnary(_, let inner) | ETry(let inner) | EReturn(let inner) | EAwait(let inner) | EAsync(let inner) | ESpawn(let inner, None) | EMember(let inner, _, _) => boundOf(inner)
+    ESpawn(let inner, Some(let pool)) => boundOf(inner).concat(boundOf(pool))
+    ECopy(_, _, let value, let inits) => boundOf(value).concat(inits.flatMap(item => boundOf(item.value)))
+    ECall(let callee, _, let args) => boundOf(callee).concat(args.flatMap(arg => boundOf(arg.value)))
+    _ => []
+  }
+}
+
+// How a value is used where it stands.
+enum Want {
+  Read              // only read through: a borrow
+  Keep              // kept: must be a new value
+  Result            // the function's result: a new value or a local name handed over
+}
+
+// Where the code stands: outside closures, inside one written as a call's argument
+// (lowering checks that it does not outlive the call: lower.yolo, fastEnvs), or inside
+// any other one, with the names it declares.
+enum Closure {
+  Outside
+  Lent
+  Inside(Set<String>)
+}
+
+// A generic callable a call gives type arguments: its summary key, a name for messages,
+// whether its effect is known (a method of Array or Vector) and how, and each type
+// parameter with its argument.
+struct Bound {
+  key: String
+  label: String
+  name: String
+  listed: Bool
+  known: Bool
+  pairs: Array<Typed>
+}
+
+struct Typed {
+  name: String
+  type: Type
+}
+
+struct FastRule {
+  file: String
+  fast: Set<String>
+  assumed: Set<String>          // type parameters taken as fast, for a summary
+  notes: Notes
+  decls: Decls
+  table: Map<String, String>    // summaries (checkFast)
+  gives: Array<Int> = []        // last reads of let variables in the function (M66)
+  renewed: Array<Int> = []      // copies T(...x, f: v) that replace x itself: x = ..., v.set!(i, ...)
+  patterned: Array<String> = [] // names patterns bind in the function: what they read through is not known
+}
+
+impl FastRule {
+  func wrong(code: String, pos: Pos, what: String) -> Array<Diagnostic> {
+    [Diagnostic(code, what, self.file, pos.line, pos.column)]
+  }
+
+  func holds(t: Type) -> Bool { holds(self.fast, self.assumed, t) }
+
+  func isFast(e: Expr) -> Bool {
+    match self.notes.types.find(e.id) {
+      Some(let t) => self.holds(t)
+      None => false
+    }
+  }
+
+  // A fast struct or a Vector itself, not a value that holds one.
+  func single(e: Expr) -> Bool {
+    match self.notes.types.find(e.id) {
+      Some(TyCon(let key, _)) => self.fast.contains(key)
+      Some(TyParam(let name)) => self.assumed.contains(name)
+      _ => false
+    }
+  }
+
+  func function(decl: FuncDecl) -> Array<Diagnostic> {
+    let names = decl.params.map(p => p.name)
+    match decl.body {
+      Some(let body) => {
+        let bound = boundIn(body)
+        let rule = FastRule(...self, gives: lastReads(body, names).lets, patterned: bound)
+        rule.block(body, Result, Outside, names.concat(bound))
+      }
+      None => []
+    }
+  }
+
+  // want: how the block's value is used. params: names that are borrowed, never handed over.
+  func block(body: Block, want: Want, closure: Closure, outer: Array<String>) -> Array<Diagnostic> {
+    let last = body.stmts.size() - 1
+    let! inner = closure
+    let! params = outer
+    let! out: Array<Diagnostic> = []
+    for let one in body.stmts.enumerate() {
+      let tail = one.index == last
+      // A let that reads through a fast value (E0410): nothing changes what it reads
+      // through until its last use, and the name is borrowed, as a parameter is.
+      // A field of self taken: self gets a new one before anything sees it (E0410).
+      let takes = match one.item {
+        SLet(let decl) => match decl.value.kind {
+          EMember(let target, let field, _) => target.kind == ESelf && self.isFast(decl.value) && taken(body.stmts, one.index, field)
+          _ => false
+        }
+        _ => false
+      }
+      let lends = match one.item {
+        SLet(let decl) => !takes && !decl.changes && self.isFast(decl.value) && lent(body.stmts, one.index, decl.name, self.viewPath(decl.value))
+        _ => false
+      }
+      out = out.concat(match one.item {
+        SLet(let decl) => self.expr(decl.value, if takes || lends { Read } else { Keep }, inner, params)
+        SDefer(let deferred, _) => self.block(deferred, Read, inner, params)
+        SFor(let loop) => {
+          let ends = match loop.range {
+            Some(let range) => match range.end {
+              Some(let end) => self.expr(end, Read, inner, params)
+              None => []
+            }
+            None => []
+          }
+          let test = match loop.condition {
+            Some(let condition) => self.expr(condition, Read, inner, params)
+            None => []
+          }
+          // A loop goes over a value as it was when it started: a fast one has no flag
+          // to make the body's change a copy.
+          let walked = if self.isFast(loop.source) && touchesPathBlock(loop.body, pathOf(loop.source), false) {
+            self.wrong("E0414", loop.source.pos, "a loop over a fast value whose body may change it: loop over the indices instead")
+          } else {
+            []
+          }
+          walked.concat(self.expr(loop.source, Read, inner, params)).concat(ends).concat(test).concat(self.block(loop.body, Read, inner, params))
+        }
+        SAssign(let field, let op, let value, _) => self.renewing(value, if op == "=" { ["self", field] } else { [] }).expr(value, Keep, inner, params)
+        SSet(let name, let op, let value, _) => self.renewing(value, if op == "=" { [name] } else { [] }).expr(value, Keep, inner, params)
+        SExpr(let e) => self.expr(e, if tail { want } else { Read }, inner, params)
+      })
+      // A name a closure declares is its own.
+      match one.item, inner {
+        SLet(let decl), Inside(let names) => { inner = Inside(names.add(decl.name)) }
+        _, _ => {}
+      }
+      match one.item {
+        SLet(let decl) when lends => { params = params.append(decl.name) }
+        _ => {}
+      }
+    }
+    out
+  }
+
+  func expr(e: Expr, want: Want, closure: Closure, params: Array<String>) -> Array<Diagnostic> {
+    let own = self.own(e, want, closure, params)
+    own.concat(self.parts(e, want, closure, params))
+  }
+
+  // What e itself breaks, as a value of a fast type used as want says.
+  func own(e: Expr, want: Want, closure: Closure, params: Array<String>) -> Array<Diagnostic> {
+    let object = match self.notes.casts.find(e.id) {
+      Some(let t) => self.holds(t)
+      None => false
+    }
+    match {
+      when object => self.wrong("E0412", e.pos, "a fast value is not a trait object: code behind it could keep a second holder")
+      when self.isFast(e) => self.held(e, want, closure, params)
+      _ => []
+    }
+  }
+
+  // The place a read through e reads: x.a.b for x.a.b, v for v.get(i); empty when e is
+  // not such a read.
+  func viewPath(e: Expr) -> Array<String> {
+    match e.kind {
+      ECall(let callee, _, _) when self.view(e) => match callee.kind {
+        EMember(let target, _, _) => pathOf(target)
+        _ => []
+      }
+      _ => pathOf(e)
+    }
+  }
+
+  // A call of get, at, first or last on an Array or a Vector: a read through it.
+  func view(e: Expr) -> Bool {
+    match e.kind {
+      ECall(let callee, _, _) => match callee.kind, self.notes.refs.find(callee.id) {
+        EMember(let target, let name, false), Some(RMethod(_, _)) => self.listed(target) && ["get", "at", "first", "last"].contains(name)
+        _, _ => false
+      }
+      _ => false
+    }
+  }
+
+  func listed(e: Expr) -> Bool {
+    match self.notes.types.find(e.id) {
+      Some(let t) => keyOf(t) == ":Array" || keyOf(t) == ":Vector"
+      None => false
+    }
+  }
+
+  func held(e: Expr, want: Want, closure: Closure, params: Array<String>) -> Array<Diagnostic> {
+    let captured = match e.kind, closure {
+      ESelf, Inside(_) => true
+      EName(let name), Inside(let names) => !names.contains(name)
+      _, _ => false
+    }
+    let held = match e.kind {
+      ESelf | EName(_) | EMember(_, _, _) => true
+      _ => self.view(e)
+    }
+    match want, e.kind {
+      _, _ when captured => self.wrong("E0411", e.pos, "a closure holds a fast value it did not make")
+      Read, _ => []
+      _, _ when !held => []
+      // A let variable read for the last time hands its value over (M66).
+      _, EName(let name) when self.gives.contains(e.id) && !params.contains(name) => []
+      Result, EName(let name) when !params.contains(name) => []
+      _, _ => self.wrong("E0410", e.pos, "a fast value would get a second holder here: keep a new value (a call's result, a constructor) or a local read for the last time, take a field of self (let x = self.field, then self.field = ... before self is used again), or read through it with a let while nothing changes it")
+    }
+  }
+
+  // The expressions inside e, each with how it is used.
+  func parts(e: Expr, want: Want, closure: Closure, params: Array<String>) -> Array<Diagnostic> {
+    match e.kind {
+      EInt(_) | EFloat(_) | EChar(_) | EBool(_) | EUnit | EName(_) | EUpper(_) | ESelf => []
+      EStr(let pieces) => pieces.flatMap(piece => match piece {
+        PieceExpr(let inner) => self.expr(inner, Read, closure, params)
+        PieceText(_) => []
+      })
+      EArray(let items) => items.flatMap(item => self.expr(item, Keep, closure, params))
+      EMap(let entries) => entries.flatMap(entry => self.expr(entry.key, Keep, closure, params).concat(self.expr(entry.value, Keep, closure, params)))
+      EBlock(let body) => self.block(body, want, closure, params)
+      EMatch(let subjects, let arms) => subjects.flatMap(subject => if self.single(subject) { self.wrong("E0410", subject.pos, "a match on a fast value: read its fields instead") } else { self.expr(subject, Read, closure, params) }).concat(arms.flatMap(arm => {
+        let guard = match arm.guard {
+          Some(let test) => self.expr(test, Read, closure, params)
+          None => []
+        }
+        guard.concat(self.expr(arm.body, want, closure, params))
+      }))
+      EIf(let condition, let body, let otherwise) => {
+        let rest = match otherwise {
+          Some(let other) => self.expr(other, want, closure, params)
+          None => []
+        }
+        self.expr(condition, Read, closure, params).concat(self.block(body, want, closure, params)).concat(rest)
+      }
+      ELambda(let names, _, let body) => {
+        let own = names.concat(boundOf(body))
+        let inside = match closure {
+          Inside(let outer) => Inside(outer.addAll(own))
+          _ => Inside(setOf(own))
+        }
+        self.expr(body, Keep, inside, [])
+      }
+      EAsync(let body) => self.expr(body, Keep, Inside(setOf(boundOf(body))), [])
+      // a ?? b is a or b, and x? is what x holds: used as the whole is.
+      EBinary("??", let left, let right) => self.expr(left, want, closure, params).concat(self.expr(right, want, closure, params))
+      ETry(let inner) => self.expr(inner, want, closure, params)
+      // return x keeps x as the function's result (M440).
+      EReturn(let inner) => self.expr(inner, Keep, closure, params)
+      EBinary(_, let left, let right) => self.expr(left, Read, closure, params).concat(self.expr(right, Read, closure, params))
+      EUnary(_, let inner) | EAwait(let inner) | ETest(let inner, _) => self.expr(inner, Read, closure, params)
+      ESpawn(let inner, None) => self.expr(inner, Keep, closure, params)
+      ESpawn(let inner, Some(let pool)) => self.expr(inner, Keep, closure, params).concat(self.expr(pool, Read, closure, params))
+      EMember(let target, _, _) => self.expr(target, Read, closure, params)
+      // A copy that replaces what it copies (renewing) leaves one holder of the fields.
+      ECopy(_, _, let value, let inits) => self.expr(value, if self.renewed.contains(e.id) || self.full(e, inits) { Read } else { Keep }, closure, params).concat(inits.flatMap(item => self.expr(item.value, Keep, closure, params)))
+      ECall(let callee, _, let args) => self.call(e, callee, args, closure, params)
+    }
+  }
+
+  func call(e: Expr, callee: Expr, args: Array<Arg>, closure: Closure, params: Array<String>) -> Array<Diagnostic> {
+    // A constructor and a message keep their arguments, as append! and set! of an Array
+    // or a Vector do; any other call borrows them.
+    let keeps = match self.notes.refs.find(callee.id), callee.kind {
+      Some(RStruct(_)), _ | Some(RVariant(_, _)), _ | Some(RSend(_, _)), _ => true
+      Some(RMethod(_, _)), EMember(let target, let name, false) => self.listed(target) && (name == "append!" || name == "set!")
+      _, _ => false
+    }
+    let sent = match self.notes.refs.find(callee.id) {
+      Some(RSend(_, let found)) => found
+      Some(RBound(_, _, _, let found)) => found
+      _ => []
+    }
+    let generic = if sent.any(arg => self.holds(arg)) { self.wrong("E0412", callee.pos, "a fast struct is not a type argument of a message or a trait's function") } else { [] }
+    let head = generic.concat(self.summaries(callee)).concat(match callee.kind {
+      EMember(let target, _, _) => self.expr(target, Read, closure, params)
+      _ => self.expr(callee, Read, closure, params)
+    })
+    // v.set!(i, T(...v.get(i), f: x)) renews element i.
+    let rule = match callee.kind, args.at(0), args.at(1) {
+      EMember(let target, "set!", false), Some(let index), Some(let value) when self.listed(target) => self.renewing(value.value, [], Some(Slot(target, index.value)))
+      _, _, _ => self
+    }
+    // The fields of a local read here for the last time go into a constructor whole:
+    // the local ends, so each field keeps one holder.
+    let ending = if keeps { self.ending(args, params) } else { [] }
+    let given = args.flatMap(arg => match arg.value.kind {
+      ELambda(_, _, let body) => rule.expr(body, Keep, Lent, boundOf(body))
+      _ when ending.contains(arg.value.id) => rule.expr(arg.value, Read, closure, params)
+      _ => rule.expr(arg.value, if keeps && !arg.isMut { Keep } else { Read }, closure, params)
+    })
+    head.concat(given).concat(self.both(callee, args))
+  }
+
+  // A copy that gives every field holding a fast value a new one: the copy shares only
+  // the fields that are shared freely.
+  func full(e: Expr, inits: Array<FieldInit>) -> Bool {
+    match self.notes.types.find(e.id) {
+      Some(TyCon(let key, let args)) => match self.decls.structs.find(key) {
+        Some(let info) => {
+          let! map: Map<String, Type> = mapOf([])
+          for let pair in Array.zip(info.params, args) { map.set!(pair.left, pair.right) }
+          info.fields.filter(field => self.holds(substitute(field.type, map))).all(field => inits.any(item => item.name == field.name))
+        }
+        None => false
+      }
+      _ => false
+    }
+  }
+
+  // The rule with the copies in value's result places that renew path (x = ..., self.f
+  // = ...) or slot (v.set!(i, ...)) taken as reads of what they copy.
+  func renewing(value: Expr, path: Array<String>, slot: Option<Slot> = None) -> FastRule {
+    let found = resultsOf(value).filter(one => match one.kind {
+      ECopy(_, _, let spread, _) => match slot {
+        Some(let at) => match spread.kind {
+          ECall(let callee, _, let args) => match callee.kind, args.at(0) {
+            EMember(let target, "get", false), Some(let index) => samePath(target, at.target) && samePath(index.value, at.index)
+            _, _ => false
+          }
+          _ => false
+        }
+        None => path.size() > 0 && pathOf(spread) == path
+      }
+      _ => false
+    })
+    if found.size() == 0 { self } else { FastRule(...self, renewed: self.renewed.concat(found.map(one => one.id))) }
+  }
+
+  // Arguments x.f of a constructor where x is a local (not borrowed) whose last read is
+  // among them, and each such argument names a different field.
+  func ending(args: Array<Arg>, params: Array<String>) -> Array<Int> {
+    let fields = args.filter(arg => match arg.value.kind {
+      EMember(let target, _, false) => match target.kind {
+        EName(let name) => !params.contains(name) && !arg.isMut
+        _ => false
+      }
+      _ => false
+    })
+    let! out: Array<Int> = []
+    for let one in fields {
+      let name = rootOf(one.value)
+      let same = fields.filter(other => rootOf(other.value) == name)
+      let last = same.any(other => match other.value.kind {
+        EMember(let target, _, _) => self.gives.contains(target.id)
+        _ => false
+      })
+      let others = args.filter(arg => rootOf(arg.value) != name).any(arg => mentions(arg.value, name))
+      let names = same.map(other => pathOf(other.value).last() ?? "")
+      let distinct = setOf(names).size() == names.size()
+      if last && !others && distinct { out.append!(one.value.id) }
+    }
+    out
+  }
+
+  // E0412: each type parameter the call gives a fast type, with the callee's summary for
+  // it. "need" notes tell checkFast which summaries to compute.
+  func summaries(callee: Expr) -> Array<Diagnostic> {
+    match self.bound(callee) {
+      None => []
+      Some(let found) => found.pairs.filter(pair => self.holds(pair.type)).flatMap(pair => match {
+        when found.listed && knownMethod(found.name) => []
+        when found.known => self.wrong("E0412", callee.pos, "${found.label} copies the elements, which would give a fast value a second holder")
+        _ => {
+          let key = "${found.key}|${pair.name}"
+          let need = self.wrong("need", callee.pos, key)
+          match self.table.find(key) {
+            Some(let why) when why != "" => need.concat(self.wrong("E0412", callee.pos, "${found.label} would keep a second holder of its ${pair.name}, here a fast value (${why})"))
+            _ => need
+          }
+        }
+      })
+    }
+  }
+
+  // The generic callable a call reaches and its type arguments, when it has some.
+  func bound(callee: Expr) -> Option<Bound> {
+    match self.notes.refs.find(callee.id) {
+      Some(RFunc(let key, let args)) => match self.decls.funcs.find(key) {
+        Some(let sig) => Some(Bound("f:${key}", sig.name, sig.name, false, false, typed(sig.typeParams.map(p => p.name), args)))
+        None => None
+      }
+      Some(RStatic(let index, let name, let outer, let own)) => {
+        let info = self.decls.impls.get(index)
+        match info.statics.filter(sig => sig.name == name).at(0) {
+          Some(let sig) => Some(self.inImpl(index, name, typed(info.typeParams.map(p => p.name).concat(sig.typeParams.map(p => p.name)), outer.concat(own))))
+          None => None
+        }
+      }
+      Some(RMethod(let name, let own)) => match callee.kind {
+        EMember(let target, _, false) => match self.notes.types.find(target.id) {
+          Some(let recv) => self.method(recv, name, own)
+          None => None
+        }
+        _ => None
+      }
+      _ => None
+    }
+  }
+
+  func method(recv: Type, name: String, own: Array<Type>) -> Option<Bound> {
+    let! found: Option<Bound> = None
+    for let index in self.decls.methods.get(keyOf(recv), default: []) {
+      let info = self.decls.impls.get(index)
+      match info.methods.filter(sig => sig.name == name).at(0), matchType(info.target, recv, mapOf([])) {
+        Some(let sig), Some(let map) when found == None => {
+          let outer = info.typeParams.map(p => Typed(p.name, map.get(p.name, default: TyCon(":Unit", []))))
+          found = Some(self.inImpl(index, name, outer.concat(typed(sig.typeParams.map(p => p.name), own))))
+        }
+        _, _ => {}
+      }
+    }
+    found
+  }
+
+  func inImpl(index: Int, name: String, pairs: Array<Typed>) -> Bound {
+    let info = self.decls.impls.get(index)
+    let target = keyOf(info.target)
+    let short = target.split(":").last() ?? target
+    Bound("i:${index}:${name}", "${short}.${name}", name, target == ":Array" || target == ":Vector", info.module == "", pairs)
+  }
+
+  // E0414: a call that changes a fast value (a ! argument, the receiver of a ! method)
+  // and reads one with the same root.
+  func both(callee: Expr, args: Array<Arg>) -> Array<Diagnostic> {
+    let receiver = match callee.kind {
+      EMember(let target, let name, false) => Some(Given(target, name.endsWith("!")))
+      _ => None
+    }
+    let all = match receiver {
+      Some(let one) => [one]
+      None => []
+    }.concat(args.map(arg => Given(arg.value, arg.isMut)))
+    let changed = all.filter(one => one.changes).map(one => rootOf(one.value))
+    let waits = args.any(arg => awaits(arg.value))
+    let! out: Array<Diagnostic> = []
+    for let one in all {
+      if waits && !one.changes && self.isFast(one.value) {
+        out = out.concat(self.wrong("E0414", one.value.pos, "this call reads a fast value and then awaits: await into a let first"))
+      }
+    }
+    for let one in all {
+      // A name a pattern bound may read through anything the call changes.
+      let root = rootOf(one.value)
+      if !one.changes && self.isFast(one.value) && root != "" && (changed.contains(root) || (changed.size() > 0 && self.patterned.contains(root))) {
+        out = out.concat(self.wrong("E0414", one.value.pos, "this call changes a fast value and also reads it: read it into a let first"))
+      }
+    }
+    out
+  }
+}
+
+// Whether a let at statement at may read through the place path (a field, or an
+// element: a whole local is handed over at its last read instead): from it to the last
+// statement that uses name, nothing may change the place (a ! call on it or above it, a
+// ! argument from it, an assignment to it or above it) or wait.
+func lent(stmts: Array<Stmt>, at: Int, name: String, path: Array<String>) -> Bool {
+  let rest = stmts.slice(at + 1, stmts.size())
+  match path.size() > 1, rest.lastIndexWhere(stmt => stmtMentions(stmt, name)) {
+    false, _ => false
+    true, None => true
+    true, Some(let k) => !rest.slice(0, k + 1).any(stmt => touchesPathBlock(Block([stmt], Pos(0, 0)), path, false) || assigns(stmt, path) || stmtAwaits(stmt))
+  }
+}
+
+// Whether stmt, or a statement inside it, gives the place path or a place above it a new
+// value.
+func assigns(stmt: Stmt, path: Array<String>) -> Bool {
+  match stmt {
+    SAssign(let field, _, let value, _) => overlaps(["self", field], path) || exprAssigns(value, path)
+    SSet(let name, _, let value, _) => overlaps([name], path) || exprAssigns(value, path)
+    SLet(let decl) => exprAssigns(decl.value, path)
+    SDefer(let inner, _) => inner.stmts.any(one => assigns(one, path))
+    SFor(let loop) => exprAssigns(loop.source, path) || loop.body.stmts.any(one => assigns(one, path))
+    SExpr(let e) => exprAssigns(e, path)
+  }
+}
+
+func exprAssigns(e: Expr, path: Array<String>) -> Bool {
+  match e.kind {
+    EBlock(let body) => body.stmts.any(one => assigns(one, path))
+    EIf(let condition, let body, let otherwise) => exprAssigns(condition, path) || body.stmts.any(one => assigns(one, path)) || match otherwise {
+      Some(let other) => exprAssigns(other, path)
+      None => false
+    }
+    EMatch(let subjects, let arms) => subjects.any(subject => exprAssigns(subject, path)) || arms.any(arm => exprAssigns(arm.body, path))
+    _ => false
+  }
+}
+
+func stmtMentions(stmt: Stmt, name: String) -> Bool {
+  match stmt {
+    SLet(let decl) => mentions(decl.value, name)
+    SDefer(let inner, _) => blockMentions(inner, name)
+    SFor(let loop) => {
+      let ends = match loop.range {
+        Some(let range) => match range.end {
+          Some(let end) => mentions(end, name)
+          None => false
+        }
+        None => false
+      }
+      let test = match loop.condition {
+        Some(let condition) => mentions(condition, name)
+        None => false
+      }
+      mentions(loop.source, name) || ends || test || blockMentions(loop.body, name)
+    }
+    SAssign(_, _, let value, _) | SSet(_, _, let value, _) => mentions(value, name)
+    SExpr(let e) => mentions(e, name)
+  }
+}
+
+func blockMentions(body: Block, name: String) -> Bool { body.stmts.any(stmt => stmtMentions(stmt, name)) }
+
+func stmtAwaits(stmt: Stmt) -> Bool {
+  match stmt {
+    SLet(let decl) => awaits(decl.value)
+    SExpr(let e) | SAssign(_, _, let e, _) | SSet(_, _, let e, _) => awaits(e)
+    SDefer(let inner, _) => inner.stmts.any(one => stmtAwaits(one))
+    SFor(let loop) => {
+      let ends = match loop.range {
+        Some(let range) => match range.end {
+          Some(let end) => awaits(end)
+          None => false
+        }
+        None => false
+      }
+      let test = match loop.condition {
+        Some(let condition) => awaits(condition)
+        None => false
+      }
+      awaits(loop.source) || ends || test || loop.body.stmts.any(one => stmtAwaits(one))
+    }
+  }
+}
+
+// An element v.get(i) a set! renews.
+struct Slot {
+  target: Expr
+  index: Expr
+}
+
+// The expressions whose value is the value of e: e itself, or the branches of an if or
+// a match, or a block's last expression.
+func resultsOf(e: Expr) -> Array<Expr> {
+  match e.kind {
+    EIf(_, let body, let otherwise) => {
+      let rest = match otherwise {
+        Some(let other) => resultsOf(other)
+        None => []
+      }
+      blockResults(body).concat(rest)
+    }
+    EMatch(_, let arms) => arms.flatMap(arm => resultsOf(arm.body))
+    EBlock(let body) => blockResults(body)
+    _ => [e]
+  }
+}
+
+func blockResults(body: Block) -> Array<Expr> {
+  match body.stmts.last() {
+    Some(SExpr(let last)) => resultsOf(last)
+    _ => []
+  }
+}
+
+// Whether two expressions name the same place or constant: x.a, self.a.b, 3.
+func samePath(a: Expr, b: Expr) -> Bool {
+  match a.kind, b.kind {
+    EInt(let x), EInt(let y) => x == y
+    _, _ => pathOf(a).size() > 0 && pathOf(a) == pathOf(b)
+  }
+}
+
+// Whether e reads the name anywhere.
+func mentions(e: Expr, name: String) -> Bool {
+  match e.kind {
+    EName(let one) => one == name
+    EMember(let target, _, _) | EUnary(_, let target) | ETry(let target) | EReturn(let target) | ETest(let target, _) | EAwait(let target) | ESpawn(let target, None) => mentions(target, name)
+    ESpawn(let target, Some(let pool)) => mentions(target, name) || mentions(pool, name)
+    EBinary(_, let left, let right) => mentions(left, name) || mentions(right, name)
+    ECall(let callee, _, let args) => mentions(callee, name) || args.any(arg => mentions(arg.value, name))
+    ECopy(_, _, let value, let inits) => mentions(value, name) || inits.any(item => mentions(item.value, name))
+    EArray(let items) => items.any(item => mentions(item, name))
+    EStr(let pieces) => pieces.any(piece => match piece {
+      PieceExpr(let inner) => mentions(inner, name)
+      PieceText(_) => false
+    })
+    EBlock(let body) => blockMentions(body, name)
+    EIf(let condition, let body, let otherwise) => mentions(condition, name) || blockMentions(body, name) || match otherwise {
+      Some(let other) => mentions(other, name)
+      None => false
+    }
+    EMatch(let subjects, let arms) => subjects.any(subject => mentions(subject, name)) || arms.any(arm => mentions(arm.body, name) || match arm.guard {
+      Some(let test) => mentions(test, name)
+      None => false
+    })
+    ELambda(_, _, let body) | EAsync(let body) => mentions(body, name)
+    EMap(let entries) => entries.any(entry => mentions(entry.key, name) || mentions(entry.value, name))
+    _ => false
+  }
+}
+
+func typed(names: Array<String>, types: Array<Type>) -> Array<Typed> {
+  Array.zip(names, types).map(pair => Typed(pair.left, pair.right))
+}
+
+struct Given {
+  value: Expr
+  changes: Bool
+}
+
+// The name a path starts with: x in x.a.b, self in self.a; "" for anything else.
+func rootOf(e: Expr) -> String {
+  match e.kind {
+    EName(let name) => name
+    ESelf => "self"
+    EMember(let target, _, _) => rootOf(target)
+    _ => ""
+  }
+}
+
+// Whether a field taken at statement at is given a new value later in the block, with
+// nothing between (nor in that value) that uses self, leaves early, waits or defers.
+func taken(stmts: Array<Stmt>, at: Int, field: String) -> Bool {
+  match stmts.slice(at + 1, stmts.size()).indexWhere(one => match one {
+    SAssign(let name, "=", _, _) => name == field
+    _ => false
+  }) {
+    Some(let k) => {
+      let between = stmts.slice(at + 1, at + 1 + k)
+      let given = match stmts.get(at + 1 + k) {
+        SAssign(_, _, let value, _) => value
+        _ => panic("fastrule: not an assignment")
+      }
+      !between.any(one => touches(one)) && !reaches(given)
+    }
+    None => false
+  }
+}
+
+// Whether a statement uses self, leaves early, waits or defers.
+func touches(stmt: Stmt) -> Bool {
+  match stmt {
+    SLet(let decl) => reaches(decl.value)
+    SDefer(_, _) | SAssign(_, _, _, _) => true
+    SFor(let loop) => {
+      let ends = match loop.range {
+        Some(let range) => match range.end {
+          Some(let end) => reaches(end)
+          None => false
+        }
+        None => false
+      }
+      let test = match loop.condition {
+        Some(let condition) => reaches(condition)
+        None => false
+      }
+      reaches(loop.source) || ends || test || loop.body.stmts.any(one => touches(one))
+    }
+    SSet(_, _, let value, _) => reaches(value)
+    SExpr(let e) => reaches(e)
+  }
+}
+
+// Whether an expression uses self, leaves early (?) or waits.
+func reaches(e: Expr) -> Bool {
+  match e.kind {
+    ESelf | ETry(_) | EReturn(_) | EAwait(_) => true
+    EInt(_) | EFloat(_) | EChar(_) | EBool(_) | EUnit | EName(_) | EUpper(_) => false
+    EStr(let pieces) => pieces.any(piece => match piece {
+      PieceExpr(let inner) => reaches(inner)
+      PieceText(_) => false
+    })
+    EArray(let items) => items.any(item => reaches(item))
+    EMap(let entries) => entries.any(entry => reaches(entry.key) || reaches(entry.value))
+    EBlock(let body) => body.stmts.any(one => touches(one))
+    EMatch(let subjects, let arms) => subjects.any(subject => reaches(subject)) || arms.any(arm => reaches(arm.body) || match arm.guard {
+      Some(let test) => reaches(test)
+      None => false
+    })
+    EIf(let condition, let body, let otherwise) => reaches(condition) || body.stmts.any(one => touches(one)) || match otherwise {
+      Some(let other) => reaches(other)
+      None => false
+    }
+    ELambda(_, _, let body) => reaches(body)
+    EAsync(let body) => reaches(body)
+    EBinary(_, let left, let right) => reaches(left) || reaches(right)
+    EUnary(_, let inner) | ESpawn(let inner, None) | ETest(let inner, _) | EMember(let inner, _, _) => reaches(inner)
+    ESpawn(let inner, Some(let pool)) => reaches(inner) || reaches(pool)
+    ECopy(_, _, let value, let inits) => reaches(value) || inits.any(item => reaches(item.value))
+    ECall(let callee, _, let args) => reaches(callee) || args.any(arg => reaches(arg.value))
+  }
+}
+
+// Whether e waits somewhere outside a closure.
+func awaits(e: Expr) -> Bool {
+  match e.kind {
+    EAwait(_) => true
+    ELambda(_, _, _) | EAsync(_) => false
+    EMember(let target, _, _) | EUnary(_, let target) | ETry(let target) | EReturn(let target) | ETest(let target, _) | ESpawn(let target, None) => awaits(target)
+    ESpawn(let target, Some(let pool)) => awaits(target) || awaits(pool)
+    EBinary(_, let left, let right) => awaits(left) || awaits(right)
+    ECall(let callee, _, let args) => awaits(callee) || args.any(arg => awaits(arg.value))
+    ECopy(_, _, let value, let inits) => awaits(value) || inits.any(item => awaits(item.value))
+    EArray(let items) => items.any(item => awaits(item))
+    EMap(let entries) => entries.any(entry => awaits(entry.key) || awaits(entry.value))
+    EStr(let pieces) => pieces.any(piece => match piece {
+      PieceExpr(let inner) => awaits(inner)
+      PieceText(_) => false
+    })
+    EBlock(let body) => body.stmts.any(one => stmtAwaits(one))
+    EIf(let condition, let body, let otherwise) => awaits(condition) || body.stmts.any(one => stmtAwaits(one)) || match otherwise {
+      Some(let other) => awaits(other)
+      None => false
+    }
+    EMatch(let subjects, let arms) => subjects.any(subject => awaits(subject)) || arms.any(arm => awaits(arm.body) || match arm.guard {
+      Some(let test) => awaits(test)
+      None => false
+    })
+    _ => false
+  }
+}

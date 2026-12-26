@@ -1,0 +1,128 @@
+// A scripted run (`--script FILE`): the app without a window, its events
+// read from a file, for tests and pictures. One command a line:
+//
+//   type TEXT          the keys of the text, into what has the focus
+//   key enter|esc|f12|shift-enter|backspace|tab|delete|up|down|left|right|pageup|pagedown
+//   command LETTER     the key with Command held
+//   altcommand LETTER  the key with Command and Option held
+//   click ACTION       a click on the element with this action (see view.yolo)
+//   double ACTION      a double click on it (in YOLO, on a tool's panel)
+//   rightclick ACTION  the right button on it
+//   hover ACTION       the mouse moved onto it, no button pressed
+//   drag X Y X2 Y2     the mouse pressed at a point, moved to another and let go
+//   scroll ACTION N    N points down over the element with this action
+//   size W H           the window resized
+//   hold PLACE         a key goes down and stays (KeyW, Space, ArrowLeft: std/keys)
+//   release PLACE      it comes up
+//   elsewhere          the keys go to another window
+//   mouse X Y          the captured mouse moved by so much
+//   wait MS            time passes
+//   idle               waits until the agent is ready and not working (30 s at most)
+//   asked              waits until a tool asks for a permission (YOLO; 30 s at most)
+//   shot FILE          the window as a PNG
+//   time LABEL         draws once and prints how long it took
+//   quit
+//
+// Lines starting with # are comments.
+
+import std/window.{Event, Pressed, MouseDown, MouseUp, MouseMoved, Scrolled, Resized, Raw, KeysGone, Point, Size, LeftButton, RightButton}
+import std/keys.{Stroke, KeyDown, KeyUp, MovedBy}
+import std/term.{Key, KeyCode, Character, F, Enter, Esc, Backspace, Tab, Delete, Up, Down, Left, Right, PageUp, PageDown}
+
+pub enum Step {
+  Events(Array<Event>)
+  Click(String)
+  Double(String)
+  RightClick(String)
+  Hover(String)
+  Scroll(String, Int)
+  Wait(Int)
+  Idle
+  Question
+  Shot(String)
+  Time(String)
+  End
+  Bad(String)
+}
+
+func keyOf(code: KeyCode, shift: Bool) -> Event { Pressed(Key(code, false, false, shift)) }
+
+pub func stepOf(line: String) -> Step {
+  let words = line.trim().splitOnce(" ")
+  let verb = words.map(w => w.before) ?? line.trim()
+  let rest = words.map(w => w.after) ?? ""
+  match verb {
+    "type" => Events(rest.chars().map(c => keyOf(Character(c), false)))
+    "command" => Events(rest.trim().chars().map(c => Pressed(Key(Character(c), false, false, false, command: true))))
+    "altcommand" => Events(rest.trim().chars().map(c => Pressed(Key(Character(c), false, true, false, command: true))))
+    "key" => match rest.trim() {
+      "enter" => Events([keyOf(Enter, false)])
+      "shift-enter" => Events([keyOf(Enter, true)])
+      "esc" => Events([keyOf(Esc, false)])
+      "f12" => Events([keyOf(F(12), false)])
+      "backspace" => Events([keyOf(Backspace, false)])
+      "tab" => Events([keyOf(Tab, false)])
+      "delete" => Events([keyOf(Delete, false)])
+      "up" => Events([keyOf(Up, false)])
+      "down" => Events([keyOf(Down, false)])
+      "left" => Events([keyOf(Left, false)])
+      "right" => Events([keyOf(Right, false)])
+      "pageup" => Events([keyOf(PageUp, false)])
+      "pagedown" => Events([keyOf(PageDown, false)])
+      let other => Bad("no key ${other}")
+    }
+    "click" => Click(rest.trim())
+    "double" => Double(rest.trim())
+    "hover" => Hover(rest.trim())
+    "rightclick" => RightClick(rest.trim())
+    "scroll" => match rest.trim().splitOnce(" ") {
+      Some(let p) => Scroll(p.before, p.after.trim().toInt() ?? 0)
+      None => Bad("scroll ACTION N")
+    }
+    "drag" => {
+      let at = rest.words().filterMap(w => w.toInt())
+      if at.size() != 4 { return Bad("drag X Y X2 Y2") }
+      let from = Point(at.get(0), at.get(1))
+      let to = Point(at.get(2), at.get(3))
+      Events([MouseMoved(from), MouseDown(LeftButton, from), MouseMoved(to), MouseUp(LeftButton, to)])
+    }
+    "size" => match rest.trim().splitOnce(" ") {
+      Some(let p) => Events([Resized(Size(p.before.toInt() ?? 1280, p.after.trim().toInt() ?? 820))])
+      None => Bad("size W H")
+    }
+    "hold" => Events([Raw(KeyDown(Stroke(keys.nameOf(rest.trim()), rest.trim())))])
+    "release" => Events([Raw(KeyUp(Stroke(keys.nameOf(rest.trim()), rest.trim())))])
+    "elsewhere" => Events([KeysGone])
+    "mouse" => match rest.trim().splitOnce(" ") {
+      Some(let p) => Events([Raw(MovedBy(p.before.toFloat() ?? 0.0, p.after.trim().toFloat() ?? 0.0))])
+      None => Bad("mouse X Y")
+    }
+    "wait" => Wait(rest.trim().toInt() ?? 0)
+    "idle" => Idle
+    "asked" => Question
+    "shot" => Shot(rest.trim())
+    "time" => Time(rest.trim())
+    "quit" => End
+    let other => Bad("no command ${other}")
+  }
+}
+
+// The events of a click at a point.
+pub func clickAt(at: Point) -> Array<Event> {
+  [MouseMoved(at), MouseDown(LeftButton, at), MouseUp(LeftButton, at)]
+}
+
+pub func hoverAt(at: Point) -> Array<Event> { [MouseMoved(at)] }
+
+pub func rightClickAt(at: Point) -> Array<Event> {
+  [MouseMoved(at), MouseDown(RightButton, at), MouseUp(RightButton, at)]
+}
+
+pub func scrollAt(at: Point, by: Int) -> Array<Event> {
+  [MouseMoved(at), Scrolled(Point(0, by), at)]
+}
+
+// The commands of a script: its lines without blanks and comments.
+pub func linesOf(text: String) -> Array<String> {
+  text.lines().map(l => l.trim()).filter(l => l != "" && !l.startsWith("#"))
+}

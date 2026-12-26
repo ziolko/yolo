@@ -1,0 +1,14 @@
+1: 101 202 101 202 202
+2: 1 7 802 107
+3: 58 802
+panic: failure after changes
+panic: message to an actor whose earlier message failed: failure after changes
+4: true true
+panic: failure after await
+panic: message to an actor whose earlier message failed: failure after await
+4: true true 0 802
+5: 1 2 0 1
+6: 22 2200
+7: 3 44 543
+8: 9 10 802
+9: 1 802 900 8

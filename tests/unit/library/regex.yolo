@@ -1,0 +1,152 @@
+// std/regex (M132): syntax, leftmost-first matches, captures, replacing, splitting,
+// empty matches, errors, linear time on patterns that make backtracking engines explode.
+import std/regex.{Regex, RegexError, Match, Captures}
+import std/test.{expect}
+
+// A pattern that must compile; a test that gives a wrong one ends with what was wrong.
+func re(pattern: String) -> Regex {
+  match regex.compile(pattern) {
+    Ok(let r) => r
+    Err(let e) => panic("unexpected: ${e.message} at ${e.position}")
+  }
+}
+
+func all(r: Regex, text: String) -> Array<String> { r.findAll(text).map(m => m.text) }
+
+func group(c: Captures, i: Int) -> String {
+  match c.get(i) {
+    Some(let m) => m.text
+    None => "-"
+  }
+}
+
+func fails(pattern: String) -> String {
+  match regex.compile(pattern) {
+    Ok(_) => "compiled"
+    Err(let e) => "${e.message} at ${e.position}"
+  }
+}
+
+test "match find and captures" {
+  expect(re("a+b").isMatch("xaab"))
+  expect(re("(\\d+)-(\\d+)").find("tel 12-345 x") == Some(Match(4, 10, "12-345")))
+  let c = re("(\\d+)-(\\d+)").captures("tel 12-345 x")?
+  expect(c.size() == 3)
+  expect(group(c, 0) == "12-345")
+  expect(group(c, 1) == "12")
+  expect(group(c, 2) == "345")
+}
+
+test "named groups" {
+  let c = re("(?<y>\\d{4})-(?<m>\\d\\d)").captures("on 2024-05-17")?
+  expect(c.named("y").map(m => m.text) == Some("2024"))
+  expect(c.named("m").map(m => m.text) == Some("05"))
+  expect(c.named("d") == None)
+}
+
+test "find all" {
+  expect(all(re("\\w+"), "one two  three") == ["one", "two", "three"])
+  expect(re("\\bcat\\b").findAll("cat concat cat.").map(m => m.start) == [0, 11])
+  expect(all(re("[^\\s,]+"), "a, b,c") == ["a", "b", "c"])
+  expect(all(re("[[:alpha:]]+"), "ab12cd") == ["ab", "cd"])
+  expect(re("[a\\-z]+").find("x-az") == Some(Match(1, 4, "-az")))
+}
+
+// Empty matches: as in PCRE2 and Python 3.7+.
+test "replacing" {
+  expect(re("x*").replaceAll("abxd", "-") == "-a-b--d-")
+  expect(re("(\\w+)@(\\w+)").replace("a@b c@d", "$2@$1") == "b@a c@d")
+  expect(re("(\\w+)@(\\w+)").replaceAll("a@b c@d", "$2@$1") == "b@a d@c")
+  expect(re("(?<y>\\d{4})-(\\d\\d)").replaceAll("2024-05", "\${2}/\${y} \$\$ \$9 \$x") == "05/2024 $  $x")
+  expect(re("\\w+").replaceAllWith("hi there", c => group(c, 0).upper()) == "HI THERE")
+}
+
+test "flags case and lazy" {
+  expect(re("(?i)été").isMatch("ÉTÉ"))
+  expect(re("(?i)[a-c]+").find("xABCy") == Some(Match(1, 4, "ABC")))
+  expect(re("<.+?>").find("<a><b>") == Some(Match(0, 3, "<a>")))
+  expect(re("<.+>").find("<a><b>") == Some(Match(0, 6, "<a><b>")))
+  expect(re("(?i:a)b").isMatch("Ab"))
+  expect(!re("(?i:a)b").isMatch("AB"))
+  expect(re("(?x) a b # a comment\n c").isMatch("abc"))
+}
+
+// Leftmost-first: the first alternative that matches wins.
+test "leftmost first" {
+  expect(re("a|ab").find("ab") == Some(Match(0, 1, "a")))
+  expect(re("ab|a").find("ab") == Some(Match(0, 2, "ab")))
+}
+
+test "anchors lines and dot" {
+  expect(!re("^b").isMatch("a\nb"))
+  expect(re("(?m)^b").isMatch("a\nb"))
+  expect(!re("a$").isMatch("a\n"))
+  expect(re("(?m)a$").isMatch("a\n"))
+  expect(!re("a.b").isMatch("a\nb"))
+  expect(re("(?s)a.b").isMatch("a\nb"))
+}
+
+test "counted repetition" {
+  expect(!re("^a{2,3}$").isMatch("aaaa"))
+  expect(re("^a{2,3}$").isMatch("aaa"))
+  expect(all(re("a{2}"), "aaaaa") == ["aa", "aa"])
+}
+
+test "splitting" {
+  expect(re(",\\s*").split("a, b,c") == ["a", "b", "c"])
+  expect(re("x*").split("axb") == ["", "a", "", "b", ""])
+}
+
+test "groups that took no part and repeated groups" {
+  let c = re("(a)|(b)").captures("b")?
+  expect(group(c, 1) == "-")
+  expect(group(c, 2) == "b")
+  expect(group(re("(a|b)+").captures("abab")?, 1) == "b")
+  expect(re("(\\w)(\\d)").capturesAll("a1 b2").map(c => "${group(c, 1)}${group(c, 2)}") == ["a1", "b2"])
+  expect(re("(a)(?:b)(c)").groupCount() == 2)
+}
+
+test "unicode quoting and escapes" {
+  expect(re("ł+").find("zażółłć") == Some(Match(4, 6, "łł")))
+  expect(!re("\\Qa.b\\E").isMatch("axb"))
+  expect(re("\\Qa.b\\E").isMatch("a.b"))
+  expect(re("\\x{263A}\\x41").isMatch("☺A"))
+  expect(regex.escape("1+1=2 (a.b)") == "1\\+1=2 \\(a\\.b\\)")
+  expect(re(regex.escape("1+1=2 (a.b)")).isMatch("1+1=2 (a.b)"))
+}
+
+test "templates" {
+  let c = re("(\\d)(?<x>\\d)").captures("a12")?
+  expect(c.expand("<\$2\${x}\$1>") == "<221>")
+  expect(c.templateValid("\$2\${x}"))
+  expect(!c.templateValid("\$3"))
+  expect(!c.templateValid("\${y}"))
+  expect(c.templateValid("\$\$3"))
+}
+
+// No backtracking: each of these takes time linear in the text.
+test "linear time" {
+  let! many = ""
+  for _ in 0..5000 { many = "${many}a" }
+  expect(!re("(a+)+$").isMatch("${many}b"))
+  expect(!re("(a|aa)*c").isMatch(many))
+  expect(re("^(a?){30}a{30}$").isMatch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+}
+
+test "errors" {
+  expect(fails("(a") == "missing ) at 2")
+  expect(fails("a)") == "unmatched ) at 1")
+  expect(fails("(a)\\1") == "backreferences are not supported at 3")
+  expect(fails("(?=a)") == "lookaround is not supported at 0")
+  expect(fails("(?<!a)b") == "lookaround is not supported at 0")
+  expect(fails("[b-a]") == "range out of order at 1")
+  expect(fails("*a") == "nothing to repeat at 0")
+  expect(fails("a**") == "nothing to repeat at 2")
+  expect(fails("a{1001}") == "repetition count over 1000 at 1")
+  expect(fails("[abc") == "missing ] at 0")
+  expect(fails("\\p{L}") == "Unicode properties are not supported at 0")
+  expect(fails("(?<n>a)(?<n>b)") == "duplicate group name n at 7")
+  expect(fails("a++") == "possessive quantifiers are not supported at 2")
+  expect(fails("\\") == "\\ at the end of the pattern at 0")
+  expect(fails("a{2") == "compiled")
+}

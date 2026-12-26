@@ -1,0 +1,91 @@
+// std/ui/utility (M506): Tailwind-like utility classes, read into rules as a view uses them.
+import std/ui.{Ui, el, span}
+import std/ui/utility.{utility}
+import std/image.{Image}
+import std/window.{MouseMoved, Point}
+import std/test.{expect}
+
+async func screenOf(width: Int, height: Int, css: String) -> Ui {
+  match await ui.headless(width, height, 1, css) {
+    Ok(let screen) => screen
+    Err(let problem) => panic(problem)
+  }
+}
+
+func dark(image: Image, x: Int, y: Int) -> Bool { ((image.at(x, y) ?? 0xFFFFFFFF) >> 24) & 255 < 128 }
+
+func declsOf(cls: String) -> String { utility(cls).map(u => u.decls) ?? "" }
+
+test "class names read as Tailwind's" {
+  expect(declsOf("p-4").startsWith("padding: 16"))
+  expect(declsOf("-mt-2").startsWith("margin-top: -8"))
+  expect(declsOf("px-0.5").contains("padding-left: 2") && declsOf("px-0.5").contains("padding-right: 2"))
+  expect(declsOf("w-1/2").startsWith("width: 50"))
+  expect(declsOf("max-w-md") == "max-width: 448px")
+  expect(declsOf("w-[240px]") == "width: 240px")
+  expect(declsOf("bg-stone-100") == "background: #f5f5f4")
+  expect(declsOf("bg-black/50") == "background: #00000080")
+  expect(declsOf("text-sm") == "font-size: 14px; line-height: 20px")
+  expect(declsOf("text-[13px]") == "font-size: 13px")
+  expect(declsOf("text-red-500") == "color: #ef4444")
+  expect(declsOf("rounded-lg") == "border-radius: 8px")
+  expect(declsOf("rounded-[7px]") == "border-radius: 7px")
+  expect(declsOf("shadow-[0_1px_2px_#0002]") == "box-shadow: 0 1px 2px #0002")
+  expect(declsOf("font-bold") == "font-weight: 700")
+  expect(declsOf("truncate").contains("text-overflow: ellipsis"))
+  expect(utility("hover:bg-blue-500").map(u => u.states) == Some(["hover"]))
+  expect(utility("last:mb-0").map(u => u.states) == Some(["last-child"]))
+  // Not a utility: skipped, as a browser skips an unknown class.
+  expect(utility("card") == None && utility("bg-nocolor-500") == None && utility("wobble:p-4") == None)
+  // Shorthands before sides before colours: p-4 pt-0, border border-red-500.
+  expect((utility("p-4").map(u => u.rank) ?? 9) < (utility("pt-0").map(u => u.rank) ?? 0))
+  expect((utility("border").map(u => u.rank) ?? 9) < (utility("border-red-500").map(u => u.rank) ?? 0))
+}
+
+test "a view styled by utilities is laid out and drawn by them" {
+  let! screen = await screenOf(300, 100, "")
+  screen.draw!(el("div.flex.gap-10.p-2", [span("span", "A").on("a"), span("span", "B").on("b")]))
+  let a = screen.spot("a") ?? Point(0, 0)
+  let b = screen.spot("b") ?? Point(0, 0)
+  expect(b.x - a.x >= 40)
+  // Inside the root: the root's background fills the window.
+  screen.draw!(el("div", [el("div.w-[50px].h-[50px].bg-black", [])]))
+  expect(dark(screen.image(), 20, 20))
+  expect(!dark(screen.image(), 80, 20))
+}
+
+test "hover: applies under the mouse" {
+  let! screen = await screenOf(200, 100, "")
+  let view = el("div.w-[50px].h-[50px].bg-white.hover:bg-black", []).on("x")
+  screen.draw!(view)
+  expect(!dark(screen.image(), 20, 20))
+  let moved = screen.handle!(MouseMoved(Point(20, 20)))
+  screen.draw!(view)
+  expect(dark(screen.image(), 20, 20))
+}
+
+test "a class the program's style sheet has a rule for keeps its own meaning" {
+  let! screen = await screenOf(200, 100, ".hidden { background: black; width: 50px; height: 50px }")
+  screen.draw!(el("div.hidden", []))
+  expect(dark(screen.image(), 20, 20))
+}
+
+test "the flex and grid classes read as Tailwind's (M640)" {
+  expect(declsOf("grid") == "display: grid" && declsOf("inline-flex") == "display: inline-flex")
+  expect(declsOf("grid-cols-3") == "grid-template-columns: repeat(3, minmax(0, 1fr))")
+  expect(declsOf("grid-rows-[auto_1fr]") == "grid-template-rows: auto 1fr")
+  expect(declsOf("grid-cols-none") == "grid-template-columns: none")
+  expect(declsOf("col-span-2") == "grid-column: span 2 / span 2" && declsOf("row-span-full") == "grid-row: 1 / -1")
+  expect(declsOf("col-start-2") == "grid-column-start: 2" && declsOf("row-end-[-1]") == "grid-row-end: -1")
+  expect(declsOf("auto-rows-fr") == "grid-auto-rows: minmax(0, 1fr)" && declsOf("auto-cols-max") == "grid-auto-columns: max-content")
+  expect(declsOf("grid-flow-col-dense") == "grid-auto-flow: column dense")
+  expect(declsOf("gap-x-2").startsWith("column-gap: 8") && declsOf("gap-y-1").startsWith("row-gap: 4"))
+  expect(declsOf("place-items-center") == "place-items: center" && declsOf("justify-items-end") == "justify-items: end")
+  expect(declsOf("content-between") == "align-content: space-between" && declsOf("justify-evenly") == "justify-content: space-evenly")
+  expect(declsOf("flex-wrap-reverse") == "flex-wrap: wrap-reverse" && declsOf("flex-col-reverse") == "flex-direction: column-reverse")
+  expect(declsOf("order-2") == "order: 2" && declsOf("order-first") == "order: -9999")
+  expect(declsOf("basis-1/2").startsWith("flex-basis: 50") && declsOf("basis-10").startsWith("flex-basis: 40"))
+  expect(declsOf("items-baseline") == "align-items: baseline")
+  expect(declsOf("text-5xl") == "font-size: 48px; line-height: 1")
+  expect(declsOf("grid-cols-x") == "" && declsOf("col-span-x") == "")
+}

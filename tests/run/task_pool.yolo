@@ -1,0 +1,46 @@
+// spawn ... in pool (M448): actors in a pool have threads of their own, so their long
+// work, without an await, does not delay the actors on the shared threads.
+import std/task
+import std/time
+
+struct Busy {}
+
+impl Busy {
+  // About half a second of work without an await.
+  func spin(rounds: Int) -> Int {
+    let! n = 0
+    for let i in 0..rounds { n = (n * 31 + i) % 1000003 }
+    n
+  }
+}
+
+struct Ticker {}
+
+impl Ticker {
+  // How late a 10 ms tick comes, at worst, over `span` ms.
+  async func worst(span: Int) -> Int {
+    let! worst = 0
+    let started = time.now()
+    while time.now() - started < span {
+      let before = time.now()
+      await time.sleep(10)
+      worst = worst.max(time.now() - before - 10)
+    }
+    worst
+  }
+}
+
+pub async func main() -> Unit {
+  let heavy = task.pool(2)
+  // More tickers than there are shared threads, so every one of them has some.
+  let watching = Array.filled(64, 0).map(_ => spawn Ticker()).map(one => one->worst(1500))
+  await time.sleep(100)
+  let jobs = Array.filled(6, 0).map(_ => spawn Busy() in heavy).map(one => one->spin(150000000))
+  let late = (await Future.all(watching)).max() ?? 0
+  print("the shared threads kept up: ${late < 400}")
+  let done = await Future.all(jobs)
+  print("the pool's actors answered: ${done.size()}, ${done.all(n => n == done.get(0))}")
+  // An actor in a pool is an actor as any other: a value can be given and changed.
+  let more = spawn Busy() in heavy
+  print("another in the same pool: ${await more->spin(10)}")
+}

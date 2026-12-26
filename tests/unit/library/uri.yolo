@@ -1,0 +1,164 @@
+// std/uri: %XX encoding and file URIs. Also startsWith, endsWith, contains.
+import std/uri.{percentEncode, percentDecode, percentDecodeLoose, percentBytes, fileUri, filePath, parse, parseLoose, parseQuery, queryString, Uri}
+import std/test.{expect}
+
+func part(name: String, value: Option<String>) -> String {
+  match value {
+    Some(let text) => " ${name}=[${text}]"
+    None => ""
+  }
+}
+
+// Every part of an address, then the address as text again.
+func parts(text: String) -> String {
+  match parse(text) {
+    Some(let u) => "${part("scheme", u.scheme)}${part("userinfo", u.userinfo)}${part("host", u.host)}${part("port", u.port.map(p => p.toString()))} path=[${u.path}]${part("query", u.query)}${part("fragment", u.fragment)} => ${u}"
+    None => " <none>"
+  }
+}
+
+func resolved(base: String, reference: String) -> String {
+  match parse(base), parse(reference) {
+    Some(let b), Some(let r) => b.resolve(r).toString()
+    _, _ => "<none>"
+  }
+}
+
+test "parts" {
+  expect(parts("http://ala@Example.COM:8080/a/b?x=1#top") == " scheme=[http] userinfo=[ala] host=[example.com] port=[8080] path=[/a/b] query=[x=1] fragment=[top] => http://ala@example.com:8080/a/b?x=1#top")
+  expect(parts("HTTPS://example.com") == " scheme=[https] host=[example.com] path=[] => https://example.com")
+  expect(parts("http://example.com/?") == " scheme=[http] host=[example.com] path=[/] query=[] => http://example.com/?")
+  expect(parts("http://example.com/#") == " scheme=[http] host=[example.com] path=[/] fragment=[] => http://example.com/#")
+  expect(parts("http://example.com:/x") == " scheme=[http] host=[example.com] path=[/x] => http://example.com/x")
+  expect(parts("http://example.com:80/x") == " scheme=[http] host=[example.com] port=[80] path=[/x] => http://example.com:80/x")
+  expect(parts("http://[2001:db8::1]:8080/x") == " scheme=[http] host=[[2001:db8::1]] port=[8080] path=[/x] => http://[2001:db8::1]:8080/x")
+  expect(parts("http://[::1]/") == " scheme=[http] host=[[::1]] path=[/] => http://[::1]/")
+  expect(parts("http://a@b@c/") == " scheme=[http] userinfo=[a@b] host=[c] path=[/] => http://a@b@c/")
+  expect(parts("file:///etc/hosts") == " scheme=[file] host=[] path=[/etc/hosts] => file:///etc/hosts")
+  expect(parts("mailto:ala@example.com") == " scheme=[mailto] path=[ala@example.com] => mailto:ala@example.com")
+  expect(parts("../c?y") == " path=[../c] query=[y] => ../c?y")
+  expect(parts("//example.com/x") == " host=[example.com] path=[/x] => //example.com/x")
+  expect(parts("a/b:c") == " path=[a/b:c] => a/b:c")
+  expect(parts("1http://x") == " path=[1http://x] => 1http://x")
+  expect(parts("?q") == " path=[] query=[q] => ?q")
+  expect(parts("#f") == " path=[] fragment=[f] => #f")
+  expect(parts("") == " path=[] => ")
+  expect(parts("/a%2Fb/c%20d") == " path=[/a%2Fb/c%20d] => /a%2Fb/c%20d")
+  expect(parts("http://example.com/ż") == " scheme=[http] host=[example.com] path=[/ż] => http://example.com/ż")
+  expect(parts("http://example.com/a b") == " <none>")
+  expect(parts(" http://example.com/") == " <none>")
+  expect(parts("http://example.com/\tx") == " <none>")
+  expect(parts("http://example.com:x/") == " <none>")
+  expect(parts("http://example.com:99999/") == " <none>")
+  expect(parts("http://[::1/") == " <none>")
+}
+
+// RFC 3986, 5.4: the normal and abnormal examples, then some more.
+test "resolve" {
+  expect(resolved("http://a/b/c/d;p?q", "g:h") == "g:h")
+  expect(resolved("http://a/b/c/d;p?q", "g") == "http://a/b/c/g")
+  expect(resolved("http://a/b/c/d;p?q", "./g") == "http://a/b/c/g")
+  expect(resolved("http://a/b/c/d;p?q", "g/") == "http://a/b/c/g/")
+  expect(resolved("http://a/b/c/d;p?q", "/g") == "http://a/g")
+  expect(resolved("http://a/b/c/d;p?q", "//g") == "http://g")
+  expect(resolved("http://a/b/c/d;p?q", "?y") == "http://a/b/c/d;p?y")
+  expect(resolved("http://a/b/c/d;p?q", "g?y") == "http://a/b/c/g?y")
+  expect(resolved("http://a/b/c/d;p?q", "#s") == "http://a/b/c/d;p?q#s")
+  expect(resolved("http://a/b/c/d;p?q", "g#s") == "http://a/b/c/g#s")
+  expect(resolved("http://a/b/c/d;p?q", "g?y#s") == "http://a/b/c/g?y#s")
+  expect(resolved("http://a/b/c/d;p?q", ";x") == "http://a/b/c/;x")
+  expect(resolved("http://a/b/c/d;p?q", "g;x") == "http://a/b/c/g;x")
+  expect(resolved("http://a/b/c/d;p?q", "g;x?y#s") == "http://a/b/c/g;x?y#s")
+  expect(resolved("http://a/b/c/d;p?q", "") == "http://a/b/c/d;p?q")
+  expect(resolved("http://a/b/c/d;p?q", ".") == "http://a/b/c/")
+  expect(resolved("http://a/b/c/d;p?q", "./") == "http://a/b/c/")
+  expect(resolved("http://a/b/c/d;p?q", "..") == "http://a/b/")
+  expect(resolved("http://a/b/c/d;p?q", "../") == "http://a/b/")
+  expect(resolved("http://a/b/c/d;p?q", "../g") == "http://a/b/g")
+  expect(resolved("http://a/b/c/d;p?q", "../..") == "http://a/")
+  expect(resolved("http://a/b/c/d;p?q", "../../") == "http://a/")
+  expect(resolved("http://a/b/c/d;p?q", "../../g") == "http://a/g")
+  expect(resolved("http://a/b/c/d;p?q", "../../../g") == "http://a/g")
+  expect(resolved("http://a/b/c/d;p?q", "../../../../g") == "http://a/g")
+  expect(resolved("http://a/b/c/d;p?q", "/./g") == "http://a/g")
+  expect(resolved("http://a/b/c/d;p?q", "/../g") == "http://a/g")
+  expect(resolved("http://a/b/c/d;p?q", "g.") == "http://a/b/c/g.")
+  expect(resolved("http://a/b/c/d;p?q", ".g") == "http://a/b/c/.g")
+  expect(resolved("http://a/b/c/d;p?q", "g..") == "http://a/b/c/g..")
+  expect(resolved("http://a/b/c/d;p?q", "..g") == "http://a/b/c/..g")
+  expect(resolved("http://a/b/c/d;p?q", "./../g") == "http://a/b/g")
+  expect(resolved("http://a/b/c/d;p?q", "./g/.") == "http://a/b/c/g/")
+  expect(resolved("http://a/b/c/d;p?q", "g/./h") == "http://a/b/c/g/h")
+  expect(resolved("http://a/b/c/d;p?q", "g/../h") == "http://a/b/c/h")
+  expect(resolved("http://a/b/c/d;p?q", "g;x=1/./y") == "http://a/b/c/g;x=1/y")
+  expect(resolved("http://a/b/c/d;p?q", "g;x=1/../y") == "http://a/b/c/y")
+  expect(resolved("http://a/b/c/d;p?q", "g?y/./x") == "http://a/b/c/g?y/./x")
+  expect(resolved("http://a/b/c/d;p?q", "g?y/../x") == "http://a/b/c/g?y/../x")
+  expect(resolved("http://a/b/c/d;p?q", "g#s/./x") == "http://a/b/c/g#s/./x")
+  expect(resolved("http://a/b/c/d;p?q", "g#s/../x") == "http://a/b/c/g#s/../x")
+  expect(resolved("http://a/b/c/d;p?q", "http:g") == "http:g")
+  expect(resolved("http://example.com", "g") == "http://example.com/g")
+  expect(resolved("http://example.com/a/b/", "g") == "http://example.com/a/b/g")
+  expect(resolved("http://example.com/a/b", "g") == "http://example.com/a/g")
+  expect(resolved("http://example.com/a/b?x#y", "?z") == "http://example.com/a/b?z")
+  expect(resolved("http://example.com/a//b/../c", "") == "http://example.com/a//b/../c")
+  expect(resolved("https://example.com/a", "//other.test/x/../y") == "https://other.test/y")
+}
+
+test "query" {
+  let found = parseQuery("a=1&b=x+y&a=%C5%BC%26&&c&d=&=e&f=%zz&g=1=2")
+  expect(found == [Entry("a", "1"), Entry("b", "x y"), Entry("a", "ż&"), Entry("c", ""), Entry("d", ""), Entry("", "e"), Entry("f", "%zz"), Entry("g", "1=2")])
+  expect(parseQuery("").size() == 0)
+  expect(queryString([Entry("a b", "ż&=+"), Entry("x", ""), Entry("~-._", "1")]) == "a+b=%C5%BC%26%3D%2B&x=&~-._=1")
+  expect(queryString(parseQuery("q=two+words&lang=pl")) == "q=two+words&lang=pl")
+}
+
+test "percent" {
+  expect(percentEncode("a b/c?d=e&f+g~ż-._") == "a%20b%2Fc%3Fd%3De%26f%2Bg~%C5%BC-._")
+  expect(percentEncode("") == "")
+  expect(percentDecode("a%20b%2fc+d%C5%BC") == Some("a b/c+dż"))
+  expect(percentDecode("%25") == Some("%"))
+  expect(percentDecode("%") == None)
+  expect(percentDecode("%4") == None)
+  expect(percentDecode("abc%4") == None)
+  expect(percentDecode("%zz") == None)
+  expect(percentDecode("%ff") == None)
+  expect(percentDecode(percentEncode("zażółć 100% gęślą/jaźń 😀")) == Some("zażółć 100% gęślą/jaźń 😀"))
+  expect(percentDecodeLoose("width='100%' a%20b %4 %zz% %C5%BC %ff end") == "width='100%' a b %4 %zz% ż � end")
+  expect(percentBytes("a%ffb%").size() == 4)
+}
+
+// As a browser reads what a page writes: blanks at the ends go, those inside are %20.
+test "parse loose" {
+  expect(parseLoose("  support/'green block.png \n").map(u => u.toString()) == Some("support/'green%20block.png"))
+  expect(parseLoose("a\tb\nc").map(u => u.toString()) == Some("abc"))
+  expect(parseLoose("x y?q=\"1\" <2>#ż").map(u => u.toString()) == Some("x%20y?q=%221%22%20%3C2%3E#%C5%BC"))
+  expect(parseLoose("100%25 50%").map(u => u.toString()) == Some("100%25%2050%"))
+  expect(parseLoose("a b").map(u => u.toString()) == Some("a%20b"))
+  expect(parse("a b") == None)
+}
+
+test "file uri" {
+  expect(fileUri("/home/mój projekt/a+b.yolo") == "file:///home/m%C3%B3j%20projekt/a%2Bb.yolo")
+  expect(filePath("file:///home/m%C3%B3j%20projekt/a+b.yolo") == Some("/home/mój projekt/a+b.yolo"))
+  expect(filePath("file://localhost/etc/x") == Some("/etc/x"))
+  expect(filePath("http://example.com/x") == None)
+  expect(filePath("file://") == None)
+  expect(filePath(fileUri("/tmp/ąę/x y.yolo")) == Some("/tmp/ąę/x y.yolo"))
+}
+
+test "starts ends contains" {
+  expect("compiler".startsWith("comp"))
+  expect(!"compiler".startsWith("Comp"))
+  expect("compiler".startsWith(""))
+  expect(!"co".startsWith("compiler"))
+  expect("compiler".endsWith("ler"))
+  expect("compiler".endsWith("compiler"))
+  expect(!"ler".endsWith("compiler"))
+  expect("compiler".contains("pile"))
+  expect(!"compiler".contains("pilot"))
+  expect("compiler".contains(""))
+  expect("".contains(""))
+  expect(!"".contains("a"))
+  expect("zażółć".contains("żół"))
+}

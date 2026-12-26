@@ -1,0 +1,31 @@
+// positional and named arguments; evaluated in the order written in the call
+import std/test.{expect}
+
+func sub(a: Int, b: Int) -> Int { a - b }
+
+func trace(log!: Array<String>, label: String, value: Int) -> Int {
+  log.append!("computing ${label}")
+  value
+}
+
+struct Span { start: Int, end: Int }
+
+test "named arguments go to their parameters" {
+  expect(sub(12, 10) == 2)
+  expect(sub(b: 10, a: 12) == 2)
+  expect(sub(12, b: 10) == 2)
+  expect(sub(b: 12, a: 10) == -2)
+}
+
+test "named arguments are computed in the order written" {
+  let! log: Array<String> = []
+  expect(sub(b: trace(log!, "b", 1), a: trace(log!, "a", 5)) == 4)
+  expect(log == ["computing b", "computing a"])
+}
+
+test "named fields of a struct are computed in the order written" {
+  let! log: Array<String> = []
+  let s = Span(end: trace(log!, "end", 9), start: trace(log!, "start", 3))
+  expect(s.end - s.start == 6)
+  expect(log == ["computing end", "computing start"])
+}

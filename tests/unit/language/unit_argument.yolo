@@ -1,0 +1,38 @@
+// An argument of type Unit may be left out: () is passed (M442).
+import std/test.{expect}
+
+struct Box<T> {
+  value: T
+}
+
+impl<T> Box<T> {
+  func give(owner!: T, n: Int = 1) -> Int { n }
+}
+
+struct Counter {
+  n: Int = 0
+}
+
+impl Counter {
+  func bump!(times: Int, nothing!: Unit) -> Unit { self.n += times }
+}
+
+func greet(name: String, extra: Unit) -> String { "hello ${name}" }
+
+test "a unit argument left out of a function" {
+  expect(greet("ann") == "hello ann")
+  expect(greet(name: "bob") == "hello bob")
+}
+
+test "a unit parameter with ! left out of a method" {
+  let b = Box(())
+  expect(b.give() == 1)
+  expect(b.give(n: 3) == 3)
+  let! c = Counter()
+  c.bump!(2)
+  c.bump!(3)
+  expect(c.n == 5)
+  let! nothing = ()
+  c.bump!(4, nothing!)
+  expect(c.n == 9)
+}

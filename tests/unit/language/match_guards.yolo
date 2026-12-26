@@ -1,0 +1,50 @@
+// if guards and tuple patterns
+import std/test.{expect}
+
+func describe(n: Int) -> String {
+  match {
+    when n < 0 => "negative"
+    when n % 2 == 0 => "${n} is even"
+    _ => "${n} is odd"
+  }
+}
+
+func classify(a: Int, b: Int) -> String {
+  match a, b {
+    0, 0 => "origin"
+    let x, 0 => "x axis: ${x}"
+    0, let y => "y axis: ${y}"
+    let x, let y when x == y => "diagonal"
+    let x, let y when x > 0 && y > 0 => "first quadrant"
+    _, _ => "elsewhere"
+  }
+}
+
+func grade(score: Int) -> String {
+  match score {
+    let s when s >= 90 => "A"
+    let s when s >= 50 => "B"
+    _ => "C"
+  }
+}
+
+test "a match without a value takes the first true when" {
+  expect(describe(-3) == "negative")
+  expect(describe(4) == "4 is even")
+  expect(describe(7) == "7 is odd")
+}
+
+test "tuple patterns with guards" {
+  expect(classify(0, 0) == "origin")
+  expect(classify(5, 0) == "x axis: 5")
+  expect(classify(0, -2) == "y axis: -2")
+  expect(classify(3, 3) == "diagonal")
+  expect(classify(1, 2) == "first quadrant")
+  expect(classify(-1, 2) == "elsewhere")
+}
+
+test "a guard on a bound name" {
+  expect(grade(95) == "A")
+  expect(grade(60) == "B")
+  expect(grade(10) == "C")
+}

@@ -1,0 +1,356 @@
+// Processes: running other programs (M121), talking to running ones (M467), and
+// ending this one.
+//
+//   let result = await process.command("git", ["rev-parse", "HEAD"]).output()
+//   match result {
+//     Ok(out) when out.exit.success() => print(out.text())
+//     Ok(out) => printError("git failed: ${out.exit}")
+//     Err(error) => printError("${error}")
+//   }
+//
+// A program that cannot be started is an Err; a program that ran and ended with any
+// code is Ok, and its Exit says how it ended (check exit.success()).
+
+import std/net/stream.{Connection}
+
+// How a program ended: with an exit code, killed by a signal (its number), or killed
+// because it ran longer than its Command.timeout allowed (M457).
+pub enum Exit {
+  Code(Int)
+  Signal(Int)
+  TimedOut
+}
+
+impl Exit {
+  // Whether the program ended with code 0.
+  pub func success() -> Bool {
+    match self {
+      Code(let code) => code == 0
+      Signal(_) | TimedOut => false
+    }
+  }
+}
+
+impl ToString for Exit {
+  func toString() -> String {
+    match self {
+      Code(let code) => "exit code ${code}"
+      Signal(let number) => "signal ${number}"
+      TimedOut => "timed out"
+    }
+  }
+}
+
+// Why a program could not be started.
+pub enum ProcessErrorKind {
+  NotFound                      // no such program (in PATH or at the given path)
+  Denied                        // no permission to run it
+  Failed                        // another reason; reason describes it
+}
+
+// Error of starting a program: kind, program name and the reason given by the system.
+// As text: "program: reason".
+pub struct ProcessError {
+  pub kind: ProcessErrorKind
+  pub program: String
+  pub reason: String
+}
+
+impl ToString for ProcessError {
+  func toString() -> String { "${self.program}: ${self.reason}" }
+}
+
+// What a program wrote, and how it ended.
+pub struct Output {
+  pub exit: Exit
+  pub stdout: Bytes
+  pub stderr: Bytes
+}
+
+impl Output {
+  // Standard output as text, without the line ending at the very end; bytes that are
+  // not valid UTF-8 become U+FFFD.
+  pub func text() -> String {
+    let all = lossyText(self.stdout)
+    all.stripSuffix("\r\n") ?? all.stripSuffix("\n") ?? all
+  }
+}
+
+// A program to run: its name (looked up in PATH unless it contains "/"), arguments,
+// extra environment variables, working directory, input and time limit. A value: env,
+// dir, input and timeout return a new Command.
+pub struct Command {
+  pub program: String
+  pub args: Array<String>
+  pub vars: Array<String>
+  pub workDir: String
+  pub given: Option<Bytes>
+  pub limit: Int = 0                // milliseconds; 0: none
+  pub apart: Bool = false           // start: standard error as a stream of its own
+  pub grants: Bool = false          // start: a channel for std/grant requests (Child.channel)
+  pub merged: Bool = false          // start: standard error into the stream, with the output
+  pub bound: Bool = false           // start: ended with this program
+  pub bare: Bool = false            // start: few of this program's environment variables
+}
+
+// A command for program with arguments. PATH directories that are not absolute
+// (".", empty entries) are skipped: a program in the current directory is started
+// only by a path, like "./tool".
+pub func command(program: String, args: Array<String>) -> Command {
+  Command(program, args, [], "", None)
+}
+
+impl Command {
+  // With the environment variable name set to value (the rest is inherited).
+  pub func env(name: String, value: String) -> Command {
+    Command(...self, vars: self.vars.concat(["${name}=${value}"]))
+  }
+
+  // Run in directory path instead of the current one.
+  pub func dir(path: String) -> Command { Command(...self, workDir: path) }
+
+  // Killed when it runs longer than ms milliseconds (M457): it ends with TimedOut, and
+  // output() gives what it wrote until then. It runs in a process group of its own, so
+  // what it started is killed with it; a Ctrl-C in the terminal then does not reach it.
+  // The limit must be above 0.
+  pub func timeout(ms: Int) -> Command { Command(...self, limit: ms.max(1)) }
+
+  // With data on the program's standard input (then closed).
+  pub func input(data: Bytes) -> Command { Command(...self, given: Some(data)) }
+
+  // start gives the program's standard error as a stream of its own (Child.errors),
+  // instead of this program's. Read it: a program whose error stream is full waits.
+  pub func separateErrors() -> Command { Command(...self, apart: true) }
+
+  // start gives the program a channel to ask this one for permissions (std/grant, M525),
+  // at its descriptor 3; this side is Child.channel, served with std/toolhost.
+  pub func grantChannel() -> Command { Command(...self, grants: true) }
+
+  // start gives the program's standard error in its stream, mixed with its output in the
+  // order written (as 2>&1). separateErrors wins over it.
+  pub func mergeErrors() -> Command { Command(...self, merged: true) }
+
+  // start's program, and what it started, end when this one does, also when this one crashes or
+  // is killed: asked to (SIGTERM), and after 3 seconds made to. Without it a program goes on
+  // until it notices that its input has ended. On macOS; elsewhere it changes nothing.
+  pub func endWithThis() -> Command { Command(...self, bound: true) }
+
+  // start gives the program, of this one's environment, only what programs need to run (PATH,
+  // HOME, TMPDIR, the language and time zone), and what env sets: keys and tokens stay here.
+  pub func fewVariables() -> Command { Command(...self, bare: true) }
+
+  // Starts the program and gives it back running (Child, M467): its standard input
+  // and output are a stream this program writes and reads. Input given to the command
+  // and its time limit do not apply.
+  pub async func start() -> Result<Child, ProcessError> {
+    let mode = (if self.apart { 1 } else { 0 }) + (if self.grants { 2 } else { 0 }) + (if self.merged { 4 } else { 0 }) + (if self.bound { 8 } else { 0 }) + (if self.bare { 16 } else { 0 })
+    let job: Int = hostChildStart([self.program].concat(self.args), self.vars, self.workDir, mode)
+    await hostDone(job)
+    match hostBytes(job) {
+      Some(let result) => {
+        let errors = number(result, 8)
+        Ok(Child(number(result, 0), Connection.adopt(number(result, 4)), if errors > 0 { Some(Connection.adopt(errors)) } else { None }, channel: number(result, 12)))
+      }
+      None => Err(failure(self.program))
+    }
+  }
+
+  // Runs the program and collects its standard output and error; waits in await until
+  // it ends. Without input the program gets empty standard input. Both outputs are read
+  // at the same time, so a program writing a lot to either never stalls.
+  pub async func output() -> Result<Output, ProcessError> {
+    let mode = match self.given {
+      Some(_) => 3                  // collect output, write input
+      None => 5                     // collect output, empty input
+    }
+    let job: Int = hostProcessStart([self.program].concat(self.args), self.vars, self.workDir, self.given ?? Bytes.empty(), mode + self.limit * 256)
+    await hostDone(job)
+    match hostBytes(job) {
+      Some(let result) => {
+        let size = number(result, 4)
+        Ok(Output(exitOf(number(result, 0)), result.slice(8, 8 + size), result.slice(8 + size, result.size())))
+      }
+      None => Err(failure(self.program))
+    }
+  }
+
+  // Runs the program with this program's standard output and error (and standard
+  // input, unless input was given); waits in await until it ends.
+  pub async func status() -> Result<Exit, ProcessError> {
+    let mode = match self.given {
+      Some(_) => 2
+      None => 0
+    }
+    let job: Int = hostProcessStart([self.program].concat(self.args), self.vars, self.workDir, self.given ?? Bytes.empty(), mode + self.limit * 256)
+    await hostDone(job)
+    match hostBytes(job) {
+      Some(let result) => Ok(exitOf(number(result, 0)))
+      None => Err(failure(self.program))
+    }
+  }
+}
+
+// Ends the program right away with the given exit code; defer blocks do not run.
+pub func exit(code: Int) -> Unit { hostExit(code) }
+
+// Error of the last start of program.
+func failure(program: String) -> ProcessError {
+  let kind = match hostErrorKind() {
+    1 => NotFound
+    2 => Denied
+    _ => Failed
+  }
+  ProcessError(kind, program, hostError())
+}
+
+// The runtime's status: the exit code, 256 + the signal number, or 512 for a time limit.
+func exitOf(status: Int) -> Exit {
+  match {
+    when status == 512 => TimedOut
+    when status >= 256 => Signal(status - 256)
+    _ => Code(status)
+  }
+}
+
+// A 4-byte little-endian number at position at.
+func number(bytes: Bytes, at: Int) -> Int {
+  let! value = 0
+  for let k in 0..4 {
+    value = value + bytes.get(at + k).toInt() * (1 << (8 * k))
+  }
+  value
+}
+
+// Text from bytes; invalid UTF-8 sequences become U+FFFD.
+func lossyText(bytes: Bytes) -> String {
+  match utf8Decode(bytes) {
+    Some(let text) => text
+    None => String.fromChars(lossyChars(bytes))
+  }
+}
+
+// Characters of bytes decoded one valid sequence at a time; a byte that does not start
+// a valid sequence becomes U+FFFD.
+func lossyChars(bytes: Bytes) -> Array<Char> {
+  let! found: Array<Char> = []
+  let! at = 0
+  while at < bytes.size() {
+    let! taken = 0
+    for let size in 1..=4 while taken == 0 && at + size <= bytes.size() {
+      match utf8Decode(bytes.slice(at, at + size)) {
+        Some(let text) => {
+          found = found.concat(text.chars())
+          taken = size
+        }
+        None => {}
+      }
+    }
+    match taken {
+      0 => {
+        found.append!('\u{FFFD}')
+        at = at + 1
+      }
+      _ => { at = at + taken }
+    }
+  }
+  found
+}
+
+// A program that keeps running while this one talks to it (M467): what this one
+// writes reaches its standard input, what it prints to its standard output can be
+// read, both through `stream`, a std/net connection (read, write, close). Its standard
+// error is this program's, or a stream of its own with Command.separateErrors.
+//
+//   let child = (await process.command("cat", []).start())?
+//   await child.stream.write("hello\n".toBytes())
+//   let echoed = await child.stream.read(4096)
+//   child.kill()
+//   let exit = await child.wait()
+//
+// Like Rust's Child with piped stdin and stdout, and Go's Cmd.StdinPipe and
+// StdoutPipe, with one stream for both directions. The program runs in a process
+// group of its own: stop and kill reach what it started too.
+pub struct Child {
+  pub pid: Int
+  pub stream: Connection
+  pub errors: Option<Connection>
+  pub channel: Int = 0              // the grant channel's descriptor (grantChannel); 0: none
+}
+
+impl Child {
+  // Stands for something open in this process: not written out (compiler/kept).
+  pub func __kept() -> __Kept { __keptNot() }
+  // Waits until the program ends and says how. Its stream stays open for what is
+  // still unread; close it when done.
+  pub async func wait() -> Exit {
+    let job: Int = hostChildWaitStart(self.pid, 0)
+    await hostDone(job)
+    exitOf(hostNumber(job))
+  }
+
+  // Asks the program to end (SIGTERM), as a terminal's Ctrl-C would; it may clean up first.
+  pub func stop() -> Unit { self.signal(15) }
+
+  // Ends the program at once (SIGKILL).
+  pub func kill() -> Unit { self.signal(9) }
+
+  // What the program has used so far, together with the programs it started that still
+  // run; None once it has ended and was waited for.
+  pub func usage() -> Option<Usage> { usageOf(self.pid, true) }
+
+  func signal(number: Int) -> Unit {
+    let sent: Int = hostChildWaitStart(self.pid, number)
+    {}
+  }
+}
+
+// What a process has used so far: the time its threads have run on the processor, in
+// nanoseconds, and the memory that is its own now, in bytes (what the system's own
+// monitor shows for it). Two readings a while apart give the share of a processor in
+// between: (later.cpu - earlier.cpu) / the nanoseconds that passed; over 1 on several cores.
+//
+// Like Node's process.cpuUsage() and memoryUsage(), and psutil's cpu_times() and
+// memory_info() in Python: totals, and the caller takes the difference.
+pub struct Usage {
+  pub cpu: Int
+  pub memory: Int
+}
+
+// What this process has used; None where the system does not tell (only macOS does yet).
+pub func usage() -> Option<Usage> { usageOf(0, false) }
+
+func usageOf(pid: Int, deep: Bool) -> Option<Usage> {
+  let got = hostNumbers(4, [pid, if deep { 1 } else { 0 }], [], [])
+  let cpu = got.at(0) ?? -1
+  if cpu < 0 { None } else { Some(Usage(cpu, got.at(1) ?? 0)) }
+}
+
+// A command line as a program and its arguments, as a person writes it in a setting
+// ("npx -y agent --name 'my agent'"): words split on spaces and tabs, quotes (" or ')
+// keeping spaces in, "" an empty word. No escapes or variables: not a shell.
+pub func splitWords(line: String) -> Array<String> {
+  let! out: Array<String> = []
+  let! word: Array<Char> = []
+  let! quote: Option<Char> = None
+  let! any = false
+  for let c in line.chars() {
+    match quote {
+      Some(let q) when c == q => { quote = None }
+      Some(_) => word.append!(c)
+      None => match c {
+        '"' | '\'' => {
+          quote = Some(c)
+          any = true
+        }
+        ' ' | '\t' => {
+          if any || word.size() > 0 { out.append!(String.fromChars(word)) }
+          word = []
+          any = false
+        }
+        _ => word.append!(c)
+      }
+    }
+  }
+  if any || word.size() > 0 { out.append!(String.fromChars(word)) }
+  out
+}

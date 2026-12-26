@@ -1,0 +1,25 @@
+// String.toInt: only decimal digits with an optional minus, within the Int range
+import std/test.{expect}
+
+test "decimal digits with an optional minus" {
+  expect("42".toInt() == Some(42))
+  expect("-7".toInt() == Some(-7))
+  expect("0".toInt() == Some(0))
+  expect("007".toInt() == Some(7))
+}
+
+test "anything else is none" {
+  expect("".toInt() == None)
+  expect("-".toInt() == None)
+  expect("4x".toInt() == None)
+  expect("+5".toInt() == None)
+  expect(" 5".toInt() == None)
+}
+
+test "only within the int range" {
+  expect("9223372036854775807".toInt() == Some(9223372036854775807))
+  expect("9223372036854775808".toInt() == None)
+  expect("-9223372036854775808".toInt() == Some(-9223372036854775807 - 1))
+  expect("-9223372036854775809".toInt() == None)
+  expect("99999999999999999999".toInt() == None)
+}

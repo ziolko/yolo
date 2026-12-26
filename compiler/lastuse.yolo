@@ -1,0 +1,434 @@
+// Last reads of variables in a function body (M66, M208).
+//
+// A variable holds its value until the end of the function, and in a task (async) until the end
+// of the task, even when nobody reads it any more. A value passed in a message to an actor
+// then has two owners and must be copied between threads (M65). So the code generator
+// asks whether a given read of a name is the last one: then the variable gives up its value.
+//
+// A read is the last one when the name does not appear further in the function text (also
+// not in a closure or in an assignment to it), does not appear in any defer (which runs
+// at the end of the block) and the variable is declared by a let in the same loop as the read:
+// a variable from before the loop is read by the next iteration. Names of loop variables
+// and patterns are not taken into account.
+//
+// Three more kinds of last read (M208):
+// - A read in the new value of `x = ...` after which no read of x follows on the same
+//   path: the assignment overwrites x before anything reads it again, also in a loop.
+//   `x = f(x, i)`, `x = match c { A => f(x), B => g(x) }`, `x = match x.size() { ... }`.
+// - A call argument that is a name read later only in the same call, as in
+//   `x = f(x, x.size())`: those reads finish before the callee starts.
+// - The last read of a parameter or of self outside loops, where the value can be kept:
+//   a let, a field, the result, an argument. Not a read that only looks at it (a field, a
+//   method, a loop over it, a comparison, a match, a string): there being given gains
+//   nothing.
+//   The parameter's value belongs to the caller, so the function can only treat it as
+//   its own when the caller says it gave the value away (a mask passed with the call).
+//
+// A value given away may be changed in place by whoever gets it. So for each read that
+// gives, `together` lists what the other reads of the name give that may still be held
+// then: reads in the same statement (not in an earlier statement of a block, which has
+// finished, nor in another arm of a match or if). The code generator gives only when all
+// of them are plain values: in `both(xs, added(xs, 1))` the first argument would see the
+// array change.
+
+import compiler/ast.{Expr, EInt, EFloat, EChar, EStr, EBool, EUnit, EName, EUpper, ESelf, EArray, EMap, EBlock, EMatch, EIf, ELambda, EBinary, EUnary, ECall, EMember, ETry, EReturn, ESpawn, EAwait, EAsync, ECopy, ETest, StrPiece, PieceText, PieceExpr, MapEntry, Arg, FieldInit, Arm, Pattern, PBind, PVariant, PArray, patternParts, Block, Stmt, SLet, SDefer, SFor, SAssign, SSet, SExpr, ForStmt, ForBind, ForMatch, ForWild}
+
+// Instead of a read number: the name has no last read that gives up the value.
+let none: Int = 0 - 4611686018427387904
+
+// Marks a parameter in Uses.declared.
+let param: Int = 0 - 2
+
+struct Uses {
+  last: Map<String, Int> = mapOf([])        // name -> expression number of the last read, or none
+  declared: Map<String, Int> = mapOf([])    // name -> loop depth at its let; -1: not counted; param: a parameter
+  trail: Array<Read> = []                   // every read, in order
+  useOf: Map<Int, Expr> = mapOf([])         // read -> what it gives: the name, a field or a method call on it
+  looked: Array<Int> = []                   // reads that only look at the value: a field, a method, a loop, a test
+  calls: Map<Int, Array<Int>> = mapOf([])   // call argument or receiver that is a name -> the reads of that name in the call
+  overwritten: Array<Int> = []              // reads that the assignment around them makes the last
+  early: Array<Int> = []                    // call arguments read later only in the same call, in `x = ...`
+  blocked: Map<Int, Int> = mapOf([])        // call arguments in `x = ...` -> the new value (W0001)
+  branch: Array<Branch> = []                // the arms of matches and ifs being read
+  stmts: Array<Int> = []                    // the finished-before-the-next statements being read
+  stmtCount: Int = 0
+  deferred: Set<String> = setOf([])         // names read in defer
+  depth: Int = 0                            // how many loops we are in
+  apart: Int = 0                            // how many closures and defers we are in
+  inDefer: Int = 0
+}
+
+impl Uses {
+  func read!(name: String, e: Expr) -> Unit {
+    if self.inDefer > 0 { self.deferred.add!(name) }
+    let at = self.declared.find(name) ?? 0 - 1
+    let here = self.apart == 0 && (at == self.depth || (at == param && self.depth == 0))
+    self.last.set!(name, if here { e.id } else { none })
+    self.trail.append!(Read(name, e.id, self.apart == 0 && at >= 0, self.depth, self.branch, self.stmts))
+    self.useOf.set!(e.id, e)
+  }
+
+  // A read that only looks at the value (a loop over it, a comparison, a match, a
+  // string): a parameter whose last read is one gains nothing from being given.
+  func look!(e: Expr) -> Unit {
+    if isName(e) { self.looked.append!(e.id) }
+    self.expr!(e)
+  }
+
+  // What a read of a name gives when it is the target of a field or method: that value.
+  // Not inside a closure, which holds the name itself.
+  func usedBy!(target: Expr, e: Expr) -> Unit {
+    if isName(target) && self.apart == 0 { self.useOf.set!(target.id, e) }
+  }
+
+  func all!(list: Array<Expr>) -> Unit {
+    for let e in list { self.expr!(e) }
+  }
+
+  func bind!(p: Pattern) -> Unit {
+    match p {
+      PBind(let name) => { self.declared.set!(name, 0 - 1) }
+      PVariant(_, _, _, _) | PArray(_, _, _, _) => {
+        for let one in patternParts(p) { self.bind!(one) }
+      }
+      _ => {}
+    }
+  }
+
+  func arm!(arm: Arm) -> Unit {
+    let saved = self.declared
+    for let group in arm.alternatives {
+      for let p in group { self.bind!(p) }
+    }
+    match arm.guard {
+      Some(let test) => self.expr!(test)
+      None => {}
+    }
+    self.expr!(arm.body)
+    self.declared = saved
+  }
+
+  // Closure: its body runs at another time, so a read in it gives up nothing.
+  func closure!(params: Array<String>, body: Expr) -> Unit {
+    let saved = self.declared
+    for let p in params { self.declared.set!(p, 0 - 1) }
+    self.apart += 1
+    self.expr!(body)
+    self.apart -= 1
+    self.declared = saved
+  }
+
+  func call!(e: Expr, callee: Expr, args: Array<Arg>) -> Unit {
+    let from = self.trail.size()
+    self.expr!(callee)
+    self.all!(args.map(arg => arg.value))
+    // The receiver of a method is passed like an argument.
+    let receiver = match callee.kind {
+      EMember(let target, _, _) => [target]
+      _ => []
+    }
+    for let one in receiver.concat(args.map(arg => arg.value)) {
+      match nameIn(one) {
+        Some(let name) => {
+          let reads = self.trail.slice(from, self.trail.size()).filter(read => read.name == name)
+          self.calls.set!(one.id, reads.map(read => read.id))
+        }
+        None => {}
+      }
+    }
+    for let target in receiver { self.usedBy!(target, e) }
+  }
+
+  func expr!(e: Expr) -> Unit {
+    match e.kind {
+      EInt(_) | EFloat(_) | EChar(_) | EBool(_) | EUpper(_) => {}
+      EUnit => {}
+      ESelf => self.read!("self", e)
+      EName(let name) => self.read!(name, e)
+      EStr(let pieces) => {
+        for let piece in pieces {
+          match piece {
+            PieceExpr(let inner) => self.look!(inner)
+            PieceText(_) => {}
+          }
+        }
+      }
+      EArray(let items) => self.all!(items)
+      EMap(let entries) => {
+        for let entry in entries {
+          self.expr!(entry.key)
+          self.expr!(entry.value)
+        }
+      }
+      EBlock(let body) => self.block!(body)
+      EMatch(let subjects, let arms) => {
+        for let one in subjects { self.look!(one) }
+        let outer = self.branch
+        for let arm in arms.enumerate() {
+          self.branch = outer.append(Branch(e.id, arm.index))
+          self.arm!(arm.item)
+        }
+        self.branch = outer
+      }
+      EIf(let condition, let body, let otherwise) => {
+        self.look!(condition)
+        let outer = self.branch
+        self.branch = outer.append(Branch(e.id, 0))
+        self.block!(body)
+        self.branch = outer.append(Branch(e.id, 1))
+        match otherwise {
+          Some(let other) => self.expr!(other)
+          None => {}
+        }
+        self.branch = outer
+      }
+      ELambda(let params, _, let body) => self.closure!(params, body)
+      EAsync(let inner) => self.closure!([], inner)
+      EBinary(_, let left, let right) => {
+        self.look!(left)
+        self.look!(right)
+      }
+      EUnary(_, let inner) | ETry(let inner) | EReturn(let inner) | ESpawn(let inner, None) | EAwait(let inner) => self.look!(inner)
+      ESpawn(let inner, Some(let pool)) => {
+        self.look!(inner)
+        self.look!(pool)
+      }
+      // Names of a test hide outer names until the enclosing block ends: a read of
+      // such a name is then never a last use, which is safe (M149).
+      ETest(let subject, let p) => {
+        self.look!(subject)
+        self.bind!(p)
+      }
+      ECall(let callee, _, let args) => self.call!(e, callee, args)
+      EMember(let target, _, _) => {
+        if isName(target) { self.looked.append!(target.id) }
+        self.expr!(target)
+        self.usedBy!(target, e)
+      }
+      ECopy(let maker, _, let value, let inits) => {
+        self.expr!(maker)
+        self.expr!(value)
+        for let item in inits { self.expr!(item.value) }
+      }
+    }
+  }
+
+  func loop!(loop: ForStmt) -> Unit {
+    self.look!(loop.source)
+    match loop.range {
+      Some(let found) => match found.end {
+        Some(let last) => self.expr!(last)
+        None => {}
+      }
+      None => {}
+    }
+    let saved = self.declared
+    self.depth += 1
+    match loop.pattern {
+      ForBind(let name) => { self.declared.set!(name, 0 - 1) }
+      ForMatch(let p) => self.bind!(p)
+      ForWild => {}
+    }
+    match loop.condition {
+      Some(let test) => self.expr!(test)
+      None => {}
+    }
+    self.block!(loop.body)
+    self.depth -= 1
+    self.declared = saved
+  }
+
+  // The new value of `name = ...`, whose reads start at from in trail.
+  func overwrite!(name: String, from: Int, value: Expr) -> Unit {
+    let around = self.stmts
+    let reads = self.trail.slice(from, self.trail.size()).filter(one => one.name == name && !one.settledBy(around))
+    for let one in reads.enumerate() {
+      let mine = one.item
+      let later = reads.slice(one.index + 1, reads.size()).filter(other => !apart(other, mine))
+      let call = self.calls.find(mine.id)
+      if mine.fits && mine.depth == self.depth {
+        match {
+          when later.size() == 0 => self.overwritten.append!(mine.id)
+          when call != None && later.all(other => (call ?? []).contains(other.id)) => self.early.append!(mine.id)
+          _ => {}
+        }
+        if call != None { self.blocked.set!(mine.id, value.id) }
+      }
+    }
+  }
+
+  func block!(body: Block) -> Unit {
+    let saved = self.declared
+    let outer = self.stmts
+    for let stmt in body.stmts.enumerate() {
+      // A statement before the last one ends before the next one starts: what it read
+      // is no longer held by anything but a let (which sets the flag).
+      let tail = stmt.index == body.stmts.size() - 1
+      self.stmts = match stmt.item {
+        SExpr(_) when tail => outer
+        _ => outer.append(self.stmtCount)
+      }
+      self.stmtCount += 1
+      match stmt.item {
+        SLet(let decl) => {
+          self.expr!(decl.value)
+          self.declared.set!(decl.name, self.depth)
+        }
+        SDefer(let inner, _) => {
+          self.apart += 1
+          self.inDefer += 1
+          self.block!(inner)
+          self.inDefer -= 1
+          self.apart -= 1
+        }
+        SFor(let loop) => self.loop!(loop)
+        SAssign(_, _, let value, _) => self.expr!(value)
+        SSet(let name, let op, let value, _) => {
+          let from = self.trail.size()
+          self.expr!(value)
+          if op == "=" { self.overwrite!(name, from, value) }
+          self.last.set!(name, none)
+        }
+        SExpr(let e) => self.expr!(e)
+      }
+    }
+    self.stmts = outer
+    self.declared = saved
+  }
+
+  // What the other reads of the name may still hold while the read with number id gives.
+  func together(id: Int, reads: Array<Read>) -> Array<Expr> {
+    let mine = reads.filter(one => one.id == id).at(0)
+    let! out: Array<Expr> = []
+    match mine {
+      Some(let read) => {
+        for let other in reads {
+          if other.id != id && !apart(other, read) && !separate(other, read) {
+            match self.useOf.find(other.id) {
+              Some(let found) => out.append!(found)
+              None => {}
+            }
+          }
+        }
+      }
+      None => {}
+    }
+    out
+  }
+}
+
+struct Read {
+  name: String
+  id: Int
+  fits: Bool                    // of a let variable, outside closures and defers
+  depth: Int                    // loop depth
+  branch: Array<Branch>         // the arms it is in
+  stmts: Array<Int>             // the statements it is in that end before the next one starts
+}
+
+impl Read {
+  // Whether the read is in a statement that has ended at a point inside the statements
+  // around: what it gave is no longer waiting there.
+  func settledBy(around: Array<Int>) -> Bool { self.stmts.any(one => !around.contains(one)) }
+}
+
+// Arm number arm of the match or if with expression number at.
+struct Branch {
+  at: Int
+  arm: Int
+}
+
+// Whether one of two reads is in a statement the other is not in: that statement ends
+// before the other read or starts after it, so they are never held at once.
+func separate(a: Read, b: Read) -> Bool { a.settledBy(b.stmts) || b.settledBy(a.stmts) }
+
+// Whether two reads are in different arms of one match or if: they never run together.
+func apart(a: Read, b: Read) -> Bool {
+  a.branch.any(x => b.branch.any(y => x.at == y.at && x.arm != y.arm))
+}
+
+// Where the reads of one name lie in the sorted trail.
+struct Span {
+  from: Int
+  to: Int
+}
+
+// The name an expression reads, when it is just a name or self (the receiver of a method,
+// which can be given like a parameter).
+func nameIn(e: Expr) -> Option<String> {
+  match e.kind {
+    EName(let name) => Some(name)
+    ESelf => Some("self")
+    _ => None
+  }
+}
+
+func isName(e: Expr) -> Bool { nameIn(e) != None }
+
+// A call argument x in `x = ...` (W0001, M209): the new value, and what the other reads of
+// x that may still be held give.
+pub struct Blocked {
+  value: Int
+  others: Array<Expr>
+}
+
+pub struct LastReads {
+  lets: Array<Int>                // expression numbers (EName) of last reads of let variables
+  params: Map<String, Int>        // parameter -> expression number of its last read
+  // Call arguments that are a name read later only in the same call, as in f(xs, xs.size()).
+  early: Map<Int, String>
+  // For each of the reads above: what the other reads of the name that may still be
+  // held then give. The value is given only when all of them are plain values.
+  together: Map<Int, Array<Expr>>
+  blocked: Map<Int, Blocked>      // call arguments in `x = ...` that may not be given (W0001)
+}
+
+// Last reads in a function body; params: the parameters to look at.
+pub func lastReads(body: Block, params: Array<String>) -> LastReads {
+  let! uses = Uses()
+  for let name in params { uses.declared.set!(name, param) }
+  uses.block!(body)
+  // The reads of each name, in order: a stable sort keeps them together.
+  let sorted = uses.trail.sortedBy<String>(one => one.name)
+  let! spans: Map<String, Span> = mapOf([])
+  let! nameOf: Map<Int, String> = mapOf([])
+  for let one in sorted.enumerate() {
+    let span = spans.find(one.item.name) ?? Span(one.index, one.index)
+    spans.set!(one.item.name, Span(span.from, one.index + 1))
+    nameOf.set!(one.item.id, one.item.name)
+  }
+  let deferred = uses.deferred
+  let names = nameOf
+  let! lets: Array<Int> = uses.overwritten.filter(id => !deferred.contains(names.find(id) ?? ""))
+  let! found: Map<String, Int> = mapOf([])
+  for let name in uses.last.keys() {
+    let id = uses.last.find(name) ?? none
+    match {
+      when id == none || uses.deferred.contains(name) => {}
+      when params.contains(name) && !uses.looked.contains(id) => found.set!(name, id)
+      when params.contains(name) => {}
+      _ => lets.append!(id)
+    }
+  }
+  let! early: Map<Int, String> = mapOf([])
+  for let id in uses.early {
+    if !deferred.contains(nameOf.find(id) ?? "") { early.set!(id, nameOf.find(id) ?? "") }
+  }
+  // The name's last read is in the call: the argument is the last read that holds the value.
+  for let id in uses.calls.keys() {
+    let name = nameOf.find(id) ?? ""
+    let last = uses.last.find(name) ?? none
+    if last != none && (uses.calls.find(id) ?? []).contains(last) && !deferred.contains(name) { early.set!(id, name) }
+  }
+  let! together: Map<Int, Array<Expr>> = mapOf([])
+  let gives = lets.concat(found.keys().map(name => found.find(name) ?? none)).concat(early.keys()).concat(uses.blocked.keys())
+  for let id in gives {
+    let span = spans.find(nameOf.find(id) ?? "") ?? Span(0, 0)
+    together.set!(id, uses.together(id, sorted.slice(span.from, span.to)))
+  }
+  let! blocked: Map<Int, Blocked> = mapOf([])
+  for let id in uses.blocked.keys() {
+    blocked.set!(id, Blocked(uses.blocked.find(id) ?? 0, together.find(id) ?? []))
+  }
+  LastReads(lets, found, early, together, blocked)
+}

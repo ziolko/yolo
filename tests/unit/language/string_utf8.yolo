@@ -1,0 +1,23 @@
+// String.utf8(): the string's bytes in UTF-8
+import std/test.{expect}
+
+test "bytes of a string" {
+  let b: Bytes = "aż€😀".utf8()
+  expect(b.size() == 10)
+  expect(b.get(0).toInt() == 97)
+  expect(b.get(1).toInt() == 197)
+  expect(b.get(2).toInt() == 188)
+  expect(b.get(9).toInt() == 128)
+  expect("".utf8().size() == 0)
+  expect("abc".utf8() == Bytes.fromArray([97.toByte(), 98.toByte(), 99.toByte()]))
+}
+
+test "decode gives the string back" {
+  expect(utf8Decode("zażółć".utf8()) == Some("zażółć"))
+}
+
+test "bytes of a joined string" {
+  let joined: String = ["a", "ł"].join("-")
+  expect(joined.utf8().size() == 4)
+  expect(joined.utf8() == Bytes.fromArray([97.toByte(), 45.toByte(), 197.toByte(), 130.toByte()]))
+}

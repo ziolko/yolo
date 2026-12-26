@@ -1,0 +1,7 @@
+trait T {
+  func f(a: Int = 1) -> Int
+}
+
+pub func main() -> Unit {
+  print(1)
+}

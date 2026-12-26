@@ -1,0 +1,78 @@
+// std/fft against the sum that defines the transform, for every way it goes: powers of two of
+// both kinds, their halves, and the sizes made of them.
+import std/fft
+import std/math
+import std/test.{expect}
+
+func wave(n: Int, seed: Int) -> Array<Float> {
+  let! at = seed
+  let! out: Array<Float> = []
+  for let i in 0..n {
+    at = (at * 1103515245 + 12345) & 0x7FFFFFFF
+    out.append!((at >> 8 & 0xFFFF).toFloat() / 32768.0 - 1.0)
+  }
+  out
+}
+
+func slow(re: Array<Float>, im: Array<Float>) -> fft.Complex {
+  let n = re.size()
+  let! outRe: Array<Float> = []
+  let! outIm: Array<Float> = []
+  for let k in 0..n {
+    let! r = 0.0
+    let! i = 0.0
+    for let j in 0..n {
+      let angle = 0.0 - 2.0 * math.pi * (j * k % n).toFloat() / n.toFloat()
+      r += re.get(j) * math.cos(angle) - im.get(j) * math.sin(angle)
+      i += re.get(j) * math.sin(angle) + im.get(j) * math.cos(angle)
+    }
+    outRe.append!(r)
+    outIm.append!(i)
+  }
+  fft.Complex(outRe, outIm)
+}
+
+func near(a: Array<Float>, b: Array<Float>) -> Bool {
+  a.size() == b.size() && a.enumerate().all(one => math.abs(one.item - b.get(one.index)) < 0.0000000001)
+}
+
+let sizes: Array<Int> = [0, 1, 2, 3, 4, 5, 7, 8, 12, 16, 31, 32, 64, 100, 128, 256]
+
+test "the transform is what its sum gives" {
+  for let n in sizes {
+    let re = wave(n, 3)
+    let im = wave(n, 11)
+    let wanted = slow(re, im)
+    let found = fft.transform(re, im)
+    expect(near(found.re, wanted.re) && near(found.im, wanted.im))
+  }
+}
+
+test "real samples there and back" {
+  for let n in sizes {
+    let samples = wave(n, 5)
+    let wanted = slow(samples, Array.filled(n, 0.0))
+    let found = fft.forward(samples)
+    let count = if n == 0 { 0 } else { n / 2 + 1 }
+    expect(near(found.re, wanted.re.slice(0, count)) && near(found.im, wanted.im.slice(0, count)))
+    expect(near(found.inverse(), samples))
+  }
+  let long = wave(131072, 9)
+  expect(near(fft.forward(long).inverse(), long))
+}
+
+test "the amplitude of a wave is its height" {
+  for let n in [1024, 1000, 999] {
+    let samples = Array.generate(n, i => 0.25 + 0.5 * math.sin(2.0 * math.pi * 40.0 * i.toFloat() / n.toFloat()))
+    let heights = fft.amplitudes(samples)
+    expect(heights.size() == n / 2 + 1)
+    expect(math.abs(heights.get(40) - 0.5) < 0.000001 && math.abs(heights.get(0) - 0.25) < 0.000001)
+    expect(heights.get(60) < 0.000001)
+    let plain = fft.forward(samples).amplitudes()
+    expect(math.abs(plain.get(40) - 0.5) < 0.000001 && math.abs(plain.get(0) - 0.25) < 0.000001)
+  }
+  // The highest frequency there is: every other sample.
+  expect(near(fft.forward([1.0, -1.0, 1.0, -1.0]).amplitudes(), [0.0, 0.0, 1.0]))
+  expect(fft.amplitudes([]) == [] && fft.amplitudes([-3.0]) == [3.0])
+  expect(fft.frequencyOf(93, 4096, 44100) > 1001.0 && fft.frequencyOf(93, 4096, 44100) < 1002.0)
+}

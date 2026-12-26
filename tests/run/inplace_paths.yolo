@@ -1,0 +1,69 @@
+// A call that changes one field passes another field of the same value without the
+// "shared" flag (M218): the two are different places, so the callee's change cannot
+// reach the argument. A field inside the receiver of a method that changes it there
+// goes with the flag, and W0002 says so; one the method leaves alone does not warn.
+struct Parts {
+  a: Array<Int>
+  b: Array<Int>
+}
+
+impl Parts {
+  // Changes a; reads its argument.
+  func fill!(from: Array<Int>) -> Unit {
+    for let x in from { self.a.append!(x) }
+  }
+  // Changes b through self and is given b: the flag keeps the argument whole (W0002).
+  func echo!(xs: Array<Int>) -> Unit {
+    self.b.append!(xs.size())
+    self.b.set!(0, xs.get(0) + 100)
+  }
+  // Is given a but changes only b: no warning.
+  func note!(xs: Array<Int>) -> Unit { self.b.append!(xs.size()) }
+}
+
+struct Holder { parts: Parts }
+
+impl Holder {
+  func grow!() -> Unit { self.parts.fill!(self.parts.b) }
+}
+
+func show(xs: Array<Int>) -> String { xs.map(x => "${x}").join(",") }
+
+pub func main() -> Unit {
+  let! p = Parts([1], [2, 3])
+  p.fill!(p.b)
+  print("${show(p.a)} ${show(p.b)}")
+  let! h = Holder(p)
+  h.grow!()
+  print("${show(h.parts.a)} ${show(h.parts.b)} ${show(p.a)}")
+  p.echo!(p.b)
+  print(show(p.b))
+  p.note!(p.a)
+  print("${show(p.a)} ${show(p.b)}")
+  print(scan())
+}
+
+// A method without ! on a value, given a parameter with ! from another place, does not
+// flag the value: its next change is in place (LANG_COPIES shows no copy).
+struct Scanner {
+  text: Array<Int>
+  pos: Int
+}
+
+impl Scanner {
+  func copyTo(out!: Array<Int>, from: Int) -> Unit {
+    for let i in from..self.pos { out.append!(self.text.get(i)) }
+  }
+  func step!(out!: Array<Int>) -> Unit {
+    let from = self.pos
+    self.pos += 1
+    self.copyTo(out!, from)
+  }
+}
+
+pub func scan() -> String {
+  let! s = Scanner([5, 6, 7], 0)
+  let! out: Array<Int> = []
+  for _ in 0..3 { s.step!(out!) }
+  "${show(out)} ${s.pos}"
+}

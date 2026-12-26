@@ -1,0 +1,4 @@
+// The same module, imported by a tool.
+import std
+
+pub func main() -> Unit { print("${std.clock()}") }

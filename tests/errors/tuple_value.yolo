@@ -1,0 +1,5 @@
+pub func main() -> Unit {
+  let a: Int = 1
+  let p = (a, 2)
+  print(a)
+}

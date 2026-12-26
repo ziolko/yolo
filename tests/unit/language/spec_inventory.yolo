@@ -1,0 +1,98 @@
+// "Full example" from the spec without actors: Stock and Payments as owned objects
+import std/test.{expect}
+
+struct Order { id: Int, item: String, qty: Int }
+
+enum OrderError {
+  OutOfStock(String)
+  PaymentFailed(String)
+}
+
+struct Payments {}
+
+impl Payments {
+  func charge(orderId: Int) -> Result<Int, String> {
+    match orderId {
+      3 => Err("bank refused")
+      _ => Ok(orderId * 1000)              // transaction number
+    }
+  }
+}
+
+struct Stock {
+  items: Map<String, Int> = [:]
+  held: Map<String, Int> = [:]
+}
+
+impl Stock {
+  func add!(item: String, qty: Int) -> Unit {
+    let current: Int = self.items.get(item, default: 0)
+    self.items = self.items.set(item, current + qty)
+  }
+
+  func reserve!(item: String, qty: Int) -> Result<Unit, OrderError> {
+    let reserved: Int = self.held.get(item, default: 0)
+    let free: Int = self.items.get(item, default: 0) - reserved
+    match {
+      when free >= qty => {
+        self.held = self.held.set(item, reserved + qty)
+        Ok(())                             // () is the value of type Unit
+      }
+      _ => Err(OutOfStock(item))
+    }
+  }
+
+  func release!(item: String, qty: Int) -> Unit {
+    let reserved: Int = self.held.get(item, default: 0)
+    self.held = self.held.set(item, reserved - qty)
+  }
+
+  func commit!(item: String, qty: Int) -> Unit {
+    let current: Int = self.items.get(item, default: 0)
+    self.items = self.items.set(item, current - qty)
+  }
+
+  func order!(o: Order, payments: Payments) -> Result<Int, OrderError> {
+    self.reserve!(o.item, o.qty)?                // out of stock: exit before defer
+    defer { self.release!(o.item, o.qty) }       // the reservation goes away on every exit
+
+    let paid: Result<Int, String> = payments.charge(o.id)
+    let tx: Int = paid.mapErr<OrderError>(reason => PaymentFailed(reason))?
+
+    self.commit!(o.item, o.qty)
+    Ok(tx)
+  }
+
+  func report() -> Array<String> {
+    self.items.map((item, qty) => "${item}: ${qty}")
+  }
+}
+
+test "orders are accepted or fail and the stock follows" {
+  let! stock = Stock()
+  let payments = Payments()
+  stock.add!("cable", 10)
+
+  let orders: Array<Order> = [Order(1, "cable", 4), Order(2, "cable", 8), Order(3, "cable", 2)]
+  let! failed = Var<Int>(0)
+  let! log: Array<String> = []
+
+  for let o: Order in orders {
+    match stock.order!(o, payments) {
+      Ok(let tx) => log.append!("order ${o.id} accepted, transaction ${tx}")
+      Err(OutOfStock(let item)) => {
+        failed.update!(n => n + 1)
+        log.append!("out of stock: ${item}")
+      }
+      Err(PaymentFailed(let reason)) => {
+        failed.update!(n => n + 1)
+        log.append!("payment rejected: ${reason}")
+      }
+    }
+  }
+
+  expect(log == ["order 1 accepted, transaction 1000", "out of stock: cable", "payment rejected: bank refused"])
+  expect(failed.get() == 2)
+  expect(stock.report() == ["cable: 6"])
+  expect(stock.held.get("cable", default: -1) == 0)
+}

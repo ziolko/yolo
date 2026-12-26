@@ -1,0 +1,220 @@
+// Functions and tables that depend only on the program's types: struct creation,
+// destructors, freeing groups of variables and type shapes for the runtime. Allocation
+// and freeing of blocks is done by the runtime (runtime/runtime.cpp); these functions are in the program
+// because they know the field layout.
+import compiler/ir.{ValType, I8, TArray, TStruct, Module}
+import compiler/layout.{arrayHeader, sizeOf, refsAt, blockOf}
+import compiler/llvm.{ty, listLines, dataText}
+import compiler/common.{Common}
+
+// new_T(fields...) -> object: a block from the free list (the struct size is known,
+// so the list has a fixed address) or a new one from the end of the heap; the fields become owned by the object.
+pub func maker(common: Common, type: Int) -> String {
+  let fields = common.fieldsOf(type)
+  let at = common.infos.get(type).offsets
+  let block = blockOf(at.get(fields.size()))
+  let list = "%list"
+  let! lines = [
+    "ptr @new.${common.typeLabels.get(type)}(${fields.enumerate().map(f => "${common.ty(f.item)} %a${f.index}").join(", ")}) #0 {"
+  ].concat(listLines(block)).concat([
+    "  %head = load ptr, ptr ${list}",
+    "  %has = icmp ne ptr %head, null",
+    "  br i1 %has, label %reuse, label %grow",
+    "reuse:",
+    "  %next = load ptr, ptr %head",
+    "  store ptr %next, ptr ${list}",
+    "  br label %got",
+    "grow:",
+    "  %made = call ptr @lang_fresh(i32 ${block})",
+    "  br label %got",
+    "got:",
+    "  %p = phi ptr [ %head, %reuse ], [ %made, %grow ]",
+    "  store i32 1, ptr %p",
+    "  %tp = getelementptr i8, ptr %p, i64 4",
+    "  %id = load i32, ptr @tid.${common.typeLabels.get(type)}",
+    "  store i32 %id, ptr %tp"
+  ])
+  for let f in fields.enumerate() {
+    lines.append!("  %f${f.index} = getelementptr i8, ptr %p, i64 ${at.get(f.index)}")
+    if f.item == I8 {
+      lines.append!("  %b${f.index} = trunc i32 %a${f.index} to i8")
+      lines.append!("  store i8 %b${f.index}, ptr %f${f.index}")
+    } else {
+      lines.append!("  store ${common.ty(f.item)} %a${f.index}, ptr %f${f.index}")
+    }
+  }
+  lines.append("  ret ptr %p").append("}").join("\n")
+}
+
+// drop_T(object): frees an object of the given type, first what its fields point to.
+pub func dropStruct(common: Common, type: Int, fields: Array<ValType>) -> String {
+  let at = common.infos.get(type).offsets
+  let block = blockOf(at.get(fields.size()))
+  let list = "%list"
+  let! lines = [
+    "void @drop_${type}(ptr %p) #0 {"
+  ].concat(listLines(block)).concat(if common.cells.contains(type) { ["  call void @lang_cell_drop(ptr %p)"] } else { [] })
+  for let f in fields.enumerate() {
+    let types = common.refTypes(f.item)
+    for let inner in refsAt(common.types, f.item).enumerate() {
+      let id = "${f.index}_${inner.index}"
+      lines.append!("  %f${id} = getelementptr i8, ptr %p, i64 ${at.get(f.index) + inner.item}")
+      lines.append!("  %v${id} = load ptr, ptr %f${id}")
+      lines.append!("  call void @rt_free_held${common.counter(types.get(inner.index))}(ptr %v${id})")
+    }
+  }
+  if common.check { lines.append!("  call void @llvm.memset.p0.i64(ptr %p, i8 -35, i64 ${block}, i1 false)") }
+  // The block returns to the free block list of its size.
+  lines.concat([
+    "  %head = load ptr, ptr ${list}",
+    "  store ptr %head, ptr %p",
+    "  store ptr %p, ptr ${list}",
+    "  ret void",
+    "}"
+  ]).join("\n")
+}
+
+pub func dropArray(common: Common, type: Int, item: ValType) -> String {
+  let! each: Array<String> = []
+  if common.heap(item) {
+    each = [
+      "  %items = getelementptr i8, ptr %p, i64 ${arrayHeader}",
+      "  br label %loop",
+      "loop:",
+      "  %i = phi i32 [ 0, %entry ], [ %j, %step ]",
+      "  %more = icmp slt i32 %i, %n",
+      "  br i1 %more, label %step, label %done",
+      "step:",
+      "  %iw = zext i32 %i to i64",
+      "  %ib = mul i64 %iw, ${sizeOf(common.types, item)}",
+      "  %e = getelementptr i8, ptr %items, i64 %ib"
+    ]
+    let types = common.refTypes(item)
+    for let inner in refsAt(common.types, item).enumerate() {
+      each.append!("  %e${inner.index} = getelementptr i8, ptr %e, i64 ${inner.item}")
+      each.append!("  %v${inner.index} = load ptr, ptr %e${inner.index}")
+      each.append!("  call void @rt_free_held${common.counter(types.get(inner.index))}(ptr %v${inner.index})")
+    }
+    each = each.concat(["  %j = add i32 %i, 1", "  br label %loop", "done:"])
+  }
+  [
+    "void @drop_${type}(ptr %p) #0 {",
+    "entry:",
+    "  %np = getelementptr i8, ptr %p, i64 8",
+    "  %n = load i32, ptr %np"
+  ].concat(each).concat([
+    "  %nw = zext i32 %n to i64",
+    "  %bytes = mul i64 %nw, ${sizeOf(common.types, item)}",
+    "  %size = add i64 %bytes, ${arrayHeader}",
+    "  call void @lang_dealloc(ptr %p, i64 %size)",
+    "  ret void",
+    "}"
+  ]).join("\n")
+}
+
+pub func releaseMany(common: Common, count: Int) -> String {
+  let! params: Array<String> = []
+  let! lines: Array<String> = []
+  for let k in 0..count {
+    params.append!("ptr %a${k}")
+    lines.append!("  call void @rt_free(ptr %a${k})")
+  }
+  "void @release_${count}(${params.join(", ")}) #0 {\n${lines.join("\n")}\n  ret void\n}"
+}
+
+// Type destructors.
+pub func destructors(common: Common) -> Array<String> {
+  let! out: Array<String> = []
+  for let one in common.types.enumerate() {
+    match one.item {
+      TStruct(_, let fields) => out.append!("define internal ${dropStruct(common, one.index, fields)}")
+      TArray(let item) => out.append!("define internal ${dropArray(common, one.index, item)}")
+      _ => {}
+    }
+  }
+  out
+}
+
+// Destructors by type number (nums: the number of each type, its index), for the runtime.
+pub func drops(common: Common, nums: Array<Int>) -> String {
+  let! table = Array.filled(span(nums), "ptr null")
+  for let one in common.types.enumerate() {
+    match one.item {
+      TStruct(_, _) | TArray(_) => table.set!(nums.get(one.index), "ptr @drop_${one.index}")
+      _ => {}
+    }
+  }
+  "@lang_drops = constant [${table.size()} x ptr] [${table.join(", ")}]"
+}
+
+// How many numbers the tables cover: one more than the largest.
+func span(nums: Array<Int>) -> Int {
+  let! most = 0
+  for let n in nums { most = most.max(n + 1) }
+  most
+}
+
+// Type shapes for the runtime, which copies values between threads: for each
+// object type the kind (1 struct, 2 array, 3 actor cell, 4 future; 0 means
+// not an object), then for structs the size, the number of reference fields and their offsets
+// (for an actor cell also the offsets of the thread and number fields),
+// for arrays the element size in bytes, the number of references in an element and their offsets.
+pub func shapes(m: Module, common: Common, nums: Array<Int>) -> String {
+  let cells = setOf(m.cells)
+  let futures = setOf(m.futures)
+  // A number no type has gets "not an object".
+  let! typeAt = Array.filled(span(nums), 0 - 1)
+  for let one in nums.enumerate() { typeAt.set!(one.item, one.index) }
+  let! words: Array<Int> = []
+  let! starts: Array<Int> = []
+  for let index in typeAt {
+    starts.append!(words.size())
+    words = words.concat(if index >= 0 { shapeOf(m, common, index, cells, futures) } else { [0] })
+  }
+  // Offset of the "shared" flag in an object of the type; 0 when the type does not have it.
+  let! flagAt = Array.filled(typeAt.size(), 0)
+  for let k in 0..(m.flags.size() / 2) {
+    let type = m.flags.get(k * 2)
+    let field = m.flags.get(k * 2 + 1)
+    // A Vector (field -1, M336): the flag is in the top bits of the word at byte 12.
+    flagAt.set!(nums.get(type), if field < 0 { 0 - 12 } else { common.infos.get(type).offsets.get(field) })
+  }
+  [
+    "@lang_flag_at = constant [${flagAt.size()} x i32] [${flagAt.map(w => "i32 ${w}").join(", ")}]",
+    "@lang_shapes = constant [${words.size()} x i32] [${words.map(w => "i32 ${w}").join(", ")}]",
+    "@lang_shape_at = constant [${starts.size()} x i32] [${starts.map(w => "i32 ${w}").join(", ")}]",
+    "@lang_type_count = constant i32 ${starts.size()}",
+    names(m)
+  ].join("\n")
+}
+
+// The shape of one type (see shapes).
+func shapeOf(m: Module, common: Common, index: Int, cells: Set<Int>, futures: Set<Int>) -> Array<Int> {
+  match m.types.get(index) {
+    TStruct(_, let fields) => {
+      let at = common.infos.get(index).offsets
+      let! refs: Array<Int> = []
+      for let f in fields.enumerate() {
+        for let inner in refsAt(m.types, f.item) { refs.append!(at.get(f.index) + inner) }
+      }
+      let kind = match { when cells.contains(index) => 3, when futures.contains(index) => 4, _ => 1 }
+      let words = [kind, at.get(fields.size()), refs.size()].concat(refs)
+      // Actor cell: also the offsets of the fields with the thread number and the actor number.
+      if kind == 3 { words.concat([at.get(1), at.get(2)]) } else { words }
+    }
+    TArray(let item) => {
+      let refs = refsAt(m.types, item)
+      [2, sizeOf(m.types, item), refs.size()].concat(refs)
+    }
+    _ => [0]
+  }
+}
+
+// The functions' labels with the names they were made from, for the runtime's report of
+// where a failure happened (M190): "label<tab>name<newline>" for each, then a zero.
+func names(m: Module) -> String {
+  let! lines: Array<String> = []
+  for let label in m.funcLabels.enumerate() { lines.append!("${label.item}\t${m.funcNames.get(label.index)}\n") }
+  let text = lines.join("").utf8()
+  "@lang_func_names = constant [${text.size() + 1} x i8] c\"${dataText(text)}\\00\""
+}

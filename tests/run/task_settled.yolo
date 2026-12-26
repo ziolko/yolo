@@ -1,0 +1,26 @@
+// task.settled: whether a future has its outcome, without waiting for it.
+import std/task.{settled}
+import std/time
+
+struct Slow {}
+
+impl Slow {
+  async func after(ms: Int) -> Int {
+    await time.sleep(ms)
+    ms
+  }
+}
+
+pub async func main() -> Unit {
+  let slow = spawn Slow()
+  let coming = slow->after(50)
+  print(settled(coming))
+  let quick = slow->after(0)
+  let got = await quick
+  print("${got} ${settled(quick)}")
+  let done = await coming
+  print("${done} ${settled(coming)}")
+  let failing = slow->after(-1).then(n => if n < 0 { panic("below zero") } else { n })
+  let outcome = await failing.recover()
+  print("${outcome.getOr(7)} ${settled(failing)}")
+}

@@ -1,0 +1,9 @@
+// A field without pub is read only in the module that declares it (M615).
+import lib/hidden.{Account}
+
+pub func main() -> Unit {
+  let a = Account.open("o")
+  print(a.owner)
+  print("${a.worth()}")
+  print("${a.balance}")
+}

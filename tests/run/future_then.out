@@ -1,0 +1,13 @@
+size 1
+21
+6
+3
+first: count 4
+name d
+panic: failure in actor
+true
+panic: division by zero
+true
+6
+8
+after 10, 9

@@ -1,0 +1,67 @@
+import std/grant.{PanelEvent, Clicked, Submitted, Closed, ReadFolder}
+import std/ui/item.{Item, el, span, text, field, canvas, box, Label}
+
+// What the tool knows: the folder's entries once one is chosen, and the problem, if any.
+struct Seen {
+  names: Array<String> = []
+  folder: String = ""
+  problem: String = ""
+  filter: String = ""
+}
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  let! seen = Seen()
+  while true {
+    await panel.show(view(seen))
+    match await panel.next!() {
+      Clicked("pick") => {
+        seen = match await grant.readFolder("the folder whose files to list") {
+          Ok(let folder) => match await folder.list() {
+            Ok(let names) => {
+              print("listed ${names.size()} entries")
+              Seen(names: names.sorted(), folder: folder.name)
+            }
+            Err(let e) => Seen(problem: "${e}")
+          }
+          Err(let e) => Seen(problem: "${e}")
+        }
+      }
+      Submitted("filter", let words) => { seen = Seen(...seen, filter: words) }
+      Closed => return Ok(())
+      _ => {}
+    }
+  }
+  Ok(())
+}
+
+func view(seen: Seen) -> Item {
+  let shown = seen.names.filter(n => n.contains(seen.filter))
+  let kinds = kindsOf(shown)
+  let most = (kinds.map(k => k.count).max() ?? 1).max(1)
+  let bars = kinds.enumerate().map(k => box(80.0, 8.0 + k.index.toFloat() * 26.0, 200.0 * k.item.count.toFloat() / most.toFloat(), 18.0, 0x6366F1FF, radius: 4.0))
+  let labels = kinds.enumerate().map(k => Label(0.0, 9.0 + k.index.toFloat() * 26.0, "${k.item.kind} (${k.item.count})"))
+  el("div.flex.flex-col.gap-3", [
+    el("div.flex.items-center.gap-3", [span("button", "Choose folder…").on("pick"), span("div.text-sm.text-stone-500", if seen.folder == "" { "No folder yet" } else { seen.folder })]),
+    field("input#filter", "Filter by name, then Enter"),
+  ].concat(if seen.problem != "" { [span("div.text-red-600", seen.problem)] } else { [] })
+   .concat(if shown.size() > 0 { [canvas("div", 300.0, 8.0 + kinds.size().toFloat() * 26.0, bars, labels)] } else { [] })
+   .concat(shown.map(n => span("div.font-mono.text-sm", n))))
+}
+
+struct Kind {
+  kind: String
+  count: Int
+}
+
+func kindsOf(names: Array<String>) -> Array<Kind> {
+  let! counts: Map<String, Int> = mapOf([])
+  for let n in names {
+    let kind = match n.splitOnceLast(".") {
+      Some(let s) => ".${s.after}"
+      None => "other"
+    }
+    counts.set!(kind, counts.get(kind, default: 0) + 1)
+  }
+  counts.entries().map(e => Kind(e.key, e.value)).sortedBy(k => k.kind)
+}

@@ -1,0 +1,12 @@
+enum Light { Red, Green }
+
+func both(a: Light, b: Light) -> Int {
+  match a, b {
+    Red, Red => 1
+    Green, _ => 2
+  }
+}
+
+pub func main() -> Unit {
+  print(both(Red, Green))
+}

@@ -1,0 +1,61 @@
+// match without a value: the first arm whose condition holds (M133)
+import std/test.{expect}
+
+func sign(n: Int) -> String {
+  match {
+    when n < 0 => "negative"
+    when n == 0 => "zero"
+    _ => "positive"
+  }
+}
+
+func fizz(n: Int) -> String {
+  match {
+    when n % 15 == 0 => "FizzBuzz"
+    when n % 3 == 0 => "Fizz"
+    when n % 5 == 0 => "Buzz"
+    _ => "${n}"
+  }
+}
+
+// One condition and `_` with an arm of several statements may stay a match (M198).
+func scaled(n: Int) -> Int {
+  match {
+    when n < 0 => 0
+    _ => {
+      let twice = n * 2
+      twice + 1
+    }
+  }
+}
+
+test "the first arm whose condition holds" {
+  expect(scaled(-4) == 0)
+  expect(scaled(5) == 11)
+  expect(sign(-3) == "negative")
+  expect(sign(0) == "zero")
+  expect(sign(7) == "positive")
+  let! out: Array<String> = []
+  for let i in 1..16 { out.append!(fizz(i)) }
+  expect(out.join(",") == "1,2,Fizz,4,Buzz,Fizz,7,8,Fizz,Buzz,11,Fizz,13,14,FizzBuzz")
+}
+
+// As a statement: arms that do something, `_ => {}` for nothing.
+test "a match as a statement" {
+  let! total = 0
+  for let i in 0..10 {
+    match {
+      when i % 2 == 0 => { total += i }
+      when i == 9 => { total += 100 }
+      _ => {}
+    }
+  }
+  expect(total == 120)
+}
+
+// On one line, separated by commas; conditions may use && and ||.
+test "a match on one line" {
+  let a = 3
+  let total = 120
+  expect(match { when a > 5 || a < 0 => "out", when a == 3 && total > 0 => "three", _ => "in" } == "three")
+}

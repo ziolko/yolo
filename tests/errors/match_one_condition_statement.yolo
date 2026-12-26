@@ -1,0 +1,11 @@
+// A match with one condition used as a statement is an if ... else (M199)
+pub func main() -> Unit {
+  let n = 3
+  match {
+    when n < 0 => print("negative")
+    _ => {
+      let twice = n * 2
+      print(twice)
+    }
+  }
+}

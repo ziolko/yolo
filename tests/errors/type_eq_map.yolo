@@ -1,0 +1,5 @@
+// A Map compares its entries (M437): only when its values compare.
+pub func main() -> Unit {
+  let a: Map<Int, (Int) -> Int> = [1: n => n]
+  print(a == a)
+}

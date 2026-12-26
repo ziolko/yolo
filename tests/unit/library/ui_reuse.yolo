@@ -1,0 +1,105 @@
+// std/ui keeps styled elements and laid out boxes from frame to frame (M545): a view drawn
+// after others is, to the pixel, the view drawn by a screen that saw nothing before.
+import std/ui.{Ui, el, text, span, field}
+import std/ui/item.{Item, virtual}
+import std/ui/layout.{Layout}
+import std/window.{MouseMoved, MouseDown, Resized, Scrolled, LeftButton, Point, Size}
+import std/test.{expect}
+
+let css = `
+  .page { height: 100%; display: flex; flex-direction: column; gap: 6px; padding: 9px; font-size: 13px }
+  .dark { background: #223; color: white }
+  .dark .cell { border: 1px solid #99a }
+  .row { display: flex; gap: 5px }
+  .cell { padding: 2px 5px; min-width: 30px }
+  .cell:hover { background: #fc0; font-weight: bold }
+  .row:hover .mark { color: red }
+  .list { flex: 1 1 auto; min-height: 0; overflow: auto }
+  .grow { flex: 1 1 0; min-width: 0 }
+  .badge { position: absolute; right: 3px; top: 1px; background: #0a0; padding: 1px }
+  input { border: 1px solid #888; padding: 2px }
+  input:focus { border: 2px solid blue }
+`
+
+struct Shape {
+  rows: Int = 30
+  changed: Int = -1
+  dark: Bool = false
+  note: String = "A note that is long enough to be broken into lines when the window is narrow"
+  first: Int = 0
+  tall: Bool = false
+  value: String = "v"
+}
+
+func page(s: Shape) -> Item {
+  let rows = Array.generate(s.rows, i => {
+    let n = i + s.first
+    el("div.row", [
+      span("div.cell.mark", "${n}").on("row${n}"),
+      el("div.cell.grow", [text("Text of row ${n} "), span("b", if n == s.changed { "changed, and much longer than it was before" } else { "bold" })]),
+      el("div.cell", [text("x"), span("div.badge", "${n % 7}")]).css("position: relative")
+    ])
+  })
+  el(if s.dark { "div.page.dark" } else { "div.page" }, [
+    span("div", s.note),
+    el("div.row", [field("input#a.grow", "Name", value: s.value), field("input#b", "Other"), span("button", "Go").on("go")]),
+    el("div.list#list", rows).css(if s.tall { "line-height: 30px" } else { "" }),
+    virtual("div#v", 200.0, 5000.0, 0.0, 40.0, [text("part ${s.first}")]).css("height: 50px")
+  ])
+}
+
+async func screenOf(width: Int, height: Int) -> Ui {
+  match await ui.headless(width, height, 1, css) {
+    Ok(let screen) => screen
+    Err(let problem) => panic(problem)
+  }
+}
+
+test "every frame is the one drawn from nothing" {
+  let! screen = await screenOf(360, 300)
+  let! shape = Shape()
+  let! width = 360
+  let! at = Point(0, 0)
+  let! different: Array<Int> = []
+  for let step in 0..60 {
+    match step % 15 {
+      1 => { shape = Shape(...shape, changed: step % 11) }
+      2 => { at = Point(30, 90 + step) }
+      3 => { shape = Shape(...shape, dark: !shape.dark) }
+      4 => { shape = Shape(...shape, first: shape.first + 1) }
+      5 => { screen.scrollTo!("list", 40 + step, 0) }
+      6 => { screen.setText!("b", "typed ${step}") }
+      7 => { shape = Shape(...shape, note: "Short ${step}") }
+      8 => { width = 260 + step * 3 }
+      9 => { shape = Shape(...shape, tall: !shape.tall) }
+      10 => { screen.focusOn!(if step % 2 == 0 { "a" } else { "b" }) }
+      11 => { shape = Shape(...shape, value: "value ${step}") }
+      12 => { shape = Shape(...shape, rows: 25 + step % 9) }
+      13 => { screen.scrollTo!("v", step * 3, 0) }
+      14 => { shape = Shape() }
+      _ => {}
+    }
+    let none = screen.handle!(Resized(Size(width, 300)))
+    let moves = screen.handle!(MouseMoved(at))
+    // Twice: what is under the mouse is known only after a drawing.
+    screen.draw!(page(shape))
+    screen.draw!(page(shape))
+    let empty = await screenOf(width, 300)
+    let seen = screen.layout
+    let! fresh = Ui(...empty, hover: screen.hover, focus: screen.focus, valued: screen.valued, layout: Layout(...empty.layout, fields: seen.fields, scrolls: seen.scrolls))
+    fresh.draw!(page(shape))
+    if screen.image().pixels != fresh.image().pixels { different.append!(step) }
+  }
+  expect(different == [])
+}
+
+test "what did not change is not styled again" {
+  let! screen = await screenOf(300, 200)
+  screen.draw!(page(Shape()))
+  let before = screen.stamp
+  screen.draw!(page(Shape()))
+  expect(screen.stamp == before)
+  screen.draw!(page(Shape(changed: 3)))
+  // The words, the bold text, its cell, the row, the list and the page.
+  expect(screen.stamp - before == 6)
+}

@@ -1,0 +1,265 @@
+// Points, turns and matrices of a space with three dimensions (M607): what std/scene is
+// described with, and what a program computes in it. Pure.
+//
+// - x goes right, y up, and z towards the viewer: right-handed, as in glTF, three.js and
+//   Godot. A length of 1 is a metre, an angle is in radians (degrees(90.0) makes one).
+// - A turn about an axis goes counter-clockwise for who looks from the axis's end back at
+//   the start.
+// - A matrix is kept by columns and stands left of the point it moves: a.times(b) does b
+//   first, then a.
+// - Depth, what a projection gives as z, is 0 at the near plane and 1 at the far one.
+import std/math
+
+pub struct Vec3 {
+  pub x: Float
+  pub y: Float
+  pub z: Float
+}
+
+pub let up: Vec3 = Vec3(0.0, 1.0, 0.0)
+
+pub func degrees(d: Float) -> Float { d * math.pi / 180.0 }
+
+impl Vec3 {
+  pub func plus(b: Vec3) -> Vec3 { Vec3(self.x + b.x, self.y + b.y, self.z + b.z) }
+
+  pub func minus(b: Vec3) -> Vec3 { Vec3(self.x - b.x, self.y - b.y, self.z - b.z) }
+
+  pub func times(k: Float) -> Vec3 { Vec3(self.x * k, self.y * k, self.z * k) }
+
+  pub func dot(b: Vec3) -> Float { self.x * b.x + self.y * b.y + self.z * b.z }
+
+  // At a right angle to both: x.cross(y) is z.
+  pub func cross(b: Vec3) -> Vec3 { Vec3(self.y * b.z - self.z * b.y, self.z * b.x - self.x * b.z, self.x * b.y - self.y * b.x) }
+
+  pub func length() -> Float { math.sqrt(self.dot(self)) }
+
+  // The same direction with length 1; a vector of length 0 stays as it is.
+  pub func unit() -> Vec3 {
+    let size = self.length()
+    if size == 0.0 { self } else { self.times(1.0 / size) }
+  }
+
+  // Part of the way to b: 0.0 here, 1.0 there.
+  pub func towards(b: Vec3, part: Float) -> Vec3 { self.plus(b.minus(self).times(part)) }
+}
+
+// A turn in space, as a quaternion of length 1. Made by still, turn, turnX, turnY, turnZ
+// and facing.
+pub struct Quat {
+  pub x: Float
+  pub y: Float
+  pub z: Float
+  pub w: Float
+}
+
+// No turn at all.
+pub let still: Quat = Quat(0.0, 0.0, 0.0, 1.0)
+
+// A turn about an axis of any length.
+pub func turn(axis: Vec3, angle: Float) -> Quat {
+  let a = axis.unit().times(math.sin(angle / 2.0))
+  Quat(a.x, a.y, a.z, math.cos(angle / 2.0)).unit()
+}
+
+pub func turnX(angle: Float) -> Quat { turn(Vec3(1.0, 0.0, 0.0), angle) }
+
+pub func turnY(angle: Float) -> Quat { turn(Vec3(0.0, 1.0, 0.0), angle) }
+
+pub func turnZ(angle: Float) -> Quat { turn(Vec3(0.0, 0.0, 1.0), angle) }
+
+// The turn after which what looked along -z looks this way, its top towards `above`.
+pub func facing(way: Vec3, above: Vec3 = up) -> Quat {
+  let z = way.unit().times(-1.0)
+  let x = sideOf(above, z)
+  let y = z.cross(x)
+  let trace = x.x + y.y + z.z
+  let made = match {
+    when trace > 0.0 => {
+      let s = math.sqrt(trace + 1.0) * 2.0
+      Quat((y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, s / 4.0)
+    }
+    when x.x > y.y && x.x > z.z => {
+      let s = math.sqrt(1.0 + x.x - y.y - z.z) * 2.0
+      Quat(s / 4.0, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s)
+    }
+    when y.y > z.z => {
+      let s = math.sqrt(1.0 + y.y - x.x - z.z) * 2.0
+      Quat((y.x + x.y) / s, s / 4.0, (z.y + y.z) / s, (z.x - x.z) / s)
+    }
+    _ => {
+      let s = math.sqrt(1.0 + z.z - x.x - y.y) * 2.0
+      Quat((z.x + x.z) / s, (z.y + y.z) / s, s / 4.0, (x.y - y.x) / s)
+    }
+  }
+  made.unit()
+}
+
+// The direction to the right of one that looks away from z; something at a right angle to z
+// also when `above` is along it.
+func sideOf(above: Vec3, z: Vec3) -> Vec3 {
+  let side = above.cross(z)
+  if side.length() > 0.000001 { return side.unit() }
+  let other = if math.abs(z.y) > 0.9 { Vec3(0.0, 0.0, -1.0) } else { up }
+  other.cross(z).unit()
+}
+
+impl Quat {
+  // The turn b, then this one.
+  pub func times(b: Quat) -> Quat {
+    Quat(
+      self.w * b.x + self.x * b.w + self.y * b.z - self.z * b.y,
+      self.w * b.y - self.x * b.z + self.y * b.w + self.z * b.x,
+      self.w * b.z + self.x * b.y - self.y * b.x + self.z * b.w,
+      self.w * b.w - self.x * b.x - self.y * b.y - self.z * b.z
+    )
+  }
+
+  // The turn back.
+  pub func back() -> Quat { Quat(-self.x, -self.y, -self.z, self.w) }
+
+  // Where the turn takes a point or a direction.
+  pub func of(v: Vec3) -> Vec3 {
+    let a = Vec3(self.x, self.y, self.z)
+    let t = a.cross(v).times(2.0)
+    v.plus(t.times(self.w)).plus(a.cross(t))
+  }
+
+  // Of length 1 again, after many turns multiplied together.
+  pub func unit() -> Quat {
+    let size = math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w)
+    if size == 0.0 { still } else { Quat(self.x / size, self.y / size, self.z / size, self.w / size) }
+  }
+}
+
+// Sixteen numbers, column after column.
+pub struct Mat4 {
+  pub m: Array<Float>
+}
+
+pub let same: Mat4 = Mat4([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+
+// Sizes, then turns, then moves: how a thing is put in a scene.
+pub func placing(at: Vec3, q: Quat = still, size: Vec3 = Vec3(1.0, 1.0, 1.0)) -> Mat4 {
+  let x = q.of(Vec3(size.x, 0.0, 0.0))
+  let y = q.of(Vec3(0.0, size.y, 0.0))
+  let z = q.of(Vec3(0.0, 0.0, size.z))
+  Mat4([x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, at.x, at.y, at.z, 1.0])
+}
+
+// What a camera at a place sees when it looks at a target: the world with the camera at its
+// start, looking along -z.
+pub func lookAt(at: Vec3, target: Vec3, above: Vec3 = up) -> Mat4 {
+  let z = at.minus(target).unit()
+  let x = sideOf(above, z)
+  let y = z.cross(x)
+  Mat4([x.x, y.x, z.x, 0.0, x.y, y.y, z.y, 0.0, x.z, y.z, z.z, 0.0, -x.dot(at), -y.dot(at), -z.dot(at), 1.0])
+}
+
+// A view that makes far things small. fov: the angle from the bottom of the picture to its
+// top; aspect: its width over its height.
+pub func perspective(fov: Float, aspect: Float, near: Float, far: Float) -> Mat4 {
+  let f = 1.0 / math.tan(fov / 2.0)
+  Mat4([f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, far / (near - far), -1.0, 0.0, 0.0, near * far / (near - far), 0.0])
+}
+
+// A view that keeps far things their size: what is `width` and `height` wide and high around
+// the middle, from near to far.
+pub func flat(width: Float, height: Float, near: Float, far: Float) -> Mat4 {
+  Mat4([2.0 / width, 0.0, 0.0, 0.0, 0.0, 2.0 / height, 0.0, 0.0, 0.0, 0.0, 1.0 / (near - far), 0.0, 0.0, 0.0, near / (near - far), 1.0])
+}
+
+impl Mat4 {
+  // b, then this one.
+  pub func times(b: Mat4) -> Mat4 {
+    let! out: Array<Float> = Array.filled(16, 0.0)
+    for let column in 0..4 {
+      for let row in 0..4 {
+        let! sum = 0.0
+        for let k in 0..4 { sum += self.m.get(k * 4 + row) * b.m.get(column * 4 + k) }
+        out.set!(column * 4 + row, sum)
+      }
+    }
+    Mat4(out)
+  }
+
+  // Where the matrix takes a point, a projection's division done.
+  pub func of(p: Vec3) -> Vec3 {
+    let along: (Int) -> Float = row => self.m.get(row) * p.x + self.m.get(4 + row) * p.y + self.m.get(8 + row) * p.z + self.m.get(12 + row)
+    let w = along(3)
+    let k = if w == 0.0 { 1.0 } else { 1.0 / w }
+    Vec3(along(0) * k, along(1) * k, along(2) * k)
+  }
+}
+
+// How far along a half line, in lengths of `way`, it meets a triangle (Möller and Trumbore).
+pub func meets(from: Vec3, way: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<Float> {
+  let ab = b.minus(a)
+  let ac = c.minus(a)
+  let p = way.cross(ac)
+  let det = ab.dot(p)
+  if math.abs(det) < 0.000000000001 { return None }
+  let t = from.minus(a)
+  let u = t.dot(p) / det
+  let q = t.cross(ab)
+  let v = way.dot(q) / det
+  if u < 0.0 || v < 0.0 || u + v > 1.0 { return None }
+  let far = ac.dot(q) / det
+  if far >= 0.0 { Some(far) } else { None }
+}
+
+// A half line: from a place, in a direction of length 1.
+pub struct Ray {
+  pub from: Vec3
+  pub way: Vec3
+}
+
+impl Ray {
+  // The place this far along it.
+  pub func at(far: Float) -> Vec3 { self.from.plus(self.way.times(far)) }
+
+  // How far along it meets the plane through `on` at a right angle to `normal`.
+  pub func plane(on: Vec3, normal: Vec3) -> Option<Float> {
+    let slope = self.way.dot(normal)
+    if math.abs(slope) < 0.000000001 { return None }
+    let far = on.minus(self.from).dot(normal) / slope
+    if far >= 0.0 { Some(far) } else { None }
+  }
+
+  // How far along it meets a triangle, from either side.
+  pub func triangle(a: Vec3, b: Vec3, c: Vec3) -> Option<Float> { meets(self.from, self.way, a, b, c) }
+
+  // How far along it enters a ball; 0.0 when it starts inside.
+  pub func ball(middle: Vec3, radius: Float) -> Option<Float> {
+    let to = middle.minus(self.from)
+    let near = to.dot(self.way)
+    let gap = to.dot(to) - radius * radius
+    if gap <= 0.0 { return Some(0.0) }
+    let rest = near * near - gap
+    if near < 0.0 || rest < 0.0 { None } else { Some(near - math.sqrt(rest)) }
+  }
+
+  // How far along it enters a box with its sides along the axes; 0.0 when it starts inside.
+  pub func box(low: Vec3, high: Vec3) -> Option<Float> {
+    let! near = 0.0
+    let! far = math.infinity
+    for let side in [Side(self.from.x, self.way.x, low.x, high.x), Side(self.from.y, self.way.y, low.y, high.y), Side(self.from.z, self.way.z, low.z, high.z)] {
+      if side.way == 0.0 {
+        if side.from < side.low || side.from > side.high { return None }
+      } else {
+        let a = (side.low - side.from) / side.way
+        let b = (side.high - side.from) / side.way
+        near = math.max(near, math.min(a, b))
+        far = math.min(far, math.max(a, b))
+      }
+    }
+    if near <= far { Some(near) } else { None }
+  }
+}
+
+struct Side {
+  from: Float
+  way: Float
+  low: Float
+  high: Float
+}

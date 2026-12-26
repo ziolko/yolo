@@ -1,0 +1,8 @@
+// the name of a test is not known in else
+pub func main() -> Unit {
+  let x = Some(1)
+  let shown = if x == Some(let v) { v } else {
+    v + 1
+  }
+  print(shown)
+}

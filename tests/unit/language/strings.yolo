@@ -1,0 +1,33 @@
+// String: UTF-8, inspection via chars(), concatenation via interpolation and join
+import std/test.{expect}
+
+test "chars of a utf-8 string" {
+  let s = "zażółć"
+  let cs: Array<Char> = s.chars()
+  expect(cs.size() == 6)
+  expect(cs.get(2) == 'ż')
+  let rev: Array<Char> = [cs.get(5), cs.get(4), cs.get(3), cs.get(2), cs.get(1), cs.get(0)]
+  expect(String.fromChars(rev) == "ćłóżaz")
+}
+
+test "join and interpolation" {
+  let parts: Array<String> = ["a", "b", "c"]
+  expect(parts.join("-") == "a-b-c")
+  expect("x=${1 + 2}, y=${parts.size()}" == "x=3, y=3")
+  expect("result: ${parts.join("+")}" == "result: a+b+c")
+}
+
+test "escapes" {
+  let quoted = "quote \"q\" backslash \\ dollar \$ {x}"
+  let q = String.fromChars(['"'])
+  let bs = String.fromChars(['\\'])
+  expect(quoted == ["quote ", q, "q", q, " backslash ", bs, " dollar ", String.fromChars(['$']), " {x}"].join(""))
+  expect("first\nsecond".split("\n") == ["first", "second"])
+  expect("\u{1F600}" == "😀")
+}
+
+test "comparison" {
+  expect("a" == "a")
+  expect("a" < "b")
+  expect("abc" < "abd")
+}

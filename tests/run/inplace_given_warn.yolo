@@ -1,0 +1,39 @@
+// W0001 (M209): in `x = ...` x would be given to the callee, but a later read of it in
+// the new value, for a plain value, keeps it from being given: reading that into a let
+// first removes the copy. No warning where no rewrite does (another read needs the
+// array itself), where nothing blocks the hand-over, or where the callee only looks at
+// the value.
+func show(xs: Array<Int>) -> String { xs.map<String>(x => "${x}").join(",") }
+
+func added(xs: Array<Int>, i: Int) -> Array<Int> {
+  let! out = xs
+  out.append!(i)
+  out
+}
+
+func merged(a: Array<Int>, b: Array<Int>) -> Array<Int> {
+  let! out = b
+  out.append!(a.size())
+  out
+}
+
+pub func main() -> Unit {
+  let! xs = [1]
+  xs = added(added(xs, 2), xs.size())
+  xs = added(xs.concat([7]), xs.size())
+  // No warning: merged needs both arrays at once, the copy is what the line means.
+  xs = merged(xs, xs)
+  // No warning: the subject has run before the arm takes xs over.
+  xs = match xs.size() {
+    0 => xs
+    _ => added(xs, 5)
+  }
+  // No warning: concat only loops over its argument, the other read is a plain value in
+  // the same call, or x is read once.
+  xs = xs.concat(xs)
+  xs = added(xs, xs.size())
+  for let i in 0..2 { xs = added(xs, i) }
+  xs = if xs.size() > 100 { added(xs, 1) } else { added(xs, 2) }
+  let ys = added(xs, 0)
+  print("${show(xs)} / ${show(ys)}")
+}

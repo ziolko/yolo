@@ -1,0 +1,88 @@
+// std/term: keys from bytes, text width, styles. (Taking over a real terminal is
+// checked by hand: a test has no terminal, which open and size report.)
+import std/term.{Event, Pressed, Pasted, Resized, Closed, Key, Character, Style, decode}
+
+func name(key: Key) -> String {
+  let code = match key.code {
+    Character(let c) => "'${c}'"
+    term.F(let n) => "F${n}"
+    term.Enter => "Enter", term.Tab => "Tab", term.Backspace => "Backspace", term.Esc => "Esc"
+    term.Up => "Up", term.Down => "Down", term.Left => "Left", term.Right => "Right"
+    term.Home => "Home", term.End => "End", term.PageUp => "PageUp", term.PageDown => "PageDown"
+    term.Insert => "Insert", term.Delete => "Delete"
+  }
+  "${if key.ctrl { "Ctrl-" } else { "" }}${if key.alt { "Alt-" } else { "" }}${if key.shift { "Shift-" } else { "" }}${code}"
+}
+
+func show(event: Event) -> String {
+  match event {
+    Pressed(let key) => name(key)
+    Pasted(let text) => "paste[${text.replace("\n", "\\n")}]"
+    Resized(let size) => "size ${size.columns}x${size.rows}"
+    Closed => "closed"
+  }
+}
+
+func bytes(codes: Array<Int>) -> Bytes { Bytes.fromArray(codes.map(code => code.toByte())) }
+
+// "^" stands for the Esc byte.
+func keys(text: String, last: Bool = false) -> Unit {
+  let decoded = decode(text.replace("^", "\u{1B}").utf8(), last: last)
+  print("${text.replace("\r", "\\r").replace("\n", "\\n")}${if last { " (last)" } else { "" }} => ${decoded.events.map(e => show(e)).join(" ")}${if decoded.rest.size() > 0 { " + ${decoded.rest.size()} waiting" } else { "" }}")
+}
+
+func decoding() -> Unit {
+  keys("aZ5 ~")
+  keys("żó€😀")
+  keys("^[A^[B^[C^[D^OA^OB^OC^OD")
+  keys("^[H^[F^[1~^[4~^[7~^[8~^OH^OF")
+  keys("^[2~^[3~^[5~^[6~")
+  keys("^OP^OQ^OR^OS^[11~^[12~^[15~^[17~^[18~^[19~^[20~^[21~^[23~^[24~")
+  keys("^[1;2A^[1;3B^[1;5C^[1;6D^[1;8H^[3;5~^[5;2~^[1;5P")
+  keys("^[Z^a^^[A^^")
+  keys("^[<0;10;5M^[?62;4c^[I^[O^[999~x")
+  keys("^[200~one\rtwo\r\nthree ^[A^[201~!")
+  keys("^[200~never ends")
+  keys("^[200~never ends", last: true)
+  keys("a^")
+  keys("a^", last: true)
+  keys("a^[")
+  keys("a^[1;", last: true)
+  keys("a^O")
+  keys("a^O", last: true)
+  keys("")
+  print(decode(bytes([1, 3, 26, 0, 27, 13, 13, 10, 9, 127, 8, 28, 31])).events.map(e => show(e)).join(" "))
+  // A character cut in two waits for its second half; alone at the end it is nothing.
+  let cut = decode(bytes([0x61, 0xC5]))
+  print("${cut.events.map(e => show(e)).join(" ")} + ${cut.rest.size()}")
+  print(decode(bytes([0xC5, 0xBC])).events.map(e => show(e)).join(" "))
+  print(decode(bytes([0x61, 0xC5]), last: true).events.map(e => show(e)).join(" "))
+  print(decode(bytes([0xFF, 0x62, 0xC5, 0x63, 0x80, 0x64, 0xE2, 0x82])).events.map(e => show(e)).join(" "))
+}
+
+func widths() -> Unit {
+  for let text in ["", "abc", "żółć", "日本語", "한국어", "ｆｕｌｌ", "e\u{301}", "😀", "👍🏽", "a\tb\u{7}", "\u{200B}x\u{FE0F}", "→ ± ½ α", "ภาษาไทย", "🇵🇱"] {
+    print("${text.replace("\t", "\\t").replace("\u{7}", "\\a")}: ${term.width(text)}")
+  }
+  for let columns in [0, 1, 2, 3, 4, 5, 6, 7, 100] { print("${columns}: [${term.fit("a日本b語", columns)}]") }
+  print("[${term.fit("e\u{301}e\u{301}x", 2)}]".chars().size())
+}
+
+func styles() -> Unit {
+  let visible: (String) -> String = text => text.replace("\u{1B}", "^")
+  print(visible(term.plain.on("text")))
+  print(visible(Style(...term.plain, bold: true).on("text")))
+  print(visible(Style(...term.plain, underline: true, color: Some(term.Blue)).on("link")))
+  print(visible(Style(true, true, true, true, true, Some(term.BrightWhite), Some(term.Red)).start()))
+  print(visible(Style(...term.plain, background: Some(term.BrightBlack)).start()))
+  print(visible("${term.moveTo(0, 0)}|${term.moveTo(4, 9)}|${term.moveTo(-1, -5)}|${term.clear}|${term.clearLine}|${term.reset}|${term.showCursor}|${term.hideCursor}"))
+}
+
+pub func main() -> Unit {
+  decoding()
+  widths()
+  styles()
+  print(term.size() == None)
+  print(term.open() == None)
+  print(term.hasStyles())
+}

@@ -1,0 +1,128 @@
+// The project as the language server sees it: the library directory, the directory
+// open in the editor and the texts of open files. It is a plain value: the server sends
+// it to workers together with a task, so each works on what was there when it was sent.
+import std/fs
+import compiler/resolve.{importsOf}
+import compiler/front.{fileOf}
+
+// Source directory and entry module for the file being checked.
+pub struct Job {
+  root: String
+  entry: String
+}
+
+pub func withoutEnding(name: String) -> String {
+  name.stripSuffix(".yolo") ?? name
+}
+
+// How many directory levels below the editor's directory the server scans.
+let maxDepth = 16
+
+pub func isWord(c: Char) -> Bool {
+  let code = c.toInt()
+  let letter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code >= 128
+  letter || (code >= 48 && code <= 57) || code == 95
+}
+
+
+// The protocol counts columns in UTF-16 units: a character outside the basic plane is two.
+pub func units(chars: Array<Char>, count: Int) -> Int {
+  let! total = 0
+  for let at in 0..count {
+    total += if chars.get(at).toInt() > 65535 { 2 } else { 1 }
+  }
+  total
+}
+
+pub struct Project {
+  std: String
+  root: String = ""                                // directory open in the editor
+  open: Map<String, String> = mapOf([])            // file -> text open in the editor
+}
+
+impl Project {
+  pub func put!(file: String, text: String) -> Unit { self.open.set!(file, text) }
+
+  pub func drop!(file: String) -> Unit { self.open.remove!(file) }
+
+  // Text of a file: open in the editor or from disk.
+  pub async func textOf(file: String) -> Option<String> {
+    match self.open.find(file) {
+      Some(let shown) => Some(shown)
+      None => match await fs.read(file) {
+        Ok(let data) => utf8Decode(data)
+        Err(_) => None
+      }
+    }
+  }
+
+  // .yolo files in the directory open in the editor and below, in a fixed order.
+  // Directories whose name starts with a dot are skipped; depth is limited, because a
+  // symlink may lead upward.
+  pub async func files() -> Array<String> {
+    let! files: Array<String> = []
+    let! waiting = match self.root { "" => [], _ => [self.root] }
+    while waiting.size() > 0 {
+      let folder = waiting.get(0)
+      waiting = waiting.slice(1, waiting.size())
+      let deep = folder.split("/").size() - self.root.split("/").size() >= maxDepth
+      for let name in (await fs.list(folder)).getOr([]) {
+        let path = "${folder}/${name}"
+        match {
+          when name.endsWith(".yolo") => files.append!(path)
+          when !name.startsWith(".") && !deep => {
+            let below = await fs.kind(path)
+            if below == Ok(fs.Directory) { waiting.append!(path) }
+          }
+          _ => {}
+        }
+      }
+    }
+    files
+  }
+
+  // Whether every non-std module imported by the text source is visible from directory folder.
+  async func reaches(folder: String, source: String) -> Bool {
+    let! ok = true
+    for let path in importsOf(source, "") {
+      if ok && !path.startsWith("std/") {
+        let file = fileOf(folder, self.std, path)
+        let onDisk = (await fs.read(file)) == Ok(_)
+        ok = onDisk || self.open.contains(file)
+      }
+    }
+    ok
+  }
+
+  // Source directory of a file: the nearest directory, going from the file's directory
+  // up to the directory open in the editor, from which everything the file imports is
+  // visible. If there is none (or the file lies outside the editor's directory), it is
+  // the editor's directory, and for a file outside it, the file's directory.
+  pub async func locate(file: String) -> Job {
+    if file.startsWith("${self.std}/") { self.stdJob(file) } else { await self.search(file) }
+  }
+
+  // A standard library file is the module std/..., wherever it was opened from.
+  func stdJob(file: String) -> Job {
+    let chars = file.chars()
+    Job(self.root, "std/${withoutEnding(String.fromChars(chars.slice(self.std.chars().size() + 1, chars.size())))}")
+  }
+
+  async func search(file: String) -> Job {
+    let inside = self.root != "" && file.startsWith("${self.root}/")
+    let parts = file.split("/")
+    let floor = if inside { self.root.split("/").size() } else { parts.size() - 1 }
+    let source = (await self.textOf(file)) ?? ""
+    let! depth = parts.size() - 1
+    let! chosen: Option<String> = None
+    while chosen == None && depth >= floor {
+      let folder = parts.slice(0, depth).join("/")
+      let fits = await self.reaches(folder, source)
+      if fits { chosen = Some(folder) }
+      depth -= 1
+    }
+    let folder = chosen ?? parts.slice(0, floor).join("/")
+    let chars = file.chars()
+    Job(folder, withoutEnding(String.fromChars(chars.slice(folder.chars().size() + 1, chars.size()))))
+  }
+}

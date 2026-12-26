@@ -1,0 +1,6 @@
+pub func main() -> Unit {
+  let! n: Int = 1
+  let add: (Int) -> Int = x => x + n
+  n = 5
+  print(add(n))
+}

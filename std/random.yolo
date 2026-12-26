@@ -1,0 +1,26 @@
+// Random numbers nobody can guess, from the operating system: for keys, tokens
+// and identifiers.
+
+// 32 random bits: a number from 0 to 4294967295.
+pub func bits() -> Int { hostRandom() }
+
+// `count` random bytes.
+pub func bytes(count: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  let! word = 0
+  for let i in 0..count {
+    if i % 4 == 0 { word = hostRandom() }
+    out.append!(word >>> (i % 4 * 8) & 255)
+  }
+  out
+}
+
+// A number from 0 up to, not including, `limit` (at most 4294967296), each as
+// likely as any other.
+pub func below(limit: Int) -> Int {
+  // Draws above the last whole multiple of limit would favour small numbers.
+  let fair = 4294967296 - 4294967296 % limit
+  let! drawn = hostRandom()
+  while drawn >= fair { drawn = hostRandom() }
+  drawn % limit
+}

@@ -1,0 +1,14 @@
+// A large array takes as much memory as it needs (rounded to 64 KB),
+// not the next power of two. The test heap is 64 MB (.heap file): five arrays
+// of 8 MB fit, but with 16 MB blocks they would not.
+pub func main() -> Unit {
+  let! all: Array<Array<Int>> = []
+  for let k in 0..5 {
+    let! xs = [k, 2, 3, 4, 5, 6, 7, 8]
+    for _ in 0..17 { xs = xs.concat(xs) }
+    all.append!(xs)
+  }
+  let! sum = 0
+  for let xs in all { sum += xs.get(0) + xs.size() }
+  print("arrays: ${all.size()}, sum: ${sum}")
+}

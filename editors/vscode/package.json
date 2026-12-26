@@ -1,0 +1,31 @@
+{
+  "name": "yolo",
+  "displayName": "YOLO",
+  "description": "Syntax highlighting and compiler errors for .yolo files",
+  "version": "0.1.0",
+  "publisher": "local",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      { "id": "yolo", "aliases": ["YOLO", "yolo"], "extensions": [".yolo"], "configuration": "./language-configuration.json" }
+    ],
+    "grammars": [
+      { "language": "yolo", "scopeName": "source.yolo", "path": "./syntaxes/yolo.tmLanguage.json" }
+    ],
+    "configuration": {
+      "title": "YOLO",
+      "properties": {
+        "yolo.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Full path to the language server (the build/lsp file in the compiler repository). Empty: build/lsp in the open folder."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

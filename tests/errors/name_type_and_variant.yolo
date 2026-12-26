@@ -1,0 +1,7 @@
+struct Circle { r: Float }
+
+enum Shape { Circle(Float), Square(Float) }
+
+pub func main() -> Unit {
+  print(1)
+}

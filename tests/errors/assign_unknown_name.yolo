@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  missing = 2
+  print(1)
+}

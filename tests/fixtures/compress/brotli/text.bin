@@ -1,0 +1,165 @@
+# Language syntax draft
+
+As of 2026-12-05. Decisions by: Mateusz ZieliÅ„ski.
+
+## The model in a nutshell
+
+The language has values and actors. Every `struct`, `enum` and collection is a value, and values do not change: a change is a new value under the same name. A name gets a new value only where the code shows it with `!`: under a `let!` name, in a method with `!` in its name, or through a parameter with `!`. Shared state is an actor: an object started with `spawn` and reachable only through messages. Calling an actor returns a future `Future<R>`, and `await` unwraps it.
+
+The language is designed for code written by AI. Explicitness and local checkability matter more than brevity, so every type is written explicitly, but only once.
+
+| Kind | How it is created | Who changes it | Calls | Where it can go |
+| --- | --- | --- | --- | --- |
+| Value (`struct`, `enum`, collections, numbers) | literal, constructor | nobody; a `let!` name gets a new value, also through a method with `!` and an argument with `!` | ordinary | everywhere |
+| Actor (`Actor<T>`) | `spawn Account()` | its methods, through `->`: `acc->get()` | return `Future<R>`; `await` gives the result | everywhere, because the reference is a value |
+
+Working choices in this draft:
+
+- `struct` declares a type with fields. The same declaration serves as a value and as an actor.
+- A type declaration contains only fields. Methods live in `impl` blocks.
+- `let` binds a name permanently. `let!` binds a name that can be changed: by assignment (`name = value`, `+=`, `-=`, `*=`, `/=`, `%=`) and by methods with `!`.
+- A method that changes `self` has `!` at the end of its name: `func push!(x: Int)`, `buf.push!(1)`. A field changes only through `self.field = value` in such a method or in `init`.
+- In a method, fields and the type's own methods are reachable only through `self.`. A bare name is never a field or a method.
+- `struct` fields are public for reading. Only the type's methods can change them.
+- A method or `static func` is called from other modules only when it is declared with `pub` (`pub func area() -> Float`); without it only the module that declares it calls it (`E0361`). The methods of `impl Trait for T` carry no `pub`: they are as public as the trait. `init` is as public as its type (M191).
+- Blocks in braces, no semicolons. The last expression of a block is its value.
+- The arguments of every call can be given positionally or by name, and named ones in any order: `Point(1.0, 2.0)` or `Point(x: 1.0, y: 2.0)`.
+
+## Basics
+
+Branching uses `match` (on a value: enum, literals; or without a value: `match { when condition => ..., _ => ... }`); `if ... else` chooses between two ways, and `if` without `else` does something only when a condition holds (M146). There is no `return`. `if`, `match` and a block are expressions, and the result of a function is its last expression.
+
+```
+let x = 5                          // literal: the type is visible on the right
+let name = "Ala"
+let p = Point(x: 1.0, y: 2.0)      // the constructor names the type
+let total = add(x, 2)              // the type comes from the result of add
+let names: Array<String> = []      // empty array: annotation required
+
+func add(a: Int, b: Int) -> Int {
+  a + b                            // the last expression is the result
+}
+
+let sign: String = if x > 0 { "positive" } else { "non-positive" }
+
+func describe(n: Int) -> String {
+  match {                          // a chain of conditions (no else if, M133)
+    when n < 0 => "negative"
+    when n % 2 == 0 => "${n} is even"
+    _ => "${n} is odd"
+  }
+}
+
+if x > 100 { print("large") }      // a statement: type Unit
+
+let mark = if x < 0 { "-" } else { "+" }   // a choice between two ways (M146)
+
+let area: Float = match shape {
+  Circle(let r) => 3.14159 * r * r
+  Rect(let w, let h) when w == h => w * w
+  Rect(let w, let h) => w * h
+}
+```
+
+A string in backticks `` `...` `` is the second form of string (M81): it may contain double quotes without a backslash, e.g. `` `{"a":${n}}` ``. When the line ends right after the opening character, it is a multi-line string: the content starts on the next line and ends before the line that starts with the closing `` ` ``. The indentation of the closing line is removed from every content line, and the last line break is not part of the string. `${...}` and backslash sequences work as in an ordinary string; a backtick itself is written `` \` ``. The old `"""` form is an error (`E0001`). An ordinary string `"..."` cannot contain a line break.
+
+```
+let page: String = `
+  <h1>${title}</h1>
+  <p class="lead">Good morning</p>
+  `
+```
+
+A function name attached to a string (in double quotes or in backticks) is a tagged literal (M80): `tag"a ${x} b"` means exactly `tag(["a ", " b"], [x])`. The first argument is the text parts (always one more than the values), the second is the values from `${...}` in the order they are written.
+
+```
+trait JsonValue { func json() -> String }
+impl JsonValue for String { func json() -> String { quoted(self) } }
+impl JsonValue for Int { func json() -> String { self.toString() } }
+
+func json(parts: Array<String>, values: Array<JsonValue>) -> String { ... }
+
+let body = json`{"name":${name},"size":${size}}`
+```
+
+- A tag is an ordinary function `(Array<String>, Array<T>) -> Out`; there is no separate declaration. The result does not have to be a string.
+- When `T` is a trait, every value becomes its object, so the type of an inserted value must implement that trait (`E0311` points at the specific `${...}`). When `T` is an ordinary type, all values must have it.
+- The text parts are as in an ordinary string: after expanding `\n`, `\"` etc., and in a multi-line string after removing the indentation.
+- There is no space between the name and the quote; the name has no module qualifier (a tag is imported by name).
+- An ordinary string `"a ${x} b"` is the same thing with a built-in tag: the values must have `ToString`, the result is `String`.
+
+Types are written explicitly in declarations; `let` does not have to repeat a type that the right-hand side determines:
+
+- The `let` annotation may be omitted when the right-hand side determines the type on its own: a literal, a constructor, a call result, a field, an operation, `await`, `if`, `match`, an `enum` variant with a value, a collection with elements (M67).
+- The `let` annotation is required when the right-hand side does not determine the type (`E0305`): an empty collection (`[]`, `mapOf([])`), `None`, a closure, a variant that does not fix all type arguments (`Ok(1)` does not say what the error type is). The type of a name never follows from how it is used later.
+- An annotation where it could be omitted is allowed: `let x: Int = 5` is valid.
+- A module constant (`let` outside a function) always has an annotation when the right-hand side is not a literal or a constructor with a full type: other modules see its type, just like a function signature.
+- Parameters, function results and fields always have an explicit type.
+- The type of a loop variable may be omitted: `for let i in 0..n` gives `Int`, `for let x in xs` the element type of the array, and a loop over `Bytes` gives `Byte`. `for let x: T in xs` is still valid.
+- A closure has no annotation. It takes the types of its parameters and result from the signature of the function it is an argument of, or from the `let` annotation.
+- A type argument of a generic function is given explicitly when it does not follow from the argument types or the expected result type: `xs.map<String>(...)`.
+- Names given by a pattern (`let x`) have no annotation, because their type follows directly from the `enum` declaration.
+
+Other rules:
+
+- The only early exit from a function is the `?` operator described in the "Errors" section.
+- `if condition { ... }`: the condition has type `Bool`, braces are required, there are no parentheses around the condition. `if condition { ... } else { ... }` is a choice between two ways (M146): an expression whose value is the value of the branch taken; both branches have one type when the value is used. `else` stands on the line of the closing `}`. There is no `else if` (M133, `E0002`): a chain of three or more ways is a `match` without a value, `match { when a => x, when b => y, _ => z }`.
+- An `if` has type `Unit`, and the value of the last expression in its branch is ignored.
+- `match` takes a value of any type. A `Bool` alone is not one of them (`E0362`, M196): a choice by one condition is `if ... else`; beside other values a `Bool` is matched as usual (`match flag, n { true, 0 => ... }`). Arms may be decided by guards alone: `_ when n < 0 => ...` (M122).
+- `match` without a value (M133): `match { when a => x, when b => y, _ => z }` takes the first arm whose condition holds; the conditions are evaluated in order, only as far as needed (they may `await`), and the last arm is `_ =>` (`E0306` without it). It is the one way to write a chain of conditions; one condition and `_` whose arms are each one expression0: ZaÅ¼Ã³Å‚Ä‡ gÄ™Å›lÄ… jaÅºÅ„: pchnÄ…Ä‡ w tÄ™ Å‚Ã³dÅº jeÅ¼a lub oÅ›m skrzyÅ„ fig.
+1: ã„ã‚ã¯ã«ã»ã¸ã¨ ã¡ã‚Šã¬ã‚‹ã‚’ ã‚ã‹ã‚ˆãŸã‚Œã ã¤ã­ãªã‚‰ã‚€
+2: Ğ¡ÑŠĞµÑˆÑŒ Ğ¶Ğµ ĞµÑ‰Ñ‘ ÑÑ‚Ğ¸Ñ… Ğ¼ÑĞ³ĞºĞ¸Ñ… Ñ„Ñ€Ğ°Ğ½Ñ†ÑƒĞ·ÑĞºĞ¸Ñ… Ğ±ÑƒĞ»Ğ¾Ğº, Ğ´Ğ° Ğ²Ñ‹Ğ¿ĞµĞ¹ Ñ‡Ğ°Ñ.
+3: The quick brown fox jumps over the lazy dog. THE QUICK BROWN FOX!
+4: ZaÅ¼Ã³Å‚Ä‡ gÄ™Å›lÄ… jaÅºÅ„: pchnÄ…Ä‡ w tÄ™ Å‚Ã³dÅº jeÅ¼a lub oÅ›m skrzyÅ„ fig.
+5: ã„ã‚ã¯ã«ã»ã¸ã¨ ã¡ã‚Šã¬ã‚‹ã‚’ ã‚ã‹ã‚ˆãŸã‚Œã ã¤ã­ãªã‚‰ã‚€
+6: Ğ¡ÑŠĞµÑˆÑŒ Ğ¶Ğµ ĞµÑ‰Ñ‘ ÑÑ‚Ğ¸Ñ… Ğ¼ÑĞ³ĞºĞ¸Ñ… Ñ„Ñ€Ğ°Ğ½Ñ†ÑƒĞ·ÑĞºĞ¸Ñ… Ğ±ÑƒĞ»Ğ¾Ğº, Ğ´Ğ° Ğ²Ñ‹Ğ¿ĞµĞ¹ Ñ‡Ğ°Ñ.
+7: The quick brown fox jumps over the lazy dog. THE QUICK BROWN FOX!
+8: ZaÅ¼Ã³Å‚Ä‡ gÄ™Å›lÄ… jaÅºÅ„: pchnÄ…Ä‡ w tÄ™ Å‚Ã³dÅº jeÅ¼a lub oÅ›m skrzyÅ„ fig.
+9: ã„ã‚ã¯ã«ã»ã¸ã¨ ã¡ã‚Šã¬ã‚‹ã‚’ ã‚ã‹ã‚ˆãŸã‚Œã ã¤ã­ãªã‚‰ã‚€
+10: Ğ¡ÑŠĞµÑˆÑŒ Ğ¶Ğµ ĞµÑ‰Ñ‘ ÑÑ‚Ğ¸Ñ… Ğ¼ÑĞ³ĞºĞ¸Ñ… Ñ„Ñ€Ğ°Ğ½Ñ†ÑƒĞ·ÑĞºĞ¸Ñ… Ğ±ÑƒĞ»Ğ¾Ğº, Ğ´Ğ° Ğ²Ñ‹Ğ¿ĞµĞ¹ Ñ‡Ğ°Ñ.
+11: The quick brown fox jumps over the lazy dog. THE QUICK BROWN FOX!
+12: ZaÅ¼Ã³Å‚Ä‡ gÄ™Å›lÄ… jaÅºÅ„: pchnÄ…Ä‡ w tÄ™ Å‚Ã³dÅº jeÅ¼a lub oÅ›m skrzyÅ„ fig.
+13: ã„ã‚ã¯ã«ã»ã¸ã¨ ã¡ã‚Šã¬ã‚‹ã‚’ ã‚ã‹ã‚ˆãŸã‚Œã ã¤ã­ãªã‚‰ã‚€
+14: Ğ¡ÑŠĞµÑˆÑŒ Ğ¶Ğµ ĞµÑ‰Ñ‘ ÑÑ‚Ğ¸Ñ… Ğ¼ÑĞ³ĞºĞ¸Ñ… Ñ„Ñ€Ğ°Ğ½Ñ†ÑƒĞ·ÑĞºĞ¸Ñ… Ğ±ÑƒĞ»Ğ¾Ğº, Ğ´Ğ° Ğ²Ñ‹Ğ¿ĞµĞ¹ Ñ‡Ğ°Ñ.
+15: The quick brown fox jumps over the lazy dog. THE QUICK BROWN FOX!
+16: ZaÅ¼Ã³Å‚Ä‡ gÄ™Å›lÄ… jaÅºÅ„: pchnÄ…Ä‡ w tÄ™ Å‚Ã³dÅº jeÅ¼a lub oÅ›m skrzyÅ„ fig.
+17: ã„ã‚ã¯ã«ã»ã¸ã¨ ã¡ã‚Šã¬ã‚‹ã‚’ ã‚ã‹ã‚ˆãŸã‚Œã ã¤ã­ãªã‚‰ã‚€
+18: Ğ¡ÑŠĞµÑˆÑŒ Ğ¶Ğµ ĞµÑ‰Ñ‘ ÑÑ‚Ğ¸Ñ… Ğ¼ÑĞ³ĞºĞ¸Ñ… Ñ„Ñ€Ğ°Ğ½Ñ†ÑƒĞ·ÑĞºĞ¸Ñ… Ğ±ÑƒĞ»Ğ¾Ğº, Ğ´Ğ° Ğ²Ñ‹Ğ¿ĞµĞ¹ Ñ‡Ğ°Ñ.
+19: The quick brown fox jumps over the lazy dog. THE QUICK BROWN FOX!
+20: ZaÅ¼Ã³Å‚Ä‡ gÄ™Å›lÄ… jaÅºÅ„: pchnÄ…Ä‡ w tÄ™ Å‚Ã³dÅº jeÅ¼a lub oÅ›m skrzyÅ„ fig.
+21: ã„ã‚ã¯ã«ã»ã¸ã¨ ã¡ã‚Šã¬ã‚‹ã‚’ ã‚ã‹ã‚ˆãŸã‚Œã ã¤ã­ãªã‚‰ã‚€
+22: Ğ¡ÑŠĞµÑˆÑŒ Ğ¶Ğµ ĞµÑ‰Ñ‘ ÑÑ‚Ğ¸Ñ… Ğ¼ÑĞ³ĞºĞ¸Ñ… Ñ„Ñ€Ğ°Ğ½Ñ†ÑƒĞ·ÑĞºĞ¸Ñ… Ğ±ÑƒĞ»Ğ¾Ğº, Ğ´Ğ° Ğ²Ñ‹Ğ¿ĞµĞ¹ Ñ‡Ğ°Ñ.
+23: The quick brown fox jumps over the lazy dog. THE QUICK BROWN FOX!
+lNt’%".1¡Í¾íBifÎ$ü#×Ú —aj•nÂŠÔh(ÔW<]în^ÀJ‘_];Q>ÂS¤­nå8”Ğ(š£LõÀ4|YÊğ„•óaPhÕ˜ù.·)™UWy™¾xÀf‡™ålÒ5¼ûDîâ;áìÌŒ¿õ¿¾ÂÛøkœåO…¶ÏFéJK*ûÔåOá\‚£+÷rßÕzG[Şät4“&\‘Ù‹æTYŠÔ*İàÜØ^n­Ù«êÓÚˆ˜ÛàÁB~ër¸M,w{å/C9´.ÙÊjM«l¯mUÙ¹TRñ+‹¶å-<2.…óÌäˆ°û´ßÖle_qlˆ ïrLn/ò£ì<öÙÜ>¸4‰'çŞv›«Éı•$zGšIâMog4•‚|ŸyÎÌÇé¾ÇÁìo~'n7¾Eóz¯PË¥UD¼Uj@› nªa§S~•vñD9¿]w¹}ów1şÃ}ñºÎ¾|òy*ùSšBp’Ñ¦’Ñq ‡PKëÌõÊÏ4-„-ÌIEĞLwğñğñùıİzı˜&ã¡~­41fMs6•®òèDÇ€:„*çPgÊ"YÛİŒK,ÓTe¥Š…Bl»æE\£Š$[4'ş¯ÄçW€ğ_¨§úÔ¡xª“i­@œeµI=·?º'rè4Ij,Œ÷“UÛœIõ½ Ã#t®h0*šY'f‘Pşjqg—ëP/Ñœ+Ô­?¼?Ã{ç>yC†®ÅŞÏHlqóØ­ğzÉxƒY÷¡Ç¥[
+èWT KêÚ[{ÙHY×Ûê;üáKóË;–î¢”ÔGôğ|àdÚ–—ù„€a?¾äHïÎó³Zš6K¤ÚØzFÁ‘ªòƒ®0v6…\ğàåî9d¨ÊR~ciÂ¾Ï#_AÌ-gvyôŸ´O§ªµùä´Îø ´¿æåî¶A8>Ç¿!ûGKº0t’sÌ«f&X)6foãº™o‹`‡û}føy&c‹”£ñ¸­ÿz’³2húX‘€¶ı–dlfÅÃB c±ò&QŒ\#^ÁÄGò šØ²Î8Ga«“í…:oÆêê¡4‰âñÓYñĞfÛÿU&ŒÇSÄöãR¦»oT…:¤å˜Ån&&š·Aƒ¡z½XîÜ5}+ÿ®\ØFPYO¦zíS”ßáè¹‹ÄGÎ½øT$.¿–ƒ”…'¯Xt"bá×Ê›0zIÉQ&Ù™¿Ìü¨ßteşW·u¼ 0©vœ0f9–OÃm´(9*ªV3 *6BLT[`cdc`[TLA6) òäÖÊ¾´¬¥ œ ¥¬µ¿Ê×äò *6BLT[`cdc`[TKA6) ñãÖÊ¾´¬¥ œ ¥¬µ¿Ê×äò*7BLT[`cdc`[TKA6)ÿñãÖÉ¾´¬¥ œ ¥¬µ¿Ë×åó*7BLU[`cdc`[TKA5)ÿñãÖÉ¾´«¥ œ ¥¬µ¿Ë×åó*7BLU[`cdc`[TKA5)ÿñãÕÉ¾´«¥ œ ¦­µ¿ËØåó+7BLU[`cdc`ZSK@5(ÿğâÕÉ½³«¤ œ ¦­µÀËØåó+7CMU\`cdc_ZSK@5(şğâÕÉ½³«¤ œ¡¦­¶ÀËØæô+8CMU\`cdc_ZSJ@4(şğâÕÈ½³«¤ œ¡¦­¶ÀÌØæô+8CMU\acdc_ZSJ@4(şğâÔÈ½³«¤Ÿœ¡¦­¶ÀÌÙæô,8CMU\acdc_ZSJ@4'şïâÔÈ½³«¤Ÿœ¡¦­¶ÀÌÙæô,8CMU\acdc_ZSJ?4'ıïáÔÈ½³ª¤Ÿœ¡¦­¶ÁÌÙæõ,8DMV\acdc_ZSJ?4'ıïáÔÇ¼³ª¤Ÿœ¡¦®¶ÁÌÙçõ,9DNV\acdb_ZRI?3'ıïáÔÇ¼²ª¤Ÿœ¡¦®·ÁÍÙçõ-9DNV\acdb_ZRI?3&ıîáÓÇ¼²ª¤Ÿœ¡§®·ÁÍÚçõ -9DNV\acdb_YRI?3&üîàÓÇ¼²ª¤Ÿœ¡§®·ÁÍÚçö -9DNV\acdb_YRI>3&
+üîàÓÇ¼²ª£Ÿœ¡§®·ÂÍÚèö -9ENV]acdb_YRI>3&
+üîàÓÆ»²ª£Ÿœ¡§®·ÂÎÚèö -:ENV]addb_YRI>2%
+üíàÒÆ»²ª£Ÿœœ¡§®·ÂÎÛèö!.:ENW]addb_YRH>2%
+ûíßÒÆ»±©£Ÿœœ¡§¯¸ÂÎÛè÷!.:EOW]addb^YQH>2%	ûíßÒÆ»±©£Ÿœœ¢§¯¸ÂÎÛé÷!.:EOW]addb^YQH>2%	ûíßÒÆ»±©£Ÿœœ¢§¯¸ÃÎÛé÷!.:EOW]addb^YQH=1%	ûìßÒÅº±©£Ÿœœ¢§¯¸ÃÏÜé÷!/;FOW]addb^XQH=1$	úìŞÑÅº±©£Ÿœœ¢¨¯¸ÃÏÜéø"/;FOW]addb^XQH=1$úìŞÑÅº±©£Ÿœœ¢¨¯¹ÃÏÜêø"/;FOW]addb^XQG=1$úìŞÑÅº°©£œœ¢¨¯¹ÃÏÜêø"/;FPW]bddb^XPG=1$úëŞÑÅº°©£œœ¢¨°¹ÄĞİêø"/;FPX^bddb^XPG<0#ùëİĞÄº°¨¢œœ¢¨°¹ÄĞİêù#0<GPX^bddb^XPG<0#ùëİĞÄ¹°¨¢œœ¢¨°¹ÄĞİëù#0<GPX^bddb^XPG<0#ùëİĞÄ¹°¨¢œœ¢¨°¹ÄĞİëù#0<GPX^bddb^XPG<0#ùêİĞÄ¹°¨¢œœ¢¨°ºÄĞİëù#0<GPX^bddb^XPF;/"øêİĞÄ¹°¨¢œœ£©°ºÅÑŞëú$1=GPX^bddb]WPF;/"øêÜÏÃ¹¯¨¢œœ£©°ºÅÑŞìú$1=GQX^bdda]WOF;/"øêÜÏÃ¹¯¨¢œœŸ£©±ºÅÑŞìú$1=HQX^bdda]WOF;/"øéÜÏÃ¸¯¨¢œœŸ£©±ºÅÑŞìú	$1=HQX^bdda]WOF;/!÷éÜÏÃ¸¯§¢œœŸ£©±ºÅÒßìû	%1=HQY^bdda]WOE:.!÷éÛÎÃ¸¯§¢œœŸ£©±»ÆÒßíû	%2>HQY^bdda]WOE:.!÷éÛÎÂ¸¯§¢œœŸ£©±»ÆÒßíû	%2>HQY^bdda]WOE:.!÷èÛÎÂ¸¯§¡œœŸ£©±»ÆÒßíû
+%2>HRY_bdda]WNE:.!öèÛÎÂ·®§¡œœŸ£ª²»ÆÒàíü
+%2>IRY_bdda]VNE:- öèÚÎÂ·®§¡œŸ£ª²»ÆÓàîü
+&3>IRY_bdca]VNE9- öèÚÍÂ·®§¡œŸ£ª²¼ÇÓàîü
+&3>IRY_bdca\VND9- öçÚÍÁ·®§¡œŸ¤ª²¼ÇÓàîü&3?IRY_bdca\VND9- õçÚÍÁ·®§¡œŸ¤ª²¼ÇÓáîı&3?IRZ_bdca\VND9-õçÙÍÁ·®¦¡œŸ¤ª²¼ÇÔáïı'3?IRZ_bdca\VND9,õçÙÌÁ¶®¦¡œŸ¤ª³¼ÇÔáïı'4?JSZ_cdca\VMD8,# Language syntax draft
+
+As of 2026-12-05. Decisions by: Mateusz ZieliÅ„ski.
+
+## The model in a nutshell
+
+The language has values and actors. Every `struct`, `enum` and collection is a value, and values do not change: a change is a new value under the same name. A name gets a new value only where the code shows it with `!`: under a `let!` name, in a method with `!` in its name, or through a parameter with `!`. Shared state is an actor: an object started with `spawn` and reachable only through messages. Calling an actor returns a future `Future<R>`, and `await` unwraps it.
+
+The language is designed for code written by AI. Explicitness and local checkability matter more than brevity, so every type is written explicitly, but only once.
+
+| Kind | How it is created | Who changes it | Calls | Where it can go |
+| --- | --- | --- | --- | --- |
+| Value (`struct`, `enum`, collections, numbers) | literal, constructor | nobody; a `let!` name gets a new value, also through a method with `!` and an argument with `!` | ordinary | everywhere |
+| Actor (`Actor<T>`) | `spawn Account()` | its methods, through `->`: `acc->get()` | return `Future<R>`; `await` gives the result | everywhere, because the reference is a value |
+
+Working choices in this draft:
+
+- `struct` declares a type with fields. The same declaration serves as a value and as an actor.
+- A type declaration contains only fields. Methods live in `impl` blocks.
+- `let` binds a name permanently. `let!` binds a name that can be changed: by assignment (`name = value`, `+=`, `-=`, `*=`, `/=`, `%=`) and by methods with `!`.
+- A method that changes `self` has `!` at the end of its name: `func push!(x: Int)`, `buf.push!(1)`. A field changes only through `self.field = value` in such a method or in `init`.
+- In a method, fields and the type's own methods are reachable only through `self.`. A bare name is never a field or a method.
+- `struct` fields are public for reading. Only the type's methods can change them.
+- A method or `static

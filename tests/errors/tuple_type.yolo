@@ -1,0 +1,5 @@
+func first(p: (Int, Int)) -> Int { 0 }
+
+pub func main() -> Unit {
+  print(first(1))
+}

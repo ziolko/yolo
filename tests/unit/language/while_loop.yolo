@@ -1,0 +1,69 @@
+// while condition { ... } (M70): a loop with only a condition.
+import std/test.{expect}
+
+struct Stack { items: Array<Int> = [] }
+
+impl Stack {
+  func push!(x: Int) -> Unit { self.items.append!(x) }
+  func drain!() -> Int {
+    let! sum = 0
+    while self.items.size() > 0 {
+      sum += self.items.get(self.items.size() - 1)
+      self.items = self.items.slice(0, self.items.size() - 1)
+    }
+    sum
+  }
+}
+
+func collatz(start: Int) -> Int {
+  let! n = start
+  let! steps = 0
+  while n != 1 {
+    n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }
+    steps += 1
+  }
+  steps
+}
+
+func digits(text: String) -> Int {
+  let chars = text.chars()
+  let! at = 0
+  while at < chars.size() && chars.get(at) != '.' { at += 1 }
+  at
+}
+
+async func later(n: Int) -> Int { n * 2 }
+
+test "a loop with a condition" {
+  expect(collatz(27) == 111)
+  expect(digits("1234.5") == 4)
+}
+
+test "a loop in a method with !" {
+  let! stack = Stack()
+  for let i in 1..=4 { stack.push!(i) }
+  expect(stack.drain!() == 10)
+  expect(stack.items.size() == 0)
+}
+
+// A condition false from the start: the body does not run.
+test "a condition false from the start" {
+  let! ran = false
+  while false { ran = true }
+  expect(!ran)
+}
+
+// A loop in a loop and await in the body.
+test "a loop in a loop with await" {
+  let! outer = 0
+  let! total = 0
+  while outer < 3 {
+    let! inner = 0
+    while inner < outer {
+      total += await later(inner)
+      inner += 1
+    }
+    outer += 1
+  }
+  expect(total == 2)
+}

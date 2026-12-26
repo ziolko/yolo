@@ -1,0 +1,129 @@
+// Values are copied: changing one copy does not change the other
+import std/test.{expect}
+
+struct Buffer {
+  data: Array<Int> = []
+}
+
+impl Buffer {
+  func push!(x: Int) -> Unit { self.data = self.data.append(x) }
+  func size() -> Int { self.data.size() }
+}
+
+struct Pair {
+  left: Buffer
+  right: Buffer
+}
+
+impl Pair {
+  func pushLeft!(x: Int) -> Unit { self.left.push!(x) }
+  func setRight!(buf: Buffer) -> Unit { self.right = buf }
+  func total() -> Int { self.left.size() + self.right.size() }
+}
+
+enum Slot { Free, Taken(Buffer) }
+
+func grown(buf: Buffer) -> Buffer {
+  let! mine: Buffer = buf
+  mine.push!(0)
+  mine
+}
+
+func fill(buf!: Buffer, n: Int) -> Unit {
+  for let i: Int in 0..n { buf.push!(i) }
+}
+
+func sizes(all: Array<Buffer>) -> Array<Int> { all.map(one => one.size()) }
+
+test "copies through names, arguments, fields, collections and variants" {
+  // let b = a
+  let! a = Buffer()
+  a.push!(1)
+  let! b: Buffer = a
+  b.push!(2)
+  expect(a.size() == 1)
+  expect(b.size() == 2)
+
+  // assignment to a name
+  let! c = Buffer()
+  c = a
+  c.push!(3)
+  a.push!(4)
+  a.push!(5)
+  expect(a.size() == 3)
+  expect(c.size() == 2)
+
+  // plain argument and result
+  let d: Buffer = grown(a)
+  a.push!(6)
+  expect(a.size() == 4)
+  expect(d.size() == 4)
+
+  // constructor field and assignment to a field
+  let! pair = Pair(a, a)
+  pair.pushLeft!(7)
+  expect(a.size() == 4)
+  expect(pair.left.size() == 5)
+  expect(pair.right.size() == 4)
+  pair.setRight!(b)
+  b.push!(8)
+  expect(b.size() == 3)
+  expect(pair.right.size() == 2)
+
+  // reading a field gives a copy
+  let! out: Buffer = pair.left
+  out.push!(9)
+  expect(out.size() == 6)
+  expect(pair.left.size() == 5)
+
+  // copying the whole struct copies its fields too
+  let! twin: Pair = pair
+  twin.pushLeft!(10)
+  expect(pair.total() == 7)
+  expect(twin.total() == 8)
+
+  // collection and variant
+  let all: Array<Buffer> = [a, b]
+  a.push!(11)
+  expect(sizes(all) == [4, 3])
+  let slot: Slot = Taken(b)
+  b.push!(12)
+  match slot {
+    Taken(let inner) => {
+      expect(inner.size() == 3)
+      expect(b.size() == 4)
+    }
+    Free => expect(false)
+  }
+
+  // a collection element taken out under let!
+  let! first: Buffer = all.get(0)
+  first.push!(13)
+  expect(first.size() == 5)
+  expect(sizes(all) == [4, 3])
+
+  // the loop variable is a copy
+  let! sum: Int = 0
+  for let one: Buffer in all {
+    let! copy: Buffer = one
+    copy.push!(0)
+    sum += copy.size()
+  }
+  expect(sum == 9)
+  expect(sizes(all) == [4, 3])
+}
+
+test "a closure has a copy and a parameter with ! changes the original" {
+  // a closure has a copy from the moment it was created
+  let! e = Buffer()
+  e.push!(1)
+  let frozen: Buffer = e
+  let size: () -> Int = () => frozen.size()
+  e.push!(2)
+  expect(size() == 1)
+  expect(e.size() == 2)
+
+  // a parameter with ! changes the original
+  fill(e!, 3)
+  expect(e.size() == 5)
+}

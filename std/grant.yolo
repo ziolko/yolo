@@ -1,0 +1,1236 @@
+// Permissions a tool asks for while it runs (M525; sites M526).
+//
+// A tool (a program built with --tool) reaches files, the network and the rest only
+// through this module. It asks the app that started it; the app asks the person, or
+// answers from what the person allowed before, and gives back the permission:
+//
+//   let statements = (await grant.readFolder("the folder with your bank statements"))?
+//   let text = (await statements.readText("2026/march.csv"))?
+//
+// The reason is what the person reads, and what the app remembers the answer by: ask
+// with the same words to get the same permission. With prompt: false nothing is shown,
+// and the answer is a permission only when the person gave it before.
+//
+// A folder is a directory the app opened and handed over (a descriptor), never a path:
+// every path in it is followed one name at a time from there, never through a link, and
+// ".." and absolute paths are refused, so nothing outside it can be reached.
+import std/json.{Json, JText, JBool, JInt, JList, JObject, Member, parse}
+import std/net/stream.{Connection, Listener, Handler, serveOn}
+import std/uri
+import std/math
+import std/time
+import std/task
+import std/http
+import std/http/message.{Request, Response, Header}
+import std/ui
+import std/ui/item.{Item, Drag, Hover}
+import std/ui/painter.{Painter, Arrived, Keyed, Due, Caught}
+import std/ui/defaults.{look}
+import std/keys.{Input, MouseFreed}
+import std/image.{Image}
+import std/scene.{Mesh, MeshHandle, TextureHandle, CrowdHandle, Place, World, Limits, limits}
+import std/scene/stage.{Talk}
+import std/scene/wire.{ints}
+import std/window.{Size}
+import std/ui/remote.{Frame, Part}
+import std/ui/text.{familiesFor}
+
+// A folder whose files a tool may read.
+pub struct ReadFolder {
+  fd: Int
+  pub name: String                  // the folder's own name, as the person sees it
+  pub key: String = ""              // the reason it was granted by: program.run's at
+}
+
+// A folder whose files a tool may read, write and remove.
+pub struct Folder {
+  fd: Int
+  pub name: String
+  pub key: String = ""
+}
+
+// A program the person allowed the tool to run, such as git: which arguments it may
+// get is the app's to say (fixed forms such as "log --oneline"). It runs in the app's
+// process, not the tool's.
+pub struct Program {
+  pub name: String
+}
+
+// A program running for the tool (Program.start): what it writes is read as it comes,
+// and it can be ended. A tool that also has a panel awaits both with task.first:
+//
+//   let download = (await ytdlp.start(args, at: music.key))?
+//   let! lines = Lines()
+//   let! reading = download.read().then(b => Wrote(b))
+//   ... Wrote(let b) when b.size() > 0 => for let line in lines.took!(b) { ... }, read again
+//   ... Wrote(_) => its output has ended: (await download.wait())?.code
+//   ... Clicked("stop") => await download.stop()
+//
+// Many programs show progress only on a terminal, or need an option for it (yt-dlp:
+// --progress --newline).
+pub struct Running {
+  pub name: String
+  pub id: String                    // the app's number of the run
+  pub output: Connection
+}
+
+// The lines in what a program writes, as it comes. A line ends with a line feed, a
+// carriage return (progress drawn over itself) or both; empty lines are left out.
+pub struct Lines {
+  pub buffer: Bytes = Bytes.empty()
+}
+
+// How a run of a program ended: its exit code (-1 when it was ended by a signal) and
+// what it wrote, standard error mixed with standard output in the order written.
+pub struct Ran {
+  pub code: Int
+  pub output: String
+}
+
+// HTTP to one origin (scheme, host and port), under a path prefix: "https://api.nbp.pl"
+// under "/". A request is sent on a connection the app opens to that origin and hands
+// over (http.sendOn); the request and its answer are std/http/message's. A redirect is
+// not followed: the 3xx answer is the result.
+pub struct Site {
+  pub origin: String                // "https://api.nbp.pl", without a path
+  pub prefix: String = "/"
+}
+
+// A TCP connection to one host and port, plain or with TLS (the app does the TLS).
+pub struct Remote {
+  pub host: String
+  pub port: Int
+  pub tls: Bool
+}
+
+// What is at a path in a folder. A link is OtherEntry: it is never followed.
+pub enum Entry { NoEntry, FileEntry, FolderEntry, OtherEntry }
+
+// A folder to read. Err: the person said no, or no app started this tool.
+pub async func readFolder(why: String, prompt: Bool = true) -> Result<ReadFolder, String> {
+  let given = (await ask("readFolder", why, prompt, ""))?
+  ensure(given.fd >= 0, "the app granted a folder but sent none")?
+  Ok(ReadFolder(given.fd, given.name, key: why))
+}
+
+// A folder to read and change. Err: the person said no, or no app started this tool.
+pub async func folder(why: String, prompt: Bool = true) -> Result<Folder, String> {
+  let given = (await ask("folder", why, prompt, ""))?
+  ensure(given.fd >= 0, "the app granted a folder but sent none")?
+  Ok(Folder(given.fd, given.name, key: why))
+}
+
+// The tool's own folder (M561), for its data: settings, what the person entered, a cache.
+// It is given without asking, is empty the first time, stays between runs, and no other
+// tool gets it. Err: no app started this tool, or the folder could not be made.
+//
+//   let store = (await grant.storage())?
+//   let saved = (await store.readText("state.json")).ok() ?? "{}"
+pub async func storage() -> Result<Folder, String> {
+  let given = (await ask("storage", storageKey, false, ""))?
+  ensure(given.fd >= 0, "the app granted a folder but sent none")?
+  Ok(Folder(given.fd, given.name, key: storageKey))
+}
+
+// Asks for the person's attention, or takes that back: the tool's icon in the app's list of
+// tools pulses, also while another tool is shown. It lasts until
+// attention(false) or the end of the tool; opening the tool does not end it, and asking
+// again changes nothing. The person is not asked. Err: no app started this tool, or the app
+// does not know this.
+pub async func attention(on: Bool) -> Result<Unit, String> {
+  (await ask("attention", "", false, "", extra: [Member("on", JBool(on))]))?
+  Ok(())
+}
+
+// The key of the tool's own folder, for program.run's at.
+pub let storageKey: String = "the tool's own storage"
+
+// HTTP to the origin of address (its path, query and fragment are ignored), as far as
+// the app allows it. Err: not an http(s) address, the person said no, or no app.
+pub async func site(address: String, why: String, prompt: Bool = true) -> Result<Site, String> {
+  let origin = originOf(address).okOr("not an http or https address: ${address}")?
+  (await ask("site", why, prompt, origin))?
+  Ok(Site(origin))
+}
+
+// Connections to host and port (with TLS when tls), as far as the app allows it.
+// The connections come with remote.connect().
+pub async func connection(host: String, port: Int, why: String, tls: Bool = false, prompt: Bool = true) -> Result<Remote, String> {
+  let remote = Remote(host.lower(), port, tls)
+  (await ask("connection", why, prompt, remote.origin()))?
+  Ok(remote)
+}
+
+// A server on this machine's port (0: the app picks one; listener.port() says which),
+// reachable from this machine only: like net.listen, make gives the actor that handles
+// each connection. Err: the person said no, the port is taken, or no app.
+pub async func listen<H: Handler>(port: Int, why: String, make: () -> Actor<H>, prompt: Bool = true) -> Result<Listener, String> {
+  let given = (await ask("listen", why, prompt, "tcp://127.0.0.1:${port}"))?
+  ensure(given.fd >= 0, "the app granted a server but sent no socket")?
+  Ok(serveOn(given.fd, make))
+}
+
+// A program to run (by its name: "git"), as far as the app allows it. It runs in a sandbox of its
+// own: it reads the folders this tool was given, writes those given to be changed, and reaches
+// the internet; of the person's other files, settings and logins it sees nothing.
+pub async func program(name: String, why: String, prompt: Bool = true) -> Result<Program, String> {
+  (await ask("program", why, prompt, name))?
+  Ok(Program(name))
+}
+
+impl Program {
+  // Runs the program with these arguments and waits for its end (start, to read what it
+  // writes meanwhile or to stop it); at: the key of a folder granted before
+  // (folder.key), to run it there. Err: the app does not allow these arguments, or the
+  // program could not start.
+  pub async func run(args: Array<String>, at: String = "") -> Result<Ran, String> {
+    let running = (await self.start(args, at: at))?
+    await running.wait()
+  }
+
+  // Starts the program, as run does, and gives it while it runs.
+  pub async func start(args: Array<String>, at: String = "") -> Result<Running, String> {
+    let extra = [Member("args", JList(args.map(a => JText(a)))), Member("at", JText(at))]
+    let given = (await ask("run", "", false, self.name, extra: extra))?
+    ensure(given.fd >= 0, "the app sent no output of ${self.name}")?
+    Ok(Running(self.name, given.name, Connection.adopt(given.fd)))
+  }
+}
+
+impl Running {
+  // The next of what the program writes, as soon as there is some; empty: its output
+  // has ended (call wait for how the program did).
+  pub async func read() -> Bytes { await self.output.read(65536) }
+
+  // Asks the program, and what it started, to end (SIGTERM). Its output then ends, and
+  // wait gives the code -1 unless the program chose one. Waits its turn after a
+  // permission the tool is asking for.
+  pub async func stop() -> Result<Unit, String> {
+    (await ask("stop", "", false, self.id))?
+    Ok(())
+  }
+
+  // Ends the program, and what it started, at once (SIGKILL): for one that ignores stop.
+  pub async func kill() -> Result<Unit, String> {
+    (await ask("kill", "", false, self.id))?
+    Ok(())
+  }
+
+  // Waits for the program's end: its code, and what it wrote that read did not take.
+  // Once for a run, and not while a read is under way.
+  pub async func wait() -> Result<Ran, String> {
+    let! output: Array<Bytes> = []
+    let! more = true
+    while more {
+      let part = await self.read()
+      if part.size() == 0 { more = false } else { output.append!(part) }
+    }
+    self.output.close()
+    let ended = (await ask("exit", "", false, self.id))?
+    Ok(Ran(ended.name.toInt() ?? -1, String.fromUtf8(Bytes.concat(output)) ?? ""))
+  }
+}
+
+impl Lines {
+  // The lines complete after data came.
+  pub func took!(data: Bytes) -> Array<String> {
+    let all = Bytes.concat([self.buffer, data])
+    let! out: Array<String> = []
+    let! from = 0
+    for let at in 0..all.size() {
+      let byte = all.get(at).toInt()
+      if byte == 10 || byte == 13 {
+        if at > from { out.append!(String.fromUtf8(all.slice(from, at)) ?? "") }
+        from = at + 1
+      }
+    }
+    self.buffer = all.slice(from, all.size())
+    out
+  }
+
+  // What came after the last line's end: a last line without one, when the output ended.
+  pub func rest!() -> String {
+    let left = String.fromUtf8(self.buffer) ?? ""
+    self.buffer = Bytes.empty()
+    left
+  }
+}
+
+impl Remote {
+  // "tcp://host:port" or "tls://host:port": what the app grants and opens.
+  pub func origin() -> String { "${if self.tls { "tls" } else { "tcp" }}://${self.host}:${self.port}" }
+
+  // A new connection.
+  pub async func connect() -> Result<Connection, String> {
+    let given = (await ask("open", "", false, self.origin()))?
+    ensure(given.fd >= 0, "the app sent no connection to ${self.origin()}")?
+    Ok(Connection.adopt(given.fd))
+  }
+}
+
+impl Site {
+  // The same site, only under prefix ("/api/" in "/"): a narrower permission to hand on.
+  pub func path(prefix: String) -> Result<Site, String> {
+    ensure(prefix.startsWith(self.prefix) && plainPath(prefix), "${prefix} is not under ${self.prefix}")?
+    Ok(Site(...self, prefix: prefix))
+  }
+
+  // GET of a path on the site ("/api/rates?x=1").
+  pub async func get(path: String) -> Result<Response, String> {
+    await self.send(Request("GET", "${self.origin}${path}", [], Bytes.empty()))
+  }
+
+  // The request, whose url must lie on this site under its prefix.
+  pub async func send(request: Request, timeout: Int = 30000, maxBody: Int = 67108864) -> Result<Response, String> {
+    let target = uri.parse(request.url).okOr("not an address: ${request.url}")?
+    let inside = originOf(request.url) == Some(self.origin) && target.path.startsWith(self.prefix) && plainPath(target.path)
+    ensure(inside, "${request.url} is not on ${self.origin}${self.prefix}")?
+    let given = (await ask("open", "", false, self.origin))?
+    ensure(given.fd >= 0, "the app sent no connection to ${self.origin}")?
+    (await http.sendOn(Connection.adopt(given.fd), request, timeout: timeout, maxBody: maxBody)).mapErr(e => "${e}")
+  }
+}
+
+// "scheme://host[:port]" of an http or https address; the port only when it is not the
+// scheme's own.
+func originOf(address: String) -> Option<String> {
+  let parts = uri.parse(address)?
+  let scheme = parts.scheme?.lower()
+  let host = parts.host?.lower()
+  if (scheme != "http" && scheme != "https") || host == "" || parts.userinfo != None { return None }
+  let port = match parts.port {
+    Some(let n) when !(scheme == "https" && n == 443) && !(scheme == "http" && n == 80) => ":${n}"
+    _ => ""
+  }
+  Some("${scheme}://${host}${port}")
+}
+
+// A path no server would read as leading out of a prefix: no "." or ".." segment, no
+// percent-encoded dot or slash, no backslash.
+func plainPath(path: String) -> Bool {
+  let lower = path.lower()
+  let segments = path.split("?").get(0).split("/")
+  !segments.any(part => part == "." || part == "..") && !lower.contains("%2e") && !lower.contains("%2f") && !lower.contains("%5c") && !path.contains("\\")
+}
+
+impl ReadFolder {
+  pub async func read(path: String) -> Result<Bytes, String> { await readIn(self.fd, path) }
+  // The file as text; bytes that are not UTF-8 are an error.
+  pub async func readText(path: String) -> Result<String, String> { await textIn(self.fd, path) }
+  // The names in the folder (path "") or in a folder inside it, in byte order.
+  pub async func list(path: String = "") -> Result<Array<String>, String> { await listIn(self.fd, path) }
+  pub async func entry(path: String) -> Entry { await entryIn(self.fd, path) }
+  // A folder inside this one, as a permission of its own.
+  pub async func sub(path: String) -> Result<ReadFolder, String> {
+    Ok(ReadFolder((await openIn(self.fd, path))?, lastName(path), key: ""))
+  }
+}
+
+impl Folder {
+  pub async func read(path: String) -> Result<Bytes, String> { await readIn(self.fd, path) }
+  pub async func readText(path: String) -> Result<String, String> { await textIn(self.fd, path) }
+  pub async func list(path: String = "") -> Result<Array<String>, String> { await listIn(self.fd, path) }
+  pub async func entry(path: String) -> Entry { await entryIn(self.fd, path) }
+  pub async func sub(path: String) -> Result<Folder, String> {
+    Ok(Folder((await openIn(self.fd, path))?, lastName(path), key: ""))
+  }
+  // The same folder for code that only reads.
+  pub func readOnly() -> ReadFolder { ReadFolder(self.fd, self.name, key: self.key) }
+
+  // Writes the whole file, replacing one that is there; the folders on the way must exist.
+  pub async func write(path: String, data: Bytes) -> Result<Unit, String> { await done(2, self.fd, path, data) }
+  pub async func writeText(path: String, text: String) -> Result<Unit, String> { await done(2, self.fd, path, text.utf8()) }
+  // A folder, with the missing ones on the way; one that is there already is fine.
+  pub async func createFolder(path: String) -> Result<Unit, String> { await done(5, self.fd, path, Bytes.empty()) }
+  // Removes a file or an empty folder.
+  pub async func remove(path: String) -> Result<Unit, String> { await done(6, self.fd, path, Bytes.empty()) }
+}
+
+// --- the folder operations (host_folder_start in the runtime) ---
+
+async func readIn(fd: Int, path: String) -> Result<Bytes, String> {
+  let job = hostFolderStart(1, fd, path, Bytes.empty())
+  await hostDone(job)
+  hostBytes(job).okOr(hostError())
+}
+
+async func textIn(fd: Int, path: String) -> Result<String, String> {
+  let data = (await readIn(fd, path))?
+  String.fromUtf8(data).okOr("${path} is not UTF-8 text")
+}
+
+async func listIn(fd: Int, path: String) -> Result<Array<String>, String> {
+  let job = hostFolderStart(3, fd, path, Bytes.empty())
+  await hostDone(job)
+  let data = hostBytes(job).okOr(hostError())?
+  let! out: Array<String> = []
+  let! from = 0
+  for let at in 0..data.size() {
+    if data.get(at).toInt() == 0 {
+      out.append!(String.fromUtf8(data.slice(from, at)).okOr("a name in ${path} is not UTF-8")?)
+      from = at + 1
+    }
+  }
+  Ok(out)
+}
+
+async func entryIn(fd: Int, path: String) -> Entry {
+  let job = hostFolderStart(4, fd, path, Bytes.empty())
+  await hostDone(job)
+  match hostNumber(job) {
+    1 => FileEntry
+    2 => FolderEntry
+    3 => OtherEntry
+    _ => NoEntry
+  }
+}
+
+async func openIn(fd: Int, path: String) -> Result<Int, String> {
+  let job = hostFolderStart(7, fd, path, Bytes.empty())
+  await hostDone(job)
+  let opened = hostNumber(job)
+  ensure(opened >= 0, hostError())?
+  Ok(opened)
+}
+
+async func done(op: Int, fd: Int, path: String, data: Bytes) -> Result<Unit, String> {
+  let job = hostFolderStart(op, fd, path, data)
+  await hostDone(job)
+  hostBytes(job).okOr(hostError())?
+  Ok(())
+}
+
+func lastName(path: String) -> String {
+  match path.splitOnceLast("/") {
+    Some(let split) => split.after
+    None => path
+  }
+}
+
+// --- the panel: the tool's area of YOLO's window (M531) ---
+
+// What the person did in the panel.
+pub enum PanelEvent {
+  Clicked(String)               // an element with this action (.on, or .onDouble at the second click)
+  Submitted(String, String)     // Enter in the field with this id, and its text
+  Changed(String, String)       // the field's text changed: its id and text
+  // A key no field took: the field it was pressed in ("" for none), its name (std/ui.keyName:
+  // "Esc", "Tab", "Up", "Left", "PageDown", "Delete", ..., or the character), and whether
+  // Shift and Command (or Ctrl) were held. From a one-line field ("input#id") come Esc, Tab,
+  // PageUp, PageDown, Up, Down, Shift-Enter, Left at its start, Right and Delete at its end,
+  // and those in its .keys([...]); with no field in focus, every key.
+  Key(String, String, Bool, Bool)
+  Scrolled(String, Int, Int)    // the scroller with this id is now this far down and right, in CSS pixels
+  Resized(Int, Int)             // the size the view has: on start, and when it changes
+  // An element with .onDrag(action) held with the left button and moved (M562): where the
+  // mouse is from its corner, its size, and done at the release. Only the newest waits.
+  Dragged(String, Drag)
+  // The mouse over an element with .onHover(action), no button held (M569): on entering and at
+  // every move (only the newest waits), and once with done when it left or the element is gone.
+  // A new view under a mouse that rests starts no hover: the next move does.
+  Hovered(String, Hover)
+  // The tool's code changed, and the new code is about to start in place of this run
+  // (M614). What the tool wants to find again it saves now, in its own folder (storage,
+  // and std/json's encode for a value as text). YOLO stops the tool when it asks for its
+  // next event, or ends, and after two seconds at the latest.
+  Restarting
+  Closed                        // the panel is gone (the app stopped showing it, or the tool is being stopped)
+}
+
+// The tool's panel. show draws a view (std/ui/item: el, text, span, field, canvas,
+// virtual, with Tailwind-like utility classes and inline css), replacing the last one;
+// next waits for what the person does. A tool with a panel loops:
+//
+//   let! panel = (await grant.panel()).mapErr(e => "${e}")?
+//   let! count = 0
+//   while true {
+//     await panel.show(el("div.p-4", [span("div.text-2xl", "${count}"), span("button", "Add").on("add")]))
+//     match await panel.next!() {
+//       Clicked("add") => { count += 1 }
+//       Closed => return Ok(())
+//       _ => {}
+//     }
+//   }
+//
+// The view is painted here, in the tool's process, on a thread of its own (M544,
+// std/ui/painter): typing, scrolling and hovering do not wait for the tool's code, and a
+// large view is not sent anywhere.
+pub struct Panel {
+  connection: Connection        // the events, as frameOf makes messages of them
+  painter: Actor<Painter>
+  link: Actor<Link>
+  inputs: Actor<Inputs>
+  closed: Bool = false
+}
+
+// The panel, always given (it shows only inside YOLO).
+pub async func panel() -> Result<Panel, String> {
+  let given = (await ask("panel", "", false, ""))?
+  let memory = (await ask("pixels", "", false, ""))?
+  let screen = (await ui.headless(1, 1, 1, look))?
+  let making = hostGrantStart(9, 0, "", -1)
+  await hostDone(making)
+  let both = hostNumber(making)
+  ensure(both >= 0, "no panel: ${hostError()}")?
+  let painter = spawn Painter(screen)
+  let inputs = spawn Inputs()
+  let link = spawn Link(painter, Connection.adopt(given.fd), memory.fd, Connection.adopt(both >> 32), inputs)
+  // The panel lives as long as the tool's own code runs, no longer.
+  for let fd in [given.fd, both >> 32] {
+    let job = hostGrantStart(11, fd, "", -1)
+    await hostDone(job)
+    hostBytes(job)
+  }
+  link->serve()
+  Ok(Panel(Connection.adopt(both & 0xFFFFFFFF), painter, link, inputs))
+}
+
+impl Panel {
+  // Shows view in the panel in place of what was there. False: the panel is gone.
+  // number: the tool's own number for the view, above 0, which the events that happen on
+  // it carry (lastSeen); without it views are numbered from 1 on.
+  pub async func show(view: Item, number: Int = 0) -> Bool {
+    let open = await self.painter->show!(view, number)
+    self.link->carry()
+    open
+  }
+
+  // Replaces only the element with this id. False: the view has none, or the panel is gone.
+  pub async func update(id: String, item: Item, number: Int = 0) -> Bool {
+    let done = await self.painter->update!(id, item, number)
+    self.link->carry()
+    done
+  }
+
+  // Puts text in the panel's field with this id (or, better, give the field a value:
+  // std/ui/item.field).
+  pub async func setText(id: String, text: String) -> Bool { await self.setTexts(mapOf([]).set(id, text)) }
+
+  // The same for many fields, by id.
+  pub async func setTexts(texts: Map<String, String>) -> Bool {
+    let open = await self.painter->setTexts!(texts)
+    self.link->carry()
+    open
+  }
+
+  // Puts the caret in the field with this id: where it was, before character `at`, or with
+  // all of the text selected; "" for no field, with the keys coming as Key. The field may
+  // be new in the view shown just before. While the person writes to the agent the keys stay
+  // there.
+  pub async func focus(id: String, at: Int = -1, all: Bool = false) -> Bool {
+    let open = await self.painter->focus!(id, at, all)
+    self.link->carry()
+    open
+  }
+
+  // Scrolls the scroller with this id ("" for the whole view), as far as it goes.
+  pub async func scrollTo(id: String, top: Int, left: Int = 0) -> Bool {
+    let open = await self.painter->scrollTo!(id, top, left)
+    self.link->carry()
+    open
+  }
+
+  // What the person does next.
+  pub async func next!() -> PanelEvent {
+    if self.closed { return Closed }
+    let event = await self.event()
+    self.closed = event == Closed
+    event
+  }
+
+  // The same as a future, for a tool that waits for other things too (std/task.first).
+  // Ask for one event at a time.
+  pub async func event() -> PanelEvent {
+    await self.painter->listen!()
+    self.link->carry()
+    while true {
+      let message = match await one(self.connection) {
+        Some(let text) => parse(text).ok() ?? JObject([])
+        None => return Closed
+      }
+      await self.painter->took!(message.field("event").int() ?? 0, message.field("view").int() ?? 0)
+      match eventOf(message) {
+        Some(let event) => return event
+        None => {}
+      }
+    }
+    Closed
+  }
+
+  // --- for games and the like: keys held, the mouse kept, a clock (M608) ---
+
+  // on: input() tells of each key as it goes down and up, while the panel has the keyboard and
+  // no field in it has the focus. Such keys do not come as Key events then.
+  pub async func holdKeys(on: Bool) -> Unit {
+    await self.painter->holdKeys!(on)
+    self.link->carry()
+    {}
+  }
+
+  // What comes next of the keys held and the mouse captured (std/keys says what). Ask for one
+  // at a time; it can be waited for beside event() and frame().
+  pub async func input() -> Input { await self.inputs->next!() }
+
+  // Keeps the mouse: it is not seen, stays where it is, and input() tells how far it is moved.
+  // For looking round; let the person start it, by a click on the scene. Err when it cannot be
+  // had: then turn the view some other way, by dragging (Item.onDrag). Esc always frees it.
+  pub async func captureMouse() -> Result<Unit, String> {
+    await self.painter->wantMouse!(true)
+    self.link->carry()
+    if await self.inputs->mouse!() { Ok(()) } else { Err("the mouse stays free: the panel is not the one in use, or the system does not let go of it") }
+  }
+
+  pub async func freeMouse() -> Unit {
+    await self.painter->wantMouse!(false)
+    self.link->carry()
+    {}
+  }
+
+  // Waits until the display is about to show its next picture; the milliseconds since the last
+  // such time, at most 100 and 0 the first time. While the panel is out of sight it waits.
+  // Move things by speed times this, not by a step for each frame: displays differ.
+  pub async func frame() -> Float {
+    await self.painter->wantFrame!()
+    self.link->carry()
+    await self.inputs->frame!()
+  }
+
+  // The panel's stage, for scenes with three dimensions (std/scene; M607):
+  // meshes, textures and crowds are put on it, and draw shows a world of them in an element
+  // of the view made with scene.view. A panel has one: a new one takes the place of the last,
+  // and what was on that is gone. Err with a reason to show when this computer has no 3D.
+  pub async func stage() -> Result<Stage, String> {
+    let given = (await ask("scene", "", false, ""))?
+    let talk = spawn Talk(Connection.adopt(given.fd), self.painter, noTalk())
+    let said = (await talk->ask!(wire.hello, Bytes.empty()))?
+    await self.link->perform!(talk)
+    Ok(Stage(talk, software: said.at(0) == Some(1.toByte())))
+  }
+
+  // The number of the view the last event happened on: smaller than the number of the
+  // view shown last when the person had not seen that one yet.
+  pub async func lastSeen() -> Int { await self.painter->lastSeen() }
+}
+
+// How long captureMouse waits for the app to say whether the mouse is had, in milliseconds.
+let mouseTime: Int = 2000
+
+// What came for input, captureMouse and frame, and who waits for it.
+struct Inputs {
+  waiting: Array<Input> = []
+  caught: Option<Bool> = None   // whether the mouse is had, as was asked
+  due: Option<Int> = None       // the time of a picture nobody was told of yet
+  last: Option<Int> = None
+  gate: Option<Future<Unit>> = None
+}
+
+impl Inputs {
+  func take!(arrived: Array<Arrived>) -> Unit {
+    for let one in arrived {
+      match one {
+        Keyed(let input) => self.waiting.append!(input)
+        Due(let time) => { self.due = Some(time) }
+        Caught(let on) => { self.caught = Some(on) }
+      }
+    }
+    // From a program that wants them and does not ask, the oldest go.
+    if self.waiting.size() > 1000 { self.waiting = self.waiting.slice(self.waiting.size() - 1000, self.waiting.size()) }
+    if arrived.size() > 0 {
+      if self.gate == Some(let gate) { hostWake(gate) }
+      self.gate = None
+    }
+  }
+
+  async func next!() -> Input {
+    while self.waiting.size() == 0 { await self.change!() }
+    let first = self.waiting.get(0)
+    self.waiting = self.waiting.slice(1, self.waiting.size())
+    first
+  }
+
+  // The app's answer about the mouse, false when none came in mouseTime. The limit is also
+  // what keeps the tool running while it waits here: the answer comes over the panel's
+  // link, which does not hold a tool up, and a tool that waits for nothing else would be
+  // taken for finished.
+  async func mouse!() -> Bool {
+    let until = time.now() + mouseTime
+    while self.caught == None && time.now() < until {
+      let gate = self.gate ?? hostSleep(-1)
+      self.gate = Some(gate)
+      await task.first([gate, time.sleep(until - time.now())])
+    }
+    let on = self.caught ?? false
+    self.caught = None
+    on
+  }
+
+  async func frame!() -> Float {
+    while self.due == None { await self.change!() }
+    let now = self.due ?? 0
+    let past = self.last.map(l => (now - l).toFloat() / 1000.0) ?? 0.0
+    self.last = Some(now)
+    self.due = None
+    math.max(0.0, math.min(100.0, past))
+  }
+
+  async func change!() -> Unit {
+    let gate = self.gate ?? hostSleep(-1)
+    self.gate = Some(gate)
+    await gate
+  }
+}
+
+async func noTalk() -> Unit {}
+
+func eventOf(message: Json) -> Option<PanelEvent> {
+  let id = message.field("id").text() ?? ""
+  let value = message.field("value").text() ?? ""
+  let number: (String) -> Int = name => message.field(name).int() ?? 0
+  let float: (String) -> Float = name => message.field(name).float() ?? 0.0
+  let done = message.field("done").bool() ?? false
+  match message.field("did").text() ?? "" {
+    "clicked" => Some(Clicked(id))
+    "submitted" => Some(Submitted(id, value))
+    "changed" => Some(Changed(id, value))
+    "key" => Some(Key(id, value, message.field("shift").bool() ?? false, message.field("command").bool() ?? false))
+    "scrolled" => Some(Scrolled(id, number("top"), number("left")))
+    "resized" => Some(Resized(number("width"), number("height")))
+    "dragged" => Some(Dragged(id, Drag(float("x"), float("y"), float("width"), float("height"), done: done)))
+    "hovered" => Some(Hovered(id, Hover(float("x"), float("y"), float("width"), float("height"), done: done)))
+    "restarting" => Some(Restarting)
+    _ => None
+  }
+}
+
+// One message read from a connection, and not a byte more, so that nothing is kept
+// between calls.
+async func one(connection: Connection) -> Option<String> {
+  let head = (await exactly(connection, 4))?
+  let! n = 0
+  for let k in 0..4 { n = n * 256 + head.get(k).toInt() }
+  let body = (await exactly(connection, n))?
+  String.fromUtf8(body)
+}
+
+async func exactly(connection: Connection, count: Int) -> Option<Bytes> {
+  let! parts: Array<Bytes> = []
+  let! left = count
+  while left > 0 {
+    let got = await connection.read(left)
+    if got.size() == 0 { return None }
+    parts.append!(got)
+    left -= got.size()
+  }
+  Some(Bytes.concat(parts))
+}
+
+// What carries the painter's messages: from the app, to the app, the frames through the
+// memory both share, and the events to the tool's code. An actor, so none of it waits for
+// the tool's code.
+struct Link {
+  painter: Actor<Painter>
+  app: Connection
+  memory: Int
+  tool: Connection
+  inputs: Actor<Inputs>
+  stage: Option<Actor<Talk>> = None
+}
+
+impl Link {
+  pub async func serve() -> Unit {
+    let! frames = Frames(self.app)
+    let! going = true
+    while going {
+      match await frames.next!() {
+        Some(let text) => {
+          match remote.toPainter(parse(text).ok() ?? JObject([])) {
+            Some(let message) => await self.painter->came!(message)
+            None => {}
+          }
+          self.carry()
+        }
+        None => { going = false }
+      }
+    }
+    await self.painter->end!()
+    self.tool.close()
+  }
+
+  // The stage whose scenes are drawn again when their size changes.
+  pub func perform!(stage: Actor<Talk>) -> Unit { self.stage = Some(stage) }
+
+  async func stretch() -> Unit {
+    match self.stage {
+      // Not waited for: the frame it sends needs nothing of this.
+      Some(let stage) => {
+        for let view in await self.painter->rested!() { stage->rest!(view) }
+        for let id in await self.painter->stretched!() { let drawn = stage->again!(id) }
+      }
+      None => {}
+    }
+  }
+
+  // Sends all there is to send.
+  pub async func carry() -> Unit {
+    let painting = self.paint()
+    let handing = self.hand()
+    let given = self.inputs->take!(await self.painter->take!())
+    await self.say()
+  }
+
+  async func paint() -> Unit {
+    match await self.painter->frame!() {
+      Some(let frame) => {
+        let job = hostFolderStart(8, self.memory, "", frame.part.pixels)
+        await hostDone(job)
+        if hostBytes(job) != None {
+          await self.painter->say!(Frame(Size(frame.width, frame.height), Part(frame.x, frame.y, frame.part.width, frame.part.height)))
+          await self.say()
+        }
+      }
+      None => {}
+    }
+    // Drawing may have made events: scrollers moved.
+    await self.hand()
+    await self.stretch()
+    // Font families its styles name are looked for once, and it is drawn with them (M623).
+    let wanted = await self.painter->wantedFonts()
+    if wanted.size() > 0 {
+      await self.painter->gotFonts!(wanted, await familiesFor(wanted))
+      await self.paint()
+    }
+  }
+
+  async func say() -> Unit {
+    if !(await self.painter->startSaying!()) { return }
+    while true {
+      match await self.painter->nextSaid!() {
+        Some(let message) => { let sent = await self.app.write(frameOf(remote.fromJson(message))) }
+        None => return
+      }
+    }
+  }
+
+  async func hand() -> Unit {
+    if !(await self.painter->startHanding!()) { return }
+    while true {
+      match await self.painter->nextEvent!() {
+        Some(let message) => { let sent = await self.tool.write(frameOf(message)) }
+        None => return
+      }
+    }
+  }
+}
+
+// --- sound (M533) ---
+
+// YOLO's sound output, for this tool: write samples (std/audio/base.pcm16 makes
+// them from numbers; std/audio/flac and mp3 decode files), and they play. write waits
+// while the output is full, so a tool that writes as it decodes stays about a second
+// ahead. The other calls never wait for a write: pause, flush and the rest take effect at
+// once, also while one is under way.
+//
+//   let speaker = (await grant.speaker("plays the tracks you choose"))?
+//   await speaker.write(pcm16(samples))
+pub struct Speaker {
+  feed: Actor<Feed>
+  pub rate: Int
+  pub channels: Int
+}
+
+// Asks to play sound at rate frames a second with 1 or 2 channels.
+pub async func speaker(why: String, rate: Int = 44100, channels: Int = 2, prompt: Bool = true) -> Result<Speaker, String> {
+  let given = (await ask("speaker", why, prompt, "", extra: [Member("rate", JInt(rate)), Member("channels", JInt(channels))]))?
+  Ok(Speaker(spawn Feed(Connection.adopt(given.fd)), rate, channels))
+}
+
+impl Speaker {
+  // Plays the samples after what waits; false when the sound was taken away. While the
+  // speaker is paused it does not wait: the samples are kept for when it plays (from
+  // 64 MB on, a further write waits). A flush ends the writes under way.
+  pub async func write(samples: Bytes) -> Bool {
+    let taken = self.feed->write!(samples)
+    self.feed->work!()
+    await taken
+  }
+
+  pub async func pause() -> Bool { await self.feed->pause!() }
+
+  pub async func play() -> Bool {
+    let told = self.feed->play!()
+    self.feed->work!()
+    await told
+  }
+
+  // How loud: 0.0 silent, 1.0 as the samples are.
+  pub async func setVolume(volume: Float) -> Bool { await self.feed->volume!(volume) }
+
+  // Drops what waits to be played (a jump in a track); played() counts from 0 again.
+  pub async func flush() -> Bool { await self.feed->flush!() }
+
+  // Frames played since the start or the last flush.
+  pub async func played() -> Int {
+    let answer = self.feed->played!()
+    self.feed->work!()
+    await answer
+  }
+
+  pub func close() -> Unit {
+    self.feed->close!()
+    {}
+  }
+}
+
+// The tool's end of a speaker (M604). YOLO says how many bytes of samples it has room for,
+// and no more are sent: the rest waits here, so that what the speaker is told is never
+// behind samples nobody can take. An actor, as calls come while a write waits, and the
+// messages of two must not mix on the connection. Each method puts what it has to say in
+// line before its first await: after one, calls that came later may have gone first.
+struct Feed {
+  connection: Connection
+  told: Array<Bytes> = []       // messages to send before any samples
+  waiting: Array<Bytes> = []    // samples, the oldest first
+  room: Int = 0                 // bytes YOLO takes now
+  put: Int = 0                  // bytes ever written by the tool
+  gone: Int = 0                 // of them, those sent or dropped
+  paused: Bool = false
+  open: Bool = true
+  saying: Bool = false          // messages are being sent
+  working: Bool = false         // work! runs
+  asked: Int = 0                // times played was asked, and answered, and the last answer
+  answered: Int = 0
+  frames: Int = 0
+  heard: Bytes = Bytes.fromArray([])   // the start of a message from YOLO
+  gate: Option<Future<Unit>> = None    // what change! waits on
+}
+
+let mostHeld: Int = 67108864
+let soundPiece: Int = 65536
+
+impl Feed {
+  async func write!(samples: Bytes) -> Bool {
+    let before = self.put
+    self.put += samples.size()
+    let mine = self.put
+    if samples.size() > 0 { self.waiting.append!(samples) }
+    await self.say!()
+    while self.open && self.gone < mine && !(self.paused && before - self.gone < mostHeld) { await self.change!() }
+    self.open
+  }
+
+  async func pause!() -> Bool {
+    self.paused = true
+    self.changed!()
+    self.told.append!(soundMessage(2, Bytes.empty()))
+    await self.send!(0)
+    self.open
+  }
+
+  async func play!() -> Bool {
+    self.paused = false
+    self.told.append!(soundMessage(3, Bytes.empty()))
+    await self.send!(0)
+    self.open
+  }
+
+  async func flush!() -> Bool {
+    self.waiting = []
+    self.gone = self.put
+    self.changed!()
+    self.told.append!(soundMessage(5, Bytes.empty()))
+    await self.send!(0)
+    self.open
+  }
+
+  async func played!() -> Int {
+    self.asked += 1
+    let mine = self.asked
+    self.told.append!(soundMessage(6, Bytes.empty()))
+    await self.send!(0)
+    while self.open && self.answered < mine { await self.change!() }
+    if self.open { self.frames } else { 0 }
+  }
+
+  async func volume!(volume: Float) -> Bool {
+    self.told.append!(soundMessage(4, "${volume}".utf8()))
+    await self.send!(0)
+    self.open
+  }
+
+  func close!() -> Unit {
+    if self.open {
+      self.open = false
+      self.connection.close()
+      self.changed!()
+    }
+  }
+
+  // Sends all there is to send now.
+  async func say!() -> Unit { await self.send!(mostHeld) }
+
+  // Sends what the speaker is told, and at most so many pieces of samples; one at a time
+  // does, for the others too. A call that only tells the speaker something sends no samples,
+  // so it never waits for megabytes of them to be taken.
+  async func send!(pieces: Int) -> Unit {
+    if self.saying { return }
+    self.saying = true
+    let! left = pieces
+    while true {
+      let telling = self.told.size() > 0
+      match self.next!(left > 0) {
+        Some(let message) => {
+          if !telling { left -= 1 }
+          if !(await self.connection.write(message)) { self.close!() }
+        }
+        None => {
+          self.saying = false
+          return
+        }
+      }
+    }
+  }
+
+  // The next message: what the speaker is told, then samples as far as there is room.
+  func next!(samples: Bool) -> Option<Bytes> {
+    if !self.open { return None }
+    if self.told.size() > 0 {
+      let message = self.told.get(0)
+      self.told = self.told.slice(1, self.told.size())
+      return Some(message)
+    }
+    if !samples || self.waiting.size() == 0 || self.room == 0 { return None }
+    let oldest = self.waiting.get(0)
+    let count = oldest.size().min(self.room).min(soundPiece)
+    let rest = self.waiting.slice(1, self.waiting.size())
+    self.waiting = if count < oldest.size() { [oldest.slice(count, oldest.size())].concat(rest) } else { rest }
+    self.room -= count
+    self.gone += count
+    self.changed!()
+    Some(soundMessage(1, oldest.slice(0, count)))
+  }
+
+  // Hears YOLO for as long as something here waits for it. Not while paused: what waits
+  // then does not keep a finished tool running.
+  async func work!() -> Unit {
+    if self.working { return }
+    self.working = true
+    while self.open && (self.answered < self.asked || self.waiting.size() > 0 && !self.paused) {
+      // YOLO is heard when it has something to say: an answer, or room when there is none.
+      // Between that a few pieces of samples go at a time, so an answer never waits behind
+      // all that has room.
+      let due = self.answered < self.asked || self.room == 0 || self.waiting.size() == 0
+      match {
+        when due => {
+          let got = await self.connection.read(4096)
+          if got.size() == 0 { self.close!() } else { self.hear!(got) }
+        }
+        when self.saying => await self.change!()
+        _ => {}
+      }
+      await self.send!(4)
+    }
+    self.working = false
+  }
+
+  // YOLO's messages: 1, room for so many bytes more; 2, frames played.
+  func hear!(got: Bytes) -> Unit {
+    self.heard = Bytes.concat([self.heard, got])
+    while self.heard.size() >= 9 {
+      let! n = 0
+      for let k in 1..9 { n = n * 256 + self.heard.get(k).toInt() }
+      if self.heard.get(0).toInt() == 1 {
+        self.room += n
+      } else {
+        self.frames = n
+        self.answered += 1
+      }
+      self.heard = self.heard.slice(9, self.heard.size())
+    }
+    self.changed!()
+  }
+
+  // Waits until something here is not as it was.
+  async func change!() -> Unit {
+    let gate = self.gate ?? hostSleep(-1)
+    self.gate = Some(gate)
+    await gate
+  }
+
+  func changed!() -> Unit {
+    if self.gate == Some(let gate) { hostWake(gate) }
+    self.gate = None
+  }
+}
+
+// A message to the speaker: its kind in one byte, the length of what follows in 4 (big end first).
+func soundMessage(kind: Int, body: Bytes) -> Bytes {
+  let n = body.size()
+  Bytes.concat([Bytes.fromArray([kind.toByte(), ((n >> 24) & 255).toByte(), ((n >> 16) & 255).toByte(), ((n >> 8) & 255).toByte(), (n & 255).toByte()]), body])
+}
+
+// One message on a stream: its length in 4 bytes (big end first), then its JSON text.
+pub func frameOf(message: Json) -> Bytes {
+  let text = "${message}".utf8()
+  let n = text.size()
+  let head = Bytes.fromArray([((n >> 24) & 255).toByte(), ((n >> 16) & 255).toByte(), ((n >> 8) & 255).toByte(), (n & 255).toByte()])
+  Bytes.concat([head, text])
+}
+
+// The messages coming on a connection, as frameOf makes them.
+pub struct Frames {
+  pub connection: Connection
+  pub buffer: Bytes = Bytes.fromArray([])
+  pub most: Int = 67108864          // a longer message is not read: spoiled, and nothing after it
+  pub spoiled: Bool = false
+}
+
+impl Frames {
+  // The next message's text; None when the connection ends.
+  pub async func next!() -> Option<String> {
+    while true {
+      match self.taken!() {
+        Some(let text) => return Some(text)
+        None => {}
+      }
+      if self.spoiled { return None }
+      let got = await self.connection.read(65536)
+      if got.size() == 0 { return None }
+      self.buffer = Bytes.concat([self.buffer, got])
+    }
+    None
+  }
+
+  // The messages complete after data came (read elsewhere, as an app's event loop does).
+  pub func took!(data: Bytes) -> Array<String> {
+    if self.spoiled { return [] }
+    self.buffer = Bytes.concat([self.buffer, data])
+    let! out: Array<String> = []
+    let! more = true
+    while more {
+      match self.taken!() {
+        Some(let text) => out.append!(text)
+        None => { more = false }
+      }
+    }
+    out
+  }
+
+  // A whole message from the buffer, taken out of it.
+  func taken!() -> Option<String> {
+    if self.buffer.size() < 4 { return None }
+    let! n = 0
+    for let k in 0..4 { n = n * 256 + self.buffer.get(k).toInt() }
+    if n > self.most {
+      self.spoiled = true
+      self.buffer = Bytes.empty()
+      return None
+    }
+    if self.buffer.size() < 4 + n { return None }
+    let text = String.fromUtf8(self.buffer.slice(4, 4 + n)) ?? ""
+    self.buffer = self.buffer.slice(4 + n, self.buffer.size())
+    Some(text)
+  }
+}
+
+// --- asking the app (host_grant_start in the runtime) ---
+
+// What the app gave: the descriptor it opened (-1: none), and the name the person sees.
+struct Given {
+  fd: Int
+  name: String
+}
+
+// The request {"ask": kind, "why": why, "prompt": prompt, "origin": origin}; the reply
+// {"granted": true, "name": ...}, with a descriptor when one is handed over, or
+// {"granted": false, "reason": ...}.
+async func ask(kind: String, why: String, prompt: Bool, origin: String, extra: Array<Member> = []) -> Result<Given, String> {
+  let request = JObject([Member("ask", JText(kind)), Member("why", JText(why)), Member("prompt", JBool(prompt)), Member("origin", JText(origin))].concat(extra))
+  let job = hostGrantStart(1, 3, "${request}", -1)
+  await hostDone(job)
+  let data = hostBytes(job).okOr(hostError())?
+  let carried = number(data) - 1
+  let reply = parse(String.fromUtf8(data.slice(4, data.size())) ?? "").mapErr(_ => "the app's answer is not JSON")?
+  ensure(reply.field("granted").bool() == Some(true), reply.field("reason").text() ?? "not granted")?
+  // A folder comes with the sandbox extension that opens it in this process (M529).
+  match reply.field("extension").text() {
+    Some(let token) when token != "" => {
+      let consuming = hostGrantStart(7, 0, token, -1)
+      await hostDone(consuming)
+      hostBytes(consuming).okOr(hostError())?
+    }
+    _ => {}
+  }
+  Ok(Given(carried, reply.field("name").text() ?? ""))
+}
+
+func number(data: Bytes) -> Int {
+  let! value = 0
+  for let k in 0..4 { value += data.get(k).toInt() * (1 << (8 * k)) }
+  value
+}
+
+// --- A stage (M607): what a tool's scenes are made of, and the frames of them ---
+//
+// Every call gives Err with the reason when what it was given is wrong or past a limit
+// (std/scene.Limits); the stage goes on. When the graphics card failed or did not finish in
+// two seconds the stage is gone: every call gives Err, gone() is true, and a new Panel.stage
+// starts over with nothing on it.
+//
+//   match await stage.draw("world", world) {
+//     Ok(_) => {}
+//     Err(let why) => if await stage.gone() { /* a new stage, the meshes again */ } else { /* my mistake: why */ }
+//   }
+pub struct Stage {
+  talk: Actor<Talk>
+  pub limits: Limits = limits
+  pub software: Bool = false        // drawn by the processor, much slower, as there is no graphics card
+}
+
+impl Stage {
+  pub async func mesh(mesh: Mesh) -> Result<MeshHandle, String> { (await self.talk->made!(wire.mesh, wire.meshOf(mesh)?)).map(id => MeshHandle(id)) }
+
+  // Other triangles for the mesh, of any number: ground that is dug, water that moves. Every
+  // thing drawn with it has them from the next frame on.
+  pub async func setMesh(handle: MeshHandle, mesh: Mesh) -> Result<Unit, String> {
+    (await self.talk->ask!(wire.meshAgain, Bytes.concat([ints([handle.id]), wire.meshOf(mesh)?]))).map(_ => ())
+  }
+
+  // smooth: enlarged, its pixels run into each other, or stay squares. repeat: beyond 0.0 and
+  // 1.0 it begins again, or its edge goes on.
+  pub async func texture(image: Image, smooth: Bool = true, repeat: Bool = false) -> Result<TextureHandle, String> {
+    (await self.talk->made!(wire.texture, wire.textureOf(image, smooth, repeat))).map(id => TextureHandle(id))
+  }
+
+  // Another picture for the texture, of any size: a map that is drawn on, a film.
+  pub async func setTexture(handle: TextureHandle, image: Image, smooth: Bool = true, repeat: Bool = false) -> Result<Unit, String> {
+    (await self.talk->ask!(wire.textureAgain, Bytes.concat([ints([handle.id]), wire.textureOf(image, smooth, repeat)]))).map(_ => ())
+  }
+
+  // Places for many of one mesh, sent once: thousands cost a frame no more than one.
+  pub async func crowd(places: Array<Place>) -> Result<CrowdHandle, String> { (await self.talk->crowd!(0, places)).map(id => CrowdHandle(id)) }
+
+  // Other places for the crowd, of any number.
+  pub async func setCrowd(crowd: CrowdHandle, places: Array<Place>) -> Result<Unit, String> { (await self.talk->crowd!(crowd.id, places)).map(_ => ()) }
+
+  pub async func dropMesh(mesh: MeshHandle) -> Result<Unit, String> { await self.drop(mesh.id) }
+
+  pub async func dropTexture(texture: TextureHandle) -> Result<Unit, String> { await self.drop(texture.id) }
+
+  pub async func dropCrowd(crowd: CrowdHandle) -> Result<Unit, String> {
+    await self.talk->forget!(crowd.id)
+    await self.drop(crowd.id)
+  }
+
+  async func drop(id: Int) -> Result<Unit, String> { (await self.talk->ask!(wire.drop, ints([id]))).map(_ => ()) }
+
+  // Whether the stage is gone for good (see above), not only one call refused.
+  pub async func gone() -> Bool { await self.talk->over() }
+
+  // Shows the world in the element with this id (std/scene.view) of the view shown last.
+  // Nothing else of the view is laid out or painted. Done when the window has the frame, so a
+  // loop of draws keeps to what the graphics card can do; when the window is busy a frame is
+  // left out, which is no error. The scene is drawn again by itself when its size changes.
+  // While the tool is out of sight nothing is drawn and the call takes a tenth of a second;
+  // the world given last is shown when the tool is seen again.
+  pub async func draw(id: String, world: World) -> Result<Unit, String> { await self.talk->draw!(id, world) }
+}

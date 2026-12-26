@@ -1,0 +1,93 @@
+// std/json: reading JSON text, writing it and accessing fields.
+import std/json.{Json, JNull, JInt, JFloat, JText, JList, JObject, Member, parse}
+import std/test.{expect}
+
+func show(text: String) -> String {
+  match parse(text) {
+    Ok(let value) => value.toString()
+    Err(let error) => "${error}"
+  }
+}
+
+func nested(depth: Int) -> String {
+  let! open: Array<String> = []
+  let! close: Array<String> = []
+  for _ in 0..depth {
+    open.append!("[")
+    close.append!("]")
+  }
+  "${open.join("")}${close.join("")}"
+}
+
+func describe(value: Json) -> String {
+  match value {
+    JNull => "none"
+    _ => "some"
+  }
+}
+
+test "read and write again" {
+  expect(show("null") == "null")
+  expect(show(" [1, -2, 3.5, -0.25, true, false, null] ") == "[1,-2,3.5,-0.25,true,false,null]")
+  expect(show("{\"a\": {\"b\": [\"x\", {}]}, \"c\": []}") == "{\"a\":{\"b\":[\"x\",{}]},\"c\":[]}")
+  expect(show("\"\\u0105\\n\\t\\\"\\\\ \\/ \\ud83d\\ude00\"") == "\"ą\\n\\t\\\"\\\\ / 😀\"")
+}
+
+test "errors say where" {
+  expect(show("[1,") == "invalid JSON at line 1, column 4")
+  expect(show("{\"a\" 1}") == "invalid JSON at line 1, column 6")
+  expect(show("tru") == "invalid JSON at line 1, column 1")
+  expect(show("\"abc") == "invalid JSON at line 1, column 5")
+  expect(show("[1] x") == "invalid JSON at line 1, column 5")
+  expect(show("") == "invalid JSON at line 1, column 1")
+  expect(show("\"\\x\"") == "invalid JSON at line 1, column 3")
+  expect(show("{\"a\": 1,}") == "invalid JSON at line 1, column 9")
+  expect(show("[1,\n  2,\n  x]") == "invalid JSON at line 3, column 3")
+}
+
+// Numbers: strict syntax; a too large integer becomes a Float.
+test "numbers" {
+  expect(show("[0, -0, 10, 1.5e3, 2E-2, 1e0]") == "[0,0,10,1500.0,0.02,1.0]")
+  expect(show("[01]") == "invalid JSON at line 1, column 4")
+  expect(show("[+1]") == "invalid JSON at line 1, column 2")
+  expect(show("[1.]") == "invalid JSON at line 1, column 4")
+  expect(show("[.5]") == "invalid JSON at line 1, column 2")
+  expect(show("[1e]") == "invalid JSON at line 1, column 4")
+  expect(show("[-]") == "invalid JSON at line 1, column 3")
+  expect(show("123456789012345678901234567890") == "1.2345678901234568e+29")
+  let zero = 0.0
+  expect(JList([JFloat(1.0 / zero), JFloat(zero / zero), JFloat(0.5)]).toString() == "[null,null,0.5]")
+}
+
+// Repeated name: the last one counts; field order is kept.
+test "a repeated name" {
+  let doc = parse("{\"z\": 1, \"a\": 2, \"z\": 3}")?
+  expect(doc.field("z").int() == Some(3))
+  expect("${doc}" == "{\"z\":1,\"a\":2,\"z\":3}")
+}
+
+// Nesting: 128 levels pass, 129 do not.
+test "nesting depth" {
+  expect(parse("${nested(128)}") == Ok(_))
+  expect(!(parse("${nested(129)}") == Ok(_)))
+  expect(!(parse("${nested(100000)}") == Ok(_)))
+}
+
+test "fields" {
+  let doc = parse("{\"id\": 7, \"method\": \"open\", \"params\": {\"items\": [1, 2], \"ok\": true}}")?
+  expect(doc.field("id").int() == Some(7))
+  expect(doc.field("method").text() == Some("open"))
+  expect(doc.field("method").int() == None)
+  expect(doc.field("params").field("items").items().size() == 2)
+  expect(doc.field("params").field("ok").bool() == Some(true))
+  expect(describe(doc.field("missing").field("deeper")) == "none")
+  expect(describe(doc.field("params")) == "some")
+}
+
+test "control characters are escaped" {
+  let bell = match Char.fromInt(7) {
+    Some(let c) => String.fromChars([c])
+    None => "?"
+  }
+  expect(JObject([Member("x", JInt(1)), Member("y", JText("ż${bell}"))]).toString() == "{\"x\":1,\"y\":\"ż\\u0007\"}")
+}

@@ -1,0 +1,38 @@
+// sortedBy, sortedWith, Ordering.reverse and Ordering.then (M131)
+import std/test.{expect}
+
+struct Person { name: String, age: Int }
+
+func names(people: Array<Person>) -> Array<String> { people.map(p => p.name) }
+
+test "sorted by keeps the order of equal keys" {
+  let people = [Person("Ann", 31), Person("Bob", 25), Person("Cid", 31), Person("Dee", 25), Person("Eve", 40)]
+  // Stable: equal keys keep their order.
+  expect(names(people.sortedBy(p => p.age)) == ["Bob", "Dee", "Ann", "Cid", "Eve"])
+  expect(names(people.sortedBy(p => p.name.chars().size())) == ["Ann", "Bob", "Cid", "Dee", "Eve"])
+  expect(["pear", "fig", "banana", "kiwi", "apple"].sortedBy(w => w.chars().size()) == ["fig", "pear", "kiwi", "apple", "banana"])
+}
+
+test "sorted with a comparison" {
+  let people = [Person("Ann", 31), Person("Bob", 25), Person("Cid", 31), Person("Dee", 25), Person("Eve", 40)]
+  // Descending by age, then ascending by name.
+  expect(names(people.sortedWith((a, b) => a.age.compare(b.age).reverse().then(a.name.compare(b.name)))) == ["Eve", "Ann", "Cid", "Bob", "Dee"])
+  expect(names(people.sortedWith((a, b) => b.name.compare(a.name))) == ["Eve", "Dee", "Cid", "Bob", "Ann"])
+}
+
+test "small and big arrays" {
+  let empty: Array<Int> = []
+  expect(empty.sortedBy(x => x).size() == 0)
+  expect([3].sortedWith((a, b) => a.compare(b)).get(0) == 3)
+  let! big: Array<Int> = []
+  for let i in 0..1000 { big.append!((i * 7919) % 1000) }
+  expect(big.sortedBy(x => -x).get(0) == 999)
+  expect(big.sortedWith((a, b) => a.compare(b)) == big.sorted())
+}
+
+test "ordering reverse and then" {
+  expect(Less.reverse() == Greater)
+  expect(Equal.reverse() == Equal)
+  expect(Greater.then(Less) == Greater)
+  expect(Equal.then(Less) == Less)
+}

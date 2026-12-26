@@ -1,0 +1,50 @@
+// Threads: many actors get many messages at once. Each actor sees its
+// messages in sending order, and results come back in message order.
+struct Counter {
+  total: Int = 0
+  seen: Array<Int> = []
+}
+
+impl Counter {
+  func add!(n: Int) -> Int {
+    self.total += n
+    self.seen.append!(n)
+    self.total
+  }
+  func ordered() -> Bool {
+    let! ok: Bool = true
+    for let one: Indexed<Int> in self.seen.enumerate() {
+      if one.item != one.index { ok = false }
+    }
+    ok
+  }
+  func count() -> Int { self.seen.size() }
+}
+
+pub async func main() -> Unit {
+  let! actors: Array<Actor<Counter>> = []
+  for let i: Int in 0..16 { actors.append!(spawn Counter()) }
+  let! pending: Array<Future<Int>> = []
+  for let round: Int in 0..2000 {
+    for let a: Actor<Counter> in actors { pending.append!(a->add!(round)) }
+  }
+  let! sum: Int = 0
+  let! last: Int = 0
+  for let f: Future<Int> in pending {
+    let got: Int = await f
+    sum += got
+    last = got
+  }
+  print("sum of results: ${sum}")
+  print("last: ${last}")
+  let! good: Int = 0
+  let! messages: Int = 0
+  for let a: Actor<Counter> in actors {
+    let ok: Bool = await a->ordered()
+    let n: Int = await a->count()
+    if ok { good += 1 }
+    messages += n
+  }
+  print("actors with order preserved: ${good}")
+  print("messages: ${messages}")
+}

@@ -1,0 +1,24 @@
+// An argument is read before a later one changes what it was read from (E0365). A number
+// read early is fine: nothing is copied.
+struct Bag {
+  items: Array<Int>
+}
+
+func both(items: Array<Int>, count: Int) -> Int { items.size() + count }
+
+impl Bag {
+  func add!(x: Int) -> Int {
+    self.items.append!(x)
+    self.items.size()
+  }
+
+  func sizes!() -> Int {
+    let fine = both([], self.add!(1)) + self.items.size() + self.add!(2)
+    both(self.items, self.add!(3))
+  }
+}
+
+pub func main() -> Unit {
+  let! bag = Bag([])
+  print("${bag.sizes!()}")
+}

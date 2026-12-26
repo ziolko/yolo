@@ -1,0 +1,128 @@
+// jit/arm64/enc against clang's assembler (M476): each instruction as the encoder makes it,
+// and the word `clang -c -march=armv8.1-a` assembles from the text beside it.
+import std/test.{expect}
+import jit/arm64/enc
+
+test "instructions are encoded as the assembler encodes them" {
+  expect(enc.movz(9, 0x1234, 16) == 0xd2a24689)   // movz x9, #0x1234, lsl #16
+  expect(enc.movk(9, 0xBEEF, 48) == 0xf2f7dde9)   // movk x9, #0xbeef, lsl #48
+  expect(enc.movn(9, 5, 0) == 0x928000a9)   // movn x9, #5
+  expect(enc.addImm(true, 9, 31, 40, false) == 0x9100a3e9)   // add x9, sp, #40
+  expect(enc.addImm(true, 9, 9, 3, true) == 0x91400d29)   // add x9, x9, #3, lsl #12
+  expect(enc.subImm(true, 31, 31, 64, false) == 0xd10103ff)   // sub sp, sp, #64
+  expect(enc.cmpImm(true, 11, 0) == 0xf100017f)   // cmp x11, #0
+  expect(enc.addImm(false, 3, 4, 7, false) == 0x11001c83)   // add w3, w4, #7
+  expect(enc.add(true, 9, 9, 10) == 0x8b0a0129)   // add x9, x9, x10
+  expect(enc.sub(false, 9, 9, 10) == 0x4b0a0129)   // sub w9, w9, w10
+  expect(enc.cmp(true, 9, 10) == 0xeb0a013f)   // cmp x9, x10
+  expect(enc.cmp(false, 9, 10) == 0x6b0a013f)   // cmp w9, w10
+  expect(enc.and(true, 9, 9, 10) == 0x8a0a0129)   // and x9, x9, x10
+  expect(enc.orr(false, 9, 9, 10) == 0x2a0a0129)   // orr w9, w9, w10
+  expect(enc.eor(true, 9, 9, 10) == 0xca0a0129)   // eor x9, x9, x10
+  expect(enc.mov(true, 15, 0) == 0xaa0003ef)   // mov x15, x0
+  expect(enc.mov(false, 9, 9) == 0x2a0903e9)   // mov w9, w9
+  expect(enc.madd(true, 9, 10, 11, 9) == 0x9b0b2549)   // madd x9, x10, x11, x9
+  expect(enc.msub(true, 9, 11, 10, 9) == 0x9b0aa569)   // msub x9, x11, x10, x9
+  expect(enc.mul(false, 9, 9, 10) == 0x1b0a7d29)   // mul w9, w9, w10
+  expect(enc.sdiv(true, 11, 9, 10) == 0x9aca0d2b)   // sdiv x11, x9, x10
+  expect(enc.udiv(false, 11, 9, 10) == 0x1aca092b)   // udiv w11, w9, w10
+  expect(enc.lslv(true, 9, 9, 10) == 0x9aca2129)   // lsl x9, x9, x10
+  expect(enc.lsrv(false, 9, 9, 10) == 0x1aca2529)   // lsr w9, w9, w10
+  expect(enc.asrv(true, 9, 9, 10) == 0x9aca2929)   // asr x9, x9, x10
+  expect(enc.csel(true, 9, 9, 10, enc.ne) == 0x9a8a1129)   // csel x9, x9, x10, ne
+  expect(enc.cset(9, enc.lt) == 0x9a9fa7e9)   // cset x9, lt
+  expect(enc.cset(9, enc.eq) == 0x9a9f17e9)   // cset x9, eq
+  expect(enc.sxtw(10, 10) == 0x93407d4a)   // sxtw x10, w10
+  expect(enc.sxtb(9, 9) == 0x93401d29)   // sxtb x9, w9
+  expect(enc.uxtb(9, 9) == 0x12001d29)   // and w9, w9, #0xff
+  expect(enc.and1(9, 9) == 0x12000129)   // and w9, w9, #1
+  expect(enc.ldr(8, 9, 31, 16) == 0xf9400be9)   // ldr x9, [sp, #16]
+  expect(enc.ldr(4, 9, 10, 8) == 0xb9400949)   // ldr w9, [x10, #8]
+  expect(enc.ldr(1, 9, 10, 3) == 0x39400d49)   // ldrb w9, [x10, #3]
+  expect(enc.ldr(2, 9, 10, 6) == 0x79400d49)   // ldrh w9, [x10, #6]
+  expect(enc.str(8, 9, 31, 24) == 0xf9000fe9)   // str x9, [sp, #24]
+  expect(enc.str(4, 31, 10, 4) == 0xb900055f)   // str wzr, [x10, #4]
+  expect(enc.str(1, 9, 17, 0) == 0x39000229)   // strb w9, [x17]
+  expect(enc.ldrD(0, 31, 32) == 0xfd4013e0)   // ldr d0, [sp, #32]
+  expect(enc.strD(1, 31, 40) == 0xfd0017e1)   // str d1, [sp, #40]
+  expect(enc.stpPre(29, 30, 31, -16) == 0xa9bf7bfd)   // stp x29, x30, [sp, #-16]!
+  expect(enc.ldpPost(29, 30, 31, 16) == 0xa8c17bfd)   // ldp x29, x30, [sp], #16
+  expect(enc.b(3) == 0x14000003)   // b .+12
+  expect(enc.bl(-2) == 0x97fffffe)   // bl .-8
+  expect(enc.bcond(enc.ne, 4) == 0x54000081)   // b.ne .+16
+  expect(enc.cbz(true, 15, 2) == 0xb400004f)   // cbz x15, .+8
+  expect(enc.cbnz(true, 9, 2) == 0xb5000049)   // cbnz x9, .+8
+  expect(enc.br(16) == 0xd61f0200)   // br x16
+  expect(enc.adr(17, 12) == 0x10000071)   // adr x17, #12
+  expect(enc.stp(19, 20, 29, -16) == 0xa93f53b3)   // stp x19, x20, [x29, #-16]
+  expect(enc.cmpImmHi(true, 12, 0x101) == 0xf144059f)   // cmp x12, #0x101, lsl #12
+  expect(enc.cmpImmHi(false, 3, 1) == 0x7140047f)   // cmp w3, #0x1, lsl #12
+  expect(enc.ldp(21, 22, 29, -32) == 0xa97e5bb5)   // ldp x21, x22, [x29, #-32]
+  expect(enc.stpD(8, 9, 29, -48) == 0x6d3d27a8)   // stp d8, d9, [x29, #-48]
+  expect(enc.ldpD(10, 11, 29, -160) == 0x6d762faa)   // ldp d10, d11, [x29, #-160]
+  expect(enc.stp(27, 28, 31, 8) == 0xa900f3fb)   // stp x27, x28, [sp, #8]
+  expect(enc.adr(3, 20) == 0x100000a3)   // adr x3, #20
+  expect(enc.adr(0, 5) == 0x30000020)   // adr x0, #5
+  expect(enc.blr(16) == 0xd63f0200)   // blr x16
+  expect(enc.ret == 0xd65f03c0)   // ret
+  expect(enc.brk == 0xd4200020)   // brk #1
+  expect(enc.fmovToD(16, 9) == 0x9e670130)   // fmov d16, x9
+  expect(enc.fmovToX(9, 16) == 0x9e660209)   // fmov x9, d16
+  expect(enc.fadd(16, 16, 17) == 0x1e712a10)   // fadd d16, d16, d17
+  expect(enc.fsub(16, 16, 17) == 0x1e713a10)   // fsub d16, d16, d17
+  expect(enc.fmul(16, 16, 17) == 0x1e710a10)   // fmul d16, d16, d17
+  expect(enc.fdiv(16, 16, 17) == 0x1e711a10)   // fdiv d16, d16, d17
+  expect(enc.fsqrt(16, 16) == 0x1e61c210)   // fsqrt d16, d16
+  expect(enc.fneg(16, 16) == 0x1e614210)   // fneg d16, d16
+  expect(enc.fcmp(16, 17) == 0x1e712200)   // fcmp d16, d17
+  expect(enc.scvtf(16, 9) == 0x9e620130)   // scvtf d16, x9
+  expect(enc.ucvtf(16, 9) == 0x9e630130)   // ucvtf d16, x9
+  expect(enc.fcvtzs(9, 16) == 0x9e780209)   // fcvtzs x9, d16
+  expect(enc.fcvtzu(9, 16) == 0x9e790209)   // fcvtzu x9, d16
+  expect(enc.ldadd(false, 10, 9, 11) == 0xb82a0169)   // ldadd w10, w9, [x11]
+  expect(enc.ldadd(true, 10, 9, 11) == 0xf82a0169)   // ldadd x10, x9, [x11]
+  expect(enc.andImm(false, 9, 9, enc.logicalImm(false, 0xff)) == 0x12001d29)   // and w9, w9, #0xff
+  expect(enc.andImm(false, 9, 10, enc.logicalImm(false, 0x40000000)) == 0x12020149)   // and w9, w10, #0x40000000
+  expect(enc.andImm(true, 9, 10, enc.logicalImm(true, 0 - 16)) == 0x927ced49)   // and x9, x10, #0xfffffffffffffff0
+  expect(enc.orrImm(true, 9, 10, enc.logicalImm(true, 0x5555555555555555)) == 0xb200f149)   // orr x9, x10, #0x5555555555555555
+  expect(enc.eorImm(false, 9, 9, enc.logicalImm(false, 1)) == 0x52000129)   // eor w9, w9, #1
+  expect(enc.tstImm(false, 9, enc.logicalImm(false, 0x20000000)) == 0x7203013f)   // tst w9, #0x20000000
+  expect(enc.andImm(false, 9, 9, enc.logicalImm(false, 0x3fffffff)) == 0x12007529)   // and w9, w9, #0x3fffffff
+  expect(enc.logicalImm(true, 0) == 0 - 1)
+  expect(enc.logicalImm(false, 0x12345678) == 0 - 1)
+  expect(enc.lslImm(true, 9, 10, 3) == 0xd37df149)   // lsl x9, x10, #3
+  expect(enc.lslImm(false, 9, 10, 5) == 0x531b6949)   // lsl w9, w10, #5
+  expect(enc.lsrImm(true, 9, 10, 7) == 0xd347fd49)   // lsr x9, x10, #7
+  expect(enc.lsrImm(false, 9, 10, 30) == 0x531e7d49)   // lsr w9, w10, #30
+  expect(enc.asrImm(true, 9, 10, 63) == 0x937ffd49)   // asr x9, x10, #63
+  expect(enc.asrImm(false, 9, 10, 2) == 0x13027d49)   // asr w9, w10, #2
+  expect(enc.ldrReg(1, 9, 10, 11) == 0x386b6949)   // ldrb w9, [x10, x11]
+  expect(enc.ldrReg(8, 9, 10, 11) == 0xf86b6949)   // ldr x9, [x10, x11]
+  expect(enc.ldrReg(4, 9, 10, 11) == 0xb86b6949)   // ldr w9, [x10, x11]
+  expect(enc.strReg(1, 9, 10, 11) == 0x382b6949)   // strb w9, [x10, x11]
+  expect(enc.strReg(8, 9, 10, 11) == 0xf82b6949)   // str x9, [x10, x11]
+  expect(enc.strReg(2, 9, 10, 11) == 0x782b6949)   // strh w9, [x10, x11]
+  expect(enc.addShifted(true, 9, 10, 11, 3) == 0x8b0b0d49)   // add x9, x10, x11, lsl #3
+  expect(enc.fmovD(16, 17) == 0x1e604230)   // fmov d16, d17
+  expect(enc.fmovImm(16, enc.fmovImm8((10.0).toBits())) == 0x1e649010)   // fmov d16, #10.0
+  expect(enc.fmovImm(1, enc.fmovImm8((0.0 - 1.25).toBits())) == 0x1e7e9001)   // fmov d1, #-1.25
+  expect(enc.fmovImm(2, enc.fmovImm8((0.5).toBits())) == 0x1e6c1002)   // fmov d2, #0.5
+  expect(enc.fmovImm8((1000.0).toBits()) == 0 - 1)
+  expect(enc.cmnImm(true, 9, 5) == 0xb100153f)   // cmn x9, #5
+  expect(enc.fcsel(16, 17, 18, enc.lt) == 0x1e72be30)   // fcsel d16, d17, d18, lt
+  expect(enc.fabs(16, 17) == 0x1e60c230)   // fabs d16, d17
+  expect(enc.smulh(9, 10, 11) == 0x9b4b7d49)   // smulh x9, x10, x11
+}
+
+test "the opposite of a conditional jump, over the next instruction (far jumps, M498)" {
+  expect(enc.opposite(enc.bcond(0, 0), 2) == 0x54000041)   // b.eq becomes b.ne #8
+  expect(enc.opposite(enc.bcond(11, 0), 2) == 0x5400004a)   // b.lt becomes b.ge #8
+  expect(enc.opposite(enc.cbz(true, 3, 0), 2) == 0xb5000043)   // cbz x3 becomes cbnz x3, #8
+  expect(enc.opposite(enc.cbnz(false, 5, 0), 2) == 0x34000045)   // cbnz w5 becomes cbz w5, #8
+}
+
+test "a jump table's load (M499)" {
+  expect(enc.ldrswScaled(16, 17, 16) == 0xb8b07a30)   // ldrsw x16, [x17, x16, lsl #2]
+  expect(enc.adr(17, 16) == 0x10000091)   // adr x17, #16
+  expect(enc.add(true, 17, 17, 16) == 0x8b100231)   // add x17, x17, x16
+}

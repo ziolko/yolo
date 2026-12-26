@@ -1,0 +1,56 @@
+// The Eq bound (M101): generic code that compares with == states it
+// in the signature; every type that has == has Eq.
+import std/test.{expect}
+
+struct Point {
+  x: Int
+  y: Int
+}
+
+enum Shape {
+  Dot
+  Box(Int)
+}
+
+struct Pair<T> {
+  left: T
+  right: T
+}
+
+impl<T: Eq> Pair<T> {
+  func same() -> Bool { self.left == self.right }
+}
+
+func same<T: Eq>(a: T, b: T) -> Bool { a == b }
+
+func differ<T: Eq>(a: T, b: T) -> Bool { a != b }
+
+// The bound carries over: T: Eq is enough for Array<T> and Option<T>.
+func count<T: Eq>(xs: Array<T>, x: T) -> Int { xs.filter(one => same(one, x)).size() }
+
+func sameLists<T: Eq>(a: Array<T>, b: Array<T>) -> Bool { a == b }
+
+func first<T: Eq>(xs: Array<T>, x: T) -> Bool { xs.at(0) == Some(x) }
+
+test "every type with == passes an eq bound" {
+  expect(same(1, 1))
+  expect(!same("a", "b"))
+  expect(same(1.5, 1.5))
+  expect(same('x', 'x'))
+  expect(same(Point(1, 2), Point(1, 2)))
+  expect(differ(Dot, Box(1)))
+  expect(same([1, 2], [1, 2]))
+  expect(!same(Some("a"), None))
+}
+
+test "the bound carries over to arrays and options" {
+  expect(count([1, 2, 1, 3], 1) == 2)
+  expect(sameLists([Point(1, 2)], [Point(1, 2)]))
+  expect(first(["a"], "a"))
+}
+
+test "a method under an eq bound" {
+  expect(Pair(1, 1).same())
+  expect(!Pair("a", "b").same())
+  expect([Point(1, 2)].contains(Point(1, 2)))
+}

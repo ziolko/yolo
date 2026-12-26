@@ -1,0 +1,276 @@
+// An in-place update must not be visible through another name: aliases, fields, paths,
+// arguments, function results, copies with a changed field (M27).
+import std/test.{expect}
+
+struct Leaf { n: Int = 0 }
+
+impl Leaf {
+  func bump!() -> Unit { self.n += 1 }
+  func add!(k: Int) -> Unit { self.n += k }
+  func take!(other: Leaf) -> Unit {
+    self.n += 10
+    self.n += other.n
+  }
+}
+
+struct Mid { leaf: Leaf = Leaf(), tag: Int = 0 }
+
+impl Mid {
+  func bump!() -> Unit {
+    self.leaf.bump!()
+    self.tag += 1
+  }
+  func swallow!(other: Leaf) -> Unit {
+    self.leaf.add!(100)
+    self.tag = other.n
+  }
+}
+
+struct Top { mid: Mid = Mid(), spare: Leaf = Leaf(), count: Int = 0 }
+
+impl Top {
+  func deep!() -> Unit {
+    self.mid.leaf.bump!()
+    self.count += 1
+  }
+  func sum() -> Int { self.mid.leaf.n * 100 + self.mid.tag * 10 + self.count }
+  func leaf() -> Leaf { self.mid.leaf }
+  func me() -> Top { self }
+  func merge!(other: Top) -> Unit {
+    self.mid.leaf.add!(5)
+    self.count = other.mid.leaf.n
+  }
+  func absorb!(m: Mid) -> Unit {
+    self.mid.leaf.add!(7)
+    self.count = m.leaf.n
+  }
+  func adopt!(m: Mid) -> Unit {
+    self.mid = m
+    self.mid.leaf.bump!()
+  }
+  func become!(other: Top) -> Unit {
+    self = other
+    self.count += 1
+    self.mid.leaf.bump!()
+  }
+  func setCount!(k: Int) -> Unit { self.count = k }
+  func chain!(n: Int) -> Unit {
+    self.count += 1
+    if n > 0 { self.chain!(n - 1) }
+  }
+}
+
+func id(t: Top) -> Top { t }
+
+func pick(a: Top, b: Top, first: Bool) -> Top {
+  if first { a } else { b }
+}
+
+func build(n: Int) -> Top {
+  let! t = Top()
+  for _: Int in 0..n { t.deep!() }
+  t
+}
+
+func late() -> Leaf {
+  let! l = Leaf()
+  defer { l.add!(50) }
+  l.bump!()
+  l
+}
+
+func both!(a!: Top, b: Top) -> Unit {
+  a.deep!()
+  a.setCount!(b.mid.leaf.n)
+}
+
+func replace!(a!: Top, b: Top) -> Unit {
+  a = b
+  a.deep!()
+}
+
+func twoLeaves!(x!: Leaf, y!: Leaf) -> Unit {
+  x.bump!()
+  y.add!(x.n)
+}
+
+test "an alias through let and a change of the original and the alias" {
+  let! a = Top()
+  a.deep!()
+  let b: Top = a
+  a.deep!()
+  expect(a.sum() == 202)
+  expect(b.sum() == 101)
+  let! c: Top = b
+  c.deep!()
+  c.deep!()
+  expect(a.sum() == 202)
+  expect(b.sum() == 101)
+  expect(c.sum() == 303)
+
+  // An alias of a field, then a change through a path.
+  let leafBefore: Leaf = a.mid.leaf
+  let midBefore: Mid = a.mid
+  a.mid.leaf.bump!()
+  a.mid.bump!()
+  expect(leafBefore.n == 2)
+  expect(midBefore.leaf.n == 2)
+  expect(midBefore.tag == 0)
+  expect(a.mid.leaf.n == 4)
+  expect(a.mid.tag == 1)
+}
+
+test "an alias of the root keeps a leaf untouched before" {
+  let! fresh = Top()
+  let frozen: Top = fresh
+  fresh.mid.leaf.bump!()
+  fresh.mid.leaf.bump!()
+  expect(fresh.mid.leaf.n == 2)
+  expect(frozen.mid.leaf.n == 0)
+}
+
+test "the same object as target and plain argument" {
+  let! m = Top()
+  m.deep!()
+  m.merge!(m)
+  expect(m.sum() == 601)
+  m.absorb!(m.mid)
+  expect(m.sum() == 1306)
+  both!(m!, m)
+  expect(m.sum() == 1413)
+  m.mid.swallow!(m.mid.leaf)
+  expect(m.mid.leaf.n == 114)
+  expect(m.mid.tag == 14)
+  m.mid.leaf.take!(m.mid.leaf)
+  expect(m.mid.leaf.n == 238)
+}
+
+test "function results: parameter, field, self, choice, builder" {
+  let p = Top()
+  let! q: Top = id(p)
+  q.deep!()
+  expect(p.sum() == 0)
+  expect(q.sum() == 101)
+  let! got: Leaf = p.leaf()
+  got.add!(9)
+  expect(p.mid.leaf.n == 0)
+  expect(got.n == 9)
+  let! mine: Top = p.me()
+  mine.deep!()
+  expect(p.sum() == 0)
+  expect(mine.sum() == 101)
+  let! chosen: Top = pick(p, q, true)
+  chosen.deep!()
+  chosen.deep!()
+  expect(p.sum() == 0)
+  expect(q.sum() == 101)
+  expect(chosen.sum() == 202)
+  let! built: Top = build(3)
+  let keep: Top = built
+  built.deep!()
+  expect(built.sum() == 404)
+  expect(keep.sum() == 303)
+  expect(late().n == 1)
+}
+
+test "a copy with a changed field shares children" {
+  let! orig = Top()
+  orig.deep!()
+  let! copy: Top = Top(...orig, count: 9)
+  copy.mid.leaf.bump!()
+  orig.mid.bump!()
+  expect(orig.sum() == 211)
+  expect(copy.sum() == 209)
+}
+
+// A method stores a parameter in a field, then changes it; the caller changes its name.
+test "a method stores a parameter, then both sides change it" {
+  let! donor = Mid()
+  donor.bump!()
+  let! host = Top()
+  host.adopt!(donor)
+  donor.bump!()
+  expect(host.mid.leaf.n == 2)
+  expect(host.mid.tag == 1)
+  expect(donor.leaf.n == 2)
+  expect(donor.tag == 2)
+  let! other = Top()
+  other.deep!()
+  let! shell = Top()
+  shell.become!(other)
+  other.deep!()
+  expect(shell.sum() == 202)
+  expect(other.sum() == 202)
+  let! r = Top()
+  replace!(r!, other)
+  expect(r.sum() == 303)
+  expect(other.sum() == 202)
+}
+
+test "two ! parameters, recursion, swapping names" {
+  let! x = Leaf()
+  let! y = Leaf()
+  twoLeaves!(x!, y!)
+  twoLeaves!(y!, x!)
+  expect(x.n == 3)
+  expect(y.n == 2)
+  let! deepChain = Top()
+  let beforeChain: Top = deepChain
+  deepChain.chain!(4)
+  expect(deepChain.count == 5)
+  expect(beforeChain.count == 0)
+  let! s1 = Leaf()
+  s1.add!(1)
+  let! s2 = Leaf()
+  s2.add!(2)
+  let tmp: Leaf = s1
+  s1 = s2
+  s2 = tmp
+  s1.bump!()
+  s2.add!(10)
+  expect(s1.n == 3)
+  expect(s2.n == 11)
+  expect(tmp.n == 1)
+}
+
+test "snapshots in a loop and equality independent of history" {
+  let! snaps: Array<Leaf> = []
+  let! live = Leaf()
+  for _: Int in 0..4 {
+    live.bump!()
+    snaps.append!(live)
+  }
+  expect(snaps.map<Int>(s => s.n) == [1, 2, 3, 4])
+  expect(live.n == 4)
+  let! e1 = Leaf()
+  e1.add!(3)
+  let alias: Leaf = e1
+  let! e2 = Leaf()
+  e2.add!(1)
+  e2.add!(2)
+  expect(e1 == e2)
+  expect(alias == e2)
+  expect(e1 != Leaf())
+}
+
+test "a value from if, match and a block" {
+  let base = Top()
+  let! viaIf: Top = match base.count { 0 => base, _ => Top() }
+  viaIf.deep!()
+  let! viaBlock: Top = {
+    let inner: Top = base
+    inner
+  }
+  viaBlock.deep!()
+  viaBlock.deep!()
+  let maybe: Option<Top> = Some(base)
+  let! viaMatch: Top = match maybe {
+    Some(let t) => t
+    None => Top()
+  }
+  viaMatch.chain!(2)
+  expect(base.sum() == 0)
+  expect(viaIf.sum() == 101)
+  expect(viaBlock.sum() == 202)
+  expect(viaMatch.sum() == 3)
+}

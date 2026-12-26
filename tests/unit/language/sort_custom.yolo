@@ -1,0 +1,37 @@
+// sorted: stable, for built-in types and for a custom Ord
+import std/test.{expect}
+
+struct Person { name: String, age: Int }
+
+impl Ord for Person {
+  func compare(other: Person) -> Ordering { self.age.compare(other.age) }
+}
+
+func descending(n: Int) -> Array<Int> {
+  let! acc = Var<List<Int>>(Empty)
+  for let i: Int in 0..n { acc.update!(l => l.append(n - i)) }
+  Array.fromList(acc.get())
+}
+
+test "a custom ord sorts stably" {
+  let people: Array<Person> = [Person("Ola", 30), Person("Ala", 25), Person("Ewa", 30), Person("Jan", 25), Person("Iza", 41)]
+  expect(people.sorted().map(p => "${p.name} ${p.age}") == ["Ala 25", "Jan 25", "Ola 30", "Ewa 30", "Iza 41"])
+}
+
+test "strings sort by their code points" {
+  let words: Array<String> = ["żaba", "zebra", "Ala", "ala", ""]
+  expect(words.sorted() == ["", "Ala", "ala", "zebra", "żaba"])
+}
+
+test "empty one big and duplicated arrays" {
+  let none: Array<Int> = []
+  expect(none.sorted().size() == 0)
+  let one: Array<Int> = [5]
+  expect(one.sorted().get(0) == 5)
+  let big: Array<Int> = descending(1000).sorted()
+  expect(big.size() == 1000)
+  expect(big.get(0) == 1)
+  expect(big.get(999) == 1000)
+  let dup: Array<Int> = [2, 1, 2, 1, 2]
+  expect(dup.sorted() == [1, 1, 2, 2, 2])
+}

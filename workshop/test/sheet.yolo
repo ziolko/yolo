@@ -1,0 +1,88 @@
+// A test tool for editors in a panel (M544): a list of 100 000 rows of which it builds
+// those in sight, a field over the list with the value of the chosen row, and every new
+// message and event. Each event is printed.
+import std/grant.{Restarting, PanelEvent, Clicked, Dragged, Hovered, Submitted, Changed, Key, Scrolled, Resized, Closed}
+import std/ui/item.{Item, el, span, field, virtual}
+
+let count = 100000
+let tall = 24
+
+struct State {
+  top: Int = 0                  // how far the list is scrolled
+  row: Int = -1                 // the row being edited; -1 for none
+  text: String = "old"
+}
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  let! state = State()
+  let! shown = 0
+  while true {
+    shown += 1
+    await panel.show(view(state), number: shown)
+    let event = await panel.next!()
+    if await panel.lastSeen() > shown { print("from the future") }
+    match event {
+      Dragged(_, _) => {}
+      Hovered(let id, let h) => print("${if h.done { "left" } else { "over" }} ${id}")
+      Clicked("end") => await panel.scrollTo("rows", count * tall, 0)
+      Clicked("texts") => {
+        await panel.setTexts(mapOf([]).set("a", "one").set("b", "two"))
+        await panel.focus("a", at: 0)
+        print("texts one two")
+      }
+      Clicked("patch") => {
+        shown += 1
+        await panel.update("note", span("div#note", "Patched").on("patched"), number: shown)
+        // Not shown again before the next event, or the patch would be gone.
+        match await panel.next!() {
+          Clicked(let what) => print("clicked ${what}")
+          _ => print("something else")
+        }
+      }
+      Clicked(let what) => {
+        match what.stripPrefix("edit") {
+          Some(let row) => {
+            print("double ${row}")
+            state = State(...state, row: row.toInt() ?? 0, text: "old")
+            await panel.show(view(state))
+            await panel.focus("cell", all: true)
+          }
+          None => print("clicked ${what}")
+        }
+      }
+      Changed(let id, let text) => {
+        print("changed ${id} ${text}")
+        if id == "cell" { state = State(...state, text: text) }
+      }
+      Submitted(let id, let text) => print("submitted ${id} ${text}")
+      Key(let id, let key, _, _) => {
+        print("key ${if id == "" { "-" } else { id }} ${key}")
+        if key == "Esc" { state = State(...state, row: -1) }
+      }
+      Scrolled(let id, let top, _) => {
+        print("scrolled ${id} ${top}")
+        state = State(...state, top: top)
+      }
+      Resized(let width, let height) => print("resized ${width} ${height}")
+      Restarting => {}
+      Closed => return Ok(())
+    }
+  }
+  Ok(())
+}
+
+func view(state: State) -> Item {
+  let first = (state.top / tall - 5).max(0)
+  let rows = Array.generate(60.min(count - first), i => {
+    let row = first + i
+    span("div.border-b.border-stone-200", "Row ${row}").css("height: 23px; width: 400px").on("row${row}").onDouble("edit${row}")
+  })
+  let edited = if state.row >= 0 { [field("input#cell.bare", "", value: state.text).keys(["Left"])] } else { [] }
+  el("div.flex.flex-col.gap-2", [
+    el("div.flex.gap-2", [span("button", "End").on("end"), span("button", "Texts").on("texts"), span("button", "Patch").on("patch"), field("input#a", "a"), field("input#b", "b")]),
+    span("div#note", "A note").on("note").onHover("note"),
+    el("div.h-6", edited),
+    virtual("div#rows", 400.0, (count * tall).toFloat(), 0.0, (first * tall).toFloat(), rows).css("flex: 1 1 auto; min-height: 0")
+  ]).css("flex: 1 1 auto; min-height: 0")
+}

@@ -1,0 +1,99 @@
+// A block expected to be Unit ignores the value of its last expression,
+// just like the value of a statement in the middle of a block (M29).
+import std/test.{expect}
+
+struct Counter { n: Int = 0 }
+
+impl Counter {
+  func bump!() -> Int {
+    self.n += 1
+    self.n
+  }
+  func twice!() -> Unit {
+    self.bump!()
+    self.bump!()
+  }
+  func maybe!(yes: Bool) -> Unit {
+    if yes { self.bump!() }
+  }
+  func either!(first: Bool) -> Unit {
+    if first {
+      self.bump!()
+    } else {
+      self.n
+    }
+  }
+  func byKind!(kind: Int) -> Unit {
+    match kind {
+      0 => self.bump!()
+      1 => {
+        self.bump!()
+        self.bump!()
+      }
+      _ => {}
+    }
+  }
+  async func later!() -> Unit {
+    self.bump!()
+  }
+}
+
+// Records what a closure saw.
+struct Seen { all: Array<Int> = [] }
+
+impl Seen {
+  func add!(x: Int) -> Unit { self.all.append!(x) }
+  func list() -> Array<Int> { self.all }
+}
+
+func each(xs: Array<Int>, f: (Int) -> Unit) -> Unit {
+  for let x: Int in xs { f(x) }
+}
+
+func plain() -> Unit { 42 }
+
+func last(c!: Counter) -> Unit {
+  defer { c.bump!() }
+  c.bump!()
+}
+
+test "methods with a unit result ignore their last value" {
+  let! c = Counter()
+  c.twice!()
+  c.maybe!(true)
+  c.maybe!(false)
+  c.either!(true)
+  c.either!(false)
+  expect(c.n == 4)
+  c.byKind!(0)
+  c.byKind!(1)
+  c.byKind!(2)
+  expect(c.n == 7)
+  last(c!)
+  expect(c.n == 9)
+  plain()
+}
+
+test "closures with a unit result ignore their last value" {
+  each([1, 2, 3], x => x * 2)
+  let seen = spawn Seen()
+  let keep: (Int) -> Unit = x => {
+    seen->add!(x)
+    x + 1
+  }
+  each([7, 8], keep)
+  expect((await seen->list()) == [7, 8])
+}
+
+test "async methods and closures with a unit result" {
+  let! seen: Array<Int> = []
+  let! other = Counter()
+  let a = spawn Counter()
+  await a->later!()
+  let wait: async (Int) -> Unit = async k => await a->bump!()
+  await wait(1)
+  seen.append!(await a->bump!())
+  other.twice!()
+  expect(seen.get(0) == 3)
+  expect(other.n == 2)
+}

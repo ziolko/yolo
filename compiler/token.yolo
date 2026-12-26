@@ -1,0 +1,26 @@
+// Tokens.
+
+pub enum TokenKind {
+  IntLit(Int)
+  FloatLit(String)            // literal text; a later phase computes the value
+  CharLit(Char)
+  StrLit(Array<StrPart>)
+  Lower(String)
+  Upper(String)
+  Keyword(String)
+  Op(String)
+  Newline
+  Eof
+}
+
+pub enum StrPart {
+  Text(String)
+  Interp(Array<Token>)        // expression tokens from ${...}, terminated by Eof
+}
+
+pub struct Token {
+  kind: TokenKind
+  line: Int
+  column: Int                 // counted in code points, from 1
+  space: Bool                 // whether whitespace stands before the token
+}

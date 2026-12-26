@@ -1,0 +1,18 @@
+// bitwise operations on Int and their precedence
+import std/test.{expect}
+
+test "and, or, xor and shifts" {
+  expect(6 & 3 == 2)
+  expect(6 | 3 == 7)
+  expect(6 ^ 3 == 5)
+  expect(1 << 4 == 16)
+  expect(-16 >> 2 == -4)
+  expect(-16 >>> 60 == 15)
+  expect(0xF0 ^ 0xFF == 15)
+}
+
+test "precedence of bitwise operators" {
+  expect((1 | 2 & 3) == 3)
+  expect((1 + 2 << 3) == 24)
+  expect(5 & 4 == 4)
+}

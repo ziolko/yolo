@@ -1,0 +1,7 @@
+Does something.
+
+usage: tool [options]
+
+options:
+  -v, --verbose  more messages
+  -h, --help     show this help

@@ -1,0 +1,24 @@
+// closures capture values; an owned object from the surroundings is changed by a for loop
+// (decision M6: a closure cannot capture an owned object)
+import std/test.{expect}
+
+test "a for loop changes a var from the surroundings" {
+  let! big = Var<Int>(0)
+  let xs: Array<Int> = [5, 20, 11, 3]
+  for let x: Int in xs {
+    if x > 10 {
+      big.update!(n => n + 1)
+    }
+  }
+  expect(big.get() == 2)
+  let! log = Var<Array<String>>([])
+  for let s: String in ["a", "b"] { log.update!(a => a.append(s)) }
+  expect(log.get().join("") == "ab")
+}
+
+test "closures in an array" {
+  let fs: Array<(Int) -> Int> = [x => x + 1, x => x * 10]
+  let! results: Array<Int> = []
+  for let f: (Int) -> Int in fs { results.append!(f(4)) }
+  expect(results == [5, 40])
+}

@@ -1,0 +1,21 @@
+// M110: a main that waits on forever() (here through another task) does not end
+// in a failure: the program keeps running until process.exit, a signal or an error ends it.
+// Here it is ended by a task that calls exit after a moment.
+import std/task
+import std/time.{sleep}
+import std/process
+
+async func helper() -> Unit { await task.forever<Unit>() }
+
+async func later() -> Unit {
+  await sleep(20)
+  print("end through exit")
+  process.exit(0)
+}
+
+pub async func main() -> Unit {
+  print("waiting")
+  let ending = later()
+  await helper()
+  print("we never get here")
+}

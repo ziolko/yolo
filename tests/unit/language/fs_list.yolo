@@ -1,0 +1,37 @@
+// Directory listing and path kind (M99): names only, in a fixed order, together
+// with hidden ones; the error says what is missing.
+import std/fs.{list, kind, FileType, File, Directory, Other, FsError, FsErrorKind, NotFound}
+import std/test.{expect}
+
+let root = "tests/fixtures/listing"
+
+// What of an error does not depend on the system: its kind and path.
+struct Failure {
+  kind: FsErrorKind
+  path: String
+}
+
+func brief<T>(result: Result<T, FsError>) -> Result<T, Failure> {
+  result.mapErr(e => Failure(e.kind, e.path))
+}
+
+test "list gives names in a fixed order with hidden ones" {
+  expect((await list(root))? == [".hidden", "a.txt", "b.txt", "sub", "żółw.txt"])
+  expect((await list("${root}/sub"))? == ["c.txt"])
+  // A directory with a path ending in a slash is the same directory.
+  expect((await list("${root}/sub/"))?.size() == 1)
+}
+
+test "list of what is not a directory is an error" {
+  expect(brief(await list("${root}/missing")) == Err(Failure(NotFound, "${root}/missing")))
+  // A file is not a directory: an error, not an empty list.
+  expect(brief(await list("${root}/a.txt")) == Err(Failure(NotFound, "${root}/a.txt")))
+}
+
+test "kind says what is at a path" {
+  expect(brief(await kind("${root}/a.txt")) == Ok(File))
+  expect(brief(await kind("${root}/sub")) == Ok(Directory))
+  expect(brief(await kind("${root}/żółw.txt")) == Ok(File))
+  expect(brief(await kind("${root}/missing")).mapErr(e => e.kind) == Err(NotFound))
+  expect(brief(await kind("/dev/null")) == Ok(Other))
+}

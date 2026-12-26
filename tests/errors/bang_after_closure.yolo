@@ -1,0 +1,18 @@
+struct Counter {
+  count: Int
+}
+
+impl Counter {
+  func bump!() -> Unit {
+    self.count += 1
+  }
+
+  func value() -> Int { self.count }
+}
+
+pub func main() -> Unit {
+  let! c = Counter(0)
+  let read: (Int) -> Int = x => x + c.value()
+  c.bump!()
+  print(read(1))
+}
