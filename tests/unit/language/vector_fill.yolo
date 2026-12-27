@@ -1,0 +1,41 @@
+// Vector.fill! (M344): a block of elements without references is written by one runtime
+// function after one check; other elements go one by one.
+import std/test.{expect}
+
+fast struct Holder {
+  regs: Vector<Int>
+}
+
+fast struct Machine {
+  stack: Vector<Float>
+}
+
+test "fill a range and keep a copy" {
+  let! a: Vector<Int> = Vector.filled(6, 1)
+  a.fill!(1, 4, 7)
+  expect(a.toArray() == [1, 7, 7, 7, 1, 1])
+  // A copy keeps its elements.
+  let b = a.copy()
+  a.fill!(0, 2, 9)
+  expect(a.toArray() == [9, 9, 7, 7, 1, 1])
+  expect(b.toArray() == [1, 7, 7, 7, 1, 1])
+  // An empty range changes nothing.
+  a.fill!(3, 3, 0)
+  expect(a.toArray() == [9, 9, 7, 7, 1, 1])
+}
+
+test "fill a vector in a field" {
+  let! h = Holder(Vector.filled(4, 0))
+  h.regs.fill!(2, 4, 5)
+  expect(h.regs.toArray() == [0, 0, 5, 5])
+  let! m = Machine(Vector.filled(3, 0.5))
+  m.stack.fill!(0, 3, 2.5)
+  expect(m.stack.toArray() == [2.5, 2.5, 2.5])
+}
+
+// Elements with references: the general way.
+test "fill elements with references" {
+  let! words: Vector<String> = Vector.filled(3, "a")
+  words.fill!(1, 3, "b")
+  expect(words.toArray() == ["a", "b", "b"])
+}

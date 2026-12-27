@@ -1,0 +1,57 @@
+v=0 a=false n=-1 I= pattern=abc files=
+v=1 a=false n=-1 I= pattern=abc files=a.txt,b.txt
+v=2 a=true n=5 I= pattern=abc files=
+v=1 a=false n=7 I= pattern=abc files=x,y
+v=0 a=false n=3 I=lib,src,a=b pattern=abc files=
+v=0 a=false n=-4 I= pattern=abc files=
+v=0 a=false n=-1 I= pattern=-v files=--count
+v=0 a=false n=-1 I= pattern=- files=abc
+v=0 a=false n=2 I= pattern=abc files=
+error: search: missing argument <pattern>
+error: search: unknown option --verb
+error: search: unknown option -x
+error: search: unknown option -5
+error: search: --count: bad value "many"
+error: search: -n requires a value
+error: search: --verbose does not take a value
+version: search 1.2
+Searches for a pattern in files.
+
+usage: search [options] <pattern> [files...]
+
+arguments:
+  <pattern>                what to search for
+  [files...]               where to search
+
+options:
+  -v, --verbose            more messages
+  -a, --all
+  -n, --count <N>          how many lines
+  -I, --include <INCLUDE>  extra directory
+  -h, --help               show this help
+      --version            show version
+commit C=. m=first amend=false
+add C=repo a b
+commit C=repo m=- amend=true
+error: git: unknown option -m
+error: git commit: unknown option -C
+error: git: missing command (commit, add)
+error: git: unknown command push
+usage: git [options] <command>
+
+options:
+  -C, --dir <DIR>
+  -h, --help       show this help
+
+commands:
+  commit           Records changes.
+  add              Adds files.
+Records changes.
+Second line of the description.
+
+usage: git commit [options]
+
+options:
+  -m, --message <MESSAGE>
+      --amend
+  -h, --help               show this help

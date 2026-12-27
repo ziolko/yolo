@@ -1,0 +1,10 @@
+pub func main() -> Unit {
+  let found: Option<Int> = Some(1)
+  match found {
+    Some(let n) => {
+      n = 2
+      print(n)
+    }
+    None => print(0)
+  }
+}

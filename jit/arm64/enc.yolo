@@ -1,0 +1,256 @@
+// jit/arm64/enc: arm64 (A64) instructions as 32-bit words (M476). Only those jit/arm64/gen
+// writes. Registers are numbers 0-31; 31 is sp or the zero register as the instruction
+// takes it. A `wide` instruction works on 64 bits (x registers), otherwise on 32 (w).
+
+pub let sp = 31
+pub let zr = 31
+pub let fp = 29
+pub let lr = 30
+
+// Conditions.
+pub let eq = 0
+pub let ne = 1
+pub let hs = 2
+pub let lo = 3
+pub let mi = 4
+pub let pl = 5
+pub let vs = 6
+pub let vc = 7
+pub let hi = 8
+pub let ls = 9
+pub let ge = 10
+pub let lt = 11
+pub let gt = 12
+pub let le = 13
+
+func sf(wide: Bool) -> Int { if wide { 0x80000000 } else { 0 } }
+
+pub func movz(rd: Int, imm: Int, shift: Int) -> Int { 0xD2800000 | ((shift / 16) << 21) | ((imm & 0xFFFF) << 5) | rd }
+pub func movk(rd: Int, imm: Int, shift: Int) -> Int { 0xF2800000 | ((shift / 16) << 21) | ((imm & 0xFFFF) << 5) | rd }
+pub func movn(rd: Int, imm: Int, shift: Int) -> Int { 0x92800000 | ((shift / 16) << 21) | ((imm & 0xFFFF) << 5) | rd }
+
+// add/sub of a 12-bit immediate, shifted by 12 when hi.
+pub func addImm(wide: Bool, rd: Int, rn: Int, imm: Int, hi: Bool) -> Int { sf(wide) | 0x11000000 | (if hi { 1 << 22 } else { 0 }) | ((imm & 0xFFF) << 10) | (rn << 5) | rd }
+pub func subImm(wide: Bool, rd: Int, rn: Int, imm: Int, hi: Bool) -> Int { sf(wide) | 0x51000000 | (if hi { 1 << 22 } else { 0 }) | ((imm & 0xFFF) << 10) | (rn << 5) | rd }
+// cmp rn, #imm, lsl #12 (imm below 4096).
+pub func cmpImmHi(wide: Bool, rn: Int, imm: Int) -> Int { sf(wide) | 0x71400000 | ((imm & 0xFFF) << 10) | (rn << 5) | zr }
+pub func cmpImm(wide: Bool, rn: Int, imm: Int) -> Int { sf(wide) | 0x71000000 | ((imm & 0xFFF) << 10) | (rn << 5) | zr }
+
+func reg3(base: Int, wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { sf(wide) | base | (rm << 16) | (rn << 5) | rd }
+
+pub func add(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { reg3(0x0B000000, wide, rd, rn, rm) }
+pub func sub(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { reg3(0x4B000000, wide, rd, rn, rm) }
+pub func cmp(wide: Bool, rn: Int, rm: Int) -> Int { reg3(0x6B000000, wide, zr, rn, rm) }
+pub func and(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { reg3(0x0A000000, wide, rd, rn, rm) }
+pub func orr(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { reg3(0x2A000000, wide, rd, rn, rm) }
+pub func eor(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { reg3(0x4A000000, wide, rd, rn, rm) }
+pub func mov(wide: Bool, rd: Int, rm: Int) -> Int { orr(wide, rd, zr, rm) }
+pub func madd(wide: Bool, rd: Int, rn: Int, rm: Int, ra: Int) -> Int { sf(wide) | 0x1B000000 | (rm << 16) | (ra << 10) | (rn << 5) | rd }
+pub func msub(wide: Bool, rd: Int, rn: Int, rm: Int, ra: Int) -> Int { sf(wide) | 0x1B008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd }
+pub func mul(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { madd(wide, rd, rn, rm, zr) }
+pub func sdiv(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { reg3(0x1AC00C00, wide, rd, rn, rm) }
+pub func udiv(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { reg3(0x1AC00800, wide, rd, rn, rm) }
+pub func lslv(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { reg3(0x1AC02000, wide, rd, rn, rm) }
+pub func lsrv(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { reg3(0x1AC02400, wide, rd, rn, rm) }
+pub func asrv(wide: Bool, rd: Int, rn: Int, rm: Int) -> Int { reg3(0x1AC02800, wide, rd, rn, rm) }
+pub func csel(wide: Bool, rd: Int, rn: Int, rm: Int, cond: Int) -> Int { sf(wide) | 0x1A800000 | (rm << 16) | (cond << 12) | (rn << 5) | rd }
+// 1 when the condition holds, else 0.
+pub func cset(rd: Int, cond: Int) -> Int { 0x9A9F07E0 | ((cond ^ 1) << 12) | rd }
+
+pub func sxtw(rd: Int, rn: Int) -> Int { 0x93407C00 | (rn << 5) | rd }
+pub func sxtb(rd: Int, rn: Int) -> Int { 0x93401C00 | (rn << 5) | rd }
+// and w, w, #0xff and and w, w, #1.
+pub func uxtb(rd: Int, rn: Int) -> Int { 0x12001C00 | (rn << 5) | rd }
+pub func and1(rd: Int, rn: Int) -> Int { 0x12000000 | (rn << 5) | rd }
+
+// Loads and stores at a base register plus an unsigned offset, a multiple of the size.
+// size: 1, 2, 4 or 8 bytes; a load fills the register with zeros above.
+pub func ldr(size: Int, rt: Int, rn: Int, off: Int) -> Int { memOp(size, 0x00400000, rt, rn, off) }
+pub func str(size: Int, rt: Int, rn: Int, off: Int) -> Int { memOp(size, 0, rt, rn, off) }
+
+func memOp(size: Int, load: Int, rt: Int, rn: Int, off: Int) -> Int {
+  let base = match size {
+    1 => 0x39000000
+    2 => 0x79000000
+    4 => 0xB9000000
+    _ => 0xF9000000
+  }
+  base | load | ((off / size) << 10) | (rn << 5) | rt
+}
+
+// Whether ldr/str of a size can reach an offset directly.
+pub func reaches(size: Int, off: Int) -> Bool { off >= 0 && off % size == 0 && off / size < 4096 }
+
+pub func ldrD(rt: Int, rn: Int, off: Int) -> Int { 0xFD400000 | ((off / 8) << 10) | (rn << 5) | rt }
+pub func strD(rt: Int, rn: Int, off: Int) -> Int { 0xFD000000 | ((off / 8) << 10) | (rn << 5) | rt }
+
+// stp and ldp at a signed offset (a multiple of 8, -512 to 504), x and d registers.
+pub func stp(rt: Int, rt2: Int, rn: Int, off: Int) -> Int { 0xA9000000 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt }
+pub func ldp(rt: Int, rt2: Int, rn: Int, off: Int) -> Int { 0xA9400000 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt }
+pub func stpD(rt: Int, rt2: Int, rn: Int, off: Int) -> Int { 0x6D000000 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt }
+pub func ldpD(rt: Int, rt2: Int, rn: Int, off: Int) -> Int { 0x6D400000 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt }
+pub func stpPre(rt: Int, rt2: Int, rn: Int, off: Int) -> Int { 0xA9800000 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt }
+pub func ldpPost(rt: Int, rt2: Int, rn: Int, off: Int) -> Int { 0xA8C00000 | (((off / 8) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt }
+
+// Branches: offsets in instructions from this one.
+pub func b(off: Int) -> Int { 0x14000000 | (off & 0x3FFFFFF) }
+pub func bl(off: Int) -> Int { 0x94000000 | (off & 0x3FFFFFF) }
+pub func bcond(cond: Int, off: Int) -> Int { 0x54000000 | ((off & 0x7FFFF) << 5) | cond }
+pub func cbz(wide: Bool, rt: Int, off: Int) -> Int { sf(wide) | 0x34000000 | ((off & 0x7FFFF) << 5) | rt }
+pub func cbnz(wide: Bool, rt: Int, off: Int) -> Int { sf(wide) | 0x35000000 | ((off & 0x7FFFF) << 5) | rt }
+// The conditional jump that jumps when the given one does not (with no offset yet), off
+// words on: b.cond's condition has its low bit flipped, cbz and cbnz differ in bit 24.
+pub func opposite(jump: Int, off: Int) -> Int {
+  let flipped = if (jump & 0xFF000000) == 0x54000000 { jump ^ 1 } else { jump ^ (1 << 24) }
+  flipped | ((off & 0x7FFFF) << 5)
+}
+pub func br(rn: Int) -> Int { 0xD61F0000 | (rn << 5) }
+// adr rd, off: the address off bytes from this instruction (within a megabyte).
+pub func adr(rd: Int, off: Int) -> Int { 0x10000000 | ((off & 3) << 29) | (((off >> 2) & 0x7FFFF) << 5) | rd }
+pub func blr(rn: Int) -> Int { 0xD63F0000 | (rn << 5) }
+pub let ret = 0xD65F03C0
+pub let brk = 0xD4200020
+
+// Floating point (d registers).
+pub func fmovToD(rd: Int, rn: Int) -> Int { 0x9E670000 | (rn << 5) | rd }
+pub func fmovToX(rd: Int, rn: Int) -> Int { 0x9E660000 | (rn << 5) | rd }
+pub func fmovD(rd: Int, rn: Int) -> Int { 0x1E604000 | (rn << 5) | rd }
+pub func fadd(rd: Int, rn: Int, rm: Int) -> Int { 0x1E602800 | (rm << 16) | (rn << 5) | rd }
+pub func fsub(rd: Int, rn: Int, rm: Int) -> Int { 0x1E603800 | (rm << 16) | (rn << 5) | rd }
+pub func fmul(rd: Int, rn: Int, rm: Int) -> Int { 0x1E600800 | (rm << 16) | (rn << 5) | rd }
+pub func fdiv(rd: Int, rn: Int, rm: Int) -> Int { 0x1E601800 | (rm << 16) | (rn << 5) | rd }
+pub func fsqrt(rd: Int, rn: Int) -> Int { 0x1E61C000 | (rn << 5) | rd }
+pub func fneg(rd: Int, rn: Int) -> Int { 0x1E614000 | (rn << 5) | rd }
+pub func fcmp(rn: Int, rm: Int) -> Int { 0x1E602000 | (rm << 16) | (rn << 5) }
+pub func scvtf(rd: Int, rn: Int) -> Int { 0x9E620000 | (rn << 5) | rd }
+pub func ucvtf(rd: Int, rn: Int) -> Int { 0x9E630000 | (rn << 5) | rd }
+pub func fcvtzs(rd: Int, rn: Int) -> Int { 0x9E780000 | (rn << 5) | rd }
+pub func fcvtzu(rd: Int, rn: Int) -> Int { 0x9E790000 | (rn << 5) | rd }
+
+// atomic add (LSE): the old value into rt.
+pub func ldadd(wide: Bool, rs: Int, rt: Int, rn: Int) -> Int { (if wide { 0xF8200000 } else { 0xB8200000 }) | (rs << 16) | (rn << 5) | rt }
+
+// The instructions that put a number into a register: movz/movn and as many movk as needed.
+pub func movImm(rd: Int, value: Int) -> Array<Int> {
+  let parts = [value & 0xFFFF, (value >> 16) & 0xFFFF, (value >> 32) & 0xFFFF, (value >> 48) & 0xFFFF]
+  let ones = parts.filter(p => p == 0xFFFF).size()
+  let zeros = parts.filter(p => p == 0).size()
+  let! out: Array<Int> = []
+  if ones > zeros {
+    // movn: starts from all ones.
+    let! first = true
+    for let i in 0..4 {
+      let p = parts.get(i)
+      match {
+        when first && (p != 0xFFFF || i == 3) => {
+          out.append!(movn(rd, p ^ 0xFFFF, 16 * i))
+          first = false
+        }
+        when !first && p != 0xFFFF => out.append!(movk(rd, p, 16 * i))
+        _ => {}
+      }
+    }
+  } else {
+    let! first = true
+    for let i in 0..4 {
+      let p = parts.get(i)
+      match {
+        when first && (p != 0 || i == 3) => {
+          out.append!(movz(rd, p, 16 * i))
+          first = false
+        }
+        when !first && p != 0 => out.append!(movk(rd, p, 16 * i))
+        _ => {}
+      }
+    }
+  }
+  out
+}
+
+// Four instructions that put an address into a register, to be filled in later.
+pub func movAddr(rd: Int, value: Int) -> Array<Int> {
+  [movz(rd, value & 0xFFFF, 0), movk(rd, (value >> 16) & 0xFFFF, 16), movk(rd, (value >> 32) & 0xFFFF, 32), movk(rd, (value >> 48) & 0xFFFF, 48)]
+}
+
+// --- M479: immediates, shifts, register-offset memory ---
+
+func ones(n: Int) -> Int { if n >= 64 { 0 - 1 } else { (1 << n) - 1 } }
+
+// The N:immr:imms field of a logical immediate (and, orr, eor, tst) for value; -1 when
+// it has none (a value is a repeated, rotated run of ones).
+pub func logicalImm(wide: Bool, value: Int) -> Int {
+  let width = if wide { 64 } else { 32 }
+  let v = value & ones(width)
+  if v == 0 || v == ones(width) { return 0 - 1 }
+  let! size = width
+  let! going = true
+  while going && size > 2 {
+    let half = size / 2
+    if (v & ones(half)) == ((v >> half) & ones(half)) { size = half } else { going = false }
+  }
+  let elem = v & ones(size)
+  let! count = 0
+  for let i in 0..size { if (elem >> i) & 1 == 1 { count += 1 } }
+  let run = ones(count)
+  let! r = 0 - 1
+  for let k in 0..size {
+    // elem rotated right by k, within size bits.
+    let rot = if k == 0 { elem } else { (((elem >> k) & ones(64 - k)) | (elem << (size - k))) & ones(size) }
+    if r < 0 && rot == run { r = k }
+  }
+  if r < 0 { return 0 - 1 }
+  let immr = (size - r) % size
+  let n = if size == 64 { 1 } else { 0 }
+  let imms = ((0 - 2 * size) & 63) | (count - 1)
+  (n << 12) | (immr << 6) | imms
+}
+
+func logical(base: Int, wide: Bool, rd: Int, rn: Int, field: Int) -> Int { sf(wide) | base | ((field >> 12) << 22) | (((field >> 6) & 63) << 16) | ((field & 63) << 10) | (rn << 5) | rd }
+pub func andImm(wide: Bool, rd: Int, rn: Int, field: Int) -> Int { logical(0x12000000, wide, rd, rn, field) }
+pub func orrImm(wide: Bool, rd: Int, rn: Int, field: Int) -> Int { logical(0x32000000, wide, rd, rn, field) }
+pub func eorImm(wide: Bool, rd: Int, rn: Int, field: Int) -> Int { logical(0x52000000, wide, rd, rn, field) }
+pub func tstImm(wide: Bool, rn: Int, field: Int) -> Int { logical(0x72000000, wide, zr, rn, field) }
+
+pub func lslImm(wide: Bool, rd: Int, rn: Int, s: Int) -> Int {
+  if wide { 0xD3400000 | (((64 - s) % 64) << 16) | ((63 - s) << 10) | (rn << 5) | rd } else { 0x53000000 | (((32 - s) % 32) << 16) | ((31 - s) << 10) | (rn << 5) | rd }
+}
+pub func lsrImm(wide: Bool, rd: Int, rn: Int, s: Int) -> Int {
+  if wide { 0xD340FC00 | (s << 16) | (rn << 5) | rd } else { 0x53007C00 | (s << 16) | (rn << 5) | rd }
+}
+pub func asrImm(wide: Bool, rd: Int, rn: Int, s: Int) -> Int {
+  if wide { 0x9340FC00 | (s << 16) | (rn << 5) | rd } else { 0x13007C00 | (s << 16) | (rn << 5) | rd }
+}
+
+// ldr/str rt, [rn, rm] (the index not scaled).
+// ldrsw rt, [rn, rm, lsl #2]: a signed 32-bit word of a table.
+pub func ldrswScaled(rt: Int, rn: Int, rm: Int) -> Int { 0xB8A07800 | (rm << 16) | (rn << 5) | rt }
+pub func ldrReg(size: Int, rt: Int, rn: Int, rm: Int) -> Int { sizeBits(size) | 0x38606800 | (rm << 16) | (rn << 5) | rt }
+pub func strReg(size: Int, rt: Int, rn: Int, rm: Int) -> Int { sizeBits(size) | 0x38206800 | (rm << 16) | (rn << 5) | rt }
+func sizeBits(size: Int) -> Int {
+  match size {
+    8 => 0xC0000000
+    4 => 0x80000000
+    2 => 0x40000000
+    _ => 0
+  }
+}
+
+// add rd, rn, rm, lsl #s
+pub func addShifted(wide: Bool, rd: Int, rn: Int, rm: Int, s: Int) -> Int { reg3(0x0B000000, wide, rd, rn, rm) | (s << 10) }
+
+pub func cmnImm(wide: Bool, rn: Int, imm: Int) -> Int { sf(wide) | 0x31000000 | ((imm & 0xFFF) << 10) | (rn << 5) | zr }
+pub func fcsel(rd: Int, rn: Int, rm: Int, cond: Int) -> Int { 0x1E600C00 | (rm << 16) | (cond << 12) | (rn << 5) | rd }
+
+// The 8-bit immediate of fmov d, #imm for a double's bits, or -1: a sign, a 3-bit exponent
+// near 0 and a 4-bit fraction (2.0, 0.5, 10.0, -1.25 ...).
+pub func fmovImm8(bits: Int) -> Int {
+  if bits & 0xFFFFFFFFFFFF != 0 { return 0 - 1 }
+  let b = (bits >> 54) & 1
+  let run = (bits >> 54) & 0xFF
+  if run != (if b == 1 { 0xFF } else { 0 }) { return 0 - 1 }
+  if ((bits >> 62) & 1) == b { return 0 - 1 }
+  (((bits >> 63) & 1) << 7) | (b << 6) | ((bits >> 48) & 0x3F)
+}
+pub func fmovImm(rd: Int, imm8: Int) -> Int { 0x1E601000 | (imm8 << 13) | rd }
+pub func fabs(rd: Int, rn: Int) -> Int { 0x1E60C000 | (rn << 5) | rd }
+pub func smulh(rd: Int, rn: Int, rm: Int) -> Int { 0x9B407C00 | (rm << 16) | (rn << 5) | rd }

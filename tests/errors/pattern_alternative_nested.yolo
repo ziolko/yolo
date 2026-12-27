@@ -1,0 +1,10 @@
+func f(n: Option<Int>) -> Int {
+  match n {
+    Some(1 | 2) => 1
+    _ => 0
+  }
+}
+
+pub func main() -> Unit {
+  print(f(None))
+}

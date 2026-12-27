@@ -1,0 +1,74 @@
+// Library: String.split, trim, lower, upper; Result.map; Bytes.slice and a for loop over Bytes.
+import std/test.{expect}
+
+func half(n: Int) -> Result<Int, String> {
+  if n % 2 == 0 {
+    Ok(n / 2)
+  } else {
+    Err("odd ${n}")
+  }
+}
+
+func sum(data: Bytes) -> Int {
+  let! total: Int = 0
+  for let b: Byte in data { total += b.toInt() }
+  total
+}
+
+test "split keeps empty parts" {
+  expect("a,b,,c".split(",") == ["a", "b", "", "c"])
+  expect("".split(",") == [""])
+  expect(",".split(",") == ["", ""])
+  expect("no separator".split(";") == ["no separator"])
+  expect("a\r\nb\r\n".split("\r\n") == ["a", "b", ""])
+  expect("aaa".split("aa") == ["", "a"])
+  expect("żółw".split("") == ["ż", "ó", "ł", "w"])
+}
+
+test "trim, lower and upper" {
+  expect("  \t text with space \r\n".trim() == "text with space")
+  expect("".trim() == "")
+  expect("   ".trim() == "")
+  expect("x".trim() == "x")
+  // Only ASCII letters change case.
+  expect("Content-Type: ŻÓŁW 123".lower() == "content-type: ŻÓŁw 123")
+  expect("abc Xyz ż".upper() == "ABC XYZ ż")
+}
+
+test "result map changes only ok" {
+  expect(half(10).map(n => "half ${n}") == Ok("half 5"))
+  expect(half(7).map(n => "half ${n}") == Err("odd 7"))
+}
+
+test "bytes slice" {
+  let data: Bytes = Bytes.fromArray([1.toByte(), 2.toByte(), 250.toByte(), 4.toByte()])
+  let middle: Bytes = data.slice(1, 3)
+  expect(middle.size() == 2)
+  expect(middle.get(0).toInt() == 2)
+  expect(middle.get(1).toInt() == 250)
+  expect(data.slice(0, 0).size() == 0)
+  expect(data.slice(4, 4).size() == 0)
+  expect(data.slice(0, 4) == data)
+}
+
+test "a for loop over bytes" {
+  let data: Bytes = Bytes.fromArray([1.toByte(), 2.toByte(), 250.toByte(), 4.toByte()])
+  expect(sum(data) == 257)
+  expect(sum(data.slice(1, 3)) == 252)
+  expect(sum(data.slice(2, 2)) == 0)
+  let! seen: Array<Int> = []
+  for let b: Byte in data.slice(2, 4) while seen.size() < 1 { seen.append!(b.toInt()) }
+  for let b: Byte in Bytes.fromArray([7.toByte()]) { seen.append!(b.toInt()) }
+  expect(seen == [250, 7])
+}
+
+// String.repeat (M160); a count below one gives an empty string.
+test "repeat" {
+  expect("ab".repeat(3) == "ababab")
+  expect("ż".repeat(2) == "żż")
+  expect("x".repeat(1) == "x")
+  expect("x".repeat(0) == "")
+  expect("x".repeat(-2) == "")
+  expect("".repeat(5) == "")
+  expect("=".repeat(1000).utf8().size() == 1000)
+}

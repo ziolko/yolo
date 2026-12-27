@@ -1,0 +1,41 @@
+// for with while: first the element, then the condition, finally the body
+import std/test.{expect}
+
+test "while stops at the first element that fails" {
+  let xs: Array<Int> = [1, 50, 99, 100, 5]
+  let! seen: Array<Int> = []
+  for let x: Int in xs while x < 100 { seen.append!(x) }
+  expect(seen == [1, 50, 99])
+  let! small: Array<String> = []
+  for let x: Int in [1, 2, 3] while x != 2 { small.append!("x=${x}") }
+  expect(small == ["x=1"])
+}
+
+test "an open range runs while the condition holds" {
+  let! n = Var<Int>(27)
+  let! steps = Var<Int>(0)
+  for _: Int in 0.. while n.get() != 1 {
+    n.update!(v => if v % 2 == 0 {
+      v / 2
+    } else {
+      3 * v + 1
+    })
+    steps.update!(s => s + 1)
+  }
+  expect(steps.get() == 111)
+  let! squares: Array<Int> = []
+  for let i: Int in 0.. while i * i < 30 { squares.append!(i * i) }
+  expect(squares == [0, 1, 4, 9, 16, 25])
+}
+
+test "the condition is checked after the body changes state" {
+  let! done = Var<Bool>(false)
+  let! attempts: Array<String> = []
+  for let attempt: Int in 1..=5 while !done.get() {
+    attempts.append!("attempt ${attempt}")
+    if attempt == 3 {
+      done.set!(true)
+    }
+  }
+  expect(attempts == ["attempt 1", "attempt 2", "attempt 3"])
+}

@@ -1,0 +1,6 @@
+let limit: Int = 3
+
+pub func main() -> Unit {
+  limit = 4
+  print(limit)
+}

@@ -1,0 +1,6 @@
+func save() -> Result<Unit, String> { Ok(()) }
+
+pub func main() -> Unit {
+  save()
+  print(1)
+}

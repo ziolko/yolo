@@ -1,0 +1,17 @@
+trait Sink {
+  func put!(x: Int) -> Unit
+}
+
+struct Keep { n: Int = 0 }
+
+impl Sink for Keep {
+  func put!(x: Int) -> Unit { self.n += x }
+}
+
+func feed(sink!: Sink) -> Unit { sink.put!(1) }
+
+pub func main() -> Unit {
+  let! keep = Keep()
+  feed(keep!)
+  print(keep.n)
+}

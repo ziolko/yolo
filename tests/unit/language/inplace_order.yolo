@@ -1,0 +1,239 @@
+// In-place update and evaluation order: a value computed earlier in the same
+// expression does not see a change made later (M27). A struct read for a call before an
+// argument changes it is an error since M213 (E0365): tests/errors/read_before_change_*.
+import std/test.{expect}
+
+struct Leaf { n: Int = 0 }
+
+impl Leaf {
+  func bump!() -> Int {
+    self.n += 1
+    self.n
+  }
+  func touch!() -> Unit { self.n += 1 }
+}
+
+struct Node { leaf: Leaf = Leaf(), side: Leaf = Leaf(), count: Int = 0 }
+
+impl Node {
+  func bump!() -> Int {
+    self.leaf.bump!()
+    self.count += 1
+    self.count
+  }
+  func tick!() -> Unit {
+    self.leaf.touch!()
+    self.count += 1
+  }
+  func total() -> Int { self.leaf.n * 100 + self.side.n * 10 + self.count }
+  func swap!() -> Unit {
+    let old: Leaf = self.leaf
+    self.leaf = self.side
+    self.side = old
+    self.leaf.touch!()
+  }
+  func reset!() -> Node {
+    let before: Node = self
+    self = Node()
+    before
+  }
+  func twice!() -> Node {
+    self.count += 1
+    self
+  }
+}
+
+struct Holder {
+  node: Node
+  seen: Int
+}
+
+impl Holder {
+  init(start: Int) {
+    let blank: Holder = self
+    self.node = Node()
+    self.seen = start + blank.seen
+    let half: Holder = self
+    self.seen += 1
+    self.node.bump!()
+    self.seen += half.seen + half.node.count
+  }
+}
+
+func bumpLeaf!(l!: Leaf) -> Int { l.bump!() }
+
+func pickLocal(first: Bool) -> Node {
+  let! a = Node()
+  let! b = Node()
+  a.bump!()
+  b.bump!()
+  b.bump!()
+  if first { a } else { b }
+}
+
+func shadowed(o: Option<Node>) -> Node {
+  let! t = Node()
+  t.bump!()
+  match o {
+    Some(let t) => t
+    None => t
+  }
+}
+
+func fromArm(k: Int, given: Node) -> Node {
+  let! made = Node()
+  made.bump!()
+  match k {
+    0 => made
+    1 => given
+    _ => {
+      let! other = Node()
+      other.bump!()
+      other.bump!()
+      other
+    }
+  }
+}
+
+func keepAndReturn(log!: Array<Node>) -> Node {
+  let! n = Node()
+  n.bump!()
+  log.append!(n)
+  n
+}
+
+func cleaned() -> Node {
+  let! n = Node()
+  defer { n.tick!() }
+  match n.count {
+    0 => {
+      defer { n.tick!() }
+      n.bump!()
+      n
+    }
+    _ => n
+  }
+}
+
+test "a comparison takes the left side from before the change" {
+  let! e = Leaf()
+  let wasEqual: Bool = e == {
+    e.bump!()
+    e
+  }
+  expect(!wasEqual)
+  expect(e.n == 1)
+}
+
+test "a copy with a changed field whose value changes the base" {
+  let! base = Node()
+  base.bump!()
+  let copy: Node = Node(...base, count: base.bump!() * 10)
+  expect(copy.total() == 120)
+  expect(base.total() == 202)
+}
+
+test "a name from a pattern and a change in the arm" {
+  let! m = Node()
+  let got: Int = match m {
+    let whole => {
+      m.bump!()
+      m.bump!()
+      whole.total() * 1000 + m.total()
+    }
+  }
+  expect(got == 202)
+  let! holder = Holder(5)
+  let viaField: Int = match holder.node {
+    let inner => {
+      holder.node.bump!()
+      inner.total() * 1000 + holder.node.total()
+    }
+  }
+  expect(viaField == 101202)
+  expect(holder.seen == 11)
+}
+
+// Each line is one expression: its parts are computed left to right.
+test "a ! parameter on a path" {
+  let! p = Node()
+  expect("${bumpLeaf!(p.leaf!)} ${p.total()}" == "1 100")
+  let frozen: Node = p
+  expect("${bumpLeaf!(p.side!)} ${bumpLeaf!(p.side!)} ${p.total()} ${frozen.total()}" == "1 2 120 100")
+  let g: (Leaf!, Leaf) -> Int = (x!, y) => {
+    x.bump!()
+    x.n * 10 + y.n
+  }
+  expect("${g(p.side!, p.side)} ${p.total()} ${frozen.total()}" == "32 130 100")
+}
+
+test "swapping fields and replacing self" {
+  let! s = Node()
+  s.bump!()
+  let sBefore: Node = s
+  s.swap!()
+  s.swap!()
+  expect(s.total() == 211)
+  expect(sBefore.total() == 101)
+  let old: Node = s.reset!()
+  s.bump!()
+  expect(s.total() == 101)
+  expect(old.total() == 211)
+  let! t = Node()
+  let! same: Node = t.twice!()
+  same.bump!()
+  t.bump!()
+  t.bump!()
+  expect(t.total() == 203)
+  expect(same.total() == 102)
+}
+
+test "a function result: a let name, a shadowed name, a match arm, defer" {
+  let! picked: Node = pickLocal(true)
+  picked.bump!()
+  expect(picked.total() == 202)
+  expect(pickLocal(false).total() == 202)
+  let given = Node()
+  let! viaShadow: Node = shadowed(Some(given))
+  viaShadow.bump!()
+  expect(viaShadow.total() == 101)
+  expect(given.total() == 0)
+  expect(shadowed(None).total() == 101)
+  let! arm1: Node = fromArm(1, given)
+  arm1.bump!()
+  let! arm0: Node = fromArm(0, given)
+  arm0.bump!()
+  expect(arm0.total() == 202)
+  expect(arm1.total() == 101)
+  expect(fromArm(2, given).total() == 202)
+  expect(given.total() == 0)
+  let! log: Array<Node> = []
+  let! kept: Node = keepAndReturn(log!)
+  kept.bump!()
+  kept.bump!()
+  expect(kept.total() == 303)
+  expect(log.get(0).total() == 101)
+  expect(cleaned().total() == 101)
+}
+
+test "a closure returns a captured value and a parameter" {
+  let captured = Node()
+  let give: () -> Node = () => captured
+  let! g1: Node = give()
+  g1.bump!()
+  let! g2: Node = give()
+  g2.bump!()
+  g2.bump!()
+  let echo: (Node) -> Node = x => x
+  let! g3: Node = echo(g2)
+  g3.bump!()
+  expect(captured.total() == 0)
+  expect(g1.total() == 101)
+  expect(g2.total() == 202)
+  expect(g3.total() == 303)
+}
+
+test "init copies self to a name during construction" {
+  expect(Holder(5).seen == 11)
+  expect(Holder(1).seen == 3)
+}

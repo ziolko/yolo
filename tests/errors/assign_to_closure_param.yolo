@@ -1,0 +1,7 @@
+pub func main() -> Unit {
+  let items: Array<Int> = [1, 2].map(x => {
+    x += 1
+    x
+  })
+  print(items.size())
+}

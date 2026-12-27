@@ -1,0 +1,14 @@
+// an async closure has no parameters with !; await appears only inside async.
+struct Counter { n: Int = 0 }
+impl Counter {
+  func inc!() -> Unit { self.n += 1 }
+  func get() -> Int { self.n }
+}
+
+pub async func main() -> Unit {
+  let c = spawn Counter()
+  let bad: async (Counter!) -> Unit = async x! => { x.inc!() }
+  let plain: (Int) -> Int = x => x + await c->get()
+  let wrong: async (Int) -> Int = x => "a${x}"
+  print(1)
+}

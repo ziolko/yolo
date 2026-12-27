@@ -1,0 +1,47 @@
+// A test tool for YOLO's sound (M533): Beep asks for the speaker, plays half a
+// second of a 440 Hz tone and says how much of it played.
+import std/grant.{PanelEvent, Clicked, Closed, Speaker}
+import std/ui/item.{el, span}
+import std/audio/base.{pcm16}
+import std/math
+import std/time
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  let! said = "Press Beep."
+  while true {
+    await panel.show(el("div.flex.flex-col.gap-3", [span("button", "Beep").on("beep"), span("div.text-sm", said)]))
+    match await panel.next!() {
+      Clicked("beep") => {
+        said = match await grant.speaker("plays a short tone when you press Beep") {
+          Ok(let speaker) => await beep(speaker)
+          Err(let reason) => "No sound: ${reason}"
+        }
+        print(said)
+      }
+      Closed => return Ok(())
+      _ => {}
+    }
+  }
+  Ok(())
+}
+
+async func beep(speaker: Speaker) -> String {
+  let frames = speaker.rate / 2
+  let! samples: Array<Int> = []
+  for let i in 0..frames {
+    let v = (math.sin(2.0 * math.pi * 440.0 * i.toFloat() / speaker.rate.toFloat()) * 8000.0).toInt()
+    samples.append!(v)
+    samples.append!(v)
+  }
+  if !(await speaker.write(pcm16(samples))) { return "The sound was taken away." }
+  let! played = 0
+  let! tries = 0
+  while played < frames && tries < 100 {
+    await time.sleep(20)
+    played = await speaker.played()
+    tries += 1
+  }
+  speaker.close()
+  "played ${played.min(frames)} frames"
+}

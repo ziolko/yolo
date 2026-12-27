@@ -1,0 +1,19 @@
+struct Counter {
+  count: Int = 0
+}
+
+impl Counter {
+  func inc!() -> Unit { self.count += 1 }
+  func get() -> Int { self.count }
+  func fill!(other!: Counter) -> Unit { other.inc!() }
+  func check() -> Result<Int, String> { Ok(self.count) }
+}
+
+func make() -> Counter { Counter() }
+
+async func read(c: Actor<Counter>) -> Int { await c->get() }
+
+pub async func main() -> Unit {
+  let f: (Actor<Counter>) -> Int = read
+  print(1)
+}

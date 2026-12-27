@@ -1,0 +1,83 @@
+// jit/arm64/divide: a signed division by a constant as a multiply (M484), as LLVM does it.
+//
+// sdiv takes 7 to 10 cycles where a multiply takes 3. For a divisor d >= 2 there is a
+// number M and a shift s with n / d = hi(M * n) >> s, corrected by n when M is negative
+// and plus 1 when n is negative (Hacker's Delight, 2nd ed., figure 10-1; hi is the upper
+// 64 bits of the 128-bit product, smulh). The magic is worked out with unsigned 64-bit
+// arithmetic, written here on Int.
+
+// What gen needs to divide by d: M, s, and whether n is added after the multiply.
+pub struct Magic {
+  pub multiplier: Int
+  pub shift: Int
+  pub addsDividend: Bool
+}
+
+let top: Int = 1 << 63
+
+// Unsigned comparison: a < b as numbers from 0 to 2^64 - 1.
+func below(a: Int, b: Int) -> Bool { (a ^ top) < (b ^ top) }
+
+// Unsigned a / b and a % b, for b > 0, by long division.
+struct Quotient {
+  q: Int
+  r: Int
+}
+
+func divided(a: Int, b: Int) -> Quotient {
+  let! q = 0
+  let! r = 0
+  let! i = 63
+  while i >= 0 {
+    // r < b <= 2^63 - 1, so 2r + 1 fits in 64 unsigned bits.
+    r = (r << 1) | ((a >>> i) & 1)
+    q = q << 1
+    if !below(r, b) {
+      r = r - b
+      q = q | 1
+    }
+    i -= 1
+  }
+  Quotient(q, r)
+}
+
+// The magic for a divisor d, 2 <= d < 2^62.
+pub func magicOf(d: Int) -> Magic {
+  let t = top
+  let anc = t - 1 - divided(t, d).r
+  let! p = 63
+  let first = divided(t, anc)
+  let! q1 = first.q
+  let! r1 = first.r
+  let second = divided(t, d)
+  let! q2 = second.q
+  let! r2 = second.r
+  let! going = true
+  while going {
+    p += 1
+    q1 = q1 << 1
+    r1 = r1 << 1
+    if !below(r1, anc) {
+      q1 += 1
+      r1 -= anc
+    }
+    q2 = q2 << 1
+    r2 = r2 << 1
+    if !below(r2, d) {
+      q2 += 1
+      r2 -= d
+    }
+    let delta = d - r2
+    going = below(q1, delta) || (q1 == delta && r1 == 0)
+  }
+  let m = q2 + 1
+  Magic(m, p - 64, m < 0)
+}
+
+// log2 of d when d is a power of two (and > 1); -1 if not.
+pub func powerOf(d: Int) -> Int {
+  if d < 2 || d & (d - 1) != 0 { return 0 - 1 }
+  let! k = 0
+  while (1 << k) != d { k += 1 }
+  k
+}

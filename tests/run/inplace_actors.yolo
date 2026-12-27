@@ -1,0 +1,146 @@
+// In-place update and actors: state, message arguments, results, tasks, failures (M27).
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+struct Part { n: Int = 0 }
+
+impl Part {
+  func bump!() -> Unit { self.n += 1 }
+  func add!(k: Int) -> Unit { self.n += k }
+  async func work!(src: Actor<Store>) -> Int {
+    self.n += 1
+    let got: Int = await src->total()
+    self.n += got
+    self.n
+  }
+}
+
+struct Store { part: Part = Part(), kept: Array<Part> = [], sum: Int = 0 }
+
+impl Store {
+  func total() -> Int { self.part.n * 100 + self.sum }
+  func peek() -> Part { self.part }
+  func bump!() -> Int {
+    self.part.bump!()
+    self.sum += 1
+    self.total()
+  }
+  func keep!(p: Part) -> Int {
+    self.kept.append!(p)
+    self.part = p
+    self.part.bump!()
+    self.kept.size()
+  }
+  func keptAt(i: Int) -> Int { self.kept.get(i).n }
+
+  // Change of a nested field, then a failure: the actor fails (M323).
+  func breakNested!() -> Int {
+    self.part.add!(1000)
+    self.sum += 1000
+    self.kept.append!(Part())
+    panic("failure after changes")
+  }
+
+  async func breakLate!(other: Actor<Store>) -> Int {
+    self.part.add!(10)
+    let seen: Int = await other->total()
+    self.part.add!(5000)
+    self.sum += seen
+    panic("failure after await")
+  }
+
+  async func nested!(other: Actor<Store>) -> Int {
+    self.part.bump!()
+    let a: Int = await self.inner!(other)
+    self.part.bump!()
+    a + self.part.n
+  }
+
+  async func inner!(other: Actor<Store>) -> Int {
+    self.part.add!(10)
+    let got: Int = await other->total()
+    self.part.add!(10)
+    got
+  }
+
+  func give(to: Actor<Store>) -> Future<Int> { to->keep!(self.part) }
+}
+
+async func slow(p: Part, src: Actor<Store>) -> Int {
+  let before: Int = await src->total()
+  let! mine: Part = p
+  mine.add!(before)
+  mine.n
+}
+
+pub async func main() -> Unit {
+  // 1. spawn from a value: the actor and the name live separately
+  let! seed = Store()
+  let s1: Int = seed.bump!()
+  let a: Actor<Store> = spawn seed
+  let s2: Int = seed.bump!()
+  print("1: ${s1} ${s2} ${await a->total()} ${await a->bump!()} ${seed.total()}")
+
+  // 2. message argument changed after sending, before running
+  let! p = Part()
+  p.add!(7)
+  let sent: Future<Int> = a->keep!(p)
+  p.add!(100)
+  let size: Int = await sent
+  print("2: ${size} ${await a->keptAt(0)} ${await a->total()} ${p.n}")
+
+  // 3. result from the actor changed at the caller
+  let! out: Part = await a->peek()
+  out.add!(50)
+  print("3: ${out.n} ${await a->total()}")
+
+  // 4. failure after nested changes: the actor fails for good, the one it waited for does not
+  let x = spawn Store()
+  let broken: Result<Int, String> = await x->breakNested!().recover()
+  let dead: Result<Int, String> = await x->total().recover()
+  print("4: ${isFailure(broken)} ${isFailure(dead)}")
+  let b = spawn Store()
+  let y = spawn Store()
+  let late: Result<Int, String> = await y->breakLate!(b).recover()
+  let gone: Result<Int, String> = await y->total().recover()
+  print("4: ${isFailure(late)} ${isFailure(gone)} ${await b->total()} ${await a->total()}")
+
+  // 5. async method on a plain value with an alias
+  let! local = Part()
+  let alias: Part = local
+  let worked: Int = await local.work!(b)
+  let after: Part = local
+  local.bump!()
+  print("5: ${worked} ${local.n} ${alias.n} ${after.n}")
+
+  // 6. await self.m!() with changes before and after
+  let c = spawn Store()
+  print("6: ${await c->nested!(b)} ${await c->total()}")
+
+  // 7. a task and an async closure get the value from the moment of the call
+  let! arg = Part()
+  arg.add!(3)
+  let pending: Future<Int> = slow(arg, b)
+  arg.add!(40)
+  let frozen: Part = arg
+  let later: async (Int) -> Int = async k => frozen.n + k + await b->total()
+  arg.add!(500)
+  print("7: ${await pending} ${await later(1)} ${arg.n}")
+
+  // 8. the same future for two waiters
+  let shared: Future<Part> = a->peek()
+  let! one: Part = await shared
+  let! two: Part = await shared
+  one.add!(1)
+  two.add!(2)
+  print("8: ${one.n} ${two.n} ${await a->total()}")
+
+  // 9. an actor gives part of its state to another actor
+  let moved: Int = await a->give(c)
+  print("9: ${moved} ${await a->total()} ${await c->total()} ${await c->keptAt(0)}")
+}

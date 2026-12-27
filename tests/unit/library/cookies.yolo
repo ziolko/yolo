@@ -1,0 +1,84 @@
+// std/cookies: a cookie jar, its Cookie header and its cookies.txt text.
+import std/cookies
+import std/test.{expect}
+
+let now: Int = 1000000
+
+func filled() -> cookies.Jar {
+  let! jar = cookies.newJar()
+  jar.store!("https://app.example.com/account/login", "id=7; Path=/; HttpOnly; Secure", now)
+  jar.store!("https://app.example.com/account/login", "theme=dark", now)
+  jar.store!("https://app.example.com/account/login", "wide=1; Domain=.example.com; Path=/; Max-Age=60", now)
+  jar.store!("https://app.example.com/account/login", "other=1; Domain=else.org", now)
+  jar.store!("https://app.example.com/account/login", "no pair here", now)
+  jar
+}
+
+func kept() -> cookies.Jar {
+  let! jar = cookies.newJar()
+  jar.store!("https://app.example.com/a/b", "session=1", now)
+  jar.store!("https://app.example.com/a/b", "id=7; Path=/; Max-Age=3600; Secure; HttpOnly", now)
+  jar.store!("https://app.example.com/a/b", "wide=yes; Domain=example.com; Path=/; Max-Age=60", now)
+  jar
+}
+
+test "the header goes by path, scheme and domain" {
+  let jar = filled()
+  // The page's directory.
+  expect(jar.header("https://app.example.com/account/settings", now) == Some("theme=dark; id=7; wide=1"))
+  // Elsewhere on the site.
+  expect(jar.header("https://app.example.com/", now) == Some("id=7; wide=1"))
+  // A path that only starts alike.
+  expect(jar.header("https://app.example.com/accounting", now) == Some("id=7; wide=1"))
+  // Without https.
+  expect(jar.header("http://app.example.com/account/x", now) == Some("theme=dark; wide=1"))
+  // Another host of the domain.
+  expect(jar.header("https://www.example.com/", now) == Some("wide=1"))
+  // Another site.
+  expect(jar.header("https://else.org/", now) == None)
+}
+
+test "scripts do not see http only cookies" {
+  expect(filled().header("https://app.example.com/account/x", now, scripts: true) == Some("theme=dark; wide=1"))
+}
+
+test "a cookie ends after max age" {
+  expect(filled().header("https://www.example.com/", now + 60000) == None)
+}
+
+test "a cookie gets a new value and is taken away" {
+  let! jar = filled()
+  jar.store!("https://app.example.com/x", "id=8; Path=/", now)
+  expect(jar.header("https://app.example.com/", now) == Some("wide=1; id=8"))
+  jar.store!("https://app.example.com/x", "id=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT", now)
+  expect(jar.header("https://app.example.com/", now) == Some("wide=1"))
+}
+
+test "write gives the lasting cookies as cookies.txt" {
+  let text = cookies.write(kept(), now)
+  let shown = text.replace("\t", " | ")
+  expect(shown == [
+    "# Netscape HTTP Cookie File",
+    "#HttpOnly_app.example.com | FALSE | / | TRUE | 4600 | id | 7",
+    ".example.com | TRUE | / | FALSE | 1060 | wide | yes\n",
+  ].join("\n"))
+}
+
+test "read gives back the jar" {
+  let text = cookies.write(kept(), now)
+  let back = cookies.read(text, now)
+  expect(back.header("https://app.example.com/", now) == Some("id=7; wide=yes"))
+  expect(back.header("https://app.example.com/", now, scripts: true) == Some("wide=yes"))
+  expect(back.header("https://www.example.com/", now) == Some("wide=yes"))
+  expect(cookies.write(back, now) == text)
+  // Two minutes later the short cookie is gone.
+  expect(cookies.write(cookies.read(text, now + 120000), now + 120000).lines().size() == 2)
+  expect(cookies.read("hello\nthere", now).cookies.size() == 0)
+}
+
+test "dates of expires" {
+  expect(cookies.date("Wed, 21 Oct 2026 07:28:00 GMT") == Some(1792567680000))
+  expect(cookies.date("Wed, 21-Oct-26 07:28:00 GMT") == Some(1792567680000))
+  expect(cookies.date("Thu, 29 Feb 2024 00:00:00 GMT") == Some(1709164800000))
+  expect(cookies.date("soon") == None)
+}

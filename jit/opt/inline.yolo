@@ -1,0 +1,275 @@
+// jit/opt/inline: small functions put into their callers (M479).
+//
+// A call of a small function (or one emit marks alwaysinline) is replaced by the callee's
+// blocks: its parameters become the arguments, its returns jumps to the rest of the
+// caller's block, where a phi takes the result. A failing call in the callee fails the
+// caller, as the call did; at an invoke (or a call with an unwind block) it goes to the
+// unwind block instead: it stays in the middle of its block, with that block to go to
+// when it fails, and the unwind block's phis take from each block that may go there what
+// they took from the call's. Callees inlined into a body are candidates in the next
+// round, up to a few rounds and a size limit.
+import jit/ll/ir.{Ty, TVoid, Val, VLocal, VSym, Op, Inst, ICall, IPhi, IBr, ICondBr, IRet, IResume, IAlloca, Block, Func}
+import jit/opt/cfg.{mapOperands, deep, defined, withDefined, successors}
+import jit/opt/common.{inLoops}
+
+let smallSize: Int = 60
+// Callees up to this size are inlined where the call is in a loop (M494).
+let loopSize: Int = 200
+let grownSize: Int = 20000
+let rounds: Int = 6
+
+pub func sizeOf(f: Func) -> Int {
+  let! n = 0
+  for let b in f.blocks { n += b.insts.size() }
+  n
+}
+
+// Whether g, as emit wrote it, may be small enough once its locals are values: most of a
+// small function's instructions are allocas, and the stores and loads of them.
+pub func mayInline(g: Func) -> Bool { g.hint != 1 && (g.hint == 2 || sizeOf(g) <= loopSize * 4) }
+
+// Whether g, as values (jit/opt/ssa), may be put into a caller.
+pub func inlinable(g: Func) -> Bool {
+  if g.hint == 1 { return false }
+  if g.hint != 2 && sizeOf(g) > loopSize { return false }
+  for let b in g.blocks {
+    for let inst in b.insts {
+      match inst {
+        ICall(_, _, VSym(let name), _, _, _) when name == g.name => return false
+        _ => {}
+      }
+    }
+  }
+  true
+}
+
+func callsAnything(g: Func) -> Bool {
+  for let b in g.blocks {
+    for let inst in b.insts {
+      match inst {
+        ICall(_, _, VSym(let name), _, _, _) when name.startsWith("llvm.") => {}
+        ICall(_, _, _, _, _, _) => return true
+        _ => {}
+      }
+    }
+  }
+  false
+}
+
+pub func inlineAll(f: Func, bodies: Map<String, Func>) -> Func {
+  let! now = f
+  let! going = true
+  let! round = 0
+  while going && round < rounds {
+    let next = inlineRound(now, bodies, false)
+    going = next.values != now.values && sizeOf(next) <= grownSize
+    now = next
+    round += 1
+  }
+  // Then what emit marks alwaysinline, past the limits (M496): the small accessors the
+  // callees of the last rounds brought (a heap's shape of an object) are calls no more.
+  let! more = 0
+  going = true
+  while going && more < rounds {
+    let next = inlineRound(now, bodies, true)
+    going = next.values != now.values
+    now = next
+    more += 1
+  }
+  now
+}
+
+// One pass over the blocks: the first call to inline in each block (and in the rest of it,
+// once that is a block of its own).
+func inlineRound(f: Func, bodies: Map<String, Func>, alwaysOnly: Bool) -> Func {
+  let! now = f
+  // Which blocks are in loops, worked out at the first call that needs it; blocks made
+  // in this round count as not.
+  let! loops: Array<Bool> = []
+  let! known = false
+  let! b = 0
+  while b < now.blocks.size() {
+    let insts = now.blocks.get(b).insts
+    let! site = -1
+    for let i in 0..insts.size() {
+      if site < 0 {
+        match insts.get(i) {
+          ICall(_, _, VSym(let name), _, _, _) when name != now.name => match bodies.find(name) {
+            Some(let g) when g.params.size() == argCount(insts.get(i)) && (!alwaysOnly || g.hint == 2) => {
+              if g.hint == 2 || sizeOf(g) <= smallSize {
+                site = i
+              } else {
+                if !known {
+                  loops = inLoops(now)
+                  known = true
+                }
+                if b < loops.size() && loops.get(b) { site = i }
+              }
+            }
+            _ => {}
+          }
+          _ => {}
+        }
+      }
+    }
+    if site >= 0 && (alwaysOnly || sizeOf(now) < grownSize) {
+      let g = match insts.get(site) {
+        ICall(_, _, VSym(let name), _, _, _) => bodies.get(name, default: now)
+        _ => now
+      }
+      now = inlineAt(now, b, site, g)
+    }
+    b += 1
+  }
+  now
+}
+
+func argCount(inst: Inst) -> Int {
+  match inst {
+    ICall(_, _, _, let args, _, _) => args.size()
+    _ => -1
+  }
+}
+
+// The callee's values as the caller's: its parameters the arguments, the rest after the caller's.
+struct Renamer {
+  args: Array<Op>
+  base: Int
+}
+
+impl Renamer {
+  func value(v: Val) -> Val {
+    match v {
+      VLocal(let k) => if k < self.args.size() { self.args.get(k).v } else { VLocal(self.base + k) }
+      _ => v
+    }
+  }
+}
+
+struct Site {
+  dst: Int
+  ty: Ty
+  args: Array<Op>
+  normal: Int
+  unwind: Int
+}
+
+func siteOf(inst: Inst) -> Site {
+  match inst {
+    ICall(let d, let t, _, let a, let n, let u) => Site(d, t, a, n, u)
+    _ => Site(-1, TVoid, [], -1, -1)
+  }
+}
+
+func inlineAt(f: Func, b: Int, i: Int, g: Func) -> Func {
+  let base = f.values
+  let post = f.blocks.size()
+  let first = post + 1
+  let insts = f.blocks.get(b).insts
+  let site = siteOf(insts.get(i))
+  let dst = site.dst
+  let ty = site.ty
+  let normal = site.normal
+  let unwind = site.unwind
+  let names = Renamer(site.args, base)
+  let! returns: Array<Val> = []
+  let! froms: Array<Int> = []
+  let! blocks = f.blocks
+  // The caller's block up to the call, then the callee's entry.
+  blocks.set!(b, Block(f.blocks.get(b).name, insts.slice(0, i).append(IBr(first))))
+  // The rest: the result, then what came after the call (an invoke: on to its normal block).
+  let rest = if normal >= 0 { [IBr(normal)] } else { insts.slice(i + 1, insts.size()) }
+  blocks.append!(Block("${f.blocks.get(b).name}.after", rest))
+  for let one in g.blocks.enumerate() {
+    let! out: Array<Inst> = []
+    for let inst in one.item.insts {
+      match inst {
+        IRet(let v) => {
+          returns.append!(deep(v.v, x => names.value(x)))
+          froms.append!(first + one.index)
+          out.append!(IBr(post))
+        }
+        // The callee's failure, after its cleanups: the caller's (at an invoke, its unwind
+        // block; at a call, as the call would have failed: resume).
+        IResume when unwind >= 0 => out.append!(IBr(unwind))
+        _ => out.append!(unwindingTo(renumbered(mapOperands(inst, v => names.value(v)), base, first), unwind))
+      }
+    }
+    blocks.append!(Block("${g.name}.${one.item.name}", out))
+  }
+  if dst >= 0 && !(ty == TVoid) {
+    let after = blocks.get(post)
+    blocks.set!(post, Block(after.name, [IPhi(dst, ty, returns, froms)].concat(after.insts)))
+  }
+  // The blocks the caller's block went to are now reached from the rest of it; the
+  // unwind block from each of the caller's and callee's blocks that may fail into it.
+  let into = if unwind >= 0 { [b, post].concat(Array.generate(g.blocks.size(), k => first + k)).filter(k => failsInto(blocks.get(k), unwind)) } else { [] }
+  // Only the blocks the caller's block went to can have phis naming it.
+  let targets = successors(f.blocks.get(b))
+  let! fixed = blocks
+  for let t in targets {
+    let one = Indexed(t, blocks.get(t))
+    let gone = one.index == unwind
+    fixed.set!(t, Block(one.item.name, one.item.insts.map(inst => match inst {
+      IPhi(let d, let t, let vals, let fs) when one.index < post => {
+        if gone {
+          let! vs: Array<Val> = []
+          let! from: Array<Int> = []
+          for let k in 0..fs.size() {
+            if fs.get(k) == b {
+              for let x in into {
+                vs.append!(vals.get(k))
+                from.append!(x)
+              }
+            } else {
+              vs.append!(vals.get(k))
+              from.append!(fs.get(k))
+            }
+          }
+          IPhi(d, t, vs, from)
+        } else {
+          IPhi(d, t, vals, fs.map(x => if x == b { post } else { x }))
+        }
+      }
+      _ => inst
+    })))
+  }
+  Func(...f, blocks: fixed, values: base + g.values, types: f.types.concat(g.types))
+}
+
+// A call of the callee that may fail, when the callee was called with an unwind block:
+// a call that goes there when it fails.
+func unwindingTo(inst: Inst, unwind: Int) -> Inst {
+  if unwind < 0 { return inst }
+  match inst {
+    ICall(_, _, VSym(let name), _, _, _) when name.startsWith("llvm.") => inst
+    ICall(let d, let t, let callee, let args, -1, -1) => ICall(d, t, callee, args, 0 - 1, unwind)
+    _ => inst
+  }
+}
+
+// Whether a block may go to the unwind block: by a call in it, or by the jump a callee's
+// resume became.
+func failsInto(b: Block, unwind: Int) -> Bool {
+  b.insts.any(inst => match inst {
+    ICall(_, _, _, _, let n, let u) => u == unwind
+    IBr(let t) => t == unwind
+    _ => false
+  })
+}
+
+// A callee's instruction with its values and blocks numbered as in the caller.
+func renumbered(inst: Inst, base: Int, first: Int) -> Inst {
+  match inst {
+    IPhi(let d, let t, let vals, let froms) => IPhi(base + d, t, vals, froms.map(x => first + x))
+    IBr(let to) => IBr(first + to)
+    ICondBr(let c, let yes, let no) => ICondBr(c, first + yes, first + no)
+    ICall(let d, let t, let callee, let args, let n, let u) => ICall(if d >= 0 { base + d } else { d }, t, callee, args, if n >= 0 { first + n } else { n }, if u >= 0 { first + u } else { u })
+    _ => withDst(inst, base)
+  }
+}
+
+func withDst(inst: Inst, base: Int) -> Inst {
+  let d = defined(inst)
+  if d < 0 { inst } else { withDefined(inst, base + d) }
+}

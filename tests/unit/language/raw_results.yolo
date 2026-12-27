@@ -1,0 +1,225 @@
+// An Option/Result result returns from a function without a heap object (M86). The behavior
+// must be the same as with an object: the test goes through every path by which
+// such a result is created and received.
+import std/test.{expect}
+
+enum Problem { Parse(String), Range(Int) }
+
+struct Reader { data: Array<Int>, at: Int }
+
+impl Reader {
+  // Method with !: after the result, the new self comes back too.
+  func next!() -> Result<Int, String> {
+    match {
+      when self.at >= self.data.size() => Err("end after ${self.at}")
+      _ => {
+        self.at += 1
+        Ok(self.data.get(self.at - 1))
+      }
+    }
+  }
+
+  // ? on a call and a result built directly.
+  func pair!() -> Result<Int, String> {
+    let a = self.next!()?
+    let b = self.next!()?
+    Ok(a * 100 + b)
+  }
+
+  // A call in result position: the result passes on without an object.
+  func again!() -> Result<Int, String> { self.pair!() }
+
+  func peek() -> Option<Int> { self.data.at(self.at) }
+
+  func left() -> Option<String> {
+    if self.at < self.data.size() { Some("left ${self.data.size() - self.at}") } else { None }
+  }
+}
+
+// A parameter with ! and a result without a field (Unit).
+func skip(r!: Reader, count: Int) -> Result<Unit, String> {
+  for _ in 0..count { r.next!()? }
+  Ok(())
+}
+
+// match in result position, with a variant in every arm.
+func classify(n: Int) -> Result<String, Problem> {
+  match n {
+    0 => Err(Parse("zero"))
+    1 => Ok("one")
+    _ when n < 0 => Err(Range(n))
+    _ => Ok("large: ${n}")
+  }
+}
+
+// An error of another type: ? wraps it in a variant (M78).
+func parsed(text: String) -> Result<Int, String> {
+  match text.toInt() {
+    Some(let n) => Ok(n)
+    None => Err("not a number: ${text}")
+  }
+}
+
+func checked(text: String) -> Result<String, Problem> {
+  let n = parsed(text)?
+  classify(n)
+}
+
+// A result from a variable and from a value held in a struct: the object already exists.
+struct Kept { saved: Result<Int, String> }
+
+func fromVariable(flag: Bool) -> Result<Int, String> {
+  let found: Result<Int, String> = if flag { Ok(7) } else { Err("flag") }
+  found
+}
+
+func fromField(kept: Kept) -> Result<Int, String> { kept.saved }
+
+// Option with ?.
+func firstTwo(r: Reader) -> Option<Int> {
+  let a = r.peek()?
+  let b = r.data.at(r.at + 1)?
+  Some(a + b)
+}
+
+// defer in a function with such a result.
+func guarded(r!: Reader, log!: Array<String>) -> Result<Int, String> {
+  defer { log.append!("cleanup after ${r.at}") }
+  let a = r.next!()?
+  let b = r.next!()?
+  Ok(a + b)
+}
+
+// A generic function.
+func orElse<T>(first: Option<T>, second: T) -> Option<T> {
+  match first {
+    Some(_) => first
+    None => Some(second)
+  }
+}
+
+func describe(found: Result<Int, String>) -> String {
+  match found {
+    Ok(let n) => "Ok(${n})"
+    Err(let text) => "Err(${text})"
+  }
+}
+
+func problem(p: Problem) -> String {
+  match p {
+    Parse(let text) => "Parse(${text})"
+    Range(let n) => "Range(${n})"
+  }
+}
+
+trait Source { func take!() -> Result<Int, String> }
+
+impl Source for Reader {
+  func take!() -> Result<Int, String> { self.next!() }
+}
+
+func drain(source!: Source) -> Int {
+  let! total = 0
+  let! going = true
+  while going {
+    match source.take!() {
+      Ok(let n) => { total += n }
+      Err(_) => { going = false }
+    }
+  }
+  total
+}
+
+test "methods with ! returning results, ? and a call in result position" {
+  let! r = Reader([1, 2, 3, 4, 5], 0)
+  expect(describe(r.pair!()) == "Ok(102)")
+  expect(describe(r.again!()) == "Ok(304)")
+  expect(describe(r.pair!()) == "Err(end after 5)")
+  expect(r.at == 5)
+}
+
+// match directly on a call: variants, nested patterns, alternatives, guards.
+test "match directly on a call" {
+  let! q = Reader([10, 20, 30], 0)
+  let! got: Array<String> = []
+  match q.next!() {
+    Ok(10) => got.append!("ten")
+    Ok(let n) => got.append!("other ${n}")
+    Err(let text) => got.append!(text)
+  }
+  match q.next!() {
+    Ok(let n) when n > 100 => got.append!("large")
+    Ok(_) | Err(_) when q.at == 99 => got.append!("never")
+    Ok(let n) => got.append!("plain ${n}")
+    Err(let text) => got.append!(text)
+  }
+  match q.peek(), q.left() {
+    Some(let n), Some(let text) => got.append!("${n}, ${text}")
+    _, _ => got.append!("empty")
+  }
+  match skip(q!, 5) {
+    Ok(_) => got.append!("skipped")
+    Err(let text) => got.append!("skip: ${text}, at ${q.at}")
+  }
+  match q.left() {
+    Some(let text) => got.append!(text)
+    None => got.append!("nothing left")
+  }
+  expect(got == ["ten", "plain 20", "30, left 1", "skip: end after 3, at 3", "nothing left"])
+}
+
+test "match in result position and ? wrapping another error" {
+  let got = ["1", "0", "-4", "12", "x"].map(text => match checked(text) {
+    Ok(let found) => found
+    Err(let p) => problem(p)
+  })
+  expect(got == ["one", "Parse(zero)", "Range(-4)", "large: 12", "Parse(not a number: x)"])
+}
+
+test "a result from a variable and from a field" {
+  expect(describe(fromVariable(true)) == "Ok(7)")
+  expect(describe(fromVariable(false)) == "Err(flag)")
+  expect(describe(fromField(Kept(Ok(3)))) == "Ok(3)")
+  expect(describe(fromField(Kept(Err("field")))) == "Err(field)")
+}
+
+test "option with ?" {
+  expect(firstTwo(Reader([4, 5], 0)) == Some(9))
+  expect(firstTwo(Reader([4, 5], 1)) == None)
+  expect(firstTwo(Reader([4, 5], 2)) == None)
+}
+
+test "defer in a function returning a result" {
+  let! log: Array<String> = []
+  let! g = Reader([8, 9], 0)
+  expect(describe(guarded(g!, log!)) == "Ok(17)")
+  expect(describe(guarded(g!, log!)) == "Err(end after 2)")
+  expect(log == ["cleanup after 2", "cleanup after 2"])
+}
+
+test "a generic function returning an option" {
+  expect(orElse(Some("a"), "b") == Some("a"))
+  expect(orElse(None, "b") == Some("b"))
+}
+
+// A function as a value and a trait object method: the result is then an object.
+test "a function value and a trait object method" {
+  let f: (String) -> Result<Int, String> = parsed
+  expect(["5", "five"].map<String>(text => describe(f(text))) == ["Ok(5)", "Err(not a number: five)"])
+  expect(["7", "y"].map<Result<Int, String>>(parsed).map<String>(describe) == ["Ok(7)", "Err(not a number: y)"])
+  let! source: Source = Reader([1, 2, 3, 4], 0)
+  expect(drain(source!) == 10)
+}
+
+// Many calls: a field holding a reference must neither leak nor disappear too early.
+test "many calls" {
+  let! total = 0
+  for let i in 0..20000 {
+    match checked("${i % 7 - 1}") {
+      Ok(let found) => { total += found.utf8().size() }
+      Err(Parse(let text)) => { total += text.utf8().size() }
+      Err(Range(let n)) => { total += n }
+    }
+  }
+  expect(total == 108565)
+}

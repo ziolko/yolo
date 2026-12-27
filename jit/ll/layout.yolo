@@ -1,0 +1,83 @@
+// jit/ll/layout: how values of LLVM types lie in memory on arm64 (M476), as LLVM lays
+// them out for aarch64-apple-darwin: each type aligned to its size (i1 a byte), a struct's
+// fields each at its alignment unless it is packed, a struct as aligned as its most
+// aligned field and its size a multiple of that.
+import jit/ll/ir.{Ty, TVoid, TInt, TDouble, TPtr, TStruct, TArr}
+
+pub func sizeOf(t: Ty) -> Int {
+  match t {
+    TVoid => 0
+    TInt(let bits) => if bits <= 8 { 1 } else { bits / 8 }
+    TDouble | TPtr => 8
+    TArr(let n, let item) => n * sizeOf(item)
+    TStruct(let fields, let packed) => {
+      let! at = 0
+      for let f in fields {
+        if !packed { at = aligned(at, alignOf(f)) }
+        at += sizeOf(f)
+      }
+      if packed { at } else { aligned(at, alignOf(t)) }
+    }
+  }
+}
+
+pub func alignOf(t: Ty) -> Int {
+  match t {
+    TVoid => 1
+    TInt(let bits) => if bits <= 8 { 1 } else { bits / 8 }
+    TDouble | TPtr => 8
+    TArr(_, let item) => alignOf(item)
+    TStruct(let fields, let packed) => {
+      if packed { return 1 }
+      let! most = 1
+      for let f in fields { most = most.max(alignOf(f)) }
+      most
+    }
+  }
+}
+
+pub func aligned(at: Int, to: Int) -> Int { (at + to - 1) / to * to }
+
+// Where field i of a struct (or element i of an array) starts.
+pub func offsetOf(t: Ty, i: Int) -> Int {
+  match t {
+    TStruct(let fields, let packed) => {
+      let! at = 0
+      for let k in 0..i {
+        if !packed { at = aligned(at, alignOf(fields.get(k))) }
+        at += sizeOf(fields.get(k))
+      }
+      if packed { at } else { aligned(at, alignOf(fields.get(i))) }
+    }
+    TArr(_, let item) => i * sizeOf(item)
+    _ => 0
+  }
+}
+
+// The offset and type of what a path of indexes reaches in an aggregate.
+pub struct Place {
+  pub offset: Int
+  pub ty: Ty
+}
+
+pub func placeOf(t: Ty, path: Array<Int>) -> Place {
+  let! at = 0
+  let! ty = t
+  for let i in path {
+    at += offsetOf(ty, i)
+    ty = match ty {
+      TStruct(let fields, _) => fields.get(i)
+      TArr(_, let item) => item
+      _ => ty
+    }
+  }
+  Place(at, ty)
+}
+
+// Whether a value of the type is one register's worth: a number or an address.
+pub func isScalar(t: Ty) -> Bool {
+  match t {
+    TInt(_) | TDouble | TPtr => true
+    _ => false
+  }
+}

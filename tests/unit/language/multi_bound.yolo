@@ -1,0 +1,101 @@
+// Several bounds on one type parameter (M102): T: A + B.
+import std/test.{expect}
+
+enum Size {
+  Small
+  Big
+}
+
+impl Ord for Size {
+  func compare(other: Size) -> Ordering {
+    match self, other {
+      Small, Big => Less
+      Big, Small => Greater
+      _, _ => Equal
+    }
+  }
+}
+
+impl ToString for Size {
+  func toString() -> String {
+    match self {
+      Small => "small"
+      Big => "big"
+    }
+  }
+}
+
+trait Named {
+  func name() -> String
+}
+
+trait Scored {
+  func score() -> Int
+
+  static func zero() -> Self
+}
+
+struct Player {
+  nick: String
+  points: Int
+}
+
+impl Named for Player {
+  func name() -> String { self.nick }
+}
+
+impl Scored for Player {
+  func score() -> Int { self.points }
+
+  static func zero() -> Player { Player("nobody", 0) }
+}
+
+// Ordering and equality at once.
+func position<T: Ord + Eq>(xs: Array<T>, x: T) -> Option<Int> { xs.sorted().indexWhere(one => one == x) }
+
+// Methods from two traits and a static function from the second.
+func best<T: Named + Scored>(xs: Array<T>) -> String {
+  let! top = T.zero()
+  for let x in xs {
+    if x.score() > top.score() { top = x }
+  }
+  "${top.name()} ${top.score()}"
+}
+
+func describe<T: ToString + Eq + Ord>(a: T, b: T) -> String {
+  let order = match a.compare(b) {
+    Less => "<"
+    Equal => "="
+    Greater => ">"
+  }
+  "${a} ${order} ${b}, equal: ${a == b}"
+}
+
+struct Pair<T> {
+  left: T
+  right: T
+}
+
+impl<T: Eq + ToString> Pair<T> {
+  func show() -> String { if self.left == self.right { "twice ${self.left}" } else { "${self.left} and ${self.right}" } }
+}
+
+test "ord and eq bounds together" {
+  expect(position([3, 1, 2], 2) == Some(1))
+  expect(position(["b", "a"], "c") == None)
+  expect(position([Big, Small], Big) == Some(1))
+}
+
+test "methods and a static function from two traits" {
+  expect(best([Player("ala", 3), Player("ola", 7)]) == "ola 7")
+}
+
+test "three bounds on one parameter" {
+  expect(describe(1, 2) == "1 < 2, equal: false")
+  expect(describe(Big, Big) == "big = big, equal: true")
+}
+
+test "two bounds on an impl" {
+  expect(Pair("a", "a").show() == "twice a")
+  expect(Pair(1, 2).show() == "1 and 2")
+}

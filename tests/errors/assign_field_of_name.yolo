@@ -1,0 +1,7 @@
+// A field is changed only by a method with ! of its own type; assigning through a name is an error
+// with a hint on what to do.
+struct Reader { at: Int = 0 }
+
+func skip(r!: Reader) -> Unit {
+  r.at += 1
+}

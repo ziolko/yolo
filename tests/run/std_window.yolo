@@ -1,0 +1,92 @@
+// std/window: events from the runtime's numbers, pictures as bytes. (A real window is
+// checked by hand: a test must not put one on the screen.)
+import std/window.{Event, Pressed, MouseDown, MouseUp, MouseMoved, MouseLeft, Scrolled, Resized, Visible, Closed, decode}
+import std/term.{Key, Character}
+import std/keys.{KeyDown, KeyUp, MovedBy, MouseFreed}
+
+func name(key: Key) -> String {
+  let code = match key.code {
+    Character(let c) => "'${c}'"
+    term.F(let n) => "F${n}"
+    term.Enter => "Enter", term.Up => "Up", term.PageDown => "PageDown", term.Esc => "Esc"
+    _ => "other"
+  }
+  "${if key.command { "Cmd-" } else { "" }}${if key.ctrl { "Ctrl-" } else { "" }}${if key.alt { "Alt-" } else { "" }}${if key.shift { "Shift-" } else { "" }}${code}"
+}
+
+func show(event: Option<Event>) -> String {
+  match event {
+    None => "nothing"
+    Some(Pressed(let key)) => name(key)
+    Some(MouseDown(let button, let at)) => "down ${button == window.LeftButton} ${at.x},${at.y}"
+    Some(MouseUp(let button, let at)) => "up ${button == window.RightButton} ${at.x},${at.y}"
+    Some(Scrolled(let by, let at)) => "scrolled ${by.x},${by.y} at ${at.x},${at.y}"
+    Some(Resized(let size)) => "resized ${size.width}x${size.height}"
+    Some(Closed) => "closed"
+    Some(MouseMoved(let at)) => "moved ${at.x},${at.y}"
+    Some(MouseLeft) => "left"
+    Some(Visible(let now)) => "visible ${now}"
+    Some(window.Raw(KeyDown(let k))) => "down ${k.name} ${k.place}${if k.shift { " shift" } else { "" }}${if k.command { " command" } else { "" }}"
+    Some(window.Raw(KeyUp(let k))) => "up ${k.name} ${k.place}"
+    Some(window.Raw(MovedBy(let right, let down))) => "moved by ${right}, ${down}"
+    Some(window.Raw(MouseFreed)) => "mouse freed"
+    Some(window.KeysGone) => "keys gone"
+    Some(window.Ticked(let time)) => "ticked ${time}"
+  }
+}
+
+let key: Int = 1 << 56
+
+func numbers(bytes: Bytes) -> String {
+  let! out: Array<String> = []
+  for let at in 0..bytes.size() { out.append!(bytes.get(at).toInt().toString()) }
+  out.join(" ")
+}
+
+pub func main() -> Unit {
+  // Keys held (M608): down or up, the key's USB number, then as a key pressed.
+  let stroke: (Int, Int, Int) -> Int = (down, usage, word) => (10 << 56) | (down << 44) | (usage << 36) | word
+  print(show(decode(stroke(1, 26, 119))))
+  print(show(decode(stroke(0, 26, 119))))
+  print(show(decode(stroke(1, 26, (1 << 32) | 87))))
+  print(show(decode(stroke(1, 80, 7 << 21))))
+  print(show(decode(stroke(1, 225, 1 << 32))))
+  print(show(decode(stroke(1, 227, 1 << 35))))
+  print(show(decode(stroke(1, 44, 32))))
+  print(show(decode(stroke(1, 3, 0))))
+  print(show(decode(11 << 56)))
+  print(show(decode((12 << 56) | (((1 << 27) + 640) << 28) | ((1 << 27) - 128))))
+  print(show(decode(13 << 56)))
+  print(show(decode((14 << 56) | 123456789)))
+  print(show(decode(key | 97)))
+  print(show(decode(key | 0x105)))
+  print(show(decode(key | (1 << 32) | 65)))
+  print(show(decode(key | (1 << 35) | 76)))
+  print(show(decode(key | (1 << 33) | (1 << 34) | 120)))
+  print(show(decode(key | (1 << 21))))
+  print(show(decode(key | (5 << 21) | (1 << 32))))
+  print(show(decode(key | (12 << 21))))
+  print(show(decode(key | (25 << 21))))
+  print(show(decode(key | (200 << 21))))
+  print(show(decode((2 << 56) | (20 << 16) | 10)))
+  print(show(decode((3 << 56) | (1 << 48) | (700 << 16) | 999)))
+  print(show(decode((4 << 56) | ((2048 - 3) << 44) | ((2048 + 120) << 32) | (5 << 16) | 6)))
+  print(show(decode((5 << 56) | (480 << 16) | 640)))
+  print(show(decode(6 << 56)))
+  print(show(decode((7 << 56) | (33 << 16) | 44)))
+  print(show(decode(8 << 56)))
+  print(show(decode(9 << 56)))
+  print(show(decode((9 << 56) | 1)))
+  print(show(decode(0)))
+  let one = window.filled(2, 1, 0x336699)
+  print("${one.width}x${one.height} ${numbers(one.pixels)}")
+  let two = window.pictureOf(1, 2, [0xFF0000, 0x0000FF])
+  print("${two.width}x${two.height} ${numbers(two.pixels)}")
+  print(window.filled(-1, 5, 0).pixels.size())
+  // Layers: pictures that let things through, and what the runtime is told.
+  let glass = window.seeThrough(2, 1, [0x33669980, 0x000000FF])
+  print("${glass.width}x${glass.height} ${numbers(glass.pixels)}")
+  print(window.said(3, 7, window.placeOf(-10, 20)) == (3 << 60) | (7 << 32) | ((32768 - 10) << 16) | (32768 + 20))
+  print(window.placeOf(-100000, 100000) == (0 << 16) | 65535)
+  print(window.said(1, 0, -5) & 0xFFFFFFFF == 0xFFFFFFFB)
+}

@@ -1,0 +1,10 @@
+// A Unit argument may be left out of a call of a function (M442), not of a function value.
+func two(n: Int, extra: Unit) -> Int { n * 2 }
+
+func three(n: Int, more: Int) -> Int { n * 3 }
+
+pub func main() -> Unit {
+  let f: (Int, Unit) -> Int = two
+  print("${f(4)}")
+  print("${three(4)}")
+}

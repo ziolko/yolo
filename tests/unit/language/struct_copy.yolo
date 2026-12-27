@@ -1,0 +1,49 @@
+// Type(...value, field: new): a copy with changed fields, the original unchanged
+import std/test.{expect}
+
+struct Config {
+  host: String
+  port: Int
+  debug: Bool
+}
+
+impl Config {
+  func withPort(p: Int) -> Config { Config(...self, port: p) }
+}
+
+struct Box<T> { item: T, count: Int }
+
+struct Outer { inner: Config, tag: String }
+
+test "a copy with changed fields leaves the original unchanged" {
+  let base = Config(host: "localhost", port: 80, debug: false)
+  let dev: Config = Config(...base, port: 8080, debug: true)
+  expect(base == Config("localhost", 80, false))
+  expect(dev == Config("localhost", 8080, true))
+}
+
+test "copy in a method and of a call result" {
+  let dev = Config("localhost", 8080, true)
+  let other: Config = Config(...dev.withPort(9000), host: "example.org")
+  expect(other == Config("example.org", 9000, true))
+  expect(Config(...other, debug: true).withPort(1).port == 1)
+}
+
+test "copy of a generic struct" {
+  let b = Box<String>("a", 1)
+  let c: Box<String> = Box<String>(...b, count: b.count + 1)
+  expect(c.item == "a")
+  expect(c.count == 2)
+  expect(b.count == 1)
+  let d: Box<String> = Box(...c, item: "z")
+  expect(d.item == "z")
+  expect(d.count == 2)
+}
+
+test "nested copy" {
+  let o = Outer(Config("localhost", 80, false), "x")
+  let p: Outer = Outer(...o, inner: Config(...o.inner, port: 81))
+  expect(p.inner.port == 81)
+  expect(p.tag == "x")
+  expect(o.inner.port == 80)
+}

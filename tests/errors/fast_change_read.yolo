@@ -1,0 +1,14 @@
+// One call does not both change a fast value and read it (M342).
+fast struct Engine {
+  depth: Int = 0
+}
+
+impl Engine {
+  func absorb!(other: Engine) -> Unit { self.depth += other.depth }
+}
+
+pub func main() -> Unit {
+  let! e = Engine()
+  e.absorb!(e)
+  print("${e.depth}")
+}

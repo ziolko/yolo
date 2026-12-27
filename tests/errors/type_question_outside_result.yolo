@@ -1,0 +1,10 @@
+func parse(s: String) -> Result<Int, String> { Ok(1) }
+
+func f() -> Int {
+  let n: Int = parse("1")?
+  n
+}
+
+pub func main() -> Unit {
+  print(f())
+}

@@ -1,0 +1,676 @@
+// std/ui/paint: laid out boxes drawn into pixels (M468): backgrounds, borders and
+// shadows with round corners, smoothed at their edges, and text, at the display's
+// scale (2 pixels a CSS pixel on a Retina display).
+
+import std/math
+import std/font.{Bitmap}
+import std/window.{Picture}
+import std/ui/layout.{Box, Rect, Frag, Run, Line, kidsOf}
+import std/ui/item.{Curve, Shape, Lines, Rectangle, Circle}
+import std/ui/style.{Style, Sides, Shadow, Fixed, Normal}
+import std/ui/select.{Marked}
+import std/ui/text.{Fonts, faceOf, Letter}
+
+// Pixels being drawn: rows from the top, four bytes each (red, green, blue, 255).
+pub struct Canvas {
+  pub width: Int
+  pub height: Int
+  pub scale: Float
+  pub pixels: Array<Byte>
+  pub clip: Clip                    // what is painted now: within, cut to only
+  pub within: Clip                  // what the boxes painted now are cut to
+  pub only: Clip                    // the part being painted: all of it, or what changed (anew!)
+}
+
+// A rectangle of device pixels: left, top, right, bottom (exclusive).
+pub struct Clip {
+  pub left: Int
+  pub top: Int
+  pub right: Int
+  pub bottom: Int
+}
+
+impl Clip {
+  pub func isEmpty() -> Bool { self.right <= self.left || self.bottom <= self.top }
+
+  pub func cut(other: Clip) -> Clip { Clip(self.left.max(other.left), self.top.max(other.top), self.right.min(other.right), self.bottom.min(other.bottom)) }
+
+  // The smallest one with both in it.
+  pub func with(other: Clip) -> Clip {
+    match {
+      when self.isEmpty() => other
+      when other.isEmpty() => self
+      _ => Clip(self.left.min(other.left), self.top.min(other.top), self.right.max(other.right), self.bottom.max(other.bottom))
+    }
+  }
+}
+
+pub func canvasOf(width: Int, height: Int, scale: Float, color: Int) -> Canvas {
+  let pixels: Array<Byte> = Array.filled(width * height * 4, 255.toByte())
+  let! c = Canvas(width, height, scale, pixels, Clip(0, 0, width, height), Clip(0, 0, width, height), Clip(0, 0, width, height))
+  if color != 0xFFFFFFFF { c.fill!(Rect(0.0, 0.0, width.toFloat() / scale, height.toFloat() / scale), color) }
+  c
+}
+
+// The distance from a point to a rounded rectangle's edge: below 0 inside.
+func distance(px: Float, py: Float, r: Rect, radius: Float) -> Float {
+  let cx = r.x + r.w / 2.0
+  let cy = r.y + r.h / 2.0
+  let qx = math.abs(px - cx) - (r.w / 2.0 - radius)
+  let qy = math.abs(py - cy) - (r.h / 2.0 - radius)
+  let ox = math.max(qx, 0.0)
+  let oy = math.max(qy, 0.0)
+  math.sqrt(ox * ox + oy * oy) + math.min(math.max(qx, qy), 0.0) - radius
+}
+
+func coverOf(d: Float) -> Int { (math.max(0.0, math.min(1.0, 0.5 - d)) * 255.0).toInt() }
+
+impl Canvas {
+  // A picture at the top left corner of r, as many of its pixels as r and the clip show
+  // (drawn at the canvas's scale by whoever made it).
+  pub func picture!(p: Pixels, r: Rect) -> Unit { let shown = self.part!(p, 0, 0, r) }
+
+  // The same of a part of such a picture, whose corner is at x, y in it; what of the canvas
+  // it covers.
+  pub func part!(p: Pixels, x: Int, y: Int, r: Rect) -> Clip {
+    let x0 = math.round(r.x * self.scale).toInt() + x
+    let y0 = math.round(r.y * self.scale).toInt() + y
+    let d = self.device(r).cut(Clip(x0, y0, x0 + p.width, y0 + p.height))
+    if d.isEmpty() { return Clip(0, 0, 0, 0) }
+    for let row in d.top..d.bottom {
+      let from = ((row - y0) * p.width + d.left - x0) * 4
+      Array.paste(self.pixels!, (row * self.width + d.left) * 4, p.bytes, from, from + (d.right - d.left) * 4)
+    }
+    d
+  }
+
+  // The pixels in a rectangle of the canvas.
+  pub func cutOut(c: Clip) -> Picture {
+    let width = c.right - c.left
+    let height = c.bottom - c.top
+    if c.isEmpty() { return Picture(0, 0, Bytes.empty()) }
+    if width == self.width && height == self.height { return Picture(width, height, Bytes.fromArray(self.pixels)) }
+    let! out: Array<Byte> = Array.filled(width * height * 4, 0.toByte())
+    for let y in 0..height {
+      let from = ((c.top + y) * self.width + c.left) * 4
+      Array.paste(out!, y * width * 4, self.pixels, from, from + width * 4)
+    }
+    Picture(width, height, Bytes.fromArray(out))
+  }
+
+  // From here on only this part is painted, as on a new canvas of this color: what a whole
+  // painting would put there. everything() ends it.
+  pub func anew!(part: Clip, color: Int) -> Unit {
+    let all = Clip(0, 0, self.width, self.height)
+    self.only = part.cut(all)
+    self.clipTo!(all)
+    let whole = Rect(0.0, 0.0, self.width.toFloat() / self.scale, self.height.toFloat() / self.scale)
+    self.fill!(whole, 0xFFFFFFFF)
+    self.fill!(whole, color)
+  }
+
+  pub func everything!() -> Unit {
+    self.only = Clip(0, 0, self.width, self.height)
+    self.clipTo!(self.only)
+  }
+
+  // An SVG picture as large as r, over what is there.
+  func svg!(fonts!: Fonts, text: String, r: Rect, color: Int, opacity: Float) -> Unit {
+    let x0 = math.round(r.x * self.scale).toInt()
+    let y0 = math.round(r.y * self.scale).toInt()
+    let image = match fonts.svgOf!(text, math.round(r.w * self.scale).toInt(), math.round(r.h * self.scale).toInt(), color) {
+      Some(let drawn) => drawn
+      None => return
+    }
+    let cover = (opacity * 255.0).toInt()
+    for let y in self.clip.top.max(y0)..self.clip.bottom.min(y0 + image.height) {
+      for let x in self.clip.left.max(x0)..self.clip.right.min(x0 + image.width) {
+        self.blend!((y * self.width + x) * 4, image.pixels.get((y - y0) * image.width + x - x0), cover)
+      }
+    }
+  }
+
+  pub func clipTo!(clip: Clip) -> Unit {
+    self.within = clip
+    self.clip = clip.cut(self.only)
+  }
+
+  // A rectangle in CSS pixels as device pixels, cut to what is painted.
+  func device(r: Rect) -> Clip { self.place(r).cut(self.clip) }
+
+  // The same, cut to what the box painted is cut to, whether that part is painted now or not.
+  func seen(r: Rect) -> Clip { self.place(r).cut(self.within) }
+
+  func place(r: Rect) -> Clip {
+    let s = self.scale
+    Clip(math.round(r.x * s).toInt(), math.round(r.y * s).toInt(), math.round((r.x + r.w) * s).toInt(), math.round((r.y + r.h) * s).toInt())
+  }
+
+  // A colour (0xRRGGBBAA) over the pixel whose bytes start at `at`, covering
+  // `cover` of 255 of it.
+  func blend!(at: Int, color: Int, cover: Int) -> Unit {
+    let alpha = (color & 255) * cover / 255
+    if alpha <= 0 { return }
+    if alpha >= 255 {
+      self.pixels.set!(at, ((color >> 24) & 255).toByte())
+      self.pixels.set!(at + 1, ((color >> 16) & 255).toByte())
+      self.pixels.set!(at + 2, ((color >> 8) & 255).toByte())
+      self.pixels.set!(at + 3, 255.toByte())
+      return
+    }
+    let keep = 255 - alpha
+    self.pixels.set!(at, ((((color >> 24) & 255) * alpha + self.pixels.get(at).toInt() * keep) / 255).toByte())
+    self.pixels.set!(at + 1, ((((color >> 16) & 255) * alpha + self.pixels.get(at + 1).toInt() * keep) / 255).toByte())
+    self.pixels.set!(at + 2, ((((color >> 8) & 255) * alpha + self.pixels.get(at + 2).toInt() * keep) / 255).toByte())
+    // Less than all only over a scene's hole.
+    self.pixels.set!(at + 3, (alpha + self.pixels.get(at + 3).toInt() * keep / 255).toByte())
+  }
+
+  // Lets through what lies under the canvas, all of it or, by the opacity, a part (M607): a
+  // pixel's four numbers are lessened together, as its colour is kept multiplied by its cover.
+  func hole!(r: Rect, radius: Float, opacity: Float) -> Unit {
+    let d = self.device(r)
+    if d.isEmpty() { return }
+    let rr = math.max(0.0, math.min(radius, math.min(r.w, r.h) / 2.0))
+    // The rows between the corners are alike: the first is made, and copied.
+    let alike = self.device(Rect(r.x, r.y + rr, r.w, r.h - 2.0 * rr))
+    for let y in d.top..d.bottom {
+      if opacity >= 1.0 && y > alike.top && y < alike.bottom {
+        Array.pasteWithin(self.pixels!, (y * self.width + d.left) * 4, (alike.top * self.width + d.left) * 4, (alike.top * self.width + d.right) * 4)
+      } else {
+        self.holeRow!(d, y, r, rr, opacity)
+      }
+    }
+  }
+
+  func holeRow!(d: Clip, y: Int, r: Rect, radius: Float, opacity: Float) -> Unit {
+    for let x in d.left..d.right {
+      let away = if radius > 0.0 { coverOf(distance((x.toFloat() + 0.5) / self.scale, (y.toFloat() + 0.5) / self.scale, r, radius) * self.scale) } else { 255 }
+      let keep = 255 - (away.toFloat() * opacity).toInt()
+      let at = (y * self.width + x) * 4
+      for let k in at..at + 4 { self.pixels.set!(k, (self.pixels.get(k).toInt() * keep / 255).toByte()) }
+    }
+  }
+
+  // A rectangle in one colour.
+  pub func fill!(r: Rect, color: Int) -> Unit {
+    if color & 255 == 0 { return }
+    let d = self.device(r)
+    if d.right <= d.left { return }
+    let opaque = color & 255 == 255
+    for let y in d.top..d.bottom {
+      let row = y * self.width
+      if opaque && y > d.top {
+        Array.pasteWithin(self.pixels!, (row + d.left) * 4, (d.top * self.width + d.left) * 4, (d.top * self.width + d.right) * 4)
+      } else {
+        for let x in d.left..d.right { self.blend!((row + x) * 4, color, 255) }
+      }
+    }
+  }
+
+  // A rectangle with round corners, smoothed.
+  pub func round!(r: Rect, radius: Float, color: Int) -> Unit {
+    if radius <= 0.0 {
+      self.fill!(r, color)
+      return
+    }
+    let rr = math.min(radius, math.min(r.w, r.h) / 2.0)
+    // The middle, between the corners, is a plain rectangle.
+    self.fill!(Rect(r.x, r.y + rr, r.w, r.h - 2.0 * rr), color)
+    self.edgeRows!(r, rr, color, Rect(r.x, r.y, r.w, rr))
+    self.edgeRows!(r, rr, color, Rect(r.x, r.y + r.h - rr, r.w, rr))
+  }
+
+  // The pixels of `rows` covered by the rounded rectangle r.
+  func edgeRows!(r: Rect, radius: Float, color: Int, rows: Rect) -> Unit {
+    let d = self.device(rows)
+    let s = self.scale
+    for let y in d.top..d.bottom {
+      let py = (y.toFloat() + 0.5) / s
+      for let x in d.left..d.right {
+        let cover = coverOf(distance((x.toFloat() + 0.5) / s, py, r, radius) * s)
+        if cover > 0 { self.blend!((y * self.width + x) * 4, color, cover) }
+      }
+    }
+  }
+
+  // A border: the ring between r and r without its widths.
+  pub func ring!(r: Rect, radius: Float, widths: Sides, colors: Array<Int>) -> Unit {
+    let inner = Rect(r.x + widths.left, r.y + widths.top, r.w - widths.left - widths.right, r.h - widths.top - widths.bottom)
+    if radius <= 0.0 {
+      self.fill!(Rect(r.x, r.y, r.w, widths.top), colors.get(0))
+      self.fill!(Rect(r.x, r.y + r.h - widths.bottom, r.w, widths.bottom), colors.get(2))
+      self.fill!(Rect(r.x, inner.y, widths.left, inner.h), colors.get(3))
+      self.fill!(Rect(r.x + r.w - widths.right, inner.y, widths.right, inner.h), colors.get(1))
+      return
+    }
+    let color = colors.find(c => c != 0) ?? 0
+    let innerRadius = math.max(0.0, radius - math.max(widths.left, widths.top))
+    let band = math.max(radius, math.max(widths.top, widths.bottom))
+    let side = math.max(radius, math.max(widths.left, widths.right))
+    self.ringRows!(r, radius, inner, innerRadius, color, Rect(r.x, r.y, r.w, band))
+    self.ringRows!(r, radius, inner, innerRadius, color, Rect(r.x, r.y + r.h - band, r.w, band))
+    self.ringRows!(r, radius, inner, innerRadius, color, Rect(r.x, r.y + band, side, r.h - 2.0 * band))
+    self.ringRows!(r, radius, inner, innerRadius, color, Rect(r.x + r.w - side, r.y + band, side, r.h - 2.0 * band))
+  }
+
+  func ringRows!(r: Rect, radius: Float, inner: Rect, innerRadius: Float, color: Int, rows: Rect) -> Unit {
+    let d = self.device(rows)
+    let s = self.scale
+    for let y in d.top..d.bottom {
+      let py = (y.toFloat() + 0.5) / s
+      for let x in d.left..d.right {
+        let px = (x.toFloat() + 0.5) / s
+        let outside = coverOf(distance(px, py, r, radius) * s)
+        let hole = if inner.w > 0.0 && inner.h > 0.0 { coverOf(distance(px, py, inner, innerRadius) * s) } else { 0 }
+        let cover = outside - hole
+        if cover > 0 { self.blend!((y * self.width + x) * 4, color, cover) }
+      }
+    }
+  }
+
+  // An S curve, a cubic Bézier with level ends, drawn column by column: for each
+  // column of pixels the point of the curve over it (x grows along the curve) and the
+  // pixels its stroke covers there, thicker where it is steep, smoothed at both ends.
+  pub func curve!(c: Curve, color: Int) -> Unit {
+    let s = self.scale
+    let mid = (c.x0 + c.x1) / 2.0
+    let half = c.width * s / 2.0
+    let left = (math.round(c.x0 * s).toInt()).max(self.clip.left)
+    let right = (math.round(c.x1 * s).toInt()).min(self.clip.right)
+    for let x in left..right {
+      let px = (x.toFloat() + 0.5) / s
+      // x(t) = (1-t)^3 x0 + 3(1-t)^2 t mid + 3(1-t) t^2 mid + t^3 x1 grows with t.
+      let! lo = 0.0
+      let! hi = 1.0
+      for let i in 0..18 {
+        let t = (lo + hi) / 2.0
+        if bezier(c.x0, mid, mid, c.x1, t) < px { lo = t } else { hi = t }
+      }
+      let t = (lo + hi) / 2.0
+      let y = bezier(c.y0, c.y0, c.y1, c.y1, t) * s
+      let dx = slope(c.x0, mid, mid, c.x1, t)
+      let dy = slope(c.y0, c.y0, c.y1, c.y1, t)
+      let reach = if dx > 0.0001 { half * math.sqrt(1.0 + dy * dy / (dx * dx)) } else { half * 40.0 }
+      let top = math.floor(y - reach).toInt().max(self.clip.top)
+      let bottom = math.ceil(y + reach).toInt().min(self.clip.bottom - 1)
+      for let py in top..(bottom + 1) {
+        let a = math.max(py.toFloat(), y - reach)
+        let b = math.min(py.toFloat() + 1.0, y + reach)
+        let cover = (math.max(0.0, b - a) * 255.0).toInt()
+        if cover > 0 { self.blend!((py * self.width + x) * 4, color, cover) }
+      }
+    }
+  }
+
+  // A canvas's shapes, from its corner at r, cut to r.
+  func shapes!(shapes: Array<Shape>, r: Rect, opacity: Float) -> Unit {
+    if self.device(r).isEmpty() { return }
+    let saved = self.within
+    self.clipTo!(self.seen(r))
+    for let shape in shapes {
+      let at = shape.at
+      let fill = faded(shape.fill, opacity)
+      let stroke = faded(shape.stroke, opacity)
+      let w = shape.width
+      match shape.form {
+        Lines => {
+          let! i = 0
+          while i + 3 < at.size() {
+            self.segment!(r.x + at.get(i), r.y + at.get(i + 1), r.x + at.get(i + 2), r.y + at.get(i + 3), w, stroke)
+            i += 2
+          }
+        }
+        Rectangle => {
+          let box = Rect(r.x + (at.at(0) ?? 0.0), r.y + (at.at(1) ?? 0.0), at.at(2) ?? 0.0, at.at(3) ?? 0.0)
+          if fill & 255 != 0 { self.round!(box, shape.radius, fill) }
+          if stroke & 255 != 0 && w > 0.0 { self.ring!(box, shape.radius, Sides(w, w, w, w), [stroke, stroke, stroke, stroke]) }
+        }
+        Circle => {
+          let radius = at.at(2) ?? 0.0
+          let box = Rect(r.x + (at.at(0) ?? 0.0) - radius, r.y + (at.at(1) ?? 0.0) - radius, radius * 2.0, radius * 2.0)
+          if fill & 255 != 0 { self.round!(box, radius, fill) }
+          if stroke & 255 != 0 && w > 0.0 { self.ring!(box, radius, Sides(w, w, w, w), [stroke, stroke, stroke, stroke]) }
+        }
+      }
+    }
+    self.clipTo!(saved)
+  }
+
+  // A straight line `width` wide with round ends, smoothed: each pixel near it covered
+  // by how far it is from the segment.
+  func segment!(x0: Float, y0: Float, x1: Float, y1: Float, width: Float, color: Int) -> Unit {
+    if color & 255 == 0 { return }
+    let s = self.scale
+    let half = width * s / 2.0
+    let ax = x0 * s
+    let ay = y0 * s
+    let dx = x1 * s - ax
+    let dy = y1 * s - ay
+    let length = dx * dx + dy * dy
+    let left = math.floor(math.min(ax, ax + dx) - half - 1.0).toInt().max(self.clip.left)
+    let right = math.ceil(math.max(ax, ax + dx) + half + 1.0).toInt().min(self.clip.right)
+    let top = math.floor(math.min(ay, ay + dy) - half - 1.0).toInt().max(self.clip.top)
+    let bottom = math.ceil(math.max(ay, ay + dy) + half + 1.0).toInt().min(self.clip.bottom)
+    for let y in top..bottom {
+      let py = y.toFloat() + 0.5 - ay
+      for let x in left..right {
+        let px = x.toFloat() + 0.5 - ax
+        let t = if length > 0.0 { math.max(0.0, math.min(1.0, (px * dx + py * dy) / length)) } else { 0.0 }
+        let ex = px - t * dx
+        let ey = py - t * dy
+        let cover = coverOf(math.sqrt(ex * ex + ey * ey) - half)
+        if cover > 0 { self.blend!((y * self.width + x) * 4, color, cover) }
+      }
+    }
+  }
+
+  // A soft shadow around r: it fades over `blur` pixels outside the rounded rectangle.
+  pub func shadow!(r: Rect, radius: Float, shadow: Shadow) -> Unit {
+    let box = Rect(r.x + shadow.x - shadow.spread, r.y + shadow.y - shadow.spread, r.w + 2.0 * shadow.spread, r.h + 2.0 * shadow.spread)
+    let blur = math.max(1.0, shadow.blur)
+    let reach = Rect(box.x - blur, box.y - blur, box.w + 2.0 * blur, box.h + 2.0 * blur)
+    let d = self.device(reach)
+    let s = self.scale
+    let alpha = shadow.color & 255
+    let rgb = shadow.color & 0xFFFFFF00
+    // Inside the box the shadow is under the box itself: only its band is drawn.
+    let inner = self.device(Rect(box.x + radius, box.y + radius, box.w - 2.0 * radius, box.h - 2.0 * radius))
+    for let y in d.top..d.bottom {
+      let py = (y.toFloat() + 0.5) / s
+      let middle = y >= inner.top && y < inner.bottom
+      let! x = d.left
+      while x < d.right {
+        if middle && x == inner.left.max(d.left) && inner.right > inner.left {
+          x = inner.right
+        } else {
+          let dist = distance((x.toFloat() + 0.5) / s, py, box, radius)
+          let t = math.max(0.0, math.min(1.0, 1.0 - (dist + blur / 2.0) / blur))
+          let a = (alpha.toFloat() * t * t).toInt()
+          if a > 0 { self.blend!((y * self.width + x) * 4, rgb | a, 255) }
+          x += 1
+        }
+      }
+    }
+  }
+
+  // A letter's picture, its origin at x, y in device pixels.
+  func ink!(picture: Bitmap, x: Int, y: Int, color: Int) -> Unit {
+    let top = (y + picture.y).max(self.clip.top)
+    let bottom = (y + picture.y + picture.height).min(self.clip.bottom)
+    let left = (x + picture.x).max(self.clip.left)
+    let right = (x + picture.x + picture.width).min(self.clip.right)
+    for let py in top..bottom {
+      let row = (py - y - picture.y) * picture.width - x - picture.x
+      for let px in left..right {
+        let cover = picture.coverage.get(row + px)
+        if cover > 0 { self.blend!((py * self.width + px) * 4, color, cover) }
+      }
+    }
+  }
+
+  // A piece of text whose line starts at top and is `height` tall.
+  pub func text!(fonts!: Fonts, frag: Frag, style: Style, height: Float, color: Int) -> Unit {
+    let face = fonts.faceFor(style.family, style.bold, style.italic, style.mono)
+    let size = style.fontSize
+    let s = self.scale
+    let ascent = fonts.ascent(face, size)
+    let descent = fonts.descent(face, size)
+    let baseline = frag.y + (height - ascent - descent) / 2.0 + ascent
+    let by = math.round(baseline * s).toInt()
+    // None of it is painted: no letter reaches further than twice its size.
+    let reach = size * 2.0
+    if self.device(Rect(frag.x - reach, baseline - reach, frag.w + 2.0 * reach, 2.0 * reach)).isEmpty() { return }
+    let! pen = frag.x * s
+    let! before = Letter(-1, 0)
+    for let c in frag.text.chars() {
+      let l = fonts.letter(face, c)
+      if c == '\t' {
+        pen += fonts.advance(fonts.letter(face, ' '), size) * 4.0 * s
+      } else {
+        if c != ' ' {
+          let picture = fonts.ink!(l, size * s)
+          self.ink!(picture, math.round(pen).toInt(), by, color)
+        }
+        pen += fonts.advance(l, size) * s
+      }
+      before = l
+    }
+    if style.underline || style.strike {
+      let y = if style.underline { baseline + math.max(1.0, size / 14.0) } else { baseline - ascent * 0.32 }
+      self.fill!(Rect(frag.x, y, frag.w, math.max(1.0, size / 14.0)), color)
+    }
+  }
+}
+
+// What painting needs besides the boxes: the focused field and its selection.
+pub struct Marks {
+  pub focus: String
+  pub caret: Int
+  pub anchor: Int
+  pub caretOn: Bool
+  pub selected: Map<String, Marked> = mapOf([])   // text selected outside fields, by box (std/ui/select)
+  pub pictures: Map<String, Pixels> = mapOf([])  // what other programs painted, by surface
+}
+
+// A picture that is painted on: rows from the top, four bytes a pixel.
+pub struct Pixels {
+  pub width: Int
+  pub height: Int
+  pub bytes: Array<Byte>
+}
+
+impl Pixels {
+  // Others over these, their corner at x, y; they must lie within.
+  pub func paste!(part: Pixels, x: Int, y: Int) -> Unit {
+    for let row in 0..part.height { Array.paste(self.bytes!, ((y + row) * self.width + x) * 4, part.bytes, row * part.width * 4, (row + 1) * part.width * 4) }
+  }
+}
+
+// Colour with its alpha times `opacity`.
+pub func faded(color: Int, opacity: Float) -> Int {
+  if opacity >= 1.0 { return color }
+  (color & 0xFFFFFF00) | ((color & 255).toFloat() * opacity).toInt()
+}
+
+impl Canvas {
+  // A box and what is inside it, cut to clip.
+  pub func paint!(fonts!: Fonts, box: Box, marks: Marks, opacity: Float) -> Unit {
+    let s = box.node.style
+    let o = opacity * s.opacity
+    let r = box.rect()
+    if s.position == Fixed { self.clipTo!(Clip(0, 0, self.width, self.height)) }
+    // Not in the part that is painted, nor is anything in it (nothing there is fixed).
+    if self.clip.isEmpty() && box.node.still && box.node.stamp != 0 { return }
+    let saved = self.within
+    let seen = self.seen(r)
+    // Out of sight: nothing to paint when it clips, or when its children lie inside it (a
+    // long scroller's content, mostly; a grandchild that overflows its own parent into
+    // sight is not looked for).
+    let hidden = seen.isEmpty()
+    if s.shadow == None && hidden && (s.overflow != style.Visible || kidsOf(box).all(k => k.node.style.position != Fixed && inside(k.rect(), r))) { return }
+    match s.shadow {
+      Some(let shadow) => self.shadow!(r, s.radius, Shadow(...shadow, color: faded(shadow.color, o)))
+      None => {}
+    }
+    if s.background != 0 { self.round!(r, s.radius, faded(s.background, o)) }
+    if s.border.top + s.border.right + s.border.bottom + s.border.left > 0.0 {
+      self.ring!(r, s.radius, s.border, s.borderColor.map(c => faded(c, o)))
+    }
+    if s.clips() {
+      self.clipTo!(self.seen(box.inner()))
+    }
+    if box.node.shapes.size() > 0 { self.shapes!(box.node.shapes, r, o) }
+    if box.node.svg != "" { self.svg!(fonts!, box.node.svg, r, s.color, o) }
+    for let c in box.node.curves {
+      self.curve!(Curve(...c, x0: c.x0 + r.x, y0: c.y0 + r.y, x1: c.x1 + r.x, y1: c.y1 + r.y), faded(c.color, o))
+    }
+    self.paintText!(fonts!, box, marks, o)
+    if box.node.scene { self.hole!(r, s.radius, o) }
+    let painted = if box.node.surface { marks.pictures.find(box.node.key) } else { None }
+    match painted {
+      Some(let p) => self.picture!(p, r)
+      None => {}
+    }
+    let kids = if painted == None { kidsOf(box) } else { [] }
+    for let kid in kids {
+      if kid.node.style.position != Fixed { self.paint!(fonts!, kid, marks, o) }
+    }
+    if box.scrollMax > 0.0 { self.scrollbar!(box) }
+    if box.scrollWide > 0.0 { self.scrollbarAcross!(box) }
+    self.clipTo!(saved)
+    for let kid in kids {
+      if kid.node.style.position == Fixed {
+        self.paint!(fonts!, kid, marks, o)
+        self.clipTo!(saved)
+      }
+    }
+  }
+
+  // A thin bar at the right of a scroller: where its view is in its content.
+  func scrollbar!(box: Box) -> Unit {
+    let inner = box.inner()
+    let total = inner.h + box.scrollMax
+    let length = math.max(24.0, inner.h * inner.h / total)
+    let top = inner.y + (inner.h - length) * box.scrollTop / box.scrollMax
+    self.round!(Rect(inner.x + inner.w - 7.0, top + 2.0, 4.0, length - 4.0), 2.0, 0x00000038)
+  }
+
+  // The same along the bottom of a scroller wider inside than out.
+  func scrollbarAcross!(box: Box) -> Unit {
+    let inner = box.inner()
+    let total = inner.w + box.scrollWide
+    let length = math.max(24.0, inner.w * inner.w / total)
+    let start = inner.x + (inner.w - length) * box.scrollLeft / box.scrollWide
+    self.round!(Rect(start + 2.0, inner.y + inner.h - 7.0, length - 4.0, 4.0), 2.0, 0x00000038)
+  }
+
+  func paintText!(fonts!: Fonts, box: Box, marks: Marks, opacity: Float) -> Unit {
+    if box.frags.size() == 0 && !(box.node.field && box.node.key == marks.focus) { return }
+    let focused = box.node.field && box.node.key == marks.focus
+    // Frags and lines are relative to the box (std/ui/layout textX).
+    let ox = box.textX()
+    let oy = box.textY()
+    // Backgrounds of inline elements, then the selection, then the letters.
+    for let f in box.frags {
+      let run = box.runs.get(f.run)
+      if run.background != 0 && f.text.trim() != "" {
+        let h = run.style.lineHeightPx()
+        self.round!(Rect(ox + f.x - 3.0, oy + f.y + 1.0, f.w + 6.0, h - 2.0), 4.0, faded(run.background, opacity))
+      }
+    }
+    match marks.selected.find(box.node.key) {
+      Some(let part) => {
+        // Pieces that touch or overlap are one bar: two see-through ones would show a seam.
+        let! bar = Rect(0.0, 0.0, 0.0, 0.0)
+        for let f in box.frags {
+          let style = box.runs.get(f.run).style
+          let cut = part.within(f.run, f.start, f.text.chars().size())
+          if cut.to > cut.from {
+            let stops = fonts.stops(fonts.faceFor(style.family, style.bold, style.italic, style.mono), style.fontSize, f.text)
+            let line = lineOf(box, f)
+            let left = ox + f.x + stops.get(cut.from)
+            let right = ox + f.x + stops.get(cut.to)
+            if bar.w > 0.0 && bar.y == oy + line.y && left >= bar.x && left < bar.x + bar.w + 2.0 {
+              bar = Rect(...bar, w: math.max(bar.w, right - bar.x))
+            } else {
+              if bar.w > 0.0 { self.fill!(bar, 0x2F7BF640) }
+              bar = Rect(left, oy + line.y, right - left, line.h)
+            }
+          }
+        }
+        if bar.w > 0.0 { self.fill!(bar, 0x2F7BF640) }
+      }
+      None => {}
+    }
+    if focused && marks.caret != marks.anchor {
+      let from = marks.caret.min(marks.anchor)
+      let to = marks.caret.max(marks.anchor)
+      for let f in box.frags {
+        let run = box.runs.get(f.run)
+        let n = f.text.chars().size()
+        let a = (from - f.start).clamp(0, n)
+        let b = (to - f.start).clamp(0, n)
+        if b > a && !run.placeholder {
+          let face = fonts.faceFor(run.style.family, run.style.bold, run.style.italic, run.style.mono)
+          let stops = fonts.stops(face, run.style.fontSize, f.text)
+          let line = lineOf(box, f)
+          self.fill!(Rect(ox + f.x + stops.get(a), oy + line.y, stops.get(b) - stops.get(a), line.h), 0x2F7BF640)
+        }
+      }
+    }
+    for let f in box.frags {
+      let run = box.runs.get(f.run)
+      let line = lineOf(box, f)
+      let color = if run.placeholder { faded(run.style.color, 0.45) } else { run.style.color }
+      self.text!(fonts!, box.placedFrag(f), run.style, line.h, faded(color, opacity))
+    }
+    if focused && marks.caretOn && marks.caret == marks.anchor {
+      let at = caretPlace(fonts!, box, marks.caret)
+      let style = box.node.style
+      self.fill!(Rect(at.x, at.y + 2.0, 1.5, at.h - 4.0), faded(style.caretColor ?? style.color, opacity))
+    }
+  }
+}
+
+func lineOf(box: Box, frag: Frag) -> Line {
+  box.lines.find(l => l.y == frag.y) ?? Line(frag.y, box.runs.get(frag.run).style.lineHeightPx(), 0, 0, 0)
+}
+
+// Where the caret stands before character `index` of a field's text.
+pub func caretPlace(fonts!: Fonts, box: Box, index: Int) -> Rect {
+  let content = box.content()
+  let ox = box.textX()
+  let oy = box.textY()
+  let height = box.runs.at(0).map(r => r.style.lineHeightPx()) ?? 20.0
+  if box.runs.at(0).map(r => r.placeholder) ?? true { return Rect(content.x, box.lines.at(0).map(l => oy + l.y) ?? content.y, 0.0, height) }
+  let run = box.runs.get(0)
+  let face = fonts.faceFor(run.style.family, run.style.bold, run.style.italic, run.style.mono)
+  let line = box.lines.filter(l => l.start <= index).last() ?? Line(content.y - oy, height, 0, 0, 0)
+  let! best = Rect(content.x, oy + line.y, 0.0, line.h)
+  for let i in line.from..line.to {
+    let f = box.frags.get(i)
+    let n = f.text.chars().size()
+    if index >= f.start && index <= f.start + n && f.text != "\n" {
+      let stops = fonts.stops(face, run.style.fontSize, f.text)
+      best = Rect(ox + f.x + stops.get(index - f.start), oy + line.y, 0.0, line.h)
+    }
+  }
+  best
+}
+
+// The character of a field's text nearest to a point (on the screen).
+pub func indexAt(fonts!: Fonts, box: Box, onScreenX: Float, onScreenY: Float) -> Int {
+  let x = onScreenX - box.textX()
+  let y = onScreenY - box.textY()
+  if box.runs.at(0).map(r => r.placeholder) ?? true { return 0 }
+  if box.lines.size() == 0 { return 0 }
+  let run = box.runs.get(0)
+  let face = fonts.faceFor(run.style.family, run.style.bold, run.style.italic, run.style.mono)
+  let line = box.lines.filter(l => l.y <= y).last() ?? box.lines.get(0)
+  let next = box.lines.find(l => l.start > line.start).map(l => l.start - 1) ?? run.text.chars().size()
+  let! best = line.start
+  for let i in line.from..line.to {
+    let f = box.frags.get(i)
+    if x >= f.x {
+      let stops = fonts.stops(face, run.style.fontSize, f.text)
+      let! k = 0
+      while k + 1 < stops.size() && f.x + (stops.get(k) + stops.get(k + 1)) / 2.0 < x { k += 1 }
+      best = f.start + k
+    }
+  }
+  best.min(next.max(line.start))
+}
+
+// A cubic Bézier coordinate at t, and its derivative.
+func bezier(a: Float, b: Float, c: Float, d: Float, t: Float) -> Float {
+  let u = 1.0 - t
+  u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+}
+func slope(a: Float, b: Float, c: Float, d: Float, t: Float) -> Float {
+  let u = 1.0 - t
+  3.0 * u * u * (b - a) + 6.0 * u * t * (c - b) + 3.0 * t * t * (d - c)
+}
+
+// Whether a rectangle lies within another.
+func inside(a: Rect, b: Rect) -> Bool { a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h }

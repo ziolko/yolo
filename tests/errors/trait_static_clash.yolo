@@ -1,0 +1,13 @@
+trait From<T> {
+  static func from(value: T) -> Self
+}
+struct C { n: Int }
+impl From<Int> for C {
+  static func from(value: Int) -> C { C(value) }
+}
+
+impl C {
+  static func from(value: String) -> C { C(0) }
+}
+
+pub func main() -> Unit { print(1) }

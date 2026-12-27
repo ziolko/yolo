@@ -1,0 +1,1056 @@
+// Regular expressions (M132), matched in time linear in the text: the pattern becomes a
+// program for a Pike VM, which follows every way of matching at once instead of trying
+// them one after another, so no pattern can make it take exponential time.
+//
+// - Leftmost-first, as in Perl, PCRE, RE2 and Rust: of the matches starting at the
+//   leftmost place, the one the pattern prefers (the first alternative, the longest
+//   greedy repetition, the shortest lazy one).
+// - Syntax: literals, `.`, classes `[a-z]`, `[^...]`, `[[:alpha:]]`; `\d \w \s` and
+//   `\D \W \S` (ASCII, as in Go and PCRE); `\b \B`; `^ $` (the text's ends, or lines'
+//   with (?m)); `\A \z \Z`; groups `(...)`, `(?:...)`, `(?<name>...)` (also `(?P<name>`
+//   and `(?'name'`); `|`; `* + ? {n} {n,} {n,m}` and their lazy forms with `?`; flags
+//   `(?i) (?m) (?s) (?x)`, also `(?i:...)` and `(?-i)`; escapes `\n \t \r \f \v \e \0`,
+//   `\xHH`, `\x{H...}`, `\Q...\E`. `$` without (?m) is only the end of the text.
+// - Not supported, a compile error: backreferences, lookaround, atomic groups,
+//   possessive quantifiers, recursion, conditionals, Unicode properties (\p).
+// - Positions count characters, as `chars()` does.
+// - (?i) compares letters in simple case folding: ASCII, Latin-1, Latin Extended-A,
+//   Greek and Cyrillic.
+// - Empty matches as in PCRE2 and Python 3.7+: after an empty match the next search
+//   starts at the same place but must not be empty there; an empty match right after
+//   a non-empty one is allowed (x* replaced with - in "abxd" gives "-a-b--d-").
+
+import std/scan.{Scanner}
+
+// Largest count in {n,m}.
+pub let maxRepeat: Int = 1000
+// Most instructions a compiled pattern may have.
+pub let maxProgram: Int = 100000
+// Deepest nesting of groups.
+pub let maxDepth: Int = 250
+
+// Why a pattern did not compile, and where (counted in characters from 0).
+pub struct RegexError {
+  pub message: String
+  pub position: Int
+}
+
+impl ToString for RegexError {
+  func toString() -> String { "invalid regular expression at ${self.position}: ${self.message}" }
+}
+
+// A part of the text a pattern or a group matched.
+pub struct Match {
+  pub start: Int
+  pub end: Int
+  pub text: String
+}
+
+// The groups of one match: 0 is the whole match, then the groups in the order of their
+// opening parentheses. A group that took no part in the match has no Match.
+pub struct Captures {
+  pub groups: Array<Option<Match>>
+  pub names: Array<String>
+}
+
+impl Captures {
+  pub func get(i: Int) -> Option<Match> { self.groups.at(i).flat() }
+
+  // The group with this name.
+  pub func named(name: String) -> Option<Match> {
+    match self.names.indexWhere(n => n == name) {
+      Some(let i) when name != "" => self.get(i)
+      _ => None
+    }
+  }
+
+  // How many groups there are, the whole match included.
+  pub func size() -> Int { self.groups.size() }
+
+  // A replacement template with these groups put in (the template of Regex.replace).
+  pub func expand(template: String) -> String { expand(template, self) }
+
+  // Whether every group the template names exists ($3 with two groups does not).
+  pub func templateValid(template: String) -> Bool {
+    let cs = template.chars()
+    let! ok = true
+    let! i = 0
+    while i < cs.size() {
+      let ref = if cs.get(i) == '$' { referenceAt(cs, i + 1) } else { None }
+      match ref {
+        Some(let r) => {
+          if r.name != "$" && !self.has(r.name) { ok = false }
+          i = r.end
+        }
+        None => { i += 1 }
+      }
+    }
+    ok
+  }
+
+  pub func has(name: String) -> Bool {
+    match name.toInt() {
+      Some(let n) => n < self.groups.size()
+      None => self.names.contains(name)
+    }
+  }
+}
+
+// The pattern compiled: compile once, use many times.
+pub struct Regex {
+  pub pattern: String
+  pub program: Array<Inst>
+  pub groups: Int                   // capturing groups, not counting the whole match
+  pub names: Array<String>          // by group number, "" for groups without a name
+}
+
+pub func compile(pattern: String) -> Result<Regex, RegexError> {
+  let! p = Parser(scan: Scanner.of(pattern))
+  let tree = p.alternation!()
+  if p.ok && !p.scan.done() { p.fail!("unmatched )", p.scan.pos()) }
+  let! c = Compiler()
+  if p.ok {
+    c.emit!(ISave(0))
+    c.node!(tree)
+    c.emit!(ISave(1))
+    c.emit!(IDone)
+  }
+  match {
+    when !p.ok => Err(RegexError(p.message, p.failedAt))
+    when c.program.size() > maxProgram => Err(RegexError("pattern too large", 0))
+    _ => Ok(Regex(pattern, c.program, p.groups, p.names))
+  }
+}
+
+// The text with every character that has a meaning in a pattern escaped, so that the
+// pattern matches the text literally.
+pub func escape(text: String) -> String {
+  let special = "\\.+*?()|[]{}^$#-".chars()
+  let! out: Array<Char> = []
+  for let c in text.chars() {
+    if special.contains(c) { out.append!('\\') }
+    out.append!(c)
+  }
+  String.fromChars(out)
+}
+
+impl Regex {
+  pub func isMatch(text: String) -> Bool { self.find(text) != None }
+
+  // The first match.
+  pub func find(text: String) -> Option<Match> {
+    match self.captures(text) {
+      Some(let c) => c.get(0)
+      None => None
+    }
+  }
+
+  // The matches from left to right, none overlapping.
+  pub func findAll(text: String) -> Array<Match> { self.capturesAll(text).filterMap(c => c.get(0)) }
+
+  pub func captures(text: String) -> Option<Captures> { self.capturesAll(text, limit: 1).at(0) }
+
+  pub func capturesAll(text: String, limit: Int = -1) -> Array<Captures> {
+    let chars = text.chars()
+    self.scan(chars, limit).map(slots => self.capturesOf(chars, slots))
+  }
+
+  // The text with its first match replaced by a template: $1 or ${1} is a group by
+  // number, ${name} by name, $$ is $; a group that does not exist or took no part is
+  // empty; any other $ stays as it is.
+  pub func replace(text: String, with: String) -> String { self.replaced(text, 1, c => expand(with, c)) }
+
+  pub func replaceAll(text: String, with: String) -> String { self.replaced(text, -1, c => expand(with, c)) }
+
+  // Every match replaced by what a function makes of its groups.
+  pub func replaceAllWith(text: String, make: (Captures) -> String) -> String { self.replaced(text, -1, make) }
+
+  // The parts of the text between the matches (as Python's re.split, without groups).
+  pub func split(text: String) -> Array<String> {
+    let chars = text.chars()
+    let! out: Array<String> = []
+    let! last = 0
+    for let slots in self.scan(chars, -1) {
+      out.append!(String.fromChars(chars.slice(last, slots.get(0))))
+      last = slots.get(1)
+    }
+    out.append!(String.fromChars(chars.slice(last, chars.size())))
+    out
+  }
+
+  // The number of capturing groups, not counting the whole match.
+  pub func groupCount() -> Int { self.groups }
+
+  pub func replaced(text: String, limit: Int, make: (Captures) -> String) -> String {
+    let chars = text.chars()
+    let! out: Array<Char> = []
+    let! last = 0
+    for let slots in self.scan(chars, limit) {
+      for let k in last..slots.get(0) { out.append!(chars.get(k)) }
+      for let c in make(self.capturesOf(chars, slots)).chars() { out.append!(c) }
+      last = slots.get(1)
+    }
+    for let k in last..chars.size() { out.append!(chars.get(k)) }
+    String.fromChars(out)
+  }
+
+  pub func capturesOf(chars: Array<Char>, slots: Array<Int>) -> Captures {
+    let! groups: Array<Option<Match>> = []
+    for let i in 0..(self.groups + 1) {
+      let s = slots.get(2 * i)
+      let e = slots.get(2 * i + 1)
+      groups.append!(if s >= 0 && e >= s { Some(Match(s, e, String.fromChars(chars.slice(s, e)))) } else { None })
+    }
+    Captures(groups, self.names)
+  }
+
+  // The slots (start and end of each group) of the matches, at most limit of them
+  // (-1: all).
+  pub func scan(chars: Array<Char>, limit: Int) -> Array<Array<Int>> {
+    let codes = chars.map(c => c.toInt())
+    let slotCount = 2 * (self.groups + 1)
+    let! vm = Vm(program: self.program, cs: codes, seen: filledWith(-1, self.program.size()), blank: filledWith(-1, slotCount))
+    let! out: Array<Array<Int>> = []
+    let! from = 0
+    let! notEmptyAt = -1
+    let! going = true
+    while going && (limit < 0 || out.size() < limit) {
+      match vm.search!(from, notEmptyAt) {
+        Some(let slots) => {
+          out.append!(slots)
+          notEmptyAt = if slots.get(0) == slots.get(1) { slots.get(1) } else { -1 }
+          from = slots.get(1)
+        }
+        None => { going = false }
+      }
+    }
+    out
+  }
+}
+
+func filledWith(value: Int, n: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for _ in 0..n { out.append!(value) }
+  out
+}
+
+// A replacement template with the groups of a match put in.
+func expand(template: String, c: Captures) -> String {
+  let cs = template.chars()
+  let! out: Array<Char> = []
+  let! i = 0
+  while i < cs.size() {
+    let ref = if cs.get(i) == '$' { referenceAt(cs, i + 1) } else { None }
+    match ref {
+      Some(let r) => {
+        out = out.concat(groupText(c, r.name))
+        i = r.end
+      }
+      None => {
+        out.append!(cs.get(i))
+        i += 1
+      }
+    }
+  }
+  String.fromChars(out)
+}
+
+// $$, $12 or ${name} after a $: what it names ("$" for $$) and where it ends.
+struct Reference {
+  name: String
+  end: Int
+}
+
+func referenceAt(cs: Array<Char>, at: Int) -> Option<Reference> {
+  match cs.at(at) {
+    Some('$') => Some(Reference("$", at + 1))
+    Some(let c) when isDigit(c) => {
+      let end = runEnd(cs, at, isDigit)
+      Some(Reference(String.fromChars(cs.slice(at, end)), end))
+    }
+    Some('{') => {
+      let end = runEnd(cs, at + 1, isWordChar)
+      match cs.at(end) {
+        Some('}') when end > at + 1 => Some(Reference(String.fromChars(cs.slice(at + 1, end)), end + 1))
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+// Where a run of characters that pass the test, starting at from, ends.
+func runEnd(cs: Array<Char>, from: Int, test: (Char) -> Bool) -> Int {
+  let! end = from
+  for let c in cs.slice(from, cs.size()) while test(c) { end += 1 }
+  end
+}
+
+// What a reference stands for: $$ is "$", a group its text, a group that does not
+// exist or took no part nothing.
+func groupText(c: Captures, name: String) -> Array<Char> {
+  let found = match name.toInt() {
+    Some(let n) => c.get(n)
+    None => c.named(name)
+  }
+  match name, found {
+    "$", _ => ['$']
+    _, Some(let one) => one.text.chars()
+    _, None => []
+  }
+}
+
+// --- The pattern as a tree ---
+
+enum Node {
+  NLiteral(Int, Bool)            // a character; whether case is ignored
+  NSet(Array<Int>, Bool, Bool)   // ranges as pairs of codes (first, last, ...), negated, case ignored
+  NAny(Bool)                 // `.`; whether it also matches a newline
+  NAssert(Anchor)                // a place, not a character
+  NGroup(Int, Node)              // a capturing group and its number
+  NSequence(Array<Node>)
+  NEither(Array<Node>)           // alternatives, the first preferred
+  NRepeat(Node, Int, Int, Bool)  // at least, at most (-1: no limit), greedy
+}
+
+// What must hold at a place for ^ $ \b \B \A \z \Z.
+enum Anchor {
+  TextStart
+  LineStart
+  TextEnd
+  LineEnd
+  EndBeforeNewline
+  WordEdge
+  NotWordEdge
+}
+
+// The code of a newline, for the program that works on codes.
+let newline: Int = 10
+
+func isDigit(c: Char) -> Bool { c >= '0' && c <= '9' }
+
+func isWordChar(c: Char) -> Bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || isDigit(c) || c == '_' }
+
+func isHex(c: Char) -> Bool { isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+func isSpace(c: Char) -> Bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+func hexValue(c: Char) -> Int {
+  match {
+    when isDigit(c) => c.toInt() - '0'.toInt()
+    when c >= 'a' => c.toInt() - 'a'.toInt() + 10
+    _ => c.toInt() - 'A'.toInt() + 10
+  }
+}
+
+// \d \w \s and their opposites as ranges of codes.
+func classEscape(c: Char) -> Option<Array<Int>> {
+  match c {
+    'd' => Some(digitRanges)
+    'D' => Some(complement(digitRanges))
+    'w' => Some(wordRanges)
+    'W' => Some(complement(wordRanges))
+    's' => Some(spaceRanges)
+    'S' => Some(complement(spaceRanges))
+    _ => None
+  }
+}
+
+let digitRanges: Array<Int> = [48, 57]
+let wordRanges: Array<Int> = [48, 57, 65, 90, 95, 95, 97, 122]
+let spaceRanges: Array<Int> = [9, 13, 32, 32]
+let lastCode: Int = 1114111
+
+// The codes outside sorted, separate ranges.
+func complement(ranges: Array<Int>) -> Array<Int> {
+  let! out: Array<Int> = []
+  let! next = 0
+  for let k in 0..(ranges.size() / 2) {
+    if ranges.get(2 * k) > next { out = out.concat([next, ranges.get(2 * k) - 1]) }
+    next = ranges.get(2 * k + 1) + 1
+  }
+  if next <= lastCode { out = out.concat([next, lastCode]) }
+  out
+}
+
+// [:name:] inside a class.
+func posixRanges(name: String) -> Option<Array<Int>> {
+  match name {
+    "alpha" => Some([65, 90, 97, 122])
+    "digit" => Some(digitRanges)
+    "alnum" => Some([48, 57, 65, 90, 97, 122])
+    "word" => Some(wordRanges)
+    "space" => Some(spaceRanges)
+    "blank" => Some([9, 9, 32, 32])
+    "upper" => Some([65, 90])
+    "lower" => Some([97, 122])
+    "xdigit" => Some([48, 57, 65, 70, 97, 102])
+    "punct" => Some([33, 47, 58, 64, 91, 96, 123, 126])
+    "cntrl" => Some([0, 31, 127, 127])
+    "print" => Some([32, 126])
+    "graph" => Some([33, 126])
+    "ascii" => Some([0, 127])
+    _ => None
+  }
+}
+
+struct Parser {
+  scan: Scanner
+  ok: Bool = true
+  message: String = ""
+  failedAt: Int = 0
+  groups: Int = 0
+  names: Array<String> = [""]
+  caseless: Bool = false
+  multiline: Bool = false
+  dotAll: Bool = false
+  extended: Bool = false
+  depth: Int = 0
+}
+
+impl Parser {
+  // The first error is the one reported.
+  func fail!(message: String, at: Int) -> Unit {
+    if self.ok {
+      self.message = message
+      self.failedAt = at
+    }
+    self.ok = false
+  }
+
+  // An error, and a character in place of what could not be read.
+  func unsupported!(message: String, at: Int) -> Char {
+    self.fail!(message, at)
+    '\0'
+  }
+
+  func alternation!() -> Node {
+    let! items = [self.sequence!()]
+    while self.ok && self.scan.eatChar!('|') { items.append!(self.sequence!()) }
+    match items.size() { 1 => items.get(0), _ => NEither(items) }
+  }
+
+  func sequence!() -> Node {
+    let! items: Array<Node> = []
+    self.skipSpace!()
+    while self.ok && !self.endOfSequence() {
+      match self.quantified!() {
+        Some(let n) => items.append!(n)
+        None => {}
+      }
+      self.skipSpace!()
+    }
+    match items.size() { 1 => items.get(0), _ => NSequence(items) }
+  }
+
+  func endOfSequence() -> Bool {
+    match self.scan.peek() {
+      None | Some('|') | Some(')') => true
+      _ => false
+    }
+  }
+
+  // With (?x): whitespace and # comments to the end of the line are skipped.
+  func skipSpace!() -> Unit {
+    let! more = self.extended
+    while more {
+      self.scan.eatWhile!(isSpace)
+      more = self.scan.eatChar!('#')
+      if more { self.scan.eatUntil!(c => c == '\n') }
+    }
+  }
+
+  // An atom with its quantifiers; None for what matches nothing ((?i), comments).
+  func quantified!() -> Option<Node> {
+    let start = self.scan.pos()
+    let atom = self.atom!()
+    self.skipSpace!()
+    let! node = atom
+    let! more = true
+    while self.ok && more {
+      let q = self.scan.pos()
+      match self.counts!() {
+        Some(let counts) => {
+          let repeatable = match node {
+            Some(NAssert(_)) | None => false
+            _ => true
+          }
+          if !repeatable { self.fail!("nothing to repeat", if node == None { q } else { start }) }
+          let greedy = !self.scan.eatChar!('?')
+          if self.scan.sees('+') { self.fail!("possessive quantifiers are not supported", self.scan.pos()) }
+          node = match node {
+            Some(let n) => Some(NRepeat(n, counts.get(0), counts.get(1), greedy))
+            None => None
+          }
+          self.skipSpace!()
+          match self.scan.peek() {
+            Some('*') | Some('+') | Some('?') => self.fail!("nothing to repeat", self.scan.pos())
+            _ => {}
+          }
+        }
+        None => { more = false }
+      }
+    }
+    node
+  }
+
+  // A quantifier at the current place as [at least, at most (-1: no limit)], read; None
+  // when there is none ({ not followed by a count is a literal).
+  func counts!() -> Option<Array<Int>> {
+    match self.scan.peek() {
+      Some('*') => self.quantifier!([0, -1])
+      Some('+') => self.quantifier!([1, -1])
+      Some('?') => self.quantifier!([0, 1])
+      Some('{') => self.braces!()
+      _ => None
+    }
+  }
+
+  func quantifier!(counts: Array<Int>) -> Option<Array<Int>> {
+    self.scan.eat!()
+    Some(counts)
+  }
+
+  // {n}, {n,} or {n,m}; anything else leaves the place unchanged.
+  func braces!() -> Option<Array<Int>> {
+    let start = self.scan.pos()
+    self.scan.eat!()
+    let low = self.scan.eatWhile!(isDigit).toInt()
+    let comma = self.scan.eatChar!(',')
+    let high = if comma { self.scan.eatWhile!(isDigit).toInt() } else { low }
+    match low, self.scan.eatChar!('}') {
+      Some(let n), true => {
+        let m = if comma { high ?? -1 } else { n }
+        match {
+          when n > maxRepeat || m > maxRepeat => self.fail!("repetition count over ${maxRepeat}", start)
+          when m >= 0 && m < n => self.fail!("repetition counts out of order", start)
+          _ => {}
+        }
+        Some([n, m])
+      }
+      _, _ => {
+        self.scan.jump!(start)
+        None
+      }
+    }
+  }
+
+  func atom!() -> Option<Node> {
+    let start = self.scan.pos()
+    match self.scan.eat!() {
+      Some('(') => self.group!(start)
+      Some('[') => Some(self.bracket!(start))
+      Some('.') => Some(NAny(self.dotAll))
+      Some('^') => Some(NAssert(if self.multiline { LineStart } else { TextStart }))
+      Some('$') => Some(NAssert(if self.multiline { LineEnd } else { TextEnd }))
+      Some('\\') => self.escape!(start)
+      Some('*') | Some('+') | Some('?') => {
+        self.fail!("nothing to repeat", start)
+        None
+      }
+      Some(let other) => Some(NLiteral(other.toInt(), self.caseless))
+      None => None
+    }
+  }
+
+  // After "(": a group, or a flag setting such as (?i).
+  func group!(start: Int) -> Option<Node> {
+    self.depth += 1
+    if self.depth > maxDepth { self.fail!("groups nested too deep", start) }
+    let result = if self.scan.eatChar!('?') { self.special!(start) } else { self.capture!(start, "") }
+    self.depth -= 1
+    result
+  }
+
+  // A capturing group whose "(" (and name) are read.
+  func capture!(start: Int, name: String) -> Option<Node> {
+    if name != "" && self.names.contains(name) { self.fail!("duplicate group name ${name}", start) }
+    self.groups += 1
+    let number = self.groups
+    self.names.append!(name)
+    match self.inside!(start) {
+      Some(let n) => Some(NGroup(number, n))
+      None => None
+    }
+  }
+
+  // The alternatives up to ")", with flags set inside kept to the group.
+  func inside!(start: Int) -> Option<Node> {
+    let flags = [self.caseless, self.multiline, self.dotAll, self.extended]
+    let n = self.alternation!()
+    self.caseless = flags.get(0)
+    self.multiline = flags.get(1)
+    self.dotAll = flags.get(2)
+    self.extended = flags.get(3)
+    match {
+      when self.scan.eatChar!(')') => Some(n)
+      _ => {
+        self.fail!("missing )", self.scan.pos())
+        None
+      }
+    }
+  }
+
+  // After "(?".
+  func special!(start: Int) -> Option<Node> {
+    match self.scan.peek(), self.scan.peekAt(1) {
+      Some(':'), _ => {
+        self.scan.eat!()
+        self.inside!(start)
+      }
+      Some('='), _ | Some('!'), _ | Some('<'), Some('=') | Some('<'), Some('!') => {
+        self.fail!("lookaround is not supported", start)
+        None
+      }
+      Some('<'), _ => self.named!("<", '>', start)
+      Some('\''), _ => self.named!("'", '\'', start)
+      Some('P'), Some('<') => self.named!("P<", '>', start)
+      Some('>'), _ => {
+        self.fail!("atomic groups are not supported", start)
+        None
+      }
+      Some('#'), _ => {
+        self.scan.eatUntil!(c => c == ')')
+        if !self.scan.eatChar!(')') { self.fail!("missing )", self.scan.pos()) }
+        None
+      }
+      _, _ => self.flags!(start)
+    }
+  }
+
+  // A named group: what opens it (as "<" in (?<), the name, the character that closes it.
+  func named!(opening: String, close: Char, start: Int) -> Option<Node> {
+    self.scan.eatText!(opening)
+    let name = self.scan.eatWhile!(isWordChar)
+    if name == "" || isDigit(name.chars().get(0)) || !self.scan.eatChar!(close) { self.fail!("bad group name", start) }
+    self.capture!(start, name)
+  }
+
+  // (?flags) for the rest of the group, or (?flags:...) for its own group.
+  func flags!(start: Int) -> Option<Node> {
+    let before = [self.caseless, self.multiline, self.dotAll, self.extended]
+    let! on = true
+    let! more = true
+    let! result: Option<Node> = None
+    while more && self.ok {
+      match self.scan.eat!() {
+        Some('-') => { on = false }
+        Some('i') => { self.caseless = on }
+        Some('m') => { self.multiline = on }
+        Some('s') => { self.dotAll = on }
+        Some('x') => { self.extended = on }
+        Some(')') => { more = false }
+        Some(':') => {
+          more = false
+          result = self.inside!(start)
+          self.caseless = before.get(0)
+          self.multiline = before.get(1)
+          self.dotAll = before.get(2)
+          self.extended = before.get(3)
+        }
+        None => self.fail!("missing )", self.scan.pos())
+        Some('P') | Some('R') | Some('(') | Some('|') => self.fail!("this group is not supported", start)
+        Some(let d) when isDigit(d) => self.fail!("this group is not supported", start)
+        _ => self.fail!("unknown group flag", start)
+      }
+    }
+    result
+  }
+
+  // After "\" outside a class.
+  func escape!(start: Int) -> Option<Node> {
+    match self.scan.eat!() {
+      None => {
+        self.fail!("\\ at the end of the pattern", start)
+        None
+      }
+      Some(let c) => {
+        match classEscape(c) {
+          Some(let set) => Some(NSet(set, false, false))
+          None => self.otherEscape!(c, start)
+        }
+      }
+    }
+  }
+
+  func otherEscape!(c: Char, start: Int) -> Option<Node> {
+    match c {
+      'b' => Some(NAssert(WordEdge))
+      'B' => Some(NAssert(NotWordEdge))
+      'A' => Some(NAssert(TextStart))
+      'z' => Some(NAssert(TextEnd))
+      'Z' => Some(NAssert(EndBeforeNewline))
+      'Q' => Some(self.quoted!())
+      _ => {
+        let one = self.charEscape!(c, start)
+        if self.ok { Some(NLiteral(one.toInt(), self.caseless)) } else { None }
+      }
+    }
+  }
+
+  // \Q...\E: the characters as they are.
+  func quoted!() -> Node {
+    let start = self.scan.pos()
+    while !self.scan.done() && !self.scan.seesText("\\E") { self.scan.eat!() }
+    let caseless = self.caseless
+    let items = self.scan.from(start).chars().map(c => NLiteral(c.toInt(), caseless))
+    self.scan.eatText!("\\E")
+    NSequence(items)
+  }
+
+  // An escape that stands for one character (c is read).
+  func charEscape!(c: Char, start: Int) -> Char {
+    match c {
+      'n' => '\n'
+      't' => '\t'
+      'r' => '\r'
+      'f' => '\u{c}'
+      'v' => '\u{b}'
+      'e' => '\u{1b}'
+      'a' => '\u{7}'
+      '0' => '\0'
+      'x' => self.hex!(start)
+      'k' | 'g' => self.unsupported!("backreferences are not supported", start)
+      'p' | 'P' => self.unsupported!("Unicode properties are not supported", start)
+      let d when isDigit(d) => self.unsupported!("backreferences are not supported", start)
+      let w when isWordChar(w) => self.unsupported!("unknown escape \\${String.fromChars([w])}", start)
+      _ => c
+    }
+  }
+
+  // After \x: two hex digits at most, or {digits}.
+  func hex!(start: Int) -> Char {
+    let braced = self.scan.eatChar!('{')
+    let from = self.scan.pos()
+    let run = self.scan.eatWhile!(isHex).chars()
+    let digits = if !braced && run.size() > 2 { run.slice(0, 2) } else { run }
+    self.scan.jump!(from + digits.size())
+    let! value = 0
+    for let d in digits while value <= lastCode { value = value * 16 + hexValue(d) }
+    if braced && (digits.size() == 0 || !self.scan.eatChar!('}')) { self.fail!("bad \\x{...} escape", start) }
+    if value > lastCode { self.unsupported!("bad \\x{...} escape", start) } else { Char.fromInt(value) ?? self.unsupported!("bad \\x{...} escape", start) }
+  }
+
+  // After "[": a class up to "]".
+  func bracket!(start: Int) -> Node {
+    let negated = self.scan.eatChar!('^')
+    let! ranges: Array<Int> = []
+    let! first = true
+    while self.ok && !self.scan.done() && (first || !self.scan.sees(']')) {
+      ranges = ranges.concat(self.classItem!())
+      first = false
+    }
+    if !self.scan.eatChar!(']') { self.fail!("missing ]", start) }
+    NSet(ranges, negated, self.caseless)
+  }
+
+  // One item of a class: a character, a range a-z, a POSIX class or an escape.
+  func classItem!() -> Array<Int> {
+    match self.scan.peek(), self.scan.peekAt(1) {
+      Some('['), Some(':') => self.posix!()
+      _, _ => self.classChar!() ?? []
+    }
+  }
+
+  // A character of a class, with a range after it; or the ranges of \d and the like.
+  func classChar!() -> Option<Array<Int>> {
+    let start = self.scan.pos()
+    match self.single!() {
+      Some(let set) when set.size() != 2 || set.get(0) != set.get(1) => Some(set)
+      Some(let set) when self.scan.sees('-') && self.scan.peekAt(1) != None && self.scan.peekAt(1) != Some(']') => {
+        self.scan.eat!()
+        match self.single!() {
+          Some(let high) when high.size() == 2 && high.get(0) == high.get(1) => {
+            if high.get(0) < set.get(0) { self.fail!("range out of order", start) }
+            Some([set.get(0), high.get(0)])
+          }
+          Some(let high) => Some(set.concat(['-'.toInt(), '-'.toInt()]).concat(high))
+          None => None
+        }
+      }
+      let other => other
+    }
+  }
+
+  // One character (as a range of one code) or a class escape, read; in a class \b is
+  // a backspace.
+  func single!() -> Option<Array<Int>> {
+    let start = self.scan.pos()
+    let c = self.scan.eat!()
+    match c, self.scan.peek() {
+      Some('\\'), None => {
+        self.fail!("missing ]", start)
+        None
+      }
+      Some('\\'), Some(let e) => {
+        self.scan.eat!()
+        match classEscape(e) {
+          Some(let set) => Some(set)
+          None => {
+            let code = match e { 'b' => '\u{8}', _ => self.charEscape!(e, start) }.toInt()
+            Some([code, code])
+          }
+        }
+      }
+      Some(let one), _ => Some([one.toInt(), one.toInt()])
+      None, _ => None
+    }
+  }
+
+  // [:name:] inside a class.
+  func posix!() -> Array<Int> {
+    let start = self.scan.pos()
+    self.scan.eatText!("[:")
+    let name = self.scan.eatUntil!(c => c == ':')
+    match posixRanges(name), self.scan.eatText!(":]") {
+      Some(let set), true => set
+      _, _ => {
+        self.fail!("unknown POSIX class", start)
+        []
+      }
+    }
+  }
+}
+
+// --- The program ---
+
+enum Inst {
+  IChar(Int, Bool)               // one character; whether case is ignored
+  IClass(Array<Int>, Bool, Bool) // a character in (or, negated, outside) the ranges
+  IAny(Bool)                     // any character; whether also a newline
+  ICheck(Anchor)                 // an assertion
+  ISplit(Int, Int)               // both ways, the first preferred
+  IJump(Int)
+  ISave(Int)                     // the place into a slot
+  IDone                          // a match
+}
+
+struct Compiler {
+  program: Array<Inst> = []
+}
+
+impl Compiler {
+  func emit!(i: Inst) -> Unit { self.program.append!(i) }
+
+  func here() -> Int { self.program.size() }
+
+  func node!(n: Node) -> Unit {
+    // Past the limit nothing more is made: compile reports it.
+    if self.program.size() <= maxProgram {
+      match n {
+        NLiteral(let c, let fold) => self.emit!(IChar(c, fold))
+        NSet(let ranges, let negated, let fold) => self.emit!(IClass(ranges, negated, fold))
+        NAny(let all) => self.emit!(IAny(all))
+        NAssert(let kind) => self.emit!(ICheck(kind))
+        NGroup(let number, let inner) => {
+          self.emit!(ISave(2 * number))
+          self.node!(inner)
+          self.emit!(ISave(2 * number + 1))
+        }
+        NSequence(let items) => { for let item in items { self.node!(item) } }
+        NEither(let items) => self.either!(items)
+        NRepeat(let inner, let low, let high, let greedy) => self.repeat!(inner, low, high, greedy)
+      }
+    }
+  }
+
+  // ISplit(a, next) for each alternative but the last; each ends with a jump to the end.
+  func either!(items: Array<Node>) -> Unit {
+    let! jumps: Array<Int> = []
+    for let k in 0..items.size() {
+      if k < items.size() - 1 {
+        let split = self.here()
+        self.emit!(ISplit(split + 1, -1))
+        self.node!(items.get(k))
+        jumps.append!(self.here())
+        self.emit!(IJump(-1))
+        self.program.set!(split, ISplit(split + 1, self.here()))
+      } else {
+        self.node!(items.get(k))
+      }
+    }
+    let end = self.here()
+    for let j in jumps { self.program.set!(j, IJump(end)) }
+  }
+
+  func repeat!(inner: Node, low: Int, high: Int, greedy: Bool) -> Unit {
+    let required = if high < 0 && low > 0 { low - 1 } else { low }
+    for _ in 0..required { self.node!(inner) }
+    match {
+      when high < 0 && low > 0 => {
+        // x+ : x then ISplit(back, on).
+        let top = self.here()
+        self.node!(inner)
+        self.emit!(self.choice(top, self.here() + 1, greedy))
+      }
+      when high < 0 => {
+        // x* : ISplit(x, on), x, IJump(back).
+        let top = self.here()
+        self.emit!(ISplit(-1, -1))
+        self.node!(inner)
+        self.emit!(IJump(top))
+        self.program.set!(top, self.choice(top + 1, self.here(), greedy))
+      }
+      _ => {
+        // x{0,n}: n nested optional copies, each ISplit(x, end).
+        let! splits: Array<Int> = []
+        for _ in 0..(high - low) {
+          splits.append!(self.here())
+          self.emit!(ISplit(-1, -1))
+          self.node!(inner)
+        }
+        let end = self.here()
+        for let s in splits { self.program.set!(s, self.choice(s + 1, end, greedy)) }
+      }
+    }
+  }
+
+  // A split that prefers more of the repetition when greedy, less when lazy.
+  func choice(more: Int, less: Int, greedy: Bool) -> Inst { if greedy { ISplit(more, less) } else { ISplit(less, more) } }
+}
+
+// --- Matching ---
+
+// The threads of the Pike VM: at the current place and at the next one, each a
+// program counter with its slots, in order of preference. seen marks, per instruction,
+// the place it last got a thread at, so each instruction has at most one thread a place.
+struct Vm {
+  program: Array<Inst>
+  cs: Array<Int>
+  seen: Array<Int>
+  blank: Array<Int>
+  pcs: Array<Int> = []
+  slots: Array<Array<Int>> = []
+  nextPcs: Array<Int> = []
+  nextSlots: Array<Array<Int>> = []
+}
+
+impl Vm {
+  // The slots of the leftmost-first match starting at from or later; a match empty at
+  // notEmptyAt does not count.
+  func search!(from: Int, notEmptyAt: Int) -> Option<Array<Int>> {
+    let n = self.cs.size()
+    let! found: Option<Array<Int>> = None
+    let! at = from
+    let! going = from <= n
+    self.pcs = []
+    self.slots = []
+    for let i in 0..self.seen.size() { self.seen.set!(i, -1) }
+    while going {
+      if found == None { self.add!(false, 0, self.blank, at) }
+      match self.step!(at, notEmptyAt) {
+        Some(let slots) => { found = Some(slots) }
+        None => {}
+      }
+      self.pcs = self.nextPcs
+      self.slots = self.nextSlots
+      self.nextPcs = []
+      self.nextSlots = []
+      at += 1
+      going = at <= n && (self.pcs.size() > 0 || found == None)
+    }
+    found
+  }
+
+  // The threads at one place move over its character; the first to finish a match
+  // ends those after it (they are less preferred).
+  func step!(at: Int, notEmptyAt: Int) -> Option<Array<Int>> {
+    let! found: Option<Array<Int>> = None
+    let c = self.cs.at(at) ?? -1
+    for let k in 0..self.pcs.size() {
+      if found == None {
+        let pc = self.pcs.get(k)
+        let slots = self.slots.get(k)
+        match self.program.get(pc) {
+          IDone => if !(slots.get(0) == at && at == notEmptyAt) { found = Some(slots) }
+          IChar(let code, let fold) => if c >= 0 && (c == code || (fold && folded(c) == folded(code))) { self.add!(true, pc + 1, slots, at + 1) }
+          IClass(let ranges, let negated, let fold) => if c >= 0 && inClass(ranges, c, fold) != negated { self.add!(true, pc + 1, slots, at + 1) }
+          IAny(let all) => if c >= 0 && (all || c != newline) { self.add!(true, pc + 1, slots, at + 1) }
+          _ => {}
+        }
+      }
+    }
+    found
+  }
+
+  // A thread at pc, following jumps, splits, saves and assertions at once.
+  func add!(next: Bool, pc: Int, slots: Array<Int>, at: Int) -> Unit {
+    if self.seen.get(pc) != at {
+      self.seen.set!(pc, at)
+      match self.program.get(pc) {
+        IJump(let to) => self.add!(next, to, slots, at)
+        ISplit(let a, let b) => {
+          self.add!(next, a, slots, at)
+          self.add!(next, b, slots, at)
+        }
+        ISave(let slot) => self.add!(next, pc + 1, slots.set(slot, at), at)
+        ICheck(let kind) => if holds(kind, self.cs, at) { self.add!(next, pc + 1, slots, at) }
+        _ => if next {
+          self.nextPcs.append!(pc)
+          self.nextSlots.append!(slots)
+        } else {
+          self.pcs.append!(pc)
+          self.slots.append!(slots)
+        }
+      }
+    }
+  }
+}
+
+func holds(kind: Anchor, cs: Array<Int>, at: Int) -> Bool {
+  let n = cs.size()
+  let edge = (at > 0 && isWordCode(cs.get(at - 1))) != (at < n && isWordCode(cs.get(at)))
+  match kind {
+    TextStart => at == 0
+    LineStart => at == 0 || cs.get(at - 1) == newline
+    TextEnd => at == n
+    LineEnd => at == n || cs.get(at) == newline
+    EndBeforeNewline => at == n || (at == n - 1 && cs.get(at) == newline)
+    WordEdge => edge
+    NotWordEdge => !edge
+  }
+}
+
+func inRanges(ranges: Array<Int>, c: Int) -> Bool {
+  let! inside = false
+  for let k in 0..(ranges.size() / 2) {
+    if c >= ranges.get(2 * k) && c <= ranges.get(2 * k + 1) { inside = true }
+  }
+  inside
+}
+
+func inClass(ranges: Array<Int>, c: Int, fold: Bool) -> Bool {
+  inRanges(ranges, c) || (fold && (inRanges(ranges, lowerOf(c)) || inRanges(ranges, upperOf(c))))
+}
+
+func folded(c: Int) -> Int { lowerOf(c) }
+
+// Simple case folding: ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic.
+func lowerOf(c: Int) -> Int {
+  match {
+    when (c >= 65 && c <= 90) || (c >= 192 && c <= 222 && c != 215) || (c >= 913 && c <= 939 && c != 930) || (c >= 1040 && c <= 1071) => c + 32
+    when c >= 1024 && c <= 1039 => c + 80
+    when c == 376 => 255
+    when ((c >= 256 && c <= 311) || (c >= 330 && c <= 375)) && c % 2 == 0 => c + 1
+    when ((c >= 313 && c <= 328) || (c >= 377 && c <= 382)) && c % 2 == 1 => c + 1
+    _ => c
+  }
+}
+
+func upperOf(c: Int) -> Int {
+  match {
+    when (c >= 97 && c <= 122) || (c >= 224 && c <= 254 && c != 247) || (c >= 945 && c <= 971 && c != 962) || (c >= 1072 && c <= 1103) => c - 32
+    when c >= 1104 && c <= 1119 => c - 80
+    when c == 255 => 376
+    when ((c >= 257 && c <= 311) || (c >= 331 && c <= 375)) && c % 2 == 1 => c - 1
+    when ((c >= 314 && c <= 328) || (c >= 378 && c <= 382)) && c % 2 == 0 => c - 1
+    _ => c
+  }
+}
+
+func isWordCode(c: Int) -> Bool {
+  match Char.fromInt(c) {
+    Some(let one) => isWordChar(one)
+    None => false
+  }
+}

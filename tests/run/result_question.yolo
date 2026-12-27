@@ -1,0 +1,34 @@
+// Result, the ? operator and panic (example from the spec, section "Errors")
+enum ConfigError {
+  Missing(String)
+  NotANumber(String)
+}
+
+func parsePort(text: String) -> Result<Int, ConfigError> {
+  match text.toInt() {
+    Some(let n) => Ok(n)
+    None => Err(NotANumber(text))
+  }
+}
+
+func loadPort(env: Map<String, String>) -> Result<Int, ConfigError> {
+  let text: String = env.find("PORT").okOr(Missing("PORT"))?
+  let port: Int = parsePort(text)?
+  print("loaded ${port}")
+  Ok(port)
+}
+
+func portOrDefault(env: Map<String, String>) -> Int {
+  match loadPort(env) {
+    Ok(let n) => n
+    Err(Missing(_)) => 8080
+    Err(NotANumber(let t)) => panic("bad port: ${t}")
+  }
+}
+
+pub func main() -> Unit {
+  print(portOrDefault(["PORT": "9000"]))
+  print(portOrDefault([:]))
+  print(portOrDefault(["PORT": "abc"]))
+  print("unreachable")
+}

@@ -1,0 +1,88 @@
+// The streams of the network (M527): a connection, a listener and what handles an
+// accepted connection. They only use sockets a program already holds; opening one is
+// std/net's (or, for a tool, the app's: std/grant). So a tool may import this module.
+
+// A socket that accepts connections.
+pub struct Listener { handle: Int }
+
+// Connection with the other side: a byte stream in both directions.
+pub struct Connection { handle: Int }
+
+// Handling of one connection. A value of this type is the state of the actor to which
+// a listener gives an accepted connection.
+pub trait Handler {
+  async func handle!(connection: Connection) -> Unit
+}
+
+// Accepts connections on a socket that already listens (handle) right away: for each it
+// calls make and gives the connection to the actor make returned; after handling, also
+// when interrupted by a failure, the connection is closed. The program runs while the
+// listener is open; close ends it.
+pub func serveOn<H: Handler>(handle: Int, make: () -> Actor<H>) -> Listener {
+  let accepting: Future<Unit> = accept(handle, make)
+  Listener(handle)
+}
+
+async func accept<H: Handler>(listener: Int, make: () -> Actor<H>) -> Unit {
+  let! open: Bool = true
+  for _: Int in 0.. while open {
+    await hostReady(listener, false)
+    let handle: Int = hostAccept(listener)
+    if handle < 0 {
+      // The listener was closed.
+      open = false
+    } else {
+      let serving: Future<Unit> = serve(make(), Connection(handle))
+    }
+  }
+}
+
+async func serve<H: Handler>(actor: Actor<H>, connection: Connection) -> Unit {
+  let done: Result<Unit, String> = await actor->handle!(connection).recover()
+  connection.close()
+}
+
+impl Listener {
+  // The port the socket actually listens on.
+  pub func port() -> Int { hostPort(self.handle) }
+
+  // Stops accepting connections. Already accepted ones are handled to the end.
+  pub func close() -> Unit { hostClose(self.handle) }
+}
+
+impl Connection {
+  // A connection over a descriptor this process holds: for the modules that open one
+  // (std/net, std/tls, std/process, std/grant). It gives nothing the process does not
+  // already have.
+  pub static func adopt(handle: Int) -> Connection { Connection(handle) }
+
+  // The descriptor, to hand the connection to another process.
+  pub func descriptor() -> Int { self.handle }
+
+  // Waits for data and returns at most limit bytes. Empty bytes: the other side
+  // finished sending or the connection broke. Data already there is taken without waiting.
+  pub async func read(limit: Int) -> Bytes {
+    let! got = hostReceive(self.handle, limit)
+    while got.size() == 0 && hostErrorKind() == 6 {
+      await hostReady(self.handle, false)
+      got = hostReceive(self.handle, limit)
+    }
+    got
+  }
+
+  // Sends all bytes; false if it failed. Sends right away what the socket takes and
+  // waits only when its buffer is full.
+  pub async func write(data: Bytes) -> Bool {
+    let! sent = 0
+    let! ok = true
+    while ok && sent < data.size() {
+      let now = hostSend(self.handle, data, sent)
+      ok = now >= 0
+      sent += if now > 0 { now } else { 0 }
+      if ok && now == 0 { await hostReady(self.handle, true) }
+    }
+    ok
+  }
+
+  pub func close() -> Unit { hostClose(self.handle) }
+}

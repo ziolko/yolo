@@ -1,0 +1,10 @@
+// M117: parseOrExit with --help prints help to stdout and ends the program with exit code 0.
+import std/args.{Flag}
+
+let verbose: Flag = args.flag("verbose", short: Some('v'), help: "more messages")
+
+pub func main() -> Unit {
+  let cli = args.command("tool", [verbose], help: "Does something.")
+  let options = cli.parseOrExit(["--help"])
+  print("never gets here ${options.flag(verbose)}")
+}

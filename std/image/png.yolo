@@ -1,0 +1,324 @@
+// PNG, read and written: the inside of std/image for it.
+//
+// Chunks (length, type, data, CRC); IDAT holds a zlib stream of rows, each row
+// preceded by a filter byte. Written: 8-bit RGB or RGBA with a filter chosen for
+// each row.
+
+import std/compress.{crc32, crc32Update, zlibDecode, zlibEncode}
+import std/image/base.{Pixels, Extent, Problem, Invalid, rgba, red, green, blue, alpha, check, checkSize, startsWith, Reader, Writer}
+
+pub let pngSign: Array<Int> = [137, 80, 78, 71, 13, 10, 26, 10]
+
+let typeHeader: Int = 0x49484452      // IHDR
+let typePalette: Int = 0x504C5445     // PLTE
+let typeAlpha: Int = 0x74524E53       // tRNS
+let typeData: Int = 0x49444154        // IDAT
+let typeEnd: Int = 0x49454E44         // IEND
+
+struct PngHeader {
+  width: Int
+  height: Int
+  depth: Int
+  color: Int                    // 0 gray, 2 RGB, 3 palette, 4 gray with alpha, 6 RGBA
+  interlaced: Bool
+}
+
+impl PngHeader {
+  func channels() -> Int {
+    match self.color {
+      2 => 3
+      4 => 2
+      6 => 4
+      _ => 1
+    }
+  }
+
+  func bitsPerPixel() -> Int { self.channels() * self.depth }
+
+  // The bytes of a row of `width` pixels.
+  func stride(width: Int) -> Int { (width * self.bitsPerPixel() + 7) / 8 }
+
+  // Distance in bytes between corresponding bytes of neighboring pixels.
+  func step() -> Int { if self.bitsPerPixel() < 8 { 1 } else { self.bitsPerPixel() / 8 } }
+}
+
+func pngHeader!(r!: Reader, maxPixels: Int) -> Result<PngHeader, Problem> {
+  let width = r.u32be!()?
+  let height = r.u32be!()?
+  let depth = r.u8!()?
+  let color = r.u8!()?
+  r.skip!(2)?
+  let interlace = r.u8!()?
+  checkSize(width, height, maxPixels)?
+  check(interlace <= 1, "PNG: unknown interlacing ${interlace}")?
+  let small = depth == 1 || depth == 2 || depth == 4
+  let known = color == 0 || color == 2 || color == 3 || color == 4 || color == 6
+  let fits = depth == 8 || (depth == 16 && color != 3) || (small && (color == 0 || color == 3))
+  check(known && fits, "PNG: color type ${color} with depth ${depth} is not valid")?
+  Ok(PngHeader(width, height, depth, color, interlace == 1))
+}
+
+// Everything collected from the chunks before decoding pixels.
+struct PngParts {
+  header: Option<PngHeader> = None
+  palette: Array<Int> = []      // colors 0xRRGGBB
+  alphas: Array<Int> = []       // transparency of palette colors
+  data: Writer = Writer()
+  ended: Bool = false
+}
+
+impl PngParts {
+  func chunk!(r!: Reader, maxPixels: Int) -> Result<Unit, Problem> {
+    let length = r.u32be!()?
+    let start = r.at
+    let type = r.u32be!()?
+    check(length <= r.left() - 4, "PNG: truncated chunk")?
+    match {
+      when type == typeHeader => { self.header = Some(pngHeader!(r!, maxPixels)?) }
+      when type == typePalette => {
+        for _ in 0..length / 3 {
+          let red = r.u8!()?
+          let green = r.u8!()?
+          let blue = r.u8!()?
+          self.palette.append!((red << 16) | (green << 8) | blue)
+        }
+      }
+      when type == typeAlpha => { for _ in 0..length { self.alphas.append!(r.u8!()?) } }
+      when type == typeData => { for let i in 0..length { self.data.u8!(r.data.get(start + 4 + i).toInt()) } }
+      when type == typeEnd => { self.ended = true }
+      _ => {}
+    }
+    r.seek!(start + 4 + length)
+    let expected = r.u32be!()?
+    let actual = crc32(r.data.slice(start, start + 4 + length))
+    check(actual == expected, "PNG: chunk checksum does not match")
+  }
+}
+
+func paeth(a: Int, b: Int, c: Int) -> Int {
+  let p = a + b - c
+  let pa = (p - a).abs()
+  let pb = (p - b).abs()
+  let pc = (p - c).abs()
+  match {
+    when pa <= pb && pa <= pc => a
+    when pb <= pc => b
+    _ => c
+  }
+}
+
+// Reverses the filter of one row. raw: decompressed data, at: first byte
+// of the row after the filter byte, above: previous row after reversing its filter.
+func unfilter(filter: Int, raw: Bytes, at: Int, above: Array<Int>, step: Int) -> Result<Array<Int>, Problem> {
+  check(filter <= 4, "PNG: unknown filter ${filter}")?
+  let! row: Array<Int> = []
+  for let i in 0..above.size() {
+    let x = raw.get(at + i).toInt()
+    let a = if i >= step { row.get(i - step) } else { 0 }
+    let b = above.get(i)
+    let c = if i >= step { above.get(i - step) } else { 0 }
+    let predicted = match filter {
+      0 => 0
+      1 => a
+      2 => b
+      3 => (a + b) / 2
+      _ => paeth(a, b, c)
+    }
+    row.append!((x + predicted) & 0xFF)
+  }
+  Ok(row)
+}
+
+struct PngPixels {
+  header: PngHeader
+  palette: Array<Int>
+  alphas: Array<Int>
+}
+
+impl PngPixels {
+  // Sample number index in the row, scaled to 0..255 (for a palette: the index itself).
+  func sample(row: Array<Int>, index: Int) -> Int {
+    let depth = self.header.depth
+    match depth {
+      8 => row.get(index)
+      16 => row.get(index * 2)
+      _ => {
+        let bit = index * depth
+        let value = (row.get(bit / 8) >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
+        match self.header.color { 3 => value, _ => value * 255 / ((1 << depth) - 1) }
+      }
+    }
+  }
+
+  func fromPalette(index: Int) -> Result<Int, Problem> {
+    match self.palette.at(index) {
+      Some(let color) => Ok((color << 8) | (self.alphas.at(index) ?? 255))
+      None => Err(Invalid("PNG: color index ${index} outside the palette"))
+    }
+  }
+
+  // The first `count` pixels of a row.
+  func row(row: Array<Int>, count: Int) -> Result<Array<Int>, Problem> {
+    let n = self.header.channels()
+    let! out: Array<Int> = []
+    for let x in 0..count {
+      let first = self.sample(row, x * n)
+      let pixel = match self.header.color {
+        0 => rgba(first, first, first, 255)
+        2 => rgba(first, self.sample(row, x * n + 1), self.sample(row, x * n + 2), 255)
+        3 => self.fromPalette(first)?
+        4 => rgba(first, first, first, self.sample(row, x * n + 1))
+        _ => rgba(first, self.sample(row, x * n + 1), self.sample(row, x * n + 2), self.sample(row, x * n + 3))
+      }
+      out.append!(pixel)
+    }
+    Ok(out)
+  }
+}
+
+// A part of the picture sent by itself: every xStep-th pixel from x of every
+// yStep-th row from y. A picture that is not interlaced is one such part.
+struct PngPass {
+  x: Int
+  y: Int
+  xStep: Int
+  yStep: Int
+}
+
+let adam7: Array<PngPass> = [PngPass(0, 0, 8, 8), PngPass(4, 0, 8, 8), PngPass(0, 4, 4, 8), PngPass(2, 0, 4, 4), PngPass(0, 2, 2, 4), PngPass(1, 0, 2, 2), PngPass(0, 1, 1, 2)]
+
+pub func decodePng(data: Bytes, maxPixels: Int) -> Result<Pixels, Problem> {
+  check(startsWith(data, pngSign), "PNG: the file does not start as one")?
+  let! r = Reader(data: data)
+  r.seek!(8)
+  let! parts = PngParts()
+  while !parts.ended { parts.chunk!(r!, maxPixels)? }
+  let h = parts.header.okOr(Invalid("PNG: missing IHDR header"))?
+  check(h.color != 3 || parts.palette.size() > 0, "PNG: missing palette")?
+  let passes = (if h.interlaced { adam7 } else { [PngPass(0, 0, 1, 1)] }).filter(pass => pass.x < h.width && pass.y < h.height)
+  let! needed = 0
+  for let pass in passes {
+    needed += (h.stride((h.width - pass.x + pass.xStep - 1) / pass.xStep) + 1) * ((h.height - pass.y + pass.yStep - 1) / pass.yStep)
+  }
+  let raw = zlibDecode(parts.data.done(), needed).mapErr(e => Invalid("PNG: ${e}"))?
+  check(raw.size() >= needed, "PNG: not enough pixel data")?
+  let pixels = PngPixels(h, parts.palette, parts.alphas)
+  let! out = Array.filled(h.width * h.height, 0)
+  let! at = 0
+  for let pass in passes {
+    let wide = (h.width - pass.x + pass.xStep - 1) / pass.xStep
+    let stride = h.stride(wide)
+    let! above = Array.filled(stride, 0)
+    for let j in 0..(h.height - pass.y + pass.yStep - 1) / pass.yStep {
+      above = unfilter(raw.get(at).toInt(), raw, at + 1, above, h.step())?
+      at += stride + 1
+      let start = (pass.y + j * pass.yStep) * h.width + pass.x
+      for let pixel in pixels.row(above, wide)?.enumerate() { out.set!(start + pixel.index * pass.xStep, pixel.item) }
+    }
+  }
+  Ok(Pixels(h.width, h.height, out))
+}
+
+func pngChunk!(w!: Writer, type: String, data: Bytes) -> Unit {
+  w.u32be!(data.size())
+  w.text!(type)
+  w.bytes!(data)
+  w.u32be!(crc32Update(crc32(type.utf8()), data))
+}
+
+// Row after applying the filter (inverse of unfilter).
+func filtered(filter: Int, row: Array<Int>, above: Array<Int>, step: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i in 0..row.size() {
+    let a = if i >= step { row.get(i - step) } else { 0 }
+    let b = above.get(i)
+    let c = if i >= step { above.get(i - step) } else { 0 }
+    let predicted = match filter {
+      0 => 0
+      1 => a
+      2 => b
+      3 => (a + b) / 2
+      _ => paeth(a, b, c)
+    }
+    out.append!((row.get(i) - predicted) & 0xFF)
+  }
+  out
+}
+
+// Measure of how well a row will compress: the sum of the bytes' distances from zero.
+func rowWeight(row: Array<Int>) -> Int {
+  let! sum = 0
+  for let v in row { sum += if v < 128 { v } else { 256 - v } }
+  sum
+}
+
+struct PngRows {
+  out: Writer = Writer()
+  above: Array<Int>
+  step: Int
+}
+
+impl PngRows {
+  // Appends the row with the filter that gives the smallest weight.
+  func add!(row: Array<Int>) -> Unit {
+    let! best = 0
+    let! bestRow = row
+    let! bestWeight = rowWeight(row)
+    for let filter in 1..5 {
+      let candidate = filtered(filter, row, self.above, self.step)
+      let w = rowWeight(candidate)
+      if w < bestWeight {
+        best = filter
+        bestRow = candidate
+        bestWeight = w
+      }
+    }
+    self.out.u8!(best)
+    for let v in bestRow { self.out.u8!(v) }
+    self.above = row
+  }
+}
+
+// Raw image data for IDAT: RGB when the image is opaque, RGBA otherwise.
+func pngRows(image: Pixels, opaque: Bool) -> Bytes {
+  let step = if opaque { 3 } else { 4 }
+  let! rows = PngRows(above: Array.filled(image.width * step, 0), step: step)
+  for let y in 0..image.height {
+    let! row: Array<Int> = []
+    for let x in 0..image.width {
+      let p = image.pixels.get(y * image.width + x)
+      row.append!(red(p))
+      row.append!(green(p))
+      row.append!(blue(p))
+      if !opaque { row.append!(alpha(p)) }
+    }
+    rows.add!(row)
+  }
+  rows.out.done()
+}
+
+// The picture as a PNG file: 8 bits a colour, with transparency only when some pixel has it.
+pub func encodePng(image: Pixels) -> Bytes {
+  let opaque = image.pixels.all(pixel => (pixel & 0xFF) == 0xFF)
+  let! head = Writer()
+  head.u32be!(image.width)
+  head.u32be!(image.height)
+  head.u8!(8)
+  head.u8!(if opaque { 2 } else { 6 })
+  head.u8!(0)
+  head.u8!(0)
+  head.u8!(0)
+  let! w = Writer()
+  for let b in pngSign { w.u8!(b) }
+  pngChunk!(w!, "IHDR", head.done())
+  pngChunk!(w!, "IDAT", zlibEncode(pngRows(image, opaque)))
+  pngChunk!(w!, "IEND", Bytes.empty())
+  w.done()
+}
+
+// The size a PNG file's header says.
+pub func pngSize(data: Bytes) -> Result<Extent, Problem> {
+  let! r = Reader(data: data)
+  r.skip!(16)?
+  Ok(Extent(r.u32be!()?, r.u32be!()?))
+}

@@ -1,0 +1,62 @@
+// Network: TCP connections.
+//
+// Server: listen gets a function that, for each accepted connection, returns
+// an actor to handle it (a type implementing Handler), usually a new one:
+// listen(host, port, () => spawn Session()).
+// Client: connect. Operations that wait are async. The connection, listener and
+// handler types are std/net/stream's.
+
+import std/net/stream.{Listener, Connection, Handler, serveOn}
+
+// Why a listener or a connection could not be opened.
+pub enum NetErrorKind {
+  Refused                       // nobody listens at the address
+  InUse                         // the address is already taken by another listener
+  UnknownHost                   // the host name cannot be resolved to an address
+  Denied                        // permission denied (e.g. port below 1024)
+  Failed                        // another reason; reason describes it
+}
+
+// Network error: kind, address ("host:port") and the reason given by the system (its
+// text depends on the system). As text: "address: reason".
+pub struct NetError {
+  pub kind: NetErrorKind
+  pub address: String
+  pub reason: String
+}
+
+impl ToString for NetError {
+  func toString() -> String { "${self.address}: ${self.reason}" }
+}
+
+// Error of the last host operation on address host:port.
+func failure(host: String, port: Int) -> NetError {
+  let kind = match hostErrorKind() {
+    2 => Denied
+    3 => Refused
+    4 => InUse
+    5 => UnknownHost
+    _ => Failed
+  }
+  NetError(kind, "${host}:${port}", hostError())
+}
+
+// Starts listening at an address ("127.0.0.1", "0.0.0.0", a name) and port (0: the
+// system picks a free port) and accepts connections right away: for each it calls make
+// and gives the connection to the actor make returned; after handling, also when
+// interrupted by a failure, the connection is closed. Err: the reason the port could
+// not be opened.
+// The program runs while the listener is open; close ends it.
+pub func listen<H: Handler>(host: String, port: Int, make: () -> Actor<H>) -> Result<Listener, NetError> {
+  let handle: Int = hostListen(host, port)
+  ensure(handle >= 0, failure(host, port))?
+  Ok(serveOn(handle, make))
+}
+
+// Connects to a server.
+pub async func connect(host: String, port: Int) -> Result<Connection, NetError> {
+  let job: Int = hostConnectStart(host, port)
+  await hostDone(job)
+  let handle: Int = hostNumber(job)
+  if handle < 0 { Err(failure(host, port)) } else { Ok(Connection.adopt(handle)) }
+}

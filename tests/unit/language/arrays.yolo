@@ -1,0 +1,44 @@
+// Array<T>: immutable, every change gives a new array
+import std/test.{expect}
+
+test "append and set give a new array" {
+  let xs: Array<Int> = [1, 2, 3]
+  let ys: Array<Int> = xs.append(4)
+  expect(xs.size() == 3)
+  expect(ys.size() == 4)
+  expect(ys.get(3) == 4)
+  let zs: Array<Int> = ys.set(0, 10)
+  expect(ys.get(0) == 1)
+  expect(zs.get(0) == 10)
+}
+
+test "at gives None out of range" {
+  let xs: Array<Int> = [1, 2, 3]
+  expect(xs.at(5) == None)
+  expect(xs.at(1) == Some(2))
+}
+
+test "loop, filter, map and join" {
+  let ys: Array<Int> = [1, 2, 3, 4]
+  let! sum: Int = 0
+  for let y: Int in ys { sum += y }
+  expect(sum == 10)
+  let even: Array<Int> = ys.filter(x => x % 2 == 0)
+  let squares: Array<Int> = even.map(x => x * x)
+  expect(squares == [4, 16])
+  expect([1, 2, 3].map<String>(x => "#${x}").join(" ") == "#1 #2 #3")
+}
+
+test "sorted leaves the original" {
+  let unsorted: Array<Int> = [3, 1, 2]
+  let sorted: Array<Int> = unsorted.sorted()
+  expect(sorted == [1, 2, 3])
+  expect(unsorted == [3, 1, 2])
+}
+
+test "empty and nested arrays" {
+  let empty: Array<Int> = []
+  expect(empty.size() == 0)
+  let nested: Array<Array<Int>> = [[1], [2, 3]]
+  expect(nested.get(1).get(0) == 2)
+}

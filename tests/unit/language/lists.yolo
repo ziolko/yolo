@@ -1,0 +1,22 @@
+// List<T>: accumulation in O(1), one Array.fromList at the end
+import std/test.{expect}
+
+func squares(n: Int) -> Array<Int> {
+  let! acc = Var<List<Int>>(Empty)
+  for let i: Int in 1..=n { acc.update!(l => l.append(i * i)) }
+  Array.fromList(acc.get())
+}
+
+test "a list accumulated in a var becomes an array in order" {
+  expect(squares(4) == [1, 4, 9, 16])
+}
+
+test "append gives a new list and leaves the old one" {
+  let l: List<String> = Empty
+  let l2: List<String> = l.append("a").append("b")
+  expect(l.size() == 0)
+  expect(l2.size() == 2)
+  expect(Array.fromList(l2).join("") == "ab")
+  let none: Array<Int> = Array.fromList(Empty)
+  expect(none.size() == 0)
+}

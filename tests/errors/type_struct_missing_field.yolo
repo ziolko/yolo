@@ -1,0 +1,6 @@
+struct Point { x: Int, y: Int }
+
+pub func main() -> Unit {
+  let p = Point(1)
+  print(p.x)
+}

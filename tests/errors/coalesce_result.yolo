@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let r: Result<Int, String> = Ok(1)
+  print(r ?? 0)
+}

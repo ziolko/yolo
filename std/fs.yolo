@@ -1,0 +1,181 @@
+// Files. Reading and writing are async: the program does not block, it waits in await.
+
+// Why a file operation failed.
+pub enum FsErrorKind {
+  NotFound                      // the file or a directory on the way does not exist
+  Denied                        // access denied
+  Failed                        // another reason; reason describes it
+}
+
+// Error of a file operation: kind, path and the reason given by the system (its text
+// depends on the system). As text: "path: reason".
+pub struct FsError {
+  pub kind: FsErrorKind
+  pub path: String
+  pub reason: String
+}
+
+impl ToString for FsError {
+  func toString() -> String { "${self.path}: ${self.reason}" }
+}
+
+// Error of the last host operation on file path.
+func failure(path: String) -> FsError {
+  let kind = match hostErrorKind() {
+    1 => NotFound
+    2 => Denied
+    _ => Failed
+  }
+  FsError(kind, path, hostError())
+}
+
+// Bytes of a file that stays as it is, without reading it: the file is mapped, so its
+// parts come from the disk when they are first looked at, and programs that map the same
+// file share them. For large files of which little is used, as fonts are. The same file
+// asked for again is the same bytes; they stay for as long as the program runs.
+//
+// The file must not get shorter meanwhile: looking past its new end stops the program.
+// (Rust's memmap2 and Python's mmap have the same condition.) For a file that may
+// change, use read.
+pub async func mapped(path: String) -> Result<Bytes, FsError> {
+  let job = hostFolderStart(10, -1, path, Bytes.empty())
+  await hostDone(job)
+  match hostBytes(job) {
+    Some(let data) => Ok(data)
+    None => Err(failure(path))
+  }
+}
+
+// Bytes of the file.
+pub async func read(path: String) -> Result<Bytes, FsError> {
+  let job = hostReadStart(path)
+  await hostDone(job)
+  match hostBytes(job) {
+    Some(let data) => Ok(data)
+    None => Err(failure(path))
+  }
+}
+
+// Writes the whole file (replaces an existing one).
+pub async func write(path: String, data: Bytes) -> Result<Unit, FsError> {
+  let job = hostWriteStart(path, data)
+  await hostDone(job)
+  if hostNumber(job) == 1 { Ok(()) } else { Err(failure(path)) }
+}
+
+// What is at a path.
+pub enum FileType {
+  File
+  Directory
+  Other                         // device, socket, pipe
+}
+
+// Names in a directory (names only, without the path), including hidden ones, without "."
+// and "..", always in the same order: by the bytes of the name. Does not recurse.
+// A name that is not valid UTF-8 gives a Failed error.
+pub async func list(path: String) -> Result<Array<String>, FsError> {
+  let job = hostListStart(path)
+  await hostDone(job)
+  match hostBytes(job) {
+    Some(let data) => names(path, data)
+    None => Err(failure(path))
+  }
+}
+
+// Names stored one after another, each terminated by byte 0.
+func names(path: String, data: Bytes) -> Result<Array<String>, FsError> {
+  let! out: Array<String> = []
+  let! from = 0
+  let! bad = false
+  for let at in 0..data.size() {
+    if data.get(at).toInt() == 0 {
+      match utf8Decode(data.slice(from, at)) {
+        Some(let name) => out.append!(name)
+        None => { bad = true }
+      }
+      from = at + 1
+    }
+  }
+  if bad { Err(FsError(Failed, path, "name in directory is not valid UTF-8")) } else { Ok(out) }
+}
+
+// Whether the path holds a file, a directory or something else. A symlink counts as
+// what it points to. If nothing is there, the error has kind NotFound.
+pub async func kind(path: String) -> Result<FileType, FsError> {
+  let job = hostKindStart(path)
+  await hostDone(job)
+  match hostNumber(job) {
+    1 => Ok(File)
+    2 => Ok(Directory)
+    3 => Ok(Other)
+    _ => Err(failure(path))
+  }
+}
+
+// What is at a path (M457): its kind, its size in bytes and when it last changed, in
+// milliseconds since the start of 1970 (UTC, like time.now()). A symlink counts as
+// what it points to. If nothing is there, the error has kind NotFound.
+pub struct FileInfo {
+  pub kind: FileType
+  pub size: Int
+  pub modified: Int
+}
+
+pub async func info(path: String) -> Result<FileInfo, FsError> {
+  let job = hostInfoStart(path)
+  await hostDone(job)
+  match hostBytes(job) {
+    Some(let numbers) => {
+      let kind = match numberAt(numbers, 0) {
+        1 => File
+        2 => Directory
+        _ => Other
+      }
+      Ok(FileInfo(kind, numberAt(numbers, 8), numberAt(numbers, 16)))
+    }
+    None => Err(failure(path))
+  }
+}
+
+// An 8-byte little-endian number at position at.
+func numberAt(bytes: Bytes, at: Int) -> Int {
+  let! value = 0
+  for let k in 0..8 { value = value | (bytes.get(at + k).toInt() << (8 * k)) }
+  value
+}
+
+// Moves a file or a directory to another path (M457), in one step when both are on
+// the same disk: whoever looks finds the old file or the new one, never a part. A
+// file already at the new path is replaced; a directory there must be empty. Across
+// disks it fails (the system's reason says so): then copy and remove.
+pub async func rename(from: String, to: String) -> Result<Unit, FsError> {
+  let job = hostRenameStart(from, to)
+  await hostDone(job)
+  if hostNumber(job) == 1 { Ok(()) } else { Err(failure(from)) }
+}
+
+// Creates a directory together with missing directories on the way. A directory that
+// already exists is not an error; a file at that path is.
+pub async func createDir(path: String) -> Result<Unit, FsError> {
+  let job = hostCreateDirStart(path)
+  await hostDone(job)
+  if hostNumber(job) == 1 { Ok(()) } else { Err(failure(path)) }
+}
+
+// Removes a file or an empty directory. For a symlink removes the link itself. A
+// non-empty directory stays and the error is Failed; if nothing is there, NotFound.
+pub async func remove(path: String) -> Result<Unit, FsError> {
+  let job = hostRemoveStart(path)
+  await hostDone(job)
+  if hostNumber(job) == 1 { Ok(()) } else { Err(failure(path)) }
+}
+
+// Removes a file or a directory together with everything in it. Does not follow
+// symlinks: removes the link itself, never what it points to. If nothing is there,
+// the error is NotFound. After an error midway part of the tree may already be removed.
+// Does not accept the paths ".", ".." and the empty path.
+pub async func removeAll(path: String) -> Result<Unit, FsError> {
+  let job = hostRemoveAllStart(path)
+  await hostDone(job)
+  if hostNumber(job) == 1 { Ok(()) } else { Err(failure(path)) }
+}

@@ -1,0 +1,4 @@
+before
+from child
+status: exit code 4
+after

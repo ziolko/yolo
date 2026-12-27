@@ -1,0 +1,17 @@
+// x ?? return ...: the right side is Never, and the value keeps the Option's item type
+// (a struct here, not Unit).
+import std/test.{expect}
+
+struct Box { name: String }
+
+func find(n: Int) -> Option<Box> { if n > 0 { Some(Box("found ${n}")) } else { None } }
+
+func named(n: Int) -> String {
+  let box = find(n) ?? return "none"
+  box.name
+}
+
+test "return on the right of ??" {
+  expect(named(1) == "found 1")
+  expect(named(0) == "none")
+}

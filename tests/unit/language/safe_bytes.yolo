@@ -1,0 +1,31 @@
+// Checked counterparts of operations that end in a failure: Bytes.at instead of
+// Bytes.get and Byte.fromInt instead of Int.toByte.
+import std/test.{expect}
+
+func show(b: Option<Byte>) -> String {
+  match b {
+    Some(let value) => "Some(${value.toInt()})"
+    None => "None"
+  }
+}
+
+test "bytes at checks the index" {
+  let data: Bytes = Bytes.fromArray([7.toByte(), 200.toByte()])
+  expect([show(data.at(0)), show(data.at(1)), show(data.at(2)), show(data.at(-1))] == ["Some(7)", "Some(200)", "None", "None"])
+  let empty: Bytes = Bytes.fromArray([])
+  expect(show(empty.at(0)) == "None")
+  expect((data.at(1) ?? 0.toByte()).toInt() == 200)
+  let! sum: Int = 0
+  for let i: Int in 0..5 {
+    sum += match data.at(i) {
+      Some(let b) => b.toInt()
+      None => 1000
+    }
+  }
+  expect(sum == 3207)
+}
+
+test "byte from int checks the range" {
+  expect([show(Byte.fromInt(0)), show(Byte.fromInt(255)), show(Byte.fromInt(256)), show(Byte.fromInt(-1))] == ["Some(0)", "Some(255)", "None", "None"])
+  expect(Byte.fromInt(300) == None)
+}

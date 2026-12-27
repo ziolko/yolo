@@ -1,0 +1,99 @@
+// Enums held in one word (M346): one variant carries a Float, the others at most one
+// 32-bit value. Made, matched, compared, kept in arrays, vectors, structs and an Option,
+// with the Float's corner values.
+import std/test.{expect}
+
+enum Val {
+  Undef
+  Null
+  Num(Float)
+  Ref(Int32)
+  Flag(Bool)
+  Letter(Char)
+}
+
+struct Slot {
+  value: Val
+  weight: Int32
+}
+
+func show(v: Val) -> String {
+  match v {
+    Undef => "undefined"
+    Null => "null"
+    Num(let x) => "num ${x}"
+    Ref(let h) => "ref ${h}"
+    Flag(let b) => "flag ${b}"
+    Letter(let c) => "letter ${c}"
+  }
+}
+
+func sum(xs: Vector<Val>) -> Float {
+  let! total = 0.0
+  for let i in 0..xs.size() {
+    match xs.get(i) {
+      Num(let x) => { total = total + x }
+      _ => {}
+    }
+  }
+  total
+}
+
+test "every variant in an array, with the float corner values" {
+  let zero: Float = 0.0
+  let all: Array<Val> = [Undef, Null, Num(1.5), Num(-0.0), Num(1.0 / zero), Num(-1.0 / zero), Ref(-2147483648), Ref(2147483647), Flag(true), Letter('z')]
+  expect(all.map(v => show(v)).join(" | ") == "undefined | null | num 1.5 | num 0.0 | num Infinity | num -Infinity | ref -2147483648 | ref 2147483647 | flag true | letter z")
+  // -0.0 prints as 0.0; its sign stays.
+  match all.get(3) {
+    Num(let x) => expect("${1.0 / x}" == "-Infinity")
+    _ => expect(false)
+  }
+}
+
+// NaN is a number and is not equal to itself.
+test "equality, with nan" {
+  let zero: Float = 0.0
+  let nan = Num(zero / zero)
+  expect(show(nan) == "num NaN")
+  expect(!(nan == nan))
+  expect(Num(1.5) == Num(1.5))
+  expect(Ref(3) == Ref(3))
+  expect(!(Ref(3) == Num(3.0)))
+  expect(Undef == Undef)
+  // A NaN whose top bits are all ones is held as the usual NaN.
+  let odd = Num(Float.fromBits(-1))
+  expect(show(odd) == "num NaN")
+}
+
+test "in a vector" {
+  let! v: Vector<Val> = Vector.filled(3, Undef)
+  v.set!(0, Num(2.0))
+  v.append!(Num(0.25))
+  v.append!(Ref(7))
+  expect(sum(v) == 2.25)
+  expect(show(v.get(1)) == "undefined")
+  expect(show(v.get(4)) == "ref 7")
+  expect(v.size() == 5)
+}
+
+test "in a struct" {
+  let s = Slot(Num(3.0), 2)
+  let t = Slot(...s, value: Ref(9))
+  expect(show(s.value) == "num 3.0")
+  expect(show(t.value) == "ref 9")
+  expect(t.weight == 2)
+}
+
+test "in an option" {
+  let found: Option<Val> = Some(Num(4.5))
+  let got = match found {
+    Some(Num(let x)) => "some ${x}"
+    _ => "none"
+  }
+  expect(got == "some 4.5")
+  let maybe: Option<Float> = Some(-2.5)
+  let nothing: Option<Float> = None
+  expect((maybe ?? 0.0) == -2.5)
+  expect((nothing ?? 9.0) == 9.0)
+  expect(maybe == Some(-2.5))
+}

@@ -1,0 +1,8 @@
+panic: even 2
+panic: even 4
+2
+panic: stack overflow (recursion too deep)
+true
+panic: message to an actor whose earlier message failed: stack overflow (recursion too deep)
+true
+1

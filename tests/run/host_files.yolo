@@ -1,0 +1,52 @@
+// The std/fs, std/env, std/process modules: files, arguments, other programs, exit code.
+import std/fs.{read, write, FsError, NotFound}
+import std/env.{args, executable}
+import std/process
+
+func ok<T>(found: Result<T, FsError>) -> Bool {
+  match found {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+// How a program ended, or why it did not start.
+async func status(program: String, args: Array<String>) -> String {
+  match await process.command(program, args).status() {
+    Ok(let exit) => "${exit}"
+    Err(let error) => "${error}"
+  }
+}
+
+pub async func main() -> Unit {
+  let path: String = "build/host_files.tmp"
+  print(args().size())
+  print(executable().split("/").size() > 2)
+  print(ok(await write(path, "zażółć\n".utf8())))
+  match await read(path) {
+    Ok(let data) => {
+      print(data.size())
+      print((utf8Decode(data) ?? "?") == "zażółć\n")
+    }
+    Err(let reason) => print(reason)
+  }
+  print(ok(await write(path, Bytes.empty())))
+  match await read(path) {
+    Ok(let data) => print(data.size())
+    Err(let reason) => print(reason)
+  }
+  // Err carries the error kind, the path and the reason from the system (its text depends on the system).
+  match await read("build/no-such-file") {
+    Ok(_) => print("exists?")
+    Err(let reason) => print(if reason.kind == NotFound { reason.path } else { "other error: ${reason}" })
+  }
+  print(ok(await write("build/no-such-dir/file", "x".utf8())))
+  print(await status("true", []))
+  print(await status("false", []))
+  print(await status("sh", ["-c", "exit 7"]))
+  print(await status("no-such-program", []))
+  print(await status("", []))
+  print("before exit")
+  process.exit(1)
+  print("after exit")
+}

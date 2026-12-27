@@ -1,0 +1,107 @@
+// Reading text character by character (M135): a position in a text and what is next.
+//
+// - Positions count characters, as chars() does: a position can be used to slice.
+// - Nothing is skipped by itself (Swift's Scanner skips whitespace unless told not to):
+//   whitespace is read like anything else, with eatWhile!.
+// - No errors and no number syntax: what a parser accepts and reports is its own.
+
+pub struct Scanner {
+  pub chars: Array<Char>
+  pub at: Int = 0
+}
+
+impl Scanner {
+  pub static func of(text: String) -> Scanner { Scanner(chars: text.chars()) }
+
+  // The position: how many characters are read.
+  pub func pos() -> Int { self.at }
+
+  // Whether the whole text is read.
+  pub func done() -> Bool { self.at >= self.chars.size() }
+
+  // The next character; None at the end.
+  pub func peek() -> Option<Char> { self.chars.at(self.at) }
+
+  // The character n places from the position: 0 is the next one, -1 the last one read.
+  pub func peekAt(n: Int) -> Option<Char> {
+    if self.at + n < 0 { None } else { self.chars.at(self.at + n) }
+  }
+
+  // Whether c is next.
+  pub func sees(c: Char) -> Bool { self.peek() == Some(c) }
+
+  // Whether the next character passes the test.
+  pub func seesIf(test: (Char) -> Bool) -> Bool {
+    match self.peek() {
+      Some(let c) => test(c)
+      None => false
+    }
+  }
+
+  // Whether the text goes on with t.
+  pub func seesText(t: String) -> Bool {
+    let wanted = t.chars()
+    let end = self.at + wanted.size()
+    end <= self.chars.size() && self.chars.slice(self.at, end) == wanted
+  }
+
+  // The next character, read; None at the end.
+  pub func eat!() -> Option<Char> {
+    let c = self.peek()
+    if c != None { self.at += 1 }
+    c
+  }
+
+  // Reads c if it is next; whether it was.
+  pub func eatChar!(c: Char) -> Bool {
+    let found = self.sees(c)
+    if found { self.at += 1 }
+    found
+  }
+
+  // Reads t if the text goes on with it; whether it does.
+  pub func eatText!(t: String) -> Bool {
+    let found = self.seesText(t)
+    if found { self.at += t.chars().size() }
+    found
+  }
+
+  // Reads the next character if it passes the test.
+  pub func eatIf!(test: (Char) -> Bool) -> Option<Char> {
+    match self.peek() {
+      Some(let c) when test(c) => {
+        self.at += 1
+        Some(c)
+      }
+      _ => None
+    }
+  }
+
+  // Reads the characters that pass the test, up to the first that does not; the run read.
+  pub func eatWhile!(test: (Char) -> Bool) -> String {
+    let start = self.at
+    while self.seesIf(test) { self.at += 1 }
+    self.from(start)
+  }
+
+  // Reads up to the first character that passes the test (or the end); the run read.
+  pub func eatUntil!(test: (Char) -> Bool) -> String {
+    let start = self.at
+    while !self.done() && !self.seesIf(test) { self.at += 1 }
+    self.from(start)
+  }
+
+  // The text not read yet; the position does not move (Ruby's StringScanner#rest).
+  pub func rest() -> String { String.fromChars(self.chars.slice(self.at, self.chars.size())) }
+
+  // The text from start to the position.
+  pub func from(start: Int) -> String {
+    let first = match { when start < 0 => 0, when start > self.at => self.at, _ => start }
+    String.fromChars(self.chars.slice(first, self.at))
+  }
+
+  // Moves to a position; one outside the text is its start or end.
+  pub func jump!(to: Int) -> Unit {
+    self.at = match { when to < 0 => 0, when to > self.chars.size() => self.chars.size(), _ => to }
+  }
+}

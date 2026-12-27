@@ -1,0 +1,61 @@
+// The ? operator on Option: None ends the function with the result None.
+import std/test.{expect}
+
+struct Config { values: Map<String, String> }
+
+impl Config {
+  func port() -> Option<Int> {
+    let text: String = self.values.find("port")?
+    text.toInt()
+  }
+}
+
+// The function's result type differs from the type of the value under ?.
+func doubled(xs: Array<Int>, at: Int) -> Option<String> {
+  let x: Int = xs.at(at)?
+  Some("${x * 2}")
+}
+
+func both(a: Option<Int>, b: Option<Int>) -> Option<Int> { Some(a? + b?) }
+
+// defer also runs on exit through ? on None.
+func noisy(a: Option<Int>, log!: Array<String>) -> Option<Int> {
+  defer { log.append!("cleanup") }
+  let x: Int = a?
+  log.append!("got ${x}")
+  Some(x)
+}
+
+// Explicit conversion to Result: okOr.
+func need(config: Config) -> Result<Int, String> {
+  let port: Int = config.port().okOr("the config has no port")?
+  Ok(port + 1)
+}
+
+test "none ends a method" {
+  expect(Config(["port": "8080"]).port() == Some(8080))
+  expect(Config(["port": "x"]).port() == None)
+  expect(Config(mapOf([])).port() == None)
+}
+
+test "the result type differs from the type under ?" {
+  expect((doubled([1, 2, 3], 2) ?? "none") == "6")
+  expect((doubled([1, 2, 3], 5) ?? "none") == "none")
+  expect(both(Some(1), Some(2)) == Some(3))
+  expect(both(Some(1), None) == None)
+  expect(both(None, Some(2)) == None)
+}
+
+test "defer runs on exit through ?" {
+  let! log: Array<String> = []
+  expect(noisy(Some(7), log!) == Some(7))
+  expect(log == ["got 7", "cleanup"])
+  let! other: Array<String> = []
+  expect(noisy(None, other!) == None)
+  expect(other == ["cleanup"])
+}
+
+test "okor turns none into an error" {
+  expect(need(Config(["port": "80"])) == Ok(81))
+  expect(need(Config(mapOf([]))) == Err("the config has no port"))
+}

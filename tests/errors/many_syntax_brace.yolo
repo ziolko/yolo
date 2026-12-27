@@ -1,0 +1,9 @@
+func open() -> Int {
+  let a = 1
+  a
+
+func next() -> Int { 2 }
+
+pub func main() -> Unit {
+  print(next( )
+}

@@ -1,0 +1,55 @@
+// A default value on a parameter whose type depends on a type parameter (M614): computed
+// at each call, for what the parameter stands for there.
+struct Box<T> { items: Array<T> = [] }
+
+impl<T> Box<T> {
+  func with(more: Array<T> = [], first: Option<T> = None) -> Int { self.items.size() + more.size() + if first == None { 0 } else { 1 } }
+  // Through the path of a call that changes its object.
+  func add!(more: Array<T> = [], first: Option<T> = None) -> Unit {
+    self.items = self.items.concat(more).concat(match first {
+      Some(let one) => [one]
+      None => []
+    })
+  }
+}
+
+struct Tools {}
+
+impl Tools {
+  static func of<U>(one: U, rest: Array<U> = []) -> Array<U> { [one].concat(rest) }
+}
+
+func pick<T>(given: Option<T> = None, other: Array<T> = []) -> Option<T> {
+  match given {
+    Some(let one) => Some(one)
+    None => other.at(0)
+  }
+}
+
+func count<T>(a: T, rest: Array<T> = []) -> Int { rest.size() + 1 }
+
+func pair<K: Ord, V>(key: K, value: V, into: Map<K, V> = mapOf([])) -> Map<K, V> { into.set(key, value) }
+
+func through<T>(x: T) -> Option<T> { pick(other: [x]) }
+
+pub func main() -> Unit {
+  print(count(1))
+  print(count("a", ["b", "c"]))
+  let none: Option<String> = pick()
+  print(none ?? "none")
+  print(pick(other: [2.5]) ?? 0.0)
+  print(pick(Some("given")) ?? "")
+  print(pair("k", 3).get("k", default: 0))
+  print(pair(1, "one", mapOf([]).set(2, "two")).size())
+  print(through("inner") ?? "")
+  print(through([1, 2]).map(l => l.size()) ?? 0)
+  let! box = Box(items: ["x"])
+  print(box.with())
+  print(box.with(["y", "z"], first: Some("w")))
+  box.add!()
+  box.add!(first: Some("q"))
+  box.add!(["r", "s"])
+  print(box.items.join(""))
+  print(Tools.of(7).size())
+  print(Tools.of("a", ["b"]).join(","))
+}

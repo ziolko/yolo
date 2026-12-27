@@ -1,0 +1,111 @@
+// The agents YOLO can have write the tools (M631): Claude Code, Codex and Antigravity, each a
+// program of its maker that the person installs and logs in to. YOLO starts it and talks to
+// it: to Claude Code and Codex in their own protocols (workshop/talks), to Antigravity in the
+// Agent Client Protocol, which it speaks itself. --agent "COMMAND" gives any other program of
+// that protocol.
+import std/env
+import std/fs
+import std/path
+import std/process.{Code}
+import std/json.{parse}
+
+pub struct Agent {
+  id: String                    // "claude", "codex", "antigravity"; "other": the command given
+  name: String                  // the program, as its maker calls it
+  short: String                 // who does things, in a sentence
+  maker: String
+  program: String               // its file's name
+  variable: String              // of the environment: where it is, when not where YOLO! looks
+  places: Array<String> = []    // where it is installed, under the person's folder or from the root
+  install: String = ""          // what to paste into Terminal to get it
+  login: String = ""            // what to type there to log in
+  account: String = ""          // what they log in with
+  status: Array<String> = []    // the arguments that ask whether somebody is logged in
+  serve: Array<String> = []     // the arguments with which it speaks the Agent Client Protocol
+  autoMode: String = ""         // the mode of that protocol in which it asks less
+  command: String = ""          // other: the whole command
+}
+
+pub func claude() -> Agent {
+  Agent("claude", "Claude Code", "Claude", "Anthropic", "claude", "YOLO_CLAUDE", places: [".local/bin", ".claude/local"],
+    install: "curl -fsSL https://claude.ai/install.sh | bash", login: "claude", account: "your Claude account", status: ["auth", "status"])
+}
+
+pub func codex() -> Agent {
+  Agent("codex", "Codex", "Codex", "OpenAI", "codex", "YOLO_CODEX", places: [".local/bin", ".codex/bin", "/Applications/Codex.app/Contents/Resources"],
+    install: "curl -fsSL https://chatgpt.com/codex/install.sh | sh", login: "codex login", account: "your ChatGPT account", status: ["login", "status"])
+}
+
+pub func antigravity() -> Agent {
+  Agent("antigravity", "Antigravity", "Antigravity", "Google", "agy", "YOLO_ANTIGRAVITY", places: [".local/bin"],
+    install: "curl -fsSL https://antigravity.google/cli/install.sh | bash", login: "agy login", account: "your Google account", status: ["login", "--status"],
+    serve: ["acp"], autoMode: "auto")
+}
+
+pub func other(command: String) -> Agent { Agent("other", "the agent", "The agent", "", "", "", command: command) }
+
+// Nobody yet (M636): the person has not chosen, and YOLO does not choose for them.
+pub func none() -> Agent { Agent("", "an agent", "The agent", "", "", "") }
+
+// Those the person chooses among.
+pub func known() -> Array<Agent> { [claude(), codex(), antigravity()] }
+
+// The one with this id; nobody for "", and Claude Code for one not known (a setting from a
+// newer YOLO).
+pub func byId(id: String) -> Agent { if id == "" { none() } else { known().find(a => a.id == id) ?? claude() } }
+
+// Those of them that are on this computer, by id.
+pub async func present() -> Array<String> {
+  let! here: Array<String> = []
+  for let a in known() {
+    if (await a.found()).size() > 0 { here.append!(a.id) }
+  }
+  here
+}
+
+impl Agent {
+  // Whether YOLO talks to it in its own protocol, a process for each conversation (workshop/talks).
+  pub func talks() -> Bool { self.id == "claude" || self.id == "codex" }
+
+  // Where it is: what its variable says, or the places it is installed in, or where the person's
+  // shell finds it; [] when it is nowhere. A program opened from Finder does not have the shell's
+  // PATH.
+  pub async func found() -> Array<String> {
+    if self.command != "" { return process.splitWords(self.command) }
+    match env.get(self.variable) {
+      Some(let given) => return process.splitWords(given)
+      None => {}
+    }
+    let home = env.homeDir() ?? ""
+    let own = self.places.map(p => if p.startsWith("/") { p } else { path.join(home, p) })
+    let places = (env.get("PATH") ?? "").split(":").concat(own).concat(["/opt/homebrew/bin", "/usr/local/bin"])
+    for let dir in places.filter(p => p.startsWith("/")) {
+      if (await fs.kind(path.join(dir, self.program))).ok() != None { return [path.join(dir, self.program)] }
+    }
+    let asked = await process.command(env.get("SHELL") ?? "/bin/zsh", ["-lic", "command -v ${self.program}"]).timeout(5000).output()
+    let said = asked.ok().map(o => o.text().trim().lines().last()).flat() ?? ""
+    if said.startsWith("/") { [said] } else { [] }
+  }
+
+  // Whether somebody is logged in to the one at `program`. One that does not say counts as
+  // logged in: its first answer tells otherwise.
+  pub async func loggedIn(program: Array<String>) -> Bool {
+    if self.status.size() == 0 || program.size() == 0 { return true }
+    let asked = await process.command(program.get(0), program.slice(1, program.size()).concat(self.status)).timeout(15000).output()
+    match asked {
+      // Claude Code says it in JSON and ends well either way.
+      Ok(let o) when self.id == "claude" => (parse(o.text()).ok().map(j => j.field("loggedIn").bool()).flat()) != Some(false)
+      Ok(let o) => match o.exit {
+        Code(let n) => n == 0
+        _ => true
+      }
+      Err(_) => true
+    }
+  }
+
+  pub func missingWords() -> String { "YOLO! builds tools with ${self.name}, which is not on this Mac, or not where YOLO! looks. Install it (${self.install}), log in (${self.login} in Terminal), then press Check again." }
+
+  pub func loginWords() -> String { "${self.name} is not logged in. ${self.loginHelp()}" }
+
+  pub func loginHelp() -> String { "Open Terminal, type ${self.login}, press Enter and log in; then send your message again." }
+}

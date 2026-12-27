@@ -1,0 +1,9 @@
+// M437: positional arguments fill only the fields without a default.
+struct O {
+  name: String
+  size: Int = 3
+}
+
+pub func main() -> Unit {
+  let a = O("x", 4)
+}

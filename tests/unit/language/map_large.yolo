@@ -1,0 +1,44 @@
+// Map: 10 000 inserts in three orders, the tree must stay balanced
+import std/test.{expect}
+
+func build(n: Int, step: Int) -> Map<Int, Int> {
+  let! m = Var<Map<Int, Int>>([:])
+  for let i: Int in 0..n {
+    let key: Int = i * step % n
+    m.update!(acc => acc.set(key, key * 2))
+  }
+  m.get()
+}
+
+func checkSorted(keys: Array<Int>) -> Bool {
+  let! ok = Var<Bool>(true)
+  for let i: Int in 1..keys.size() while ok.get() {
+    ok.set!(keys.get(i - 1) < keys.get(i))
+  }
+  ok.get()
+}
+
+test "keys inserted in ascending order" {
+  let up: Map<Int, Int> = build(10000, 1)
+  expect(up.size() == 10000)
+  expect(up.get(9999, default: -1) == 19998)
+  expect(up.find(10000) == None)
+  expect(checkSorted(up.keys()))
+}
+
+test "keys inserted in descending order" {
+  let down: Map<Int, Int> = build(10000, 9999)
+  expect(down.size() == 10000)
+  expect(down.get(1234, default: -1) == 2468)
+}
+
+test "keys inserted in mixed order" {
+  let mixed: Map<Int, Int> = build(10000, 7919)
+  expect(mixed.size() == 10000)
+  expect(checkSorted(mixed.keys()))
+  expect(mixed.keys().get(5000) == 5000)
+  let again: Map<Int, Int> = mixed.set(5, 0).set(5, 1)
+  expect(again.size() == 10000)
+  expect(again.get(5, default: -1) == 1)
+  expect(mixed.get(5, default: -1) == 10)
+}

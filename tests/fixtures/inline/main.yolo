@@ -1,0 +1,120 @@
+// The shape of an interpreter's loop (js/runtime/interp): a dispatch over many kinds of
+// instruction, each reading and writing registers in an array. tools/inlining.js checks
+// that element reads stay cheap enough to inline and rare ways out of line (M252).
+enum Value {
+  Undefined
+  Num(Float)
+  Flag(Bool)
+}
+
+enum Op {
+  Add(Int, Int, Int)
+  Sub(Int, Int, Int)
+  Mul(Int, Int, Int)
+  Div(Int, Int, Int)
+  Min(Int, Int, Int)
+  Max(Int, Int, Int)
+  Lt(Int, Int, Int)
+  Le(Int, Int, Int)
+  Eq(Int, Int, Int)
+  Neg(Int, Int)
+  Not(Int, Int)
+  Move(Int, Int)
+  Inc(Int)
+  Dec(Int)
+  Clear(Int)
+  JumpUnless(Int, Int)
+  JumpIf(Int, Int)
+  Jump(Int)
+  Halt
+}
+
+struct Machine {
+  ops: Array<Op>
+  regs: Array<Value>
+  pc: Int = 0
+  done: Bool = false
+}
+
+impl Machine {
+  func num(r: Int) -> Result<Float, String> {
+    match self.regs.get(r) {
+      Num(let x) => Ok(x)
+      _ => Err("not a number in r${r}")
+    }
+  }
+
+  func truth(r: Int) -> Bool {
+    match self.regs.get(r) {
+      Flag(let b) => b
+      Num(let x) => x != 0.0
+      Undefined => false
+    }
+  }
+
+  func set!(r: Int, value: Value) -> Unit { self.regs.set!(r, value) }
+
+  func steps!() -> Result<Unit, String> {
+    while !self.done {
+      let op = self.ops.get(self.pc)
+      self.pc += 1
+      let done: Result<Unit, String> = match op {
+        Add(let d, let a, let b) => Ok(self.set!(d, Num(self.num(a)? + self.num(b)?)))
+        Sub(let d, let a, let b) => Ok(self.set!(d, Num(self.num(a)? - self.num(b)?)))
+        Mul(let d, let a, let b) => Ok(self.set!(d, Num(self.num(a)? * self.num(b)?)))
+        Div(let d, let a, let b) => Ok(self.set!(d, Num(self.num(a)? / self.num(b)?)))
+        Min(let d, let a, let b) => {
+          let x = self.num(a)?
+          let y = self.num(b)?
+          Ok(self.set!(d, Num(if x < y { x } else { y })))
+        }
+        Max(let d, let a, let b) => {
+          let x = self.num(a)?
+          let y = self.num(b)?
+          Ok(self.set!(d, Num(if x > y { x } else { y })))
+        }
+        Lt(let d, let a, let b) => Ok(self.set!(d, Flag(self.num(a)? < self.num(b)?)))
+        Le(let d, let a, let b) => Ok(self.set!(d, Flag(self.num(a)? <= self.num(b)?)))
+        Eq(let d, let a, let b) => Ok(self.set!(d, Flag(self.num(a)? == self.num(b)?)))
+        Neg(let d, let a) => Ok(self.set!(d, Num(0.0 - self.num(a)?)))
+        Not(let d, let a) => Ok(self.set!(d, Flag(!self.truth(a))))
+        Move(let d, let a) => Ok(self.set!(d, self.regs.get(a)))
+        Inc(let d) => Ok(self.set!(d, Num(self.num(d)? + 1.0)))
+        Dec(let d) => Ok(self.set!(d, Num(self.num(d)? - 1.0)))
+        Clear(let d) => Ok(self.set!(d, Undefined))
+        JumpUnless(let c, let target) => {
+          if !self.truth(c) { self.pc = target }
+          Ok(())
+        }
+        JumpIf(let c, let target) => {
+          if self.truth(c) { self.pc = target }
+          Ok(())
+        }
+        Jump(let target) => {
+          self.pc = target
+          Ok(())
+        }
+        Halt => {
+          self.done = true
+          Ok(())
+        }
+      }
+      done?
+    }
+    Ok(())
+  }
+}
+
+pub func main() -> Unit {
+  // r0 sum, r1 i, r2 n, r3 condition: sum of 0..n
+  let ops = [Lt(3, 1, 2), JumpUnless(3, 4), Add(0, 0, 1), Inc(1), Halt]
+  let program = ops.set(4, Jump(0)).append(Halt)
+  let! machine = Machine(program.set(1, JumpUnless(3, 5)), [Num(0.0), Num(0.0), Num(1000.0), Undefined])
+  match machine.steps!() {
+    Ok(_) => match machine.num(0) {
+      Ok(let sum) => print("${sum}")
+      Err(let message) => print(message)
+    }
+    Err(let message) => print(message)
+  }
+}

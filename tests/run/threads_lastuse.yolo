@@ -1,0 +1,171 @@
+// Threads: a variable passed in a message to an actor for the last time gives up its value
+// (M66), so large data can move to another thread without a copy. A variable read
+// later (further in the code, in the next loop iteration, in defer, in a closure) must
+// keep its value.
+struct Sink {
+  total: Int = 0
+  kept: Array<Int> = []
+}
+
+impl Sink {
+  func take!(xs: Array<Int>) -> Int {
+    self.total += xs.size()
+    sum(xs)
+  }
+  func two(a: Array<Int>, b: Array<Int>) -> Int { sum(a) + sum(b) * 2 }
+  func hold!(xs: Array<Int>) -> Unit { self.kept = xs }
+  func heldSum() -> Int { sum(self.kept) }
+  func make(n: Int, seed: Int) -> Array<Int> { numbers(n, seed) }
+  async func later!(xs: Array<Int>) -> Int {
+    self.total += 1
+    sum(xs)
+  }
+  func getTotal() -> Int { self.total }
+}
+
+struct Keeper {
+  data: Array<Int>
+  text: String
+}
+
+impl Keeper {
+  func check() -> Int { sum(self.data) + self.text.chars().size() }
+}
+
+func numbers(count: Int, seed: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i: Int in 0..count { out.append!(seed + i % 13) }
+  out
+}
+
+func sum(xs: Array<Int>) -> Int {
+  let! total: Int = 0
+  for let x: Int in xs { total += x }
+  total
+}
+
+// A plain function: a variable given away in a message, the result is a future.
+func send(to: Actor<Sink>, seed: Int) -> Future<Int> {
+  let data: Array<Int> = numbers(3000, seed)
+  to->take!(data)
+}
+
+// A variable read in defer after sending.
+async func withDefer(to: Actor<Sink>, seed: Int) -> Int {
+  let data: Array<Int> = numbers(3000, seed)
+  let! seen: Int = 0
+  defer { print("defer sees ${data.size()} elements") }
+  let got: Int = await to->take!(data)
+  seen = got
+  seen
+}
+
+pub async func main() -> Unit {
+  let sinks: Array<Actor<Sink>> = [spawn Sink(), spawn Sink(), spawn Sink(), spawn Sink()]
+  let a: Actor<Sink> = sinks.get(1)
+  let want: Int = sum(numbers(3000, 5))
+  let! wrong: Int = 0
+
+  // Last use: a variable, an await result, actor state in spawn.
+  let first: Array<Int> = numbers(3000, 5)
+  let r1: Int = await a->take!(first)
+  let made: Array<Int> = await a->make(3000, 5)
+  let r2: Int = await sinks.get(2)->take!(made)
+  let viaFunc: Int = await send(a, 5)
+  let state: Array<Int> = numbers(3000, 5)
+  let label: String = numbers(400, 1).map(x => "${x}").join(",")
+  let labelSize: Int = label.chars().size()
+  let keeper: Actor<Keeper> = spawn Keeper(state, label)
+  let r3: Int = await keeper->check()
+  if r1 != want || r2 != want || viaFunc != want || r3 != want + labelSize { wrong += 1 }
+  print("last use: wrong ${wrong}")
+
+  // A variable read after sending.
+  let again: Array<Int> = numbers(3000, 5)
+  let r4: Int = await a->take!(again)
+  if r4 != sum(again) || again.size() != 3000 { wrong += 1 }
+  // The same variable twice in one message.
+  let twice: Array<Int> = numbers(3000, 5)
+  let r5: Int = await a->two(twice, twice)
+  if r5 != want * 3 { wrong += 1 }
+  // A variable from before the loop sent in every iteration.
+  let outer: Array<Int> = numbers(3000, 5)
+  for let i: Int in 0..5 {
+    let r: Int = await sinks.get(i % 4)->take!(outer)
+    if r != want { wrong += 1 }
+  }
+  // A variable from the loop: a new one in every iteration.
+  for let i: Int in 0..5 {
+    let inner: Array<Int> = numbers(3000, i)
+    let r: Int = await sinks.get(i % 4)->take!(inner)
+    if r != sum(numbers(3000, i)) { wrong += 1 }
+  }
+  // A loop with a condition that reads the variable.
+  let! shrinking: Array<Int> = numbers(3000, 5)
+  for _: Int in 0..10 while shrinking.size() > 2990 {
+    let r: Int = await a->take!(shrinking)
+    if r != sum(shrinking) { wrong += 1 }
+    shrinking = shrinking.slice(0, shrinking.size() - 4)
+  }
+  print("read later and loops: wrong ${wrong}")
+
+  // Branches: in one the variable is sent, after the if it is still read.
+  let branchy: Array<Int> = numbers(3000, 5)
+  for let i: Int in 0..2 {
+    match i {
+      0 => {
+        let r: Int = await a->take!(branchy)
+        if r != want { wrong += 1 }
+      }
+      _ => { if sum(branchy) != want { wrong += 1 } }
+    }
+  }
+  // A closure made before sending and after it.
+  let captured: Array<Int> = numbers(3000, 5)
+  let before: () -> Int = () => sum(captured)
+  let r6: Int = await a->take!(captured)
+  let other: Array<Int> = numbers(3000, 5)
+  let r7: Int = await a->take!(other)
+  let after: () -> Int = () => sum(other)
+  if r6 != want || r7 != want || before() != want || after() != want { wrong += 1 }
+  // A name shadowed in a block and in a pattern.
+  let shadow: Array<Int> = numbers(3000, 5)
+  for let i: Int in 0..3 {
+    if i == 1 {
+      let shadow: Array<Int> = numbers(10, 1)
+      if sum(shadow) != sum(numbers(10, 1)) { wrong += 1 }
+    }
+    let maybe: Option<Array<Int>> = match i { 2 => Some(numbers(3000, 9)), _ => None }
+    let r: Int = match maybe {
+      Some(let shadow) => await a->take!(shadow)
+      None => await a->take!(shadow)
+    }
+    if r != (match i { 2 => sum(numbers(3000, 9)), _ => want }) { wrong += 1 }
+  }
+  print("branches, closures, shadowing: wrong ${wrong}")
+
+  // let!: changed after sending, sent after the change.
+  let! growing: Array<Int> = numbers(3000, 5)
+  let pending: Future<Int> = a->take!(growing)
+  growing.append!(100)
+  let r8: Int = await pending
+  let r9: Int = await a->take!(growing)
+  growing = numbers(3000, 6)
+  let r10: Int = await a->take!(growing)
+  if r8 != want || r9 != want + 100 || r10 != sum(numbers(3000, 6)) { wrong += 1 }
+  // A message without await and an async method; the actor keeps the argument.
+  let fire: Array<Int> = numbers(3000, 5)
+  a->hold!(fire)
+  let slow: Array<Int> = numbers(3000, 5)
+  let r11: Int = await a->later!(slow)
+  let r12: Int = await a->heldSum()
+  let r13: Int = await withDefer(a, 5)
+  if r11 != want || r12 != want || r13 != want { wrong += 1 }
+  print("let!, async, defer: wrong ${wrong}")
+  let! total: Int = 0
+  for let s: Actor<Sink> in sinks {
+    let one: Int = await s->getTotal()
+    total += one
+  }
+  print("total elements: ${total}")
+}

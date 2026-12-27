@@ -1,0 +1,13 @@
+struct Counter { n: Int }
+
+impl Counter {
+  init(start: Int) {
+    self.n = start
+    print(n)
+  }
+}
+
+pub func main() -> Unit {
+  let c = Counter(1)
+  print(1)
+}

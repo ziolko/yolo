@@ -1,0 +1,10 @@
+struct Counter { n: Int = 0 }
+
+impl Counter {
+  func get() -> Int { self.n }
+}
+
+pub func main() -> Unit {
+  let c = Counter()
+  print(c->get())
+}

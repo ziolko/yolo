@@ -1,0 +1,26 @@
+// an error in one defer stops only that block; the others still run,
+// and when several fail, the error of the last one stays
+import std/test.{expect}
+
+func fail(msg: String) -> Result<Unit, String> { Err(msg) }
+
+func work(log!: Array<String>) -> Result<Int, String> {
+  defer {
+    log.append!("defer 1 start")
+    fail("defer 1")?
+    log.append!("defer 1 end")
+  }
+  defer { log.append!("defer 2") }
+  defer {
+    log.append!("defer 3 start")
+    fail("defer 3")?
+    log.append!("defer 3 end")
+  }
+  Ok(4)
+}
+
+test "an error in a defer stops only that defer" {
+  let! log: Array<String> = []
+  expect(work(log!) == Err("defer 1"))
+  expect(log == ["defer 3 start", "defer 2", "defer 1 start"])
+}

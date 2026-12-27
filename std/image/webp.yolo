@@ -1,0 +1,660 @@
+// WebP, read: the inside of std/image for it (the lossy kind is in std/image/vp8).
+//
+// A RIFF file of chunks. A picture is one of two kinds: lossless ("VP8L": prefix
+// codes, copies of earlier pixels, a cache of colours, and up to four transforms
+// to undo) or lossy ("VP8 ": a key frame of the VP8 video format), the lossy kind
+// with its transparency in a chunk of its own ("ALPH").
+
+import std/image/base.{Pixels, Extent, Shot, Problem, Invalid, rgba, red, green, blue, alpha, check, checkSize}
+import std/image/vp8.{vp8Frame}
+
+// Bits from the lowest of each byte upwards. Past the end they are 0 and `over` is set.
+struct WebpBits {
+  data: Bytes
+  at: Int
+  end: Int
+  held: Int = 0
+  have: Int = 0
+  over: Bool = false
+}
+
+impl WebpBits {
+  func read!(count: Int) -> Int {
+    while self.have < count {
+      if self.at < self.end {
+        self.held = self.held | (self.data.get(self.at).toInt() << self.have)
+        self.at += 1
+      } else {
+        self.over = true
+      }
+      self.have += 8
+    }
+    let value = self.held & ((1 << count) - 1)
+    self.held = self.held >> count
+    self.have -= count
+    value
+  }
+
+  // One symbol of a prefix code: bit by bit until the bits read are a code.
+  func symbol!(code: WebpCode) -> Int {
+    match code.only {
+      Some(let always) => always
+      None => {
+        let! value = 0
+        let! first = 0
+        let! index = 0
+        let! found = 0 - 1
+        let! long = 1
+        while found < 0 && long <= 15 {
+          value = value | self.read!(1)
+          let count = code.counts.get(long)
+          if value - count < first { found = code.symbols.get(index + value - first) }
+          index += count
+          first = (first + count) << 1
+          value = value << 1
+          long += 1
+        }
+        found.max(0)
+      }
+    }
+  }
+}
+
+// A prefix code: how many codes there are of each length, and the symbols in the
+// order of their codes. `only`: the code has one symbol, which takes no bits.
+struct WebpCode {
+  counts: Array<Int>
+  symbols: Array<Int>
+  only: Option<Int>
+}
+
+func webpCode(lengths: Array<Int>) -> WebpCode {
+  let! counts = Array.filled(16, 0)
+  for let long in lengths { if long > 0 { counts.set!(long, counts.get(long) + 1) } }
+  let! starts = Array.filled(16, 0)
+  for let long in 1..15 { starts.set!(long + 1, starts.get(long) + counts.get(long)) }
+  let used = counts.sum()
+  let! symbols = Array.filled(used, 0)
+  for let one in lengths.enumerate() {
+    if one.item > 0 {
+      symbols.set!(starts.get(one.item), one.index)
+      starts.set!(one.item, starts.get(one.item) + 1)
+    }
+  }
+  WebpCode(counts, symbols, if used <= 1 { Some(symbols.at(0) ?? 0) } else { None })
+}
+
+let webpLengthOrder: Array<Int> = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+// A prefix code for `size` symbols as the file writes it: one or two symbols
+// named, or the length of every symbol's code, those lengths coded themselves.
+func webpReadCode!(bits!: WebpBits, size: Int) -> Result<WebpCode, Problem> {
+  let! lengths = Array.filled(size, 0)
+  if bits.read!(1) == 1 {
+    let two = bits.read!(1) == 1
+    let first = bits.read!(if bits.read!(1) == 1 { 8 } else { 1 })
+    check(first < size, "WebP: a damaged prefix code")?
+    lengths.set!(first, 1)
+    if two {
+      let second = bits.read!(8)
+      check(second < size, "WebP: a damaged prefix code")?
+      lengths.set!(second, 1)
+    }
+  } else {
+    let! inner = Array.filled(19, 0)
+    for let i in 0..4 + bits.read!(4) { inner.set!(webpLengthOrder.get(i), bits.read!(3)) }
+    let code = webpCode(inner)
+    let! left = if bits.read!(1) == 1 { 2 + bits.read!(2 + 2 * bits.read!(3)) } else { size }
+    let! at = 0
+    let! before = 8
+    while at < size && left > 0 && !bits.over {
+      left -= 1
+      let said = bits.symbol!(code)
+      // 16: the length before again; 17 and 18: runs of zeros.
+      let run = match said {
+        16 => 3 + bits.read!(2)
+        17 => 3 + bits.read!(3)
+        18 => 11 + bits.read!(7)
+        _ => 1
+      }
+      let long = match said {
+        16 => before
+        17 | 18 => 0
+        _ => said
+      }
+      if said < 16 && said != 0 { before = said }
+      check(at + run <= size, "WebP: a damaged prefix code")?
+      for let i in 0..run { lengths.set!(at + i, long) }
+      at += run
+    }
+  }
+  Ok(webpCode(lengths))
+}
+
+// The five codes pixels of one part of a picture are written with.
+struct WebpGroup {
+  green: WebpCode               // also lengths of copies and places in the cache
+  red: WebpCode
+  blue: WebpCode
+  alpha: WebpCode
+  far: WebpCode                 // how far back a copy is from
+}
+
+// The pixels (0xAARRGGBB) as they are decoded: every one also goes into the cache.
+struct WebpPixels {
+  out: Array<Int>
+  at: Int = 0
+  cache: Array<Int>             // empty: there is none
+  shift: Int                    // 32 less the bits of a place in the cache
+}
+
+impl WebpPixels {
+  func put!(pixel: Int) -> Unit {
+    if self.at < self.out.size() {
+      self.out.set!(self.at, pixel)
+      self.at += 1
+      if self.cache.size() > 0 { self.cache.set!(((pixel * 0x1e35a7bd) & 0xFFFFFFFF) >> self.shift, pixel) }
+    }
+  }
+
+  // `count` pixels again, from `far` pixels back; false when there is no such place.
+  func copy!(far: Int, count: Int) -> Bool {
+    let fits = far <= self.at
+    if fits {
+      for _ in 0..count.min(self.out.size() - self.at) { self.put!(self.out.get(self.at - far)) }
+    }
+    fits
+  }
+}
+
+// A length or a distance from its symbol: small ones as they are, larger ones
+// with more bits after them.
+func webpAmount!(bits!: WebpBits, symbol: Int) -> Int {
+  match {
+    when symbol < 4 => symbol + 1
+    _ => {
+      let extra = (symbol - 2) >> 1
+      ((2 + (symbol & 1)) << extra) + bits.read!(extra) + 1
+    }
+  }
+}
+
+// The nearest places a copy comes from, as (across, up) pairs: the first 120
+// distance codes.
+let webpNear: Array<Int> = [
+  0, 1, 1, 0, 1, 1, -1, 1, 0, 2, 2, 0, 1, 2, -1, 2, 2, 1, -2, 1, 2, 2, -2, 2, 0, 3, 3, 0,
+  1, 3, -1, 3, 3, 1, -3, 1, 2, 3, -2, 3, 3, 2, -3, 2, 0, 4, 4, 0, 1, 4, -1, 4, 4, 1, -4, 1,
+  3, 3, -3, 3, 2, 4, -2, 4, 4, 2, -4, 2, 0, 5, 3, 4, -3, 4, 4, 3, -4, 3, 5, 0, 1, 5, -1, 5,
+  5, 1, -5, 1, 2, 5, -2, 5, 5, 2, -5, 2, 4, 4, -4, 4, 3, 5, -3, 5, 5, 3, -5, 3, 0, 6, 6, 0,
+  1, 6, -1, 6, 6, 1, -6, 1, 2, 6, -2, 6, 6, 2, -6, 2, 4, 5, -4, 5, 5, 4, -5, 4, 3, 6, -3, 6,
+  6, 3, -6, 3, 0, 7, 7, 0, 1, 7, -1, 7, 5, 5, -5, 5, 7, 1, -7, 1, 4, 6, -4, 6, 6, 4, -6, 4,
+  2, 7, -2, 7, 7, 2, -7, 2, 3, 7, -3, 7, 7, 3, -7, 3, 5, 6, -5, 6, 6, 5, -6, 5, 8, 0, 4, 7,
+  -4, 7, 7, 4, -7, 4, 8, 1, 8, 2, 6, 6, -6, 6, 8, 3, 5, 7, -5, 7, 7, 5, -7, 5, 8, 4, 6, 7,
+  -6, 7, 7, 6, -7, 6, 8, 5, 7, 7, -7, 7, 8, 6, 8, 7]
+
+func webpFar(code: Int, wide: Int) -> Int {
+  if code > 120 { code - 120 } else { (webpNear.get((code - 1) * 2) + webpNear.get((code - 1) * 2 + 1) * wide).max(1) }
+}
+
+// How many blocks of 1 << bits cover a length.
+func webpBlocks(size: Int, bits: Int) -> Int { (size + (1 << bits) - 1) >> bits }
+
+// A picture of `wide` by `high` pixels as 0xAARRGGBB. `main`: the picture itself,
+// which may have different codes for different parts; else one of the small
+// pictures that say how the main one is written.
+func webpPixels!(bits!: WebpBits, wide: Int, high: Int, main: Bool) -> Result<Array<Int>, Problem> {
+  let cacheBits = if bits.read!(1) == 1 { bits.read!(4) } else { 0 }
+  check(cacheBits == 0 || (cacheBits >= 1 && cacheBits <= 11), "WebP: a damaged colour cache")?
+  let partBits = if main && bits.read!(1) == 1 { bits.read!(3) + 2 } else { 0 }
+  let parts = if partBits > 0 { webpPixels!(bits!, webpBlocks(wide, partBits), webpBlocks(high, partBits), false)? } else { [] }
+  let count = (parts.map(part => (part >> 8) & 0xFFFF).max() ?? 0) + 1
+  let! groups: Array<WebpGroup> = []
+  for _ in 0..count {
+    let green = webpReadCode!(bits!, 256 + 24 + (if cacheBits > 0 { 1 << cacheBits } else { 0 }))?
+    let red = webpReadCode!(bits!, 256)?
+    let blue = webpReadCode!(bits!, 256)?
+    let alpha = webpReadCode!(bits!, 256)?
+    groups.append!(WebpGroup(green, red, blue, alpha, webpReadCode!(bits!, 40)?))
+  }
+  let! pixels = WebpPixels(Array.filled(wide * high, 0), Array.filled(if cacheBits > 0 { 1 << cacheBits } else { 0 }, 0), 32 - cacheBits)
+  let across = webpBlocks(wide, partBits)
+  let! whole = true
+  while pixels.at < wide * high && whole && !bits.over {
+    let group = groups.get(if partBits > 0 { (parts.get(((pixels.at / wide) >> partBits) * across + ((pixels.at % wide) >> partBits)) >> 8) & 0xFFFF } else { 0 })
+    let said = bits.symbol!(group.green)
+    match {
+      when said < 256 => {
+        let red = bits.symbol!(group.red)
+        let blue = bits.symbol!(group.blue)
+        pixels.put!((bits.symbol!(group.alpha) << 24) | (red << 16) | (said << 8) | blue)
+      }
+      when said < 280 => {
+        let long = webpAmount!(bits!, said - 256)
+        let far = webpFar(webpAmount!(bits!, bits.symbol!(group.far)), wide)
+        whole = pixels.copy!(far, long)
+      }
+      _ => {
+        whole = said - 280 < pixels.cache.size()
+        if whole { pixels.put!(pixels.cache.get(said - 280)) }
+      }
+    }
+  }
+  check(whole && !bits.over, "WebP: the picture data is damaged or ends too early")?
+  Ok(pixels.out)
+}
+
+// One of the changes made to the pixels before they were written, to be undone.
+struct WebpChange {
+  kind: Int                     // 0 predicted, 1 colours mixed, 2 green taken off, 3 numbers of colours
+  bits: Int                     // blocks of 1 << bits pixels; for 3: so many pixels packed in one
+  data: Array<Int>
+  wide: Int                     // of the picture this change is undone on
+}
+
+// Each colour of two pixels added, in bytes.
+func webpAdd(a: Int, b: Int) -> Int {
+  (((a & 0xFF00FF00) + (b & 0xFF00FF00)) & 0xFF00FF00) | (((a & 0x00FF00FF) + (b & 0x00FF00FF)) & 0x00FF00FF)
+}
+
+// Each colour the mean of two pixels', rounded down.
+func webpMean(a: Int, b: Int) -> Int { (((a ^ b) & 0xFEFEFEFE) >> 1) + (a & b) }
+
+func webpByte(pixel: Int, shift: Int) -> Int { (pixel >> shift) & 0xFF }
+
+// Of left and top the one nearer to left + top - corner, all colours together.
+func webpSelect(left: Int, top: Int, corner: Int) -> Int {
+  let! toLeft = 0
+  let! toTop = 0
+  for let shift in [0, 8, 16, 24] {
+    toLeft += (webpByte(top, shift) - webpByte(corner, shift)).abs()
+    toTop += (webpByte(left, shift) - webpByte(corner, shift)).abs()
+  }
+  if toLeft < toTop { left } else { top }
+}
+
+// a + b - c for each colour, kept within a byte.
+func webpGradient(a: Int, b: Int, c: Int) -> Int {
+  let! out = 0
+  for let shift in [0, 8, 16, 24] { out = out | ((webpByte(a, shift) + webpByte(b, shift) - webpByte(c, shift)).clamp(0, 255) << shift) }
+  out
+}
+
+// a + (a - b) / 2 for each colour, kept within a byte.
+func webpHalf(a: Int, b: Int) -> Int {
+  let! out = 0
+  for let shift in [0, 8, 16, 24] {
+    let apart = webpByte(a, shift) - webpByte(b, shift)
+    let half = if apart >= 0 { apart / 2 } else { 0 - (0 - apart) / 2 }
+    out = out | ((webpByte(a, shift) + half).clamp(0, 255) << shift)
+  }
+  out
+}
+
+// What a pixel was predicted as from those before it: to its left, above it, above
+// to the left and above to the right.
+func webpPredicted(mode: Int, pixels: Array<Int>, at: Int, wide: Int) -> Int {
+  let left = pixels.get(at - 1)
+  let top = pixels.get(at - wide)
+  let corner = pixels.get(at - wide - 1)
+  let right = pixels.get(at - wide + 1)
+  match mode {
+    0 => 0xFF000000
+    1 => left
+    2 => top
+    3 => right
+    4 => corner
+    5 => webpMean(webpMean(left, right), top)
+    6 => webpMean(left, corner)
+    7 => webpMean(left, top)
+    8 => webpMean(corner, top)
+    9 => webpMean(top, right)
+    10 => webpMean(webpMean(left, corner), webpMean(top, right))
+    11 => webpSelect(left, top, corner)
+    12 => webpGradient(left, top, corner)
+    13 => webpHalf(webpMean(left, top), corner)
+    _ => 0xFF000000
+  }
+}
+
+// A byte as a number from -128 to 127.
+func webpSigned(byte: Int) -> Int { if byte >= 128 { byte - 256 } else { byte } }
+
+func webpDelta(by: Int, colour: Int) -> Int { (webpSigned(by) * webpSigned(colour)) >> 5 }
+
+impl WebpChange {
+  // The pixels as they were before the change; `high` rows of them.
+  func undone(pixels: Array<Int>, high: Int) -> Array<Int> {
+    match self.kind {
+      0 => self.unpredicted(pixels, high)
+      1 => self.unmixed(pixels, high)
+      2 => pixels.map(pixel => {
+        let green = webpByte(pixel, 8)
+        (pixel & 0xFF00FF00) | (((webpByte(pixel, 16) + green) & 0xFF) << 16) | ((webpByte(pixel, 0) + green) & 0xFF)
+      })
+      _ => self.named(pixels, high)
+    }
+  }
+
+  func unpredicted(pixels: Array<Int>, high: Int) -> Array<Int> {
+    let wide = self.wide
+    let across = webpBlocks(wide, self.bits)
+    let! out = pixels
+    for let at in 0..wide * high {
+      let x = at % wide
+      let y = at / wide
+      let guess = match {
+        when at == 0 => 0xFF000000
+        when y == 0 => out.get(at - 1)
+        when x == 0 => out.get(at - wide)
+        _ => webpPredicted(webpByte(self.data.get((y >> self.bits) * across + (x >> self.bits)), 8), out, at, wide)
+      }
+      out.set!(at, webpAdd(out.get(at), guess))
+    }
+    out
+  }
+
+  func unmixed(pixels: Array<Int>, high: Int) -> Array<Int> {
+    let wide = self.wide
+    let across = webpBlocks(wide, self.bits)
+    let! out = pixels
+    for let at in 0..wide * high {
+      let how = self.data.get(((at / wide) >> self.bits) * across + ((at % wide) >> self.bits))
+      let pixel = out.get(at)
+      let green = webpByte(pixel, 8)
+      let red = (webpByte(pixel, 16) + webpDelta(webpByte(how, 0), green)) & 0xFF
+      let blue = (webpByte(pixel, 0) + webpDelta(webpByte(how, 8), green) + webpDelta(webpByte(how, 16), red)) & 0xFF
+      out.set!(at, (pixel & 0xFF00FF00) | (red << 16) | blue)
+    }
+    out
+  }
+
+  // Pixels that are numbers of colours in a table, several to a pixel when the
+  // table is small: `self.wide` is the width of the picture they make.
+  func named(pixels: Array<Int>, high: Int) -> Array<Int> {
+    let wide = self.wide
+    let table = self.data
+    let count = table.size()
+    let packed = webpBlocks(wide, self.bits)
+    let each = 8 >> self.bits
+    let within = (1 << self.bits) - 1
+    let low = (1 << each) - 1
+    let! out = Array.filled(wide * high, 0)
+    for let y in 0..high {
+      let from = y * packed
+      let to = y * wide
+      for let x in 0..wide {
+        let number = (((pixels.get(from + (x >> self.bits)) >> 8) & 0xFF) >> ((x & within) * each)) & low
+        if number < count { out.set!(to + x, table.get(number)) }
+      }
+    }
+    out
+  }
+}
+
+// The changes a lossless picture names before its pixels, and the width the
+// pixels are written at after them.
+struct WebpChanges {
+  list: Array<WebpChange> = []
+  wide: Int
+  seen: Int = 0                 // the kinds there were, as bits: each comes once
+}
+
+impl WebpChanges {
+  func read!(bits!: WebpBits, high: Int) -> Result<Unit, Problem> {
+    let kind = bits.read!(2)
+    check(self.seen & (1 << kind) == 0, "WebP: a transform given twice")?
+    self.seen = self.seen | (1 << kind)
+    match kind {
+      0 | 1 => {
+        let blocks = bits.read!(3) + 2
+        let data = webpPixels!(bits!, webpBlocks(self.wide, blocks), webpBlocks(high, blocks), false)?
+        self.list.append!(WebpChange(kind, blocks, data, self.wide))
+      }
+      2 => self.list.append!(WebpChange(2, 0, [], self.wide))
+      _ => {
+        let count = bits.read!(8) + 1
+        let! table = webpPixels!(bits!, count, 1, false)?
+        // Each colour is written as its difference from the one before.
+        for let i in 1..count { table.set!(i, webpAdd(table.get(i), table.get(i - 1))) }
+        let packing = match {
+          when count <= 2 => 3
+          when count <= 4 => 2
+          when count <= 16 => 1
+          _ => 0
+        }
+        self.list.append!(WebpChange(3, packing, table, self.wide))
+        self.wide = webpBlocks(self.wide, packing)
+      }
+    }
+    Ok(())
+  }
+}
+
+// A lossless picture from `from` to `end` in the data, as 0xAARRGGBB with its size.
+func webpLossless(data: Bytes, from: Int, end: Int, maxPixels: Int) -> Result<Pixels, Problem> {
+  let! bits = WebpBits(data: data, at: from, end: end)
+  check(bits.read!(8) == 0x2F, "WebP: a lossless picture does not start as one")?
+  let wide = bits.read!(14) + 1
+  let high = bits.read!(14) + 1
+  let clear = bits.read!(1)
+  check(bits.read!(3) == 0, "WebP: an unknown version of the lossless format")?
+  checkSize(wide, high, maxPixels)?
+  Ok(Pixels(wide, high, webpStream!(bits!, wide, high)?))
+}
+
+// The pixels of a lossless picture after its size: the changes made to them, the
+// pixels as written, and the changes undone from the last to the first.
+func webpStream!(bits!: WebpBits, wide: Int, high: Int) -> Result<Array<Int>, Problem> {
+  let! changes = WebpChanges(wide: wide)
+  while bits.read!(1) == 1 && !bits.over { changes.read!(bits!, high)? }
+  let! pixels = webpPixels!(bits!, changes.wide, high, true)?
+  for let change in changes.list.reversed() { pixels = change.undone(pixels, high) }
+  Ok(pixels)
+}
+
+// How see-through each pixel of a lossy picture is, from its "ALPH" chunk: a byte
+// that says how, then the values plain or as the green of a lossless picture; each
+// may be written as its difference from a neighbour.
+func webpAlpha(data: Bytes, chunk: WebpChunk, wide: Int, high: Int) -> Result<Array<Int>, Problem> {
+  check(chunk.end > chunk.from, "WebP: the transparency ends too early")?
+  let how = data.get(chunk.from).toInt()
+  let! values = match how & 3 {
+    0 => {
+      check(chunk.end - chunk.from - 1 >= wide * high, "WebP: the transparency ends too early")?
+      let! plain = Array.filled(wide * high, 0)
+      for let at in 0..wide * high { plain.set!(at, data.get(chunk.from + 1 + at).toInt()) }
+      plain
+    }
+    1 => {
+      let! bits = WebpBits(data: data, at: chunk.from + 1, end: chunk.end)
+      webpStream!(bits!, wide, high)?
+    }
+    _ => Err(Invalid("WebP: transparency written in an unknown way"))?
+  }
+  // Of a lossless picture the green is the value; then what it was guessed as is added.
+  let shift = if how & 3 == 1 { 8 } else { 0 }
+  let kind = (how >> 2) & 3
+  for let at in 0..wide * high {
+    let guess = match {
+      when kind == 0 || at == 0 => 0
+      when at < wide => values.get(at - 1)
+      when at % wide == 0 || kind == 2 => values.get(at - wide)
+      when kind == 1 => values.get(at - 1)
+      _ => (values.get(at - 1) + values.get(at - wide) - values.get(at - wide - 1)).clamp(0, 255)
+    }
+    values.set!(at, ((values.get(at) >> shift) + guess) & 0xFF)
+  }
+  Ok(values)
+}
+
+// 0xAARRGGBB as 0xRRGGBBAA.
+func webpTurned(pixel: Int) -> Int { ((pixel & 0xFFFFFF) << 8) | ((pixel >> 24) & 0xFF) }
+
+// The chunks of a RIFF file from `from`: their names with where their data is.
+struct WebpChunk {
+  name: String
+  from: Int
+  end: Int
+}
+
+func webpChunks(data: Bytes, from: Int, end: Int) -> Array<WebpChunk> {
+  let! chunks: Array<WebpChunk> = []
+  let! at = from
+  while at + 8 <= end {
+    let size = data.get(at + 4).toInt() | (data.get(at + 5).toInt() << 8) | (data.get(at + 6).toInt() << 16) | (data.get(at + 7).toInt() << 24)
+    let start = at
+    let name = String.fromChars([0, 1, 2, 3].filterMap(i => Char.fromInt(data.get(start + i).toInt())))
+    chunks.append!(WebpChunk(name, at + 8, (at + 8 + size).min(end)))
+    at += 8 + size + (size & 1)
+  }
+  chunks
+}
+
+// The picture in the chunks: a lossless one, or a lossy one and its transparency.
+func webpStill(data: Bytes, chunks: Array<WebpChunk>, maxPixels: Int) -> Result<Pixels, Problem> {
+  match chunks.filter(chunk => chunk.name == "VP8L" || chunk.name == "VP8 ").at(0) {
+    Some(let chunk) when chunk.name == "VP8L" => {
+      let found = webpLossless(data, chunk.from, chunk.end, maxPixels)?
+      Ok(Pixels(found.width, found.height, found.pixels.map(webpTurned)))
+    }
+    Some(let chunk) => webpLossy(data, chunk, chunks.filter(other => other.name == "ALPH").at(0), maxPixels)
+    None => Err(Invalid("WebP: no picture in the file"))
+  }
+}
+
+// One pixel over another, both see-through in part.
+func webpOver(top: Int, under: Int) -> Int {
+  let cover = top & 0xFF
+  let rest = (under & 0xFF) * (255 - cover) / 255
+  let both = cover + rest
+  match {
+    when cover == 255 || under & 0xFF == 0 => top
+    when cover == 0 => under
+    _ => {
+      let mixed: (Int) -> Int = shift => (((top >> shift) & 0xFF) * cover + ((under >> shift) & 0xFF) * rest) / both
+      rgba(mixed(24), mixed(16), mixed(8), both)
+    }
+  }
+}
+
+// The lossy picture in a chunk, with its transparency from another when there is one.
+func webpLossy(data: Bytes, chunk: WebpChunk, through: Option<WebpChunk>, maxPixels: Int) -> Result<Pixels, Problem> {
+  let frame = vp8Frame(data, chunk.from, chunk.end, maxPixels)?
+  let alpha = match through {
+    Some(let found) => webpAlpha(data, found, frame.wide, frame.high)?
+    None => []
+  }
+  Ok(Pixels(frame.wide, frame.high, frame.colours(alpha)))
+}
+
+// A WebP picture read one frame at a time, so that only the frame shown is held:
+// next!() gives the following frame, and after the last the first again. Of a
+// picture that does not move it gives the picture.
+pub struct Reel {
+  pub width: Int
+  pub height: Int
+  pub count: Int                    // frames
+  pub loops: Int                    // times it plays; 0: without end
+  pub data: Bytes
+  pub chunks: Array<WebpChunk>      // of the file: where a picture that does not move is
+  pub parts: Array<WebpChunk>       // the frames of one that does
+  pub maxPixels: Int
+  pub canvas: Array<Int> = []       // the picture as it looks now
+  pub at: Int = 0                   // the frame next!() gives
+  pub wipe: Array<Int> = []         // left, top, width and height the last frame clears when it goes
+}
+
+impl Reel {
+  pub func next!() -> Result<Shot, Problem> {
+    match self.parts.size() {
+      0 => Ok(Shot(webpStill(self.data, self.chunks, self.maxPixels)?, 0))
+      _ => {
+        let at = self.at
+        self.at = (at + 1) % self.count.max(1)
+        self.drawn!(self.parts.get(at), at == 0)
+      }
+    }
+  }
+
+  // The frame in an "ANMF" chunk put on the picture: where, how large, for how
+  // long, and whether it mixes with what is under it and clears its place after.
+  pub func drawn!(chunk: WebpChunk, first: Bool) -> Result<Shot, Problem> {
+    let data = self.data
+    check(chunk.end - chunk.from >= 16, "WebP: a frame ends too early")?
+    let number: (Int) -> Int = at => data.get(chunk.from + at).toInt() | (data.get(chunk.from + at + 1).toInt() << 8) | (data.get(chunk.from + at + 2).toInt() << 16)
+    let left = 2 * number(0)
+    let top = 2 * number(3)
+    let flags = data.get(chunk.from + 15).toInt()
+    let picture = webpStill(data, webpChunks(data, chunk.from + 16, chunk.end), self.maxPixels)?
+    check(picture.width == number(6) + 1 && picture.height == number(9) + 1, "WebP: a frame is not of the size it says")?
+    check(left + picture.width <= self.width && top + picture.height <= self.height, "WebP: a frame is outside the picture")?
+    if first || self.canvas.size() == 0 {
+      self.canvas = Array.filled(self.width * self.height, 0)
+      self.wipe = []
+    }
+    self.clear!()
+    self.paint!(picture, left, top, flags & 2 == 0)
+    self.wipe = if flags & 1 == 1 { [left, top, picture.width, picture.height] } else { [] }
+    Ok(Shot(Pixels(self.width, self.height, self.canvas), number(12)))
+  }
+
+  pub func clear!() -> Unit {
+    if self.wipe.size() == 4 {
+      for let y in self.wipe.get(1)..self.wipe.get(1) + self.wipe.get(3) {
+        for let x in self.wipe.get(0)..self.wipe.get(0) + self.wipe.get(2) { self.canvas.set!(y * self.width + x, 0) }
+      }
+    }
+  }
+
+  pub func paint!(picture: Pixels, left: Int, top: Int, mixed: Bool) -> Unit {
+    let pixels = picture.pixels
+    let wide = picture.width
+    for let y in 0..picture.height {
+      let to = (top + y) * self.width + left
+      let from = y * wide
+      for let x in 0..wide {
+        let pixel = pixels.get(from + x)
+        match mixed, pixel & 0xFF {
+          true, 0 => {}
+          true, 255 => self.canvas.set!(to + x, pixel)
+          true, _ => self.canvas.set!(to + x, webpOver(pixel, self.canvas.get(to + x)))
+          false, _ => self.canvas.set!(to + x, pixel)
+        }
+      }
+    }
+  }
+}
+
+// A WebP file as a Reel.
+pub func webpReel(data: Bytes, maxPixels: Int) -> Result<Reel, Problem> {
+  check(data.size() >= 12, "WebP: the file does not start as one")?
+  let chunks = webpChunks(data, 12, data.size())
+  let parts = chunks.filter(chunk => chunk.name == "ANMF")
+  let size = webpSize(data)?
+  checkSize(size.width, size.height, maxPixels)?
+  let loops = match chunks.filter(chunk => chunk.name == "ANIM" && chunk.end - chunk.from >= 6).at(0) {
+    Some(let chunk) => data.get(chunk.from + 4).toInt() | (data.get(chunk.from + 5).toInt() << 8)
+    None => 0
+  }
+  match parts.size() {
+    0 => Ok(Reel(size.width, size.height, 1, 1, data, chunks, [], maxPixels))
+    _ => Ok(Reel(size.width, size.height, parts.size(), loops, data, [], parts, maxPixels))
+  }
+}
+
+// A reel of nothing: what stands where there is no WebP file.
+pub func noReel() -> Reel { Reel(0, 0, 0, 1, Bytes.empty(), [], [], 0) }
+
+// The size the file's first chunk says: the whole picture's, or its only picture's.
+pub func webpSize(data: Bytes) -> Result<Extent, Problem> {
+  let wrong = Invalid("WebP: the picture ends too early")
+  let chunk = webpChunks(data, 12, data.size()).at(0).okOr(wrong)?
+  let byte: (Int) -> Int = at => data.at(chunk.from + at).map(found => found.toInt()) ?? 0
+  check(chunk.end - chunk.from >= 10, "WebP: the picture ends too early")?
+  match chunk.name {
+    "VP8X" => Ok(Extent(1 + (byte(4) | (byte(5) << 8) | (byte(6) << 16)), 1 + (byte(7) | (byte(8) << 8) | (byte(9) << 16))))
+    "VP8L" => Ok(Extent(1 + (byte(1) | ((byte(2) & 0x3F) << 8)), 1 + ((byte(2) >> 6) | (byte(3) << 2) | ((byte(4) & 0x0F) << 10))))
+    "VP8 " => Ok(Extent((byte(6) | (byte(7) << 8)) & 0x3FFF, (byte(8) | (byte(9) << 8)) & 0x3FFF))
+    _ => Err(Invalid("WebP: no picture in the file"))
+  }
+}

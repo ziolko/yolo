@@ -1,0 +1,17 @@
+// String.compare in one pass over the bytes (M126): the order is that of the UTF-8 bytes.
+import std/test.{expect}
+
+test "compare orders by utf-8 bytes" {
+  expect("abc".compare("ab") == Greater)
+  expect("ab".compare("abc") == Less)
+  expect("ż".compare("z") == Greater)
+  expect("Z".compare("a") == Less)
+  let long = "/home/user/projects/application/src/components/file-1"
+  expect(long.compare("/home/user/projects/application/src/components/file-1") == Equal)
+  expect(long.compare("/home/user/projects/application/src/components/file-2") == Less)
+}
+
+test "map keys follow the byte order" {
+  let m: Map<String, Int> = ["ż": 1, "z": 2, "": 3, "ab": 4, "a": 5, "Z": 6]
+  expect(m.keys() == ["", "Z", "a", "ab", "z", "ż"])
+}

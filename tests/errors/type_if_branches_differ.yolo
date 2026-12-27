@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let x: Int = if true { 1 } else { "a" }
+  print(x)
+}

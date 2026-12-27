@@ -1,0 +1,9 @@
+// match without a value needs a last arm `_`: the conditions may all be false
+func sign(n: Int) -> String {
+  match {
+    when n < 0 => "negative"
+    when n >= 0 => "not negative"
+  }
+}
+
+pub func main() -> Unit { print(sign(1)) }

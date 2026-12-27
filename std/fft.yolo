@@ -1,0 +1,130 @@
+// Which frequencies a sound, or any row of measurements, is made of (M592).
+//
+//   let heights = fft.amplitudes(samples)              // for a picture of the spectrum
+//   let hertz = fft.frequencyOf(bin, samples.size(), 44100)    // what heights.get(bin) is of
+//
+// - amplitudes is what a visualiser, a tuner or a search for a rhythm needs: how high the
+//   wave of each frequency is, in the units of the samples. A sine between -0.5 and 0.5
+//   gives 0.5 at its frequency.
+// - forward gives the transform itself, unscaled, as numpy and RustFFT do; inverse takes it
+//   back to the same samples (it divides by their number).
+// - Any number of samples will do. A power of two (1024, 2048, 4096) is several times
+//   faster than its neighbours. More samples tell closer frequencies apart, fewer say
+//   better when they sounded.
+import std/math
+
+// The transform of `size` real samples: the numbers from 0 to size / 2, as the rest mirrors
+// them. Number k is the frequency that fits k times into the samples.
+pub struct Spectrum {
+  pub size: Int
+  pub re: Array<Float>
+  pub im: Array<Float>
+}
+
+pub struct Complex {
+  pub re: Array<Float>
+  pub im: Array<Float>
+}
+
+let turn: Float = 2.0 * math.pi
+
+// How high the wave of each frequency in the samples is: size / 2 + 1 numbers. The samples
+// fade in and out (a Hann window), so that a wave cut off at their ends does not spill over
+// all the frequencies; what that takes away is given back.
+pub func amplitudes(samples: Array<Float>) -> Array<Float> {
+  let n = samples.size()
+  if isPower(n) { return hostFloats(2, samples, [], []) }
+  if n < 2 { return samples.map(s => math.abs(s)) }
+  let faded = samples.enumerate().map(one => one.item * (0.5 - 0.5 * math.cos(turn * one.index.toFloat() / n.toFloat())))
+  forward(faded).amplitudes().map(a => a * 2.0)
+}
+
+pub func forward(samples: Array<Float>) -> Spectrum {
+  let n = samples.size()
+  let count = if n == 0 { 0 } else { n / 2 + 1 }
+  if isPower(n) {
+    let both = hostFloats(1, samples, [], [])
+    return Spectrum(n, both.slice(0, count), both.slice(count, 2 * count))
+  }
+  let whole = transform(samples, Array.filled(n, 0.0))
+  Spectrum(n, whole.re.slice(0, count), whole.im.slice(0, count))
+}
+
+// The frequency of number `bin` of a spectrum of `size` samples, `rate` of them a second.
+pub func frequencyOf(bin: Int, size: Int, rate: Int) -> Float { bin.toFloat() * rate.toFloat() / size.toFloat() }
+
+// The transform of complex numbers re + im * i, unscaled; both parts are as long.
+pub func transform(re: Array<Float>, im: Array<Float>) -> Complex {
+  let n = re.size()
+  if im.size() != n { panic("transform: ${n} real parts and ${im.size()} imaginary ones") }
+  match {
+    when isPower(n) => halves(hostFloats(0, re, im, []))
+    when n < 2 => Complex(re, im)
+    _ => anySize(re, im)
+  }
+}
+
+impl Spectrum {
+  // The height of each frequency's wave, without fading the samples (see amplitudes above).
+  pub func amplitudes() -> Array<Float> {
+    let n = self.size
+    self.re.enumerate().map(one => {
+      let height = math.sqrt(one.item * one.item + self.im.get(one.index) * self.im.get(one.index)) / n.toFloat()
+      if one.index == 0 || one.index * 2 == n { height } else { height * 2.0 }
+    })
+  }
+
+  // The samples again.
+  pub func inverse() -> Array<Float> {
+    let n = self.size
+    let count = self.re.size()
+    // The mirrored half with it; backwards is forwards with the two parts swapped.
+    let re = Array.generate(n, k => if k < count { self.re.get(k) } else { self.re.get(n - k) })
+    let im = Array.generate(n, k => if k < count { self.im.get(k) } else { 0.0 - self.im.get(n - k) })
+    transform(im, re).im.map(x => x / n.toFloat())
+  }
+}
+
+func isPower(n: Int) -> Bool { n >= 2 && n & (n - 1) == 0 }
+
+func halves(both: Array<Float>) -> Complex {
+  let n = both.size() / 2
+  Complex(both.slice(0, n), both.slice(n, 2 * n))
+}
+
+// Bluestein's way for the sizes that are no power of two: the transform as a convolution,
+// which three transforms of a power of two make.
+func anySize(re: Array<Float>, im: Array<Float>) -> Complex {
+  let n = re.size()
+  let! wide = 2
+  while wide < 2 * n - 1 { wide *= 2 }
+  // Whole turns are taken off k * k first: the angle stays small and exact.
+  let cos = Array.generate(n, k => math.cos(turn / 2.0 * (k * k % (2 * n)).toFloat() / n.toFloat()))
+  let sin = Array.generate(n, k => math.sin(turn / 2.0 * (k * k % (2 * n)).toFloat() / n.toFloat()))
+  let! ar = Array.filled(wide, 0.0)
+  let! ai = Array.filled(wide, 0.0)
+  let! br = Array.filled(wide, 0.0)
+  let! bi = Array.filled(wide, 0.0)
+  for let k in 0..n {
+    ar.set!(k, re.get(k) * cos.get(k) + im.get(k) * sin.get(k))
+    ai.set!(k, im.get(k) * cos.get(k) - re.get(k) * sin.get(k))
+    let mirrored = if k == 0 { 0 } else { wide - k }
+    br.set!(k, cos.get(k))
+    bi.set!(k, sin.get(k))
+    br.set!(mirrored, cos.get(k))
+    bi.set!(mirrored, sin.get(k))
+  }
+  let a = halves(hostFloats(0, ar, ai, []))
+  let b = halves(hostFloats(0, br, bi, []))
+  for let k in 0..wide {
+    ar.set!(k, a.re.get(k) * b.re.get(k) - a.im.get(k) * b.im.get(k))
+    ai.set!(k, a.re.get(k) * b.im.get(k) + a.im.get(k) * b.re.get(k))
+  }
+  // Back: the parts swapped on the way in and out.
+  let c = halves(hostFloats(0, ai, ar, []))
+  let scale = 1.0 / wide.toFloat()
+  Complex(
+    Array.generate(n, k => (c.im.get(k) * cos.get(k) + c.re.get(k) * sin.get(k)) * scale),
+    Array.generate(n, k => (c.re.get(k) * cos.get(k) - c.im.get(k) * sin.get(k)) * scale)
+  )
+}

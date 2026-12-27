@@ -1,0 +1,86 @@
+// jit/opt/hoist: constants a loop needs made once, before it (M479).
+//
+// A double that is not 0 or one of fmov's few immediates takes three instructions to
+// make (mov, movk, fmov), each time it is used. One used in a loop becomes a value made
+// in the entry block instead; the register allocator keeps it in a register when one is
+// free. A loop is found by its back edge: in reverse postorder, a jump to the block
+// itself or to one before it; every block from that block to the jumping one is in it.
+import jit/ll/ir.{TInt, TDouble, Val, VLocal, VInt, Inst, ICast, IBin, FCmp, ISelect, IFneg, Block, Func}
+import jit/opt/cfg.{successors}
+import jit/arm64/enc.{fmovImm8}
+
+pub func hoistConstants(f: Func) -> Func {
+  let n = f.blocks.size()
+  let! inLoop = Array.filled(n, false)
+  for let b in 0..n {
+    for let s in successors(f.blocks.get(b)) {
+      if s <= b { for let k in s..(b + 1) { inLoop.set!(k, true) } }
+    }
+  }
+  // The constants doubles in loops are made of: the value each becomes.
+  let! made: Map<Int, Int> = mapOf([])
+  let! types = f.types
+  let! front: Array<Inst> = []
+  for let b in 0..n {
+    if inLoop.get(b) {
+      for let inst in f.blocks.get(b).insts {
+        for let bits in doublesOf(inst) {
+          if !made.contains(bits) {
+            let v = types.size()
+            made.set!(bits, v)
+            types.append!(TDouble)
+            front.append!(ICast(v, "bitcast", TInt(64), VInt(bits), TDouble))
+          }
+        }
+      }
+    }
+  }
+  if made.size() == 0 { return f }
+  let! blocks: Array<Block> = []
+  for let b in f.blocks.enumerate() {
+    let insts = if inLoop.get(b.index) { b.item.insts.map(i => withConstants(i, made)) } else { b.item.insts }
+    blocks.append!(Block(b.item.name, if b.index == 0 { front.concat(insts) } else { insts }))
+  }
+  Func(...f, blocks: blocks, values: types.size(), types: types)
+}
+
+// The double constants an instruction reads that take more than one instruction to make.
+func doublesOf(inst: Inst) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let one in doubleOperands(inst) {
+    match one {
+      VInt(let bits) when bits != 0 && fmovImm8(bits) < 0 => out.append!(bits)
+      _ => {}
+    }
+  }
+  out
+}
+
+// The operands of an instruction that are doubles.
+func doubleOperands(inst: Inst) -> Array<Val> {
+  match inst {
+    IBin(_, let op, _, let a, let b) when op.startsWith("f") => [a, b]
+    FCmp(_, _, let a, let b) => [a, b]
+    ISelect(_, TDouble, _, let a, let b) => [a, b]
+    IFneg(_, let a) => [a]
+    _ => []
+  }
+}
+
+func withConstants(inst: Inst, made: Map<Int, Int>) -> Inst {
+  if doublesOf(inst).size() == 0 { return inst }
+  match inst {
+    IBin(let d, let op, let ty, let a, let b) => IBin(d, op, ty, swapped(a, made), swapped(b, made))
+    FCmp(let d, let p, let a, let b) => FCmp(d, p, swapped(a, made), swapped(b, made))
+    ISelect(let d, let ty, let c, let a, let b) => ISelect(d, ty, c, swapped(a, made), swapped(b, made))
+    IFneg(let d, let a) => IFneg(d, swapped(a, made))
+    _ => inst
+  }
+}
+
+func swapped(v: Val, made: Map<Int, Int>) -> Val {
+  match v {
+    VInt(let bits) when made.contains(bits) => VLocal(made.get(bits, default: 0))
+    _ => v
+  }
+}

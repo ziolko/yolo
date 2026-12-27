@@ -1,0 +1,12 @@
+// There is no `else if` (M133): a chain of conditions is a match without a value
+func sign(n: Int) -> String {
+  if n < 0 {
+    "negative"
+  } else if n == 0 {
+    "zero"
+  } else {
+    "positive"
+  }
+}
+
+pub func main() -> Unit { print(sign(1)) }

@@ -1,0 +1,8 @@
+// A struct with a private field is made only by its module (M615).
+import lib/hidden.{Account, Spot}
+
+pub func main() -> Unit {
+  let s = Spot(1, y: 2)
+  let a = Account("o")
+  print(a.owner)
+}

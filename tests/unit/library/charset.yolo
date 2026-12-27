@@ -1,0 +1,158 @@
+// std/charset: labels, single-byte encodings, UTF-8 with invalid bytes, UTF-16, marks.
+import std/test.{expect}
+import std/charset.{find, decode, markOf, Utf8, Windows1252, Latin2, Windows1250, Windows1251, Latin9, Cyrillic, Arabic, Greek, Hebrew, Windows874, Koi8R, Utf16Le, Utf16Be, ShiftJis, EucJp, Big5, EucKr, Gb18030}
+
+func name(found: Option<charset.Charset>) -> String {
+  match found {
+    Some(Utf8) => "utf-8", Some(Windows1252) => "windows-1252", Some(Latin2) => "iso-8859-2"
+    Some(Windows1250) => "windows-1250", Some(Windows1251) => "windows-1251", Some(Latin9) => "iso-8859-15"
+    Some(Cyrillic) => "iso-8859-5", Some(Arabic) => "iso-8859-6", Some(Greek) => "iso-8859-7", Some(Hebrew) => "iso-8859-8"
+    Some(Windows874) => "windows-874", Some(Koi8R) => "koi8-r", Some(Utf16Le) => "utf-16le", Some(Utf16Be) => "utf-16be"
+    Some(ShiftJis) => "shift_jis", Some(EucJp) => "euc-jp", Some(Big5) => "big5", Some(EucKr) => "euc-kr", Some(Gb18030) => "gb18030"
+    None => "unknown"
+  }
+}
+
+func bytes(codes: Array<Int>) -> Bytes { Bytes.fromArray(codes.map(code => code.toByte())) }
+
+// Code points in hex, so marks and controls are visible.
+func codes(text: String) -> String { text.chars().map(c => hex(c.toInt())).join(" ") }
+
+func hex(n: Int) -> String {
+  let digits = "0123456789ABCDEF".chars()
+  let! out: Array<Char> = []
+  let! rest = n
+  while rest > 0 || out.size() < 2 {
+    out.append!(digits.get(rest % 16))
+    rest = rest / 16
+  }
+  String.fromChars(out.reversed())
+}
+
+test "labels name an encoding" {
+  let! got: Array<String> = []
+  for let label in ["UTF-8", " utf8 ", "ISO-8859-1", "latin1", "ascii", "cp1252", "ISO-8859-2", "Windows-1250", "windows-1251", "iso-8859-15", "shift_jis", "utf-16", ""] {
+    got.append!("[${label}] ${name(find(label))}")
+  }
+  expect(got == [
+    "[UTF-8] utf-8",
+    "[ utf8 ] utf-8",
+    "[ISO-8859-1] windows-1252",
+    "[latin1] windows-1252",
+    "[ascii] windows-1252",
+    "[cp1252] windows-1252",
+    "[ISO-8859-2] iso-8859-2",
+    "[Windows-1250] windows-1250",
+    "[windows-1251] windows-1251",
+    "[iso-8859-15] iso-8859-15",
+    "[shift_jis] shift_jis",
+    "[utf-16] utf-16le",
+    "[] unknown",
+  ])
+}
+
+test "single byte encodings" {
+  expect(decode(bytes([0x5A, 0x61, 0xBF, 0xF3, 0xB3, 0xE6, 0x20, 0x67, 0xEA, 0xB6, 0x6C, 0xB1]), Latin2) == "Zażółć gęślą")
+  expect(decode(bytes([0x5A, 0x61, 0xBF, 0xF3, 0xB3, 0xE6, 0x20, 0x67, 0xEA, 0x9C, 0x6C, 0xB9]), Windows1250) == "Zażółć gęślą")
+  expect(decode(bytes([0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]), Windows1251) == "Привет")
+  expect(decode(bytes([0x63, 0x61, 0x66, 0xE9, 0x20, 0x80, 0x31, 0x30, 0x20, 0x93, 0x78, 0x94, 0x20, 0x97]), Windows1252) == "café €10 “x” —")
+  expect(decode(bytes([0xA4, 0x20, 0xBD, 0x75, 0x66]), Latin9) == "€ œuf")
+  expect(codes(decode(bytes([0x81, 0x8D, 0x8F, 0x90, 0x9D]), Windows1252)) == "81 8D 8F 90 9D")
+  expect(codes(decode(bytes([0x98]), Windows1251)) == "FFFD")
+}
+
+test "utf-8 with a mark and invalid bytes" {
+  expect(decode("zażółć 😀".utf8(), Utf8) == "zażółć 😀")
+  expect(codes(decode(bytes([0xEF, 0xBB, 0xBF, 0x61]), Utf8)) == "61")
+  expect(codes(decode(bytes([]), Utf8)) == "")
+  // Invalid UTF-8: a lone continuation, a cut sequence, an overlong form, a surrogate,
+  // a code past the end, bytes that never appear.
+  expect(codes(decode(bytes([0x61, 0x80, 0x62]), Utf8)) == "61 FFFD 62")
+  expect(codes(decode(bytes([0x61, 0xE2, 0x82, 0x62]), Utf8)) == "61 FFFD 62")
+  expect(codes(decode(bytes([0x61, 0xE2, 0x82]), Utf8)) == "61 FFFD")
+  expect(codes(decode(bytes([0xC0, 0xAF]), Utf8)) == "FFFD FFFD")
+  expect(codes(decode(bytes([0xE0, 0x80, 0xAF]), Utf8)) == "FFFD FFFD FFFD")
+  expect(codes(decode(bytes([0xED, 0xA0, 0x80]), Utf8)) == "FFFD FFFD FFFD")
+  expect(codes(decode(bytes([0xF4, 0x90, 0x80, 0x80]), Utf8)) == "FFFD FFFD FFFD FFFD")
+  expect(codes(decode(bytes([0xF0, 0x9F, 0x98, 0x80, 0xFF, 0xFE]), Utf8)) == "1F600 FFFD FFFD")
+  expect(codes(decode(bytes([0xE2, 0xE2, 0x82, 0xAC]), Utf8)) == "FFFD 20AC")
+}
+
+test "rarer single byte encodings" {
+  // The rarer single-byte encodings, by the names pages give them.
+  let! got: Array<String> = []
+  for let label in ["koi8-r", "cyrillic", "arabic", "greek", "ISO-8859-8", "iso-8859-11", "tis-620", "utf-16be", "unicodefffe"] {
+    got.append!("[${label}] ${name(find(label))}")
+  }
+  expect(got == [
+    "[koi8-r] koi8-r",
+    "[cyrillic] iso-8859-5",
+    "[arabic] iso-8859-6",
+    "[greek] iso-8859-7",
+    "[ISO-8859-8] iso-8859-8",
+    "[iso-8859-11] windows-874",
+    "[tis-620] windows-874",
+    "[utf-16be] utf-16be",
+    "[unicodefffe] utf-16be",
+  ])
+  expect(decode(bytes([0xF0, 0xD2, 0xC9, 0xD7, 0xC5, 0xD4]), Koi8R) == "Привет")
+  expect(decode(bytes([0xBF, 0xE0, 0xD8, 0xD2, 0xD5, 0xE2]), Cyrillic) == "Привет")
+  expect(decode(bytes([0xE1, 0xE2, 0xE3, 0xA4]), Greek) == "αβγ€")
+  expect(decode(bytes([0xF9, 0xEC, 0xE5, 0xED]), Hebrew) == "שלום")
+  expect(decode(bytes([0xC7, 0xE4, 0xD3, 0xE4, 0xC7, 0xE5]), Arabic) == "السلام")
+  expect(decode(bytes([0xA1, 0x20, 0x80]), Windows874) == "ก €")
+  expect(codes(decode(bytes([0xA1]), Arabic)) == "FFFD")
+}
+
+test "utf-16 either way round" {
+  // UTF-16 either way round, with and without its mark; a pair of surrogates is one
+  // character, one alone or a byte left over is U+FFFD.
+  expect(codes(decode(bytes([0xFF, 0xFE, 0x61, 0x00, 0x3D, 0xD8, 0x00, 0xDE]), Utf16Le)) == "61 1F600")
+  expect(codes(decode(bytes([0x00, 0x61, 0xD8, 0x3D, 0xDE, 0x00]), Utf16Be)) == "61 1F600")
+  expect(codes(decode(bytes([0x00, 0xD8, 0x61, 0x00, 0x00, 0xDC]), Utf16Le)) == "FFFD 61 FFFD")
+  expect(codes(decode(bytes([0x61, 0x00, 0x62]), Utf16Le)) == "61 FFFD")
+  expect(codes(decode(bytes([0x3D, 0xD8]), Utf16Le)) == "FFFD")
+}
+
+test "the multi-byte encodings of east asia" {
+  // The multi-byte encodings of East Asia, by their names, then text in each.
+  let! got: Array<String> = []
+  for let label in ["Shift_JIS", "sjis", "windows-31j", "EUC-JP", "big5-hkscs", "ks_c_5601-1987", "GBK", "gb2312"] {
+    got.append!("[${label}] ${name(find(label))}")
+  }
+  expect(got == [
+    "[Shift_JIS] shift_jis",
+    "[sjis] shift_jis",
+    "[windows-31j] shift_jis",
+    "[EUC-JP] euc-jp",
+    "[big5-hkscs] big5",
+    "[ks_c_5601-1987] euc-kr",
+    "[GBK] gb18030",
+    "[gb2312] gb18030",
+  ])
+  expect(decode(bytes([0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA, 0xC3, 0xB7, 0xBD, 0xC4, 0x21]), ShiftJis) == "日本語ﾃｷｽﾄ!")
+  expect(decode(bytes([0xC6, 0xFC, 0xCB, 0xDC, 0xB8, 0xEC, 0x8E, 0xC3, 0x8E, 0xB7, 0x8E, 0xBD, 0x8E, 0xC4]), EucJp) == "日本語ﾃｷｽﾄ")
+  expect(decode(bytes([0xA4, 0xA4, 0xA4, 0xE5, 0xA6, 0x72]), Big5) == "中文字")
+  expect(decode(bytes([0xC7, 0xD1, 0xB1, 0xB9, 0xBE, 0xEE]), EucKr) == "한국어")
+  expect(decode(bytes([0xD6, 0xD0, 0xCE, 0xC4, 0xA8, 0xA6, 0x94, 0x39, 0xFC, 0x36, 0x80]), Gb18030) == "中文é😀€")
+  // Big5's letters with a mark after them; a second byte that is ASCII is read
+  // again after the mark of a bad pair; a lead byte cut off at the end.
+  expect(codes(decode(bytes([0x88, 0x62, 0x88, 0xA5]), Big5)) == "CA 304 EA 30C")
+  expect(codes(decode(bytes([0x93, 0x41, 0x81]), ShiftJis)) == "912D FFFD")
+  expect(codes(decode(bytes([0x81, 0x30, 0x81, 0x41]), Gb18030)) == "FFFD 30 4E04")
+}
+
+test "the mark at the start" {
+  // Which encoding the mark at the start is of.
+  let! got: Array<String> = []
+  for let start in [[0xEF, 0xBB, 0xBF, 0x61], [0xFF, 0xFE, 0x61, 0x00], [0xFE, 0xFF, 0x00, 0x61], [0x61, 0x62], [0xFF]] {
+    got.append!(name(markOf(bytes(start))))
+  }
+  expect(got == [
+    "utf-8",
+    "utf-16le",
+    "utf-16be",
+    "unknown",
+    "unknown",
+  ])
+}

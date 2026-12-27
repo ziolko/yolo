@@ -1,0 +1,359 @@
+// The person's tools: each a folder in YOLO's home (~/Tools) with the tool's
+// source (main.yolo), icon.svg (when the agent drew one) and tool.json (its name). The
+// folder can be shared as it is (workshop/git). What is the person's own is in .private/TOOL
+// (M571): own.json (the agent's session, the repositories it came from and is shared in),
+// grants.json (what the person allowed it, remembered) and git's folder.
+import std/fs
+import std/path
+import std/process
+import std/svg
+import std/task
+import std/time
+import std/json.{Json, JNull, JText, JBool, JList, JObject, Member, parse}
+import workshop/models.{Want}
+
+pub struct Tool {
+  id: String                    // the folder's name
+  name: String
+  session: String = ""          // the agent's session for building it
+  agent: String = ""            // the agent that session is with (workshop/agents); "": not known, from before M631
+  others: Map<String, String> = mapOf([])   // the sessions with the agents used before, by agent
+  chat: Bool = true             // the conversation with the agent is open beside it (not kept, M568)
+  icon: String = ""             // the text of icon.svg; "" when it has none
+  from: String = ""             // the repository it was added from; "" when it was made here
+  shared: String = ""           // the repository it is published in
+  made: String = ""             // the version of YOLO! it was last published with
+}
+
+impl Tool {
+  // Its session with this agent; "" when it has none.
+  pub func sessionWith(agent: String) -> String { if self.agent == agent || self.agent == "" { self.session } else { self.others.find(agent) ?? "" } }
+
+  // The tool with this session, with this agent, as the one in use; the one with the agent
+  // before is remembered for when the person goes back to it.
+  pub func withSession(agent: String, session: String) -> Tool {
+    let! others = self.others
+    if self.agent != agent && self.agent != "" && self.session != "" { others.set!(self.agent, self.session) }
+    others.remove!(agent)
+    Tool(...self, session: session, agent: agent, others: others)
+  }
+}
+
+// A folder the person picked for a tool, under the reason it asked with.
+pub struct FolderGrant {
+  why: String
+  path: String
+  writable: Bool
+}
+
+// What the person allowed a tool. origins: sites and connections ("https://host",
+// "tcp://host:port"); servers: the reasons of the local servers allowed; programs:
+// names; runs: the argument lists allowed for a program, as workshop/serve.runKey writes them.
+pub struct Grants {
+  folders: Array<FolderGrant> = []
+  origins: Array<String> = []
+  servers: Array<String> = []
+  programs: Array<String> = []
+  runs: Array<String> = []
+  sound: Bool = false           // it may play sound
+}
+
+pub func folderOf(tool: String, home: String) -> String { path.join(home, tool) }
+
+// The tools in home, by name; home is made when missing.
+pub async func load(home: String) -> Array<Tool> {
+  let made = await fs.createDir(home)
+  let moved = await moveOwn(home)
+  await closeToOthers(home)
+  let names = (await fs.list(home)).ok() ?? []
+  let! tools: Array<Tool> = []
+  for let id in names {
+    match await fs.read(path.join(path.join(home, id), "tool.json")) {
+      Ok(let bytes) => {
+        let meta = parse(String.fromUtf8(bytes) ?? "").ok() ?? JNull
+        // The chat is for building: closed, unless there is nothing built yet.
+        let built = match await fs.kind(path.join(path.join(home, id), "main.yolo")) {
+          Ok(_) => true
+          Err(_) => false
+        }
+        let own = await jsonIn(path.join(privateOf(id, home), "own.json"))
+        let others = match own.field("others") {
+          JObject(let members) => mapOf(members.filterMap(m => m.value.text().map(id => Entry(m.name, id))))
+          _ => mapOf([])
+        }
+        tools.append!(Tool(id, nameIn(meta.field("name").text() ?? "") ?? id, session: own.field("session").text() ?? "", agent: own.field("agent").text() ?? "", others: others, chat: !built, icon: await iconOf(home, id),
+          from: own.field("from").text() ?? "", shared: own.field("shared").text() ?? "", made: meta.field("yolo").text() ?? ""))
+      }
+      Err(_) => {}
+    }
+  }
+  tools.sortedBy(t => t.name.lower())
+}
+
+async func jsonIn(file: String) -> Json { parse(String.fromUtf8((await fs.read(file)).ok() ?? Bytes.empty()) ?? "").ok() ?? JNull }
+
+// Whether somebody else wrote the tool: it was added from a repository.
+pub async func isForeign(home: String, tool: String) -> Bool { ((await jsonIn(path.join(privateOf(tool, home), "own.json"))).field("from").text() ?? "") != "" }
+
+// What YOLO knows of a tool and the tool's folder must not say: it may be somebody else's.
+pub func privateIn(home: String) -> String { path.join(home, ".private") }
+
+pub func privateOf(tool: String, home: String) -> String { path.join(privateIn(home), tool) }
+
+// Before M571 a tool's permissions and session were in its own folder. They are moved from
+// there once, when .private is made, and never read there again: a folder that comes later
+// may bring permissions its author wrote.
+async func moveOwn(home: String) -> Result<Unit, String> {
+  if (await fs.kind(privateIn(home))).ok() != None { return Ok(()) }
+  let next = path.join(home, ".private-new")
+  (await fs.createDir(next)).mapErr(e => "${e}")?
+  let! moved: Array<String> = []
+  for let id in ((await fs.list(home)).ok() ?? []) {
+    let dir = folderOf(id, home)
+    let meta = await jsonIn(path.join(dir, "tool.json"))
+    if meta != JNull {
+      (await fs.createDir(path.join(next, id))).mapErr(e => "${e}")?
+      let own = JObject([Member("session", JText(meta.field("session").text() ?? ""))])
+      (await fs.write(path.join(path.join(next, id), "own.json"), "${own}\n".utf8())).mapErr(e => "${e}")?
+      match await fs.read(path.join(dir, "grants.json")) {
+        Ok(let bytes) => (await fs.write(path.join(path.join(next, id), "grants.json"), bytes)).mapErr(e => "${e}")?
+        Err(_) => {}
+      }
+      moved.append!(id)
+    }
+  }
+  (await fs.rename(next, privateIn(home))).mapErr(e => "${e}")?
+  for let id in moved {
+    let gone = await fs.remove(path.join(folderOf(id, home), "grants.json"))
+    let meta = await jsonIn(path.join(folderOf(id, home), "tool.json"))
+    (await saveMeta(home, Tool(id, meta.field("name").text() ?? id)))?
+  }
+  Ok(())
+}
+
+// The tool's icon, icon.svg in its folder; "" when there is none or it is no picture.
+pub async func iconOf(home: String, tool: String) -> String {
+  let bytes = (await fs.read(path.join(folderOf(tool, home), "icon.svg"))).ok() ?? Bytes.empty()
+  let text = if bytes.size() > 100000 { "" } else { String.fromUtf8(bytes) ?? "" }
+  if await drawable(text) { text } else { "" }
+}
+
+// An icon is anybody's drawing, and the window paints it itself: it is drawn first by an actor,
+// so that one that fails or takes too long costs the tool its icon and not YOLO its life (M594).
+pub async func drawable(text: String) -> Bool {
+  if text == "" { return false }
+  let trial = spawn Trial()
+  let drawn = trial->draw(text).recover().then(r => r.ok() ?? false)
+  await task.first([drawn, time.sleep(2000).then(_ => false)])
+}
+
+struct Trial {}
+
+impl Trial {
+  // At the size of the sidebar, on both kinds of display.
+  func draw(text: String) -> Bool {
+    match svg.read(text) {
+      Some(let icon) => [20, 40].all(size => icon.render(size, size).width == size)
+      None => false
+    }
+  }
+}
+
+// The name the agent gave the tool at the person's wish: it writes it to rename.txt, which
+// is taken away. None when there is none.
+pub async func newName(home: String, tool: String) -> Option<String> {
+  let file = path.join(folderOf(tool, home), "rename.txt")
+  let bytes = (await fs.read(file)).ok()?
+  let gone = await fs.remove(file)
+  nameIn(String.fromUtf8(bytes) ?? "")
+}
+
+// Text that shows as it is: characters that break the line, turn its direction or cannot be
+// seen become spaces.
+pub func plain(text: String) -> String { String.fromChars(text.chars().map(c => if isHidden(c) { ' ' } else { c })) }
+
+pub func isHidden(c: Char) -> Bool {
+  c < ' ' || c >= '\u{7F}' && c < '\u{A0}' || c == '\u{AD}' || c >= '\u{200B}' && c <= '\u{200F}' || c >= '\u{2028}' && c <= '\u{202E}' || c >= '\u{2060}' && c <= '\u{206F}' || c == '\u{FEFF}'
+}
+
+// A tool's name as somebody wrote it: its first line, no longer than fits; None: empty.
+pub func nameIn(text: String) -> Option<String> {
+  let name = plain(text.trim().lines().at(0)?).trim()
+  if name == "" { None } else { Some(String.fromChars(name.chars().slice(0, name.chars().size().min(60)))) }
+}
+
+// What a tool made from this idea is called until the agent names it.
+pub func firstName(idea: String) -> String {
+  let words = plain(idea.trim().lines().at(0) ?? "").words()
+  let name = nameIn(words.slice(0, words.size().min(4)).join(" ")) ?? ""
+  let end = [".", ",", ":", ";", "!", "?"].find(e => name.endsWith(e)) ?? ""
+  if name == end { "New tool" } else { name.stripSuffix(end) ?? name }
+}
+
+// The tool's own folder for its data (grant.storage, M561). It is not in the tool's folder:
+// there are its code and its permissions, and the agent works there.
+pub func dataOf(tool: String, home: String) -> String { path.join(path.join(home, ".data"), tool) }
+
+// For the temporary files of the programs a tool runs (M596); emptied when YOLO starts.
+pub func tempOf(tool: String, home: String) -> String { path.join(path.join(home, ".tmp"), tool) }
+
+// Where the folders of removed tools go.
+pub func removedIn(home: String) -> String { path.join(home, ".removed") }
+
+// Conversations, permissions and the tools' data are for this user of the computer only (M594).
+async func closeToOthers(home: String) -> Unit {
+  let own = [privateIn(home), path.join(home, ".data"), path.join(home, ".cache"), path.join(home, ".tmp"), removedIn(home)]
+  let old = await fs.removeAll(path.join(home, ".tmp"))
+  for let folder in own { let made = await fs.createDir(folder) }
+  let done = await process.command("/bin/chmod", ["700"].concat(own)).output()
+}
+
+// Removes a tool: its folder goes to .removed, where the person can take it back from.
+pub async func remove(home: String, tool: String) -> Result<Unit, String> {
+  (await fs.createDir(removedIn(home))).mapErr(e => "${e}")?
+  let to = path.join(removedIn(home), "${tool}-${time.now()}")
+  (await fs.rename(folderOf(tool, home), to)).mapErr(e => "${e}")?
+  // Its data goes along, so that a new tool of this name starts with none; its permissions too.
+  if (await fs.kind(dataOf(tool, home))).ok() != None { (await fs.rename(dataOf(tool, home), path.join(to, "data"))).mapErr(e => "${e}")? }
+  if (await fs.kind(privateOf(tool, home))).ok() == None { return Ok(()) }
+  (await fs.rename(privateOf(tool, home), path.join(to, "private"))).mapErr(e => "${e}")
+}
+
+// The tool's program: its .yolo files, those in folders below too, one after another. To
+// tell whether the agent changed it.
+pub async func programOf(folder: String) -> String {
+  let! all = ""
+  for let name in ((await fs.list(folder)).ok() ?? []).sorted() {
+    let file = path.join(folder, name)
+    if name.endsWith(".yolo") {
+      all = "${all}${file}\n${String.fromUtf8((await fs.read(file)).ok() ?? Bytes.empty()) ?? ""}\n"
+    }
+    if !name.startsWith(".") && (await fs.kind(file)).ok() == Some(fs.Directory) { all = "${all}${await programOf(file)}" }
+  }
+  all
+}
+
+// A new tool named name: its folder and its tool.json; from: the repository it comes from.
+pub async func create(home: String, name: String, taken: Array<Tool>, from: String = "") -> Result<Tool, String> {
+  let base = slug(name)
+  let! id = base
+  let! n = 2
+  // Nor one whose folder is gone while its data or permissions are still here.
+  while inUse(id, taken) || await isThere(folderOf(id, home)) || await isThere(dataOf(id, home)) || await isThere(privateOf(id, home)) {
+    id = "${base}-${n}"
+    n += 1
+  }
+  let tool = Tool(id, name.trim(), from: from)
+  (await fs.createDir(folderOf(id, home))).mapErr(e => "${e}")?
+  (await saveTool(home, tool))?
+  Ok(tool)
+}
+
+func inUse(id: String, taken: Array<Tool>) -> Bool { taken.any(t => t.id == id) }
+
+async func isThere(file: String) -> Bool { (await fs.kind(file)).ok() != None }
+
+pub async func saveTool(home: String, tool: Tool) -> Result<Unit, String> {
+  (await saveMeta(home, tool))?
+  (await fs.createDir(privateOf(tool.id, home))).mapErr(e => "${e}")?
+  let others = JObject(tool.others.entries().map(e => Member(e.key, JText(e.value))))
+  let own = JObject([Member("session", JText(tool.session)), Member("agent", JText(tool.agent)), Member("others", others), Member("from", JText(tool.from)), Member("shared", JText(tool.shared))])
+  (await fs.write(path.join(privateOf(tool.id, home), "own.json"), "${own}\n".utf8())).mapErr(e => "${e}")
+}
+
+// tool.json, which goes with the tool wherever it is shared.
+async func saveMeta(home: String, tool: Tool) -> Result<Unit, String> {
+  let meta = JObject([Member("name", JText(tool.name))].concat(if tool.made == "" { [] } else { [Member("yolo", JText(tool.made))] }))
+  (await fs.write(path.join(folderOf(tool.id, home), "tool.json"), "${meta}\n".utf8())).mapErr(e => "${e}")
+}
+
+// A folder name from a tool's name: lower-case letters and digits, words joined by "-".
+func slug(name: String) -> String {
+  let! out: Array<Char> = []
+  for let c in name.lower().chars() {
+    match {
+      when (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') => out.append!(c)
+      when out.size() > 0 && out.last() != Some('-') => out.append!('-')
+      _ => {}
+    }
+  }
+  let text = String.fromChars(out).stripSuffix("-") ?? String.fromChars(out)
+  if text == "" { "tool" } else { text }
+}
+
+// --- what a tool was allowed ---
+
+pub async func grantsOf(home: String, tool: String) -> Grants {
+  match await fs.read(path.join(privateOf(tool, home), "grants.json")) {
+    Ok(let bytes) => {
+      let g = parse(String.fromUtf8(bytes) ?? "").ok() ?? JNull
+      let texts: (Json) -> Array<String> = list => list.items().map(i => i.text() ?? "")
+      Grants(
+        folders: g.field("folders").items().map(f => FolderGrant(f.field("why").text() ?? "", f.field("path").text() ?? "", f.field("writable").bool() ?? false)),
+        origins: texts(g.field("origins")), servers: texts(g.field("servers")),
+        programs: texts(g.field("programs")), runs: texts(g.field("runs")).filter(r => r.startsWith("[")), sound: g.field("sound").bool() ?? false)
+    }
+    Err(_) => Grants()
+  }
+}
+
+pub async func saveGrants(home: String, tool: String, grants: Grants) -> Result<Unit, String> {
+  let texts: (Array<String>) -> Json = list => JList(list.map(t => JText(t)))
+  let json = JObject([
+    Member("folders", JList(grants.folders.map(f => JObject([Member("why", JText(f.why)), Member("path", JText(f.path)), Member("writable", JBool(f.writable))])))),
+    Member("origins", texts(grants.origins)), Member("servers", texts(grants.servers)),
+    Member("programs", texts(grants.programs)), Member("runs", texts(grants.runs)), Member("sound", JBool(grants.sound))
+  ])
+  (await fs.createDir(privateOf(tool, home))).mapErr(e => "${e}")?
+  (await fs.write(path.join(privateOf(tool, home), "grants.json"), "${json}\n".utf8())).mapErr(e => "${e}")
+}
+
+// --- the audit of its code (M597) ---
+
+// The last code that was audited, or that the person let run.
+pub struct Checked {
+  code: String                  // audit.codeOf
+  passed: Bool
+  said: String = ""             // what was found; also when the person let it run all the same
+}
+
+pub async func checkedOf(home: String, tool: String) -> Checked {
+  let json = await jsonIn(path.join(privateOf(tool, home), "audit.json"))
+  Checked(json.field("code").text() ?? "", json.field("passed").bool() ?? false, said: json.field("said").text() ?? "")
+}
+
+pub async func saveChecked(home: String, tool: String, checked: Checked) -> Result<Unit, String> {
+  let json = JObject([Member("code", JText(checked.code)), Member("passed", JBool(checked.passed)), Member("said", JText(checked.said))])
+  (await fs.createDir(privateOf(tool, home))).mapErr(e => "${e}")?
+  (await fs.write(path.join(privateOf(tool, home), "audit.json"), "${json}\n".utf8())).mapErr(e => "${e}")
+}
+
+// --- YOLO's own settings (workshop.json in home) ---
+
+pub struct Settings {
+  auto: Bool = true             // auto mode judges the tools' permissions (M536)
+  chatAuto: Bool = false        // the agent asks less in the chats (M587)
+  agent: String = ""            // who writes the tools (workshop/agents); "": Claude Code
+  narrow: Bool = false          // the sidebar shows only the tools' icons (M553)
+  wishes: Map<String, Want> = mapOf([])   // the model and the thinking chosen for each agent, by its id (M637)
+}
+
+pub async func settingsOf(home: String) -> Settings {
+  let bytes = (await fs.read(path.join(home, "workshop.json"))).ok() ?? Bytes.empty()
+  let json = parse(String.fromUtf8(bytes) ?? "").ok() ?? JNull
+  Settings(auto: json.field("auto").bool() ?? true, chatAuto: json.field("chatAuto").bool() ?? false, agent: json.field("agent").text() ?? "", narrow: json.field("narrow").bool() ?? false,
+    wishes: mapOf(wished(json.field("models")).map(m => Entry(m.name, Want(model: m.value.field("model").text() ?? "", level: m.value.field("level").text() ?? "")))))
+}
+
+func wished(models: Json) -> Array<Member> {
+  match models {
+    JObject(let members) => members
+    _ => []
+  }
+}
+
+pub async func saveSettings(home: String, settings: Settings) -> Result<Unit, String> {
+  let json = JObject([Member("auto", JBool(settings.auto)), Member("chatAuto", JBool(settings.chatAuto)), Member("agent", JText(settings.agent)), Member("narrow", JBool(settings.narrow)),
+    Member("models", JObject(settings.wishes.entries().filter(e => e.value.model != "" || e.value.level != "").map(e => Member(e.key, JObject([Member("model", JText(e.value.model)), Member("level", JText(e.value.level))])))))])
+  (await fs.write(path.join(home, "workshop.json"), "${json}\n".utf8())).mapErr(e => "${e}")
+}

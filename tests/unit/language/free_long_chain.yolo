@@ -1,0 +1,28 @@
+// Freeing a very long chain of objects must not go deep into the stack:
+// the last reference to the head frees all links one by one (M48).
+import std/test.{expect}
+
+enum Chain {
+  End
+  Link(Int, Chain)
+}
+
+func build(count: Int) -> Chain {
+  let! chain: Chain = End
+  for let i: Int in 0..count {
+    chain = Link(i, chain)
+  }
+  chain
+}
+
+func first(chain: Chain) -> Int {
+  match chain {
+    End => -1
+    Link(let value, _) => value
+  }
+}
+
+test "a very long chain is freed without deep recursion" {
+  // The chain is freed right after first(); a crash there fails the test.
+  expect(first(build(20000000)) == 19999999)
+}

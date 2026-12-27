@@ -1,0 +1,8 @@
+// Array.get out of bounds is a panic; at returns Option
+pub func main() -> Unit {
+  let xs: Array<Int> = [1, 2, 3]
+  print(xs.at(3) == None)
+  print(xs.get(2))
+  print(xs.get(3))
+  print("unreachable")
+}

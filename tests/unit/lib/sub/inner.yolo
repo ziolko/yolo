@@ -1,0 +1,11 @@
+// A directory below lib/part's: all of it is seen from here too.
+import lib/part
+
+pub func fromBelow() -> Int { part.Thing(4).doubled() + part.Thing.of(1).count + part.quiet() + part.hidden }
+
+// And what is declared here is not seen from above: see tests/errors/dir_private_above.
+func below() -> Int { 1 }
+
+pub struct Deep { depth: Int = 0 }
+
+pub func deep() -> Deep { Deep() }

@@ -1,0 +1,33 @@
+// std/base64: the test vectors of RFC 4648 (section 10), every byte value, the URL
+// alphabet, missing padding and bad input.
+import std/base64
+import std/test.{expect}
+
+struct Sample { plain: String, coded: String }
+
+let vectors: Array<Sample> = [Sample("", ""), Sample("f", "Zg=="), Sample("fo", "Zm8="), Sample("foo", "Zm9v"), Sample("foob", "Zm9vYg=="), Sample("fooba", "Zm9vYmE="), Sample("foobar", "Zm9vYmFy")]
+
+test "encode" {
+  for let v in vectors { expect(base64.encode(v.plain.utf8()) == v.coded) }
+}
+
+test "decode" {
+  for let v in vectors { expect(base64.decode(v.coded) == Some(v.plain.utf8())) }
+}
+
+test "every byte there and back" {
+  let! bytes: Array<Byte> = []
+  for let b in 0..256 { bytes.append!(b.toByte()) }
+  let all = Bytes.fromArray(bytes)
+  expect(base64.decode(base64.encode(all)) == Some(all))
+}
+
+test "url alphabet, no padding, white space" {
+  expect(base64.decode("-_8") == Some(Bytes.fromArray([251, 255].map(b => b.toByte()))))
+  expect(base64.decode("Zm9v\nYmE") == Some("fooba".utf8()))
+}
+
+test "bad input" {
+  expect(base64.decode("Zm9v!") == None)
+  expect(base64.decode("Z") == None)
+}

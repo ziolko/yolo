@@ -1,0 +1,520 @@
+// std/ui/painter: a program that paints its own view on a surface of an app's window
+// (M544; a tool's panel in YOLO, std/grant.panel). The view is laid out, drawn
+// and made to answer the mouse and the keys here, in the program's own process: the app
+// only gives the place, hands over what happens there and shows the pixels. So a large
+// view costs nothing to send, and typing and scrolling wait for no one.
+//
+// Painter is the state and does no I/O: it runs as an actor, on a thread of its own, and
+// std/grant carries its messages. It draws one frame at a time, the next when the app has
+// taken the last one, so a program that shows views faster than they can be seen does not
+// fall behind.
+
+import std/json.{Json, JBool, JInt, JFloat, JText, JObject, Member}
+import std/keys.{Input, Stroke, KeyDown, KeyUp, MovedBy, MouseFreed}
+import std/window.{Event, Raw, KeysGone, Resized, Size, MouseMoved, Picture}
+import std/ui.{Ui, Action, Clicked, Submitted, Changed, KeyPressed, Dragged, Hovered, keyName, el}
+import std/ui/item.{Item, Elem, Element}
+import std/ui/layout.{Offset, Rect}
+import std/ui/text.{Family}
+import std/math
+import std/scene
+import std/ui/paint.{Clip}
+import std/ui/defaults.{look, room}
+import std/ui/remote.{ToPainter, FromPainter, Sized, Did, Pasted, Keyboard, Blinked, Taken, Ending, Settled, Sight, Shown, Mouse, Find, Frame, Shaped, Copied, WantsKeyboard, WantsFrame, HoldsKeys, WantsMouse, Found, Scenes, pointers}
+
+// What of a drawn frame the app does not have yet: a part of it, its corner at x, y, or all.
+pub struct Painted {
+  pub width: Int                    // the whole frame's
+  pub height: Int
+  pub x: Int
+  pub y: Int
+  pub part: Picture
+}
+
+// An event waiting for the program: the message, and what a newer one of its kind
+// replaces ("scrolled:rows"; "" for none).
+struct Waiting {
+  message: Json
+  kind: String
+}
+
+pub struct Painter {
+  pub ui: Ui
+  pub view: Item = el("div", [])
+  pub size: Option<Size> = None     // of the surface, once the app said it
+  pub number: Int = 0               // the view's
+  pub drawn: Int = 0                // the number of the view in the last frame
+  pub dirty: Bool = false           // all of it is to be drawn; or only
+  pub updated: Array<String> = []   // the elements with these ids, replaced since the last drawing
+  pub unsent: Clip = Clip(0, 0, 0, 0)   // what of the last drawing the app was not sent
+  pub taking: Bool = false          // a frame is on its way to the app
+  pub ended: Bool = false           // the app is gone
+  // For the app and for the program, each sent by one sender at a time.
+  pub said: Array<FromPainter> = []
+  pub saying: Bool = false
+  pub events: Array<Waiting> = []
+  pub handing: Bool = false
+  pub listening: Bool = false       // the program takes every kind of event (Panel.event), not only the first three
+  pub told: Int = 0                 // events made so far
+  pub heard: Int = 0                // the last one the program took
+  // The program's new code is about to start in its place: the number of the event that
+  // tells it so (0: not told), and whether the program took that event.
+  pub endingAt: Int = 0
+  pub endingTaken: Bool = false
+  pub seen: Int = 0                 // the view it happened on
+  pub typed: Map<String, Int> = mapOf([])        // a field's last Changed, by its number
+  pub scrolled: Map<String, Offset> = mapOf([])  // the scrollers' places last told
+  pub shape: Int = 0                // the pointer's, last told
+  pub wide: Option<Size> = None     // the view's own size, last told
+  // The elements the graphics card paints (std/scene.view), each at its number, "" for a free
+  // one; where they were in the last drawing; and those whose size is not the one last drawn to.
+  pub scenes: Array<String> = []
+  pub spots: Array<Rect> = []
+  pub stretched: Array<String> = []
+  pub rested: Array<Int> = []       // numbers whose elements are gone since the stage was last told
+  pub inSight: Bool = true          // the app shows the surface; scenes are drawn only then
+  // Keys held (M608): whether the program wants them, those it was told are down, by place, and
+  // what it was not told yet.
+  pub holding: Bool = false
+  pub held: Map<String, Stroke> = mapOf([])
+  pub captured: Bool = false
+  pub arrived: Array<Arrived> = []
+}
+
+// For the program, besides its events.
+pub enum Arrived {
+  Keyed(Input)
+  Due(Int)                      // the display is about to show a picture: when, in millionths of a second
+  Caught(Bool)                  // whether it has the mouse, as it asked
+}
+
+// Where a scene is to be drawn, for its stage.
+pub enum SceneSpot {
+  InSight(Int, Int, Int)        // its number, its width and height in pixels
+  OutOfSight                    // the app does not show the panel now
+  NotYet                        // the panel has no size yet
+  NoScene                       // no element of the view has the id
+  NoPanel                       // the panel is gone
+}
+
+impl Painter {
+  // --- from the program ---
+
+  // A new view; number 0 gives it the one after the last. False: nobody sees it.
+  pub func show!(view: Item, number: Int) -> Bool {
+    self.view = view
+    self.count!(number)
+    self.dirty = true
+    !self.ended
+  }
+
+  // The element with this id replaced in the view. False when there is none.
+  pub func update!(id: String, item: Item, number: Int) -> Bool {
+    match replaced(self.view, id, item) {
+      Some(let view) => {
+        self.view = view
+        self.count!(number)
+        if !self.updated.contains(id) { self.updated.append!(id) }
+        !self.ended
+      }
+      None => false
+    }
+  }
+
+  func count!(number: Int) -> Unit { self.number = if number > 0 { number } else { self.number + 1 } }
+
+  pub func setTexts!(texts: Map<String, String>) -> Bool {
+    for let t in texts.entries() { self.ui.setText!(t.key, t.value) }
+    !self.ended
+  }
+
+  // The keyboard's focus on a field, or for "" on none; the app gives the panel the
+  // keyboard unless the person is writing somewhere else.
+  pub func focus!(id: String, at: Int, all: Bool) -> Bool {
+    self.ui.focusOn!(id, at: at, all: all)
+    self.say!(WantsKeyboard)
+    !self.ended
+  }
+
+  // --- keys held, the mouse and the clock (M608) ---
+
+  pub func holdKeys!(on: Bool) -> Unit {
+    self.holding = on
+    if !on { self.letGo!() }
+    self.say!(HoldsKeys(on))
+    if on { self.say!(WantsKeyboard) }
+  }
+
+  pub func wantMouse!(on: Bool) -> Unit {
+    if on { self.say!(WantsKeyboard) }
+    self.say!(WantsMouse(on))
+    if !on { self.captured = false }
+  }
+
+  pub func wantFrame!() -> Unit { self.say!(WantsFrame) }
+
+  // What came since the last time.
+  pub func take!() -> Array<Arrived> {
+    // A field has the focus now: the keys are for its text.
+    if self.ui.focus != "" { self.letGo!() }
+    let all = self.arrived
+    self.arrived = []
+    all
+  }
+
+  // The keys go elsewhere: those held count as let go.
+  func letGo!() -> Unit {
+    for let e in self.held.entries().sortedBy(e => e.key) { self.arrived.append!(Keyed(KeyUp(e.value))) }
+    self.held = mapOf([])
+  }
+
+  func raw!(input: Input) -> Unit {
+    match input {
+      KeyDown(let key) => {
+        if self.holding && self.ui.keyboard && self.ui.focus == "" && !self.held.contains(key.place) {
+          self.held.set!(key.place, key)
+          self.arrived.append!(Keyed(input))
+        }
+      }
+      KeyUp(let key) => match self.held.find(key.place) {
+        // Named as when it went down: Shift may have changed what it says.
+        Some(let down) => {
+          self.held.remove!(key.place)
+          self.arrived.append!(Keyed(KeyUp(Stroke(...key, name: down.name))))
+        }
+        None => {}
+      }
+      MovedBy(let right, let down) => {
+        if self.captured {
+          match self.arrived.last() {
+            // Moves nobody took yet are one.
+            Some(Keyed(MovedBy(let x, let y))) => { self.arrived = self.arrived.dropLast().append(Keyed(MovedBy(x + right, y + down))) }
+            _ => self.arrived.append!(Keyed(input))
+          }
+        }
+      }
+      MouseFreed => {
+        if self.captured { self.arrived.append!(Keyed(MouseFreed)) }
+        self.captured = false
+      }
+    }
+  }
+
+  pub func scrollTo!(id: String, top: Int, left: Int) -> Bool {
+    self.ui.scrollTo!(if id == "" { outermost } else { id }, top, left)
+    !self.ended
+  }
+
+  // The program reads its events with Panel.event: it knows all of them. When it asks
+  // again after the one that told it of its end, it is done with that one, and the app
+  // hears so.
+  pub func listen!() -> Unit {
+    self.listening = true
+    if self.endingTaken {
+      self.endingTaken = false
+      self.endingAt = 0
+      self.say!(Settled)
+    }
+  }
+
+  // The program took the event with this number, which happened on that view.
+  pub func took!(event: Int, view: Int) -> Unit {
+    self.heard = event
+    self.seen = view
+    if self.endingAt > 0 && event >= self.endingAt { self.endingTaken = true }
+  }
+
+  pub func lastSeen() -> Int { self.seen }
+
+  // --- from the app ---
+
+  pub func came!(message: ToPainter) -> Unit {
+    match message {
+      Sized(let width, let height, let scale) => {
+        self.size = Some(Size(width, height))
+        self.ui = Ui(...self.ui, scale: scale.clamp(1, 4))
+        self.happened!(Resized(Size(width.max(1), height.max(1))))
+        self.dirty = true
+        let own = Size((width - 2 * room).max(0), (height - 2 * room).max(0))
+        if self.wide != Some(own) {
+          self.wide = Some(own)
+          self.tell!("resized", "resized", [Member("width", JInt(own.width)), Member("height", JInt(own.height))])
+        }
+      }
+      Did(Raw(let input)) => self.raw!(input)
+      Did(KeysGone) => self.letGo!()
+      Did(let event) => self.happened!(event)
+      Shown(let time) => self.arrived.append!(Due(time))
+      Mouse(let on) => {
+        self.captured = on
+        self.arrived.append!(Caught(on))
+      }
+      Pasted(let words) => { for let action in self.ui.paste!(words, None) { self.acted!(action) } }
+      Keyboard(let on) => {
+        if self.ui.keyboard != on {
+          self.ui = Ui(...self.ui, keyboard: on, shown: true)
+          self.dirty = true
+        }
+        if !on { self.letGo!() }
+      }
+      Blinked => self.ui.blink!(alone: true)
+      Taken => { self.taking = false }
+      Ending => {
+        self.tell!("restarting", "restarting", [])
+        self.endingAt = self.told
+      }
+      Sight(let on) => {
+        // Seen again: the worlds given meanwhile are drawn.
+        if on && !self.inSight {
+          self.stretched = self.scenes.filter(id => id != "")
+          // The app keeps no picture of a panel that is out of sight (M621): the whole of
+          // it goes again, as it is here.
+          self.unsent = Clip(0, 0, self.ui.canvas.width, self.ui.canvas.height)
+        }
+        self.inSight = on
+      }
+      Find(let action) => {
+        // Where it is now, not where it was in the last frame.
+        if self.due() { self.draw!() }
+        self.say!(Found(action, self.ui.spot(action)))
+      }
+    }
+  }
+
+  pub func end!() -> Unit { self.ended = true }
+
+  func happened!(event: Event) -> Unit {
+    for let action in self.ui.handle!(event) { self.acted!(action) }
+    match self.ui.copied {
+      Some(let words) => {
+        self.say!(Copied(words))
+        self.ui = Ui(...self.ui, copied: None)
+      }
+      None => {}
+    }
+    self.point!()
+  }
+
+  // The pointer's shape, told when it changes.
+  func point!() -> Unit {
+    let now = self.ui.pointer
+    let shape = pointers.enumerate().find(p => p.item == now).map(p => p.index) ?? 0
+    if shape != self.shape {
+      self.shape = shape
+      self.say!(Shaped(shape))
+    }
+  }
+
+  func acted!(action: Action) -> Unit {
+    match action {
+      Clicked(let what) => self.tell!("clicked", "", [Member("id", JText(what))])
+      Submitted(let id) => self.tell!("submitted", "", [Member("id", JText(id)), Member("value", JText(self.ui.text(id)))])
+      Changed(let id) => {
+        self.tell!("changed", "", [Member("id", JText(id)), Member("value", JText(self.ui.text(id)))])
+        self.typed.set!(id, self.told)
+      }
+      // One drag event waits at a time: the newest says where the mouse is (M562).
+      Dragged(let what, let d) => self.tell!("dragged", "dragged", [Member("id", JText(what)), Member("x", JFloat(d.x)), Member("y", JFloat(d.y)),
+        Member("width", JFloat(d.width)), Member("height", JFloat(d.height)), Member("done", JBool(d.done))])
+      // Of the moves over one element the newest waits; that the mouse left always waits its
+      // turn, so none is lost and none erases another element's (M569).
+      Hovered(let what, let h) => self.tell!("hovered", if h.done { "" } else { "hovered:${what}" }, [Member("id", JText(what)), Member("x", JFloat(h.x)), Member("y", JFloat(h.y)),
+        Member("width", JFloat(h.width)), Member("height", JFloat(h.height)), Member("done", JBool(h.done))])
+      // Told as KeyDown.
+      KeyPressed(_) when self.holding && self.ui.focus == "" => {}
+      KeyPressed(let key) => self.tell!("key", "", [Member("id", JText(self.ui.focus)), Member("value", JText(keyName(key))),
+        Member("shift", JBool(key.shift)), Member("command", JBool(key.command || key.ctrl))])
+      _ => {}
+    }
+  }
+
+  // An event for the program; one still waiting of the same kind (when not "") gives way.
+  func tell!(did: String, kind: String, rest: Array<Member>) -> Unit {
+    self.told += 1
+    let message = JObject([Member("did", JText(did)), Member("event", JInt(self.told)), Member("view", JInt(self.drawn))].concat(rest))
+    self.events = self.events.filter(e => kind == "" || e.kind != kind).append(Waiting(message, kind))
+    if !self.listening && self.events.size() > 100 { self.events = self.events.slice(1, self.events.size()) }
+  }
+
+  // --- scenes (M607) ---
+
+  // Where the scene in the element with this id is now.
+  pub func scene!(id: String) -> SceneSpot {
+    if self.ended { return NoPanel }
+    if !self.inSight { return OutOfSight }
+    if self.size == None { return NotYet }
+    if self.number > 0 && (self.dirty || self.updated.size() > 0) { self.draw!() }
+    match self.scenes.indexWhere(s => s == id) {
+      Some(let number) when id != "" => {
+        let r = self.spots.get(number)
+        let pixels: (Float) -> Int = n => math.round(n * self.ui.scale.toFloat()).toInt()
+        InSight(number, pixels(r.x + r.w) - pixels(r.x), pixels(r.y + r.h) - pixels(r.y))
+      }
+      _ => NoScene
+    }
+  }
+
+  // The scenes to draw again, as their size changed.
+  pub func stretched!() -> Array<String> {
+    let ids = self.stretched
+    self.stretched = []
+    ids
+  }
+
+  // The numbers of scenes that are in the view no more.
+  pub func rested!() -> Array<Int> {
+    let numbers = self.rested
+    self.rested = []
+    numbers
+  }
+
+  // Where the scenes are after a drawing; the app is told with the frame that has the holes
+  // they are seen through. One keeps its number while it is in the view.
+  func placeScenes!() -> Unit {
+    let all = self.ui.scenes()
+    let found = all.slice(0, all.size().min(scene.limits.views))
+    if found.size() == 0 && self.scenes.size() == 0 { return }
+    let! ids = self.scenes.map(id => if found.any(f => f.id == id) { id } else { "" })
+    for let f in found {
+      if !ids.contains(f.id) {
+        match ids.indexWhere(s => s == "") {
+          Some(let free) => ids.set!(free, f.id)
+          None => ids.append!(f.id)
+        }
+      }
+    }
+    let none = Rect(0.0, 0.0, 0.0, 0.0)
+    let spots = ids.map(id => found.find(f => f.id == id).map(f => f.at) ?? none)
+    for let k in 0..ids.size() {
+      let was = if self.scenes.at(k) == Some(ids.get(k)) { self.spots.get(k) } else { none }
+      let now = spots.get(k)
+      if ids.get(k) != "" && (was.w != now.w || was.h != now.h) && !self.stretched.contains(ids.get(k)) { self.stretched.append!(ids.get(k)) }
+    }
+    for let k in 0..self.scenes.size() {
+      if self.scenes.get(k) != "" && ids.get(k) != self.scenes.get(k) { self.rested.append!(k) }
+    }
+    if ids == self.scenes && spots == self.spots { return }
+    self.scenes = ids
+    self.spots = spots
+    self.say!(Scenes(spots))
+  }
+
+  // --- fonts by name (M623) ---
+
+  pub func wantedFonts() -> Array<String> { self.ui.wantedFonts() }
+
+  pub func gotFonts!(asked: Array<String>, found: Array<Family>) -> Unit {
+    self.ui.gotFonts!(asked, found)
+    if found.size() > 0 { self.dirty = true }
+  }
+
+  // --- drawing ---
+
+  func due() -> Bool { self.size != None && self.number > 0 && (self.dirty || self.updated.size() > 0 || self.ui.dirty || self.ui.caretDue) }
+
+  func draw!() -> Unit {
+    // A field typed in since the program last heard of it keeps what was typed: a value in
+    // a view made before is out of date.
+    let heard = self.heard
+    self.ui = Ui(...self.ui, held: if self.listening { setOf(self.typed.entries().filter(t => t.value > heard).map(t => t.key)) } else { setOf([]) })
+    let part = self.ui.redraw!(el("div.view", [self.view]), if self.dirty { [] } else { self.updated.concat(if self.ui.caretDue { [self.ui.focus] } else { [] }) })
+    self.unsent = match part {
+      Some(let p) => self.unsent.with(p)
+      None => Clip(0, 0, self.ui.canvas.width, self.ui.canvas.height)
+    }
+    self.dirty = false
+    self.updated = []
+    self.drawn = self.number
+    self.placeScenes!()
+    // An element gone from under the mouse, which did not move.
+    for let action in self.ui.late!() { self.acted!(action) }
+    // The focused field is gone: no field has the focus.
+    if self.ui.focus != "" && !self.ui.hasField(self.ui.focus) { self.ui.focusOn!("") }
+    for let e in self.ui.offsets().entries() {
+      if e.value != (self.scrolled.find(e.key) ?? Offset(0, 0)) {
+        self.scrolled.set!(e.key, e.value)
+        self.tell!("scrolled", "scrolled:${e.key}", [Member("id", JText(e.key)), Member("top", JInt(e.value.top)), Member("left", JInt(e.value.left))])
+      }
+    }
+    self.point!()
+  }
+
+  // The next frame to send, when there is something new to see and the app took the last;
+  // what changed while that one was on its way is all in it.
+  pub func frame!() -> Option<Painted> {
+    if self.taking || self.ended { return None }
+    if self.due() { self.draw!() }
+    let part = self.unsent
+    if part.isEmpty() { return None }
+    self.unsent = Clip(0, 0, 0, 0)
+    self.taking = true
+    Some(Painted(self.ui.canvas.width, self.ui.canvas.height, part.left, part.top, self.ui.canvas.cutOut(part)))
+  }
+
+  // --- the senders ---
+
+  pub func say!(message: FromPainter) -> Unit { self.said.append!(message) }
+
+  // The app's messages: a sender starts when none is at work, and takes them one by one
+  // until there are none.
+  pub func startSaying!() -> Bool {
+    if self.saying || self.said.size() == 0 { return false }
+    self.saying = true
+    true
+  }
+
+  pub func nextSaid!() -> Option<FromPainter> {
+    let next = self.said.at(0)
+    if next == None { self.saying = false } else { self.said = self.said.slice(1, self.said.size()) }
+    next
+  }
+
+  // The program's events, the same way.
+  pub func startHanding!() -> Bool {
+    if self.handing || self.nextKnown() == None { return false }
+    self.handing = true
+    true
+  }
+
+  pub func nextEvent!() -> Option<Json> {
+    match self.nextKnown() {
+      Some(let index) => {
+        let message = self.events.get(index).message
+        self.events = self.events.enumerate().filter(e => e.index != index).map(e => e.item)
+        Some(message)
+      }
+      None => {
+        self.handing = false
+        None
+      }
+    }
+  }
+
+  // The place of the first event the program can be given now. One that reads the
+  // connection itself (made before M544) knows the first three kinds only; the others wait
+  // until it listens, only the last hundred of them.
+  func nextKnown() -> Option<Int> {
+    if self.listening { return if self.events.size() > 0 { Some(0) } else { None } }
+    self.events.enumerate().find(e => ["clicked", "submitted", "changed"].contains(e.item.message.field("did").text() ?? "")).map(e => e.index)
+  }
+}
+
+// The outermost box's key (it has no id): the whole view's scroller.
+let outermost = "0"
+
+// item with the element of this id replaced; None when it is not there.
+func replaced(item: Item, id: String, by: Item) -> Option<Item> {
+  match item {
+    Elem(let e) when e.id == id => Some(by)
+    Elem(let e) => {
+      for let kid in e.children.enumerate() {
+        match replaced(kid.item, id, by) {
+          Some(let made) => return Some(Elem(Element(...e, children: e.children.set(kid.index, made))))
+          None => {}
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}

@@ -1,0 +1,77 @@
+// A tool's speaker in the app (M603, M604): when it is done with, and what it takes.
+// Run with LANG_AUDIO=null.
+import std/audio.{Output}
+import std/net
+import std/net/stream.{Connection, Handler}
+import std/task
+import std/toolhost.{Sound}
+import std/test.{expect}
+import workshop/live.{Speaking, speaking}
+
+func message(kind: Int, body: Bytes) -> Bytes {
+  let n = body.size()
+  Bytes.concat([Bytes.fromArray([kind, (n >> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255].map(b => b.toByte())), body])
+}
+
+func samples(frames: Int) -> Bytes { message(1, Bytes.fromArray(Array.filled(frames * 2, 0.toByte()))) }
+
+// A tool that reads nothing and says nothing.
+struct Deaf {}
+
+impl Handler for Deaf {
+  async func handle!(connection: Connection) -> Unit { await task.forever<Unit>() }
+}
+
+// A speaker with such a tool: what a tool would say is told to heard!. It may send 4000
+// bytes, a quarter of a second.
+async func quiet() -> Speaking {
+  match net.listen("127.0.0.1", 0, () => spawn Deaf()) {
+    Ok(let listener) => match await net.connect("127.0.0.1", listener.port()) {
+      Ok(let connection) => speaking("a", Sound(connection, audio.open(8000, 1) ?? Output.none(8000, 1)))
+      Err(let e) => panic("${e}")
+    }
+    Err(let e) => panic("${e}")
+  }
+}
+
+test "what waits is played after the tool closed its speaker" {
+  let! s = await quiet()
+  expect(s.heard!(samples(1000)) && s.heard!(samples(1000)))
+  expect(s.heard!(Bytes.empty()))
+  expect(s.taken!() && s.under == 2000)
+  expect(!s.taken!())
+}
+
+test "one closed while paused is done with at once" {
+  let! s = await quiet()
+  expect(s.heard!(Bytes.concat([samples(2000), message(2, Bytes.empty())])))
+  expect(!s.heard!(Bytes.empty()))
+}
+
+test "a flush drops what came before it, and gives its room back" {
+  let! s = await quiet()
+  expect(s.heard!(samples(500)))
+  expect(s.heard!(Bytes.concat([samples(1000), message(5, Bytes.empty()), samples(100)])))
+  expect(s.waiting.size() == 200 && s.under == 1000 && s.owing == 0)
+  s.close()
+}
+
+test "a tool that sends more than it was given room for loses the speaker" {
+  let! s = await quiet()
+  expect(s.heard!(samples(2000)))
+  expect(!s.heard!(samples(1)))
+  let! long = await quiet()
+  expect(!long.heard!(Bytes.fromArray([1, 127, 0, 0, 0].map(b => b.toByte()))))
+}
+
+test "a tool that asks and reads no answer does not hold up the app" {
+  let! s = await quiet()
+  let ask = message(6, Bytes.empty())
+  let! open = true
+  let! asked = 0
+  while open && asked < 1000000 {
+    open = s.heard!(Bytes.concat(Array.filled(1000, ask)))
+    asked += 1000
+  }
+  expect(!open)
+}

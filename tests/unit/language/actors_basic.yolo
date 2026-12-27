@@ -1,0 +1,132 @@
+// Actors, step 1: spawn, messages, Future and await in a free async func
+import std/test.{expect}
+
+struct Counter {
+  count: Int = 0
+  log: Array<String> = []
+}
+
+impl Counter {
+  func inc!() -> Unit { self.count += 1 }
+  func add!(n: Int) -> Int {
+    self.count += n
+    self.count
+  }
+  func note!(text: String) -> Unit { self.log = self.log.append(text) }
+  func get() -> Int { self.count }
+  func notes() -> String { self.log.join(",") }
+}
+
+struct Relay {
+  target: Actor<Counter>
+}
+
+impl Relay {
+  func forward(n: Int) -> Future<Int> { self.target->add!(n) }
+  func poke() -> Unit {
+    self.target->note!("poke")
+  }
+}
+
+struct Buffer {
+  data: Array<Int> = []
+}
+
+impl Buffer {
+  func push!(x: Int) -> Unit { self.data = self.data.append(x) }
+  func size() -> Int { self.data.size() }
+}
+
+struct Store {
+  kept: Buffer = Buffer()
+}
+
+impl Store {
+  func keep!(buf: Buffer) -> Unit { self.kept = buf }
+  func grow!() -> Unit { self.kept.push!(0) }
+  func size() -> Int { self.kept.size() }
+  func take() -> Buffer { self.kept }
+}
+
+async func twice(c: Actor<Counter>) -> Int {
+  let first: Int = await c->add!(10)
+  let second: Int = await c->add!(10)
+  first + second
+}
+
+func send(c: Actor<Counter>, text: String) -> Unit {
+  c->note!(text)                        // send without waiting, in a plain func
+}
+
+test "messages run in send order and futures can be awaited in any order" {
+  let c = spawn Counter()
+  await c->inc!()
+  await c->inc!()
+  expect(await c->get() == 2)
+
+  // messages go in send order, await does not have to
+  let a: Future<Int> = c->add!(5)
+  let b: Future<Int> = c->add!(100)
+  expect(await b == 107)
+  expect(await a == 7)
+  expect(await a == 7)                 // the same future may be awaited many times
+
+  // free async func
+  expect(await twice(c) == 244)
+}
+
+// an actor calls another actor and returns its future; through -> it is one
+// future, not a future in a future (M108)
+test "a future returned by an actor is not nested" {
+  let c = spawn Counter()
+  let relay = spawn Relay(c)
+  let inner: Future<Int> = relay->forward(1)
+  expect(await inner == 1)
+}
+
+// spawn of an existing value: the actor and the value live separately
+test "spawn of a value keeps the value separate" {
+  let! local = Counter()
+  local.inc!()
+  let copy: Actor<Counter> = spawn local
+  local.inc!()
+  await copy->add!(40)
+  expect(local.get() == 2)
+  expect(await copy->get() == 41)
+
+  // actor references in a collection
+  let c = spawn Counter(count: 128)
+  let all: Array<Actor<Counter>> = [c, copy]
+  let! sum: Int = 0
+  for let one: Actor<Counter> in all { sum += await one->get() }
+  expect(sum == 169)
+}
+
+// arguments and results are copies
+test "arguments and results are copies" {
+  let! buf = Buffer()
+  buf.push!(1)
+  let store = spawn Store()
+  await store->keep!(buf)
+  buf.push!(2)
+  await store->grow!()
+  let! taken: Buffer = await store->take()
+  taken.push!(3)
+  taken.push!(4)
+  expect(buf.size() == 2)
+  expect(await store->size() == 2)
+  expect(taken.size() == 4)
+}
+
+// sent without waiting runs before a later await
+test "sends without waiting run before a later await" {
+  let c = spawn Counter()
+  let relay = spawn Relay(c)
+  send(c, "a")
+  send(c, "b")
+  expect(await c->notes() == "a,b")
+  // Waited for: the relay runs on its own, so only then is its message surely before the next.
+  await relay->poke()
+  send(c, "end")
+  expect(await c->notes() == "a,b,poke,end")
+}

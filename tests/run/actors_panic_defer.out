@@ -1,0 +1,19 @@
+cleanup check 2
+2
+98/0
+panic: too much 5
+true
+panic: message to an actor whose earlier message failed: too much 5
+true
+100/0
+panic: too much 5
+true
+panic: too much 9
+true
+100/0
+panic: division by zero
+true
+inner
+outer
+2
+panic: end

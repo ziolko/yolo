@@ -1,0 +1,9 @@
+// [] and [x] leave out arrays of two or more elements
+func f(xs: Array<Int>) -> Int {
+  match xs {
+    [] => 0
+    [let x] => x
+  }
+}
+
+pub func main() -> Unit { print(f([1])) }

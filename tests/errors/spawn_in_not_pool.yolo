@@ -1,0 +1,6 @@
+// spawn ... in takes a Pool of std/task (M448).
+struct A {}
+
+pub func main() -> Unit {
+  let a = spawn A() in 3
+}

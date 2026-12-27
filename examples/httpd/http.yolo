@@ -1,0 +1,112 @@
+// HTTP/1.1: parsing a request from bytes and writing a response to bytes.
+import httpd/text.{splitOnce, Halves, percentDecode}
+
+pub struct Request {
+  method: String
+  path: String
+  query: Map<String, String>
+  headers: Map<String, String>     // lowercase names
+  body: Bytes
+}
+
+pub enum Parsed {
+  NeedMore                         // the request has not fully arrived yet
+  Bad(String)
+  Ready(Request)
+}
+
+// Position of the empty line ending the headers (index of the first body byte) or -1.
+func headEnd(input: Bytes) -> Int {
+  let! found = -1
+  for let i in 3..input.size() while found < 0 {
+    let isEnd = input.get(i).toInt() == 10 && input.get(i - 1).toInt() == 13 && input.get(i - 2).toInt() == 10 && input.get(i - 3).toInt() == 13
+    if isEnd { found = i + 1 }
+  }
+  found
+}
+
+func parseQuery(text: String) -> Option<Map<String, String>> {
+  let! out: Map<String, String> = mapOf([])
+  let! ok = true
+  for let part in text.split("&") while ok {
+    if part != "" {
+      let pair = splitOnce(part, '=')
+      match percentDecode(pair.left), percentDecode(pair.right) {
+        Some(let key), Some(let value) => out.set!(key, value)
+        _, _ => { ok = false }
+      }
+    }
+  }
+  if ok { Some(out) } else { None }
+}
+
+func parseHeaders(lines: Array<String>) -> Option<Map<String, String>> {
+  let! out: Map<String, String> = mapOf([])
+  let! ok = true
+  for let line in lines.slice(1, lines.size()) while ok {
+    if line != "" {
+      let pair = splitOnce(line, ':')
+      ok = pair.found && pair.left != ""
+      out.set!(pair.left.trim().lower(), pair.right.trim())
+    }
+  }
+  if ok { Some(out) } else { None }
+}
+
+func withBody(input: Bytes, start: Int, request: Request) -> Parsed {
+  match request.headers.find("content-length") {
+    None => Ready(request)
+    Some(let text) => match text.toInt() {
+      None => Bad("invalid Content-Length header")
+      Some(let length) => match {
+        when length < 0 || length > 64000000 => Bad("request body is too large")
+        when input.size() < start + length => NeedMore
+        _ => Ready(Request(...request, body: input.slice(start, start + length)))
+      }
+    }
+  }
+}
+
+pub func parse(input: Bytes) -> Parsed {
+  let end = headEnd(input)
+  if end < 0 {
+    if input.size() > 65536 { Bad("request headers are too long") } else { NeedMore }
+  } else {
+    match utf8Decode(input.slice(0, end - 4)) {
+      None => Bad("headers are not valid UTF-8")
+      Some(let head) => {
+        let lines = head.split("\n").map<String>(line => line.trim())
+        let first = (lines.at(0) ?? "").split(" ")
+        let target = splitOnce(first.at(1) ?? "", '?')
+        match first.size() == 3, percentDecode(target.left), parseQuery(target.right), parseHeaders(lines) {
+          true, Some(let path), Some(let query), Some(let headers) => withBody(input, end, Request(first.get(0), path, query, headers, Bytes.empty()))
+          _, _, _, _ => Bad("invalid request line or header")
+        }
+      }
+    }
+  }
+}
+
+pub struct Response {
+  status: Int
+  type: String
+  body: Bytes
+}
+
+pub func text(status: Int, body: String) -> Response { Response(status, "text/plain; charset=utf-8", body.utf8()) }
+
+func reason(status: Int) -> String {
+  match status {
+    200 => "OK"
+    400 => "Bad Request"
+    404 => "Not Found"
+    405 => "Method Not Allowed"
+    422 => "Unprocessable Content"
+    _ => "Error"
+  }
+}
+
+pub func render(response: Response) -> Bytes {
+  let head = "HTTP/1.1 ${response.status} ${reason(response.status)}\r\nContent-Type: ${response.type}\r\nContent-Length: ${response.body.size()}\r\nConnection: close\r\n\r\n"
+  Bytes.concat([head.utf8(), response.body])
+}

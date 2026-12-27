@@ -1,0 +1,9 @@
+struct Counter { n: Int }
+
+impl Counter {
+  func set!(v: String) -> Unit { self.n = v }
+}
+
+pub func main() -> Unit {
+  print(1)
+}

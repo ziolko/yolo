@@ -1,0 +1,52 @@
+// A tool with a scene: a box that turns, a button over it (M607).
+import std/grant.{Clicked, Closed}
+import std/scene.{World, Camera, Thing, Place, Look, box, plane}
+import std/space.{Vec3, turnY}
+import std/task
+import std/time
+import std/ui/item.{Item, el, span}
+
+enum Next {
+  Did(grant.PanelEvent)
+  Turned
+}
+
+func seen(clicks: Int) -> Item {
+  el("div.flex.flex-col.gap-2", [
+    span("div.text-xl", "A box"),
+    el("div.relative.overflow-hidden", [
+      scene.view("div#world").css("height: 300px; border-radius: 24px"),
+      el("div.absolute", [span("button#more", "Clicked ${clicks}").on("more")]).css("left: 16px; top: 16px"),
+      el("div.absolute", [span("div", "seen through")]).css("right: 16px; top: 16px; padding: 24px; background: #ffffff80")
+    ]),
+    span("div", "under it")
+  ])
+}
+
+pub async func main() -> Result<Unit, String> {
+  let panel = (await grant.panel())?
+  let stage = (await panel.stage())?
+  let cube = (await stage.mesh(box(1.0, 1.0, 1.0)))?
+  let ground = (await stage.mesh(plane(6.0, 6.0)))?
+  let! clicks = 0
+  let! angle = 0.6
+  await panel.show(seen(clicks))
+  let! doing = panel.event()
+  while true {
+    (await stage.draw("world", World(Camera(Vec3(1.5, 1.8, 3.0), target: Vec3(0.0, 0.4, 0.0)), things: [
+      Thing(ground, Place(Vec3(0.0, 0.0, 0.0)), Look(color: 0x6B8E4EFF)),
+      Thing(cube, Place(Vec3(0.0, 0.5, 0.0), turn: turnY(angle)), Look(color: 0xFF7A45FF))
+    ])))?
+    match await task.first([doing.then(Did), time.sleep(16).then(_ => Turned)]) {
+      Did(Clicked("more")) => {
+        clicks += 1
+        await panel.show(seen(clicks))
+        doing = panel.event()
+      }
+      Did(Closed) => return Ok(())
+      Did(_) => { doing = panel.event() }
+      Turned => { angle += 0.02 }
+    }
+  }
+  Ok(())
+}

@@ -1,0 +1,9 @@
+// main can return Result<Unit, String>: Err ends the program with exit code 1.
+func parse(text: String) -> Result<Int, String> { text.toInt().okOr("not a number: ${text}") }
+
+pub func main() -> Result<Unit, String> {
+  print(parse("12")?)
+  print(parse("x")?)
+  print("we never get here")
+  Ok(())
+}

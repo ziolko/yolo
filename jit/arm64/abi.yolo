@@ -1,0 +1,111 @@
+// jit/arm64/abi: where the arguments and the result of a call go, as LLVM puts them on
+// arm64 Apple (M478), so that generated code and code compiled by LLVM call each other.
+//
+// An aggregate (struct, array) is taken apart into its scalar leaves, and each leaf goes
+// as if it were an argument of its own: an integer or address in the next of x0-x7, a
+// double in the next of d0-d7, and once those are used up, on the stack, at the next
+// offset aligned to its size (Apple packs the stack by size; an aggregate may be split
+// between registers and the stack). A result goes in x0-x7 and d0-d7 leaf by leaf when
+// its leaves fit there, otherwise in memory where x8 points, in its memory layout.
+// Checked against the code clang -O1 makes for the same signatures (M478).
+import jit/ll/ir.{Ty, TVoid, TInt, TDouble, TPtr, TStruct, TArr}
+import jit/ll/layout.{sizeOf, aligned, offsetOf}
+
+// A scalar part of a value: its offset in the value's memory layout and its type.
+pub struct Leaf {
+  offset: Int
+  ty: Ty
+}
+
+pub enum Place {
+  InX(Int)
+  InD(Int)
+  OnStack(Int)                  // the offset from sp at the call
+}
+
+pub func leavesOf(ty: Ty) -> Array<Leaf> {
+  match ty {
+    TStruct(let fields, _) => {
+      let! out: Array<Leaf> = []
+      for let f in fields.enumerate() {
+        let at = offsetOf(ty, f.index)
+        for let leaf in leavesOf(f.item) { out.append!(Leaf(at + leaf.offset, leaf.ty)) }
+      }
+      out
+    }
+    TArr(let n, let item) => {
+      let! out: Array<Leaf> = []
+      let size = sizeOf(item)
+      for let i in 0..n {
+        for let leaf in leavesOf(item) { out.append!(Leaf(i * size + leaf.offset, leaf.ty)) }
+      }
+      out
+    }
+    TVoid => []
+    _ => [Leaf(0, ty)]
+  }
+}
+
+// Where each leaf of each argument goes, and how many bytes of stack they take.
+pub struct Arranged {
+  leaves: Array<Array<Leaf>>
+  places: Array<Array<Place>>
+  stack: Int
+}
+
+pub func arrange(types: Array<Ty>) -> Arranged {
+  let! ints = 0
+  let! doubles = 0
+  let! stack = 0
+  let! leaves: Array<Array<Leaf>> = []
+  let! places: Array<Array<Place>> = []
+  for let t in types {
+    let mine = leavesOf(t)
+    let! at: Array<Place> = []
+    for let leaf in mine {
+      match {
+        when leaf.ty == TDouble && doubles < 8 => {
+          at.append!(InD(doubles))
+          doubles += 1
+        }
+        when !(leaf.ty == TDouble) && ints < 8 => {
+          at.append!(InX(ints))
+          ints += 1
+        }
+        _ => {
+          let size = sizeOf(leaf.ty).max(1)
+          stack = aligned(stack, size)
+          at.append!(OnStack(stack))
+          stack += size
+        }
+      }
+    }
+    leaves.append!(mine)
+    places.append!(at)
+  }
+  Arranged(leaves, places, aligned(stack, 8))
+}
+
+// Whether a result comes back in registers (else in memory at x8).
+pub func inRegisters(ty: Ty) -> Bool {
+  let leaves = leavesOf(ty)
+  let doubles = leaves.filter(l => l.ty == TDouble).size()
+  doubles <= 8 && leaves.size() - doubles <= 8
+}
+
+// The registers of a result's leaves, when it comes back in them.
+pub func resultPlaces(ty: Ty) -> Array<Place> {
+  let! ints = 0
+  let! doubles = 0
+  let! out: Array<Place> = []
+  for let leaf in leavesOf(ty) {
+    if leaf.ty == TDouble {
+      out.append!(InD(doubles))
+      doubles += 1
+    } else {
+      out.append!(InX(ints))
+      ints += 1
+    }
+  }
+  out
+}

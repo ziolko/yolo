@@ -1,0 +1,105 @@
+// Default parameter values (M82) and a comma after the last element of a list
+// over several lines.
+import lib/tagged.{Tagged, Tag, value}
+import std/test.{expect}
+
+struct Attr { name: String, text: String }
+
+let limit: Int = 10
+
+func greet(name: String, greeting: String = "Hello", mark: String = "!") -> String {
+  "${greeting}, ${name}${mark}"
+}
+
+func el(tag: String, children: Array<String>, attrs: Array<Attr> = []) -> String {
+  let shown = attrs.map(a => " ${a.name}=\"${a.text}\"").join("")
+  "<${tag}${shown}>${children.join("")}</${tag}>"
+}
+
+// A default value may use module constants, functions and variants.
+func capped(n: Int, max: Int = limit * 2, tag: Tagged = Tag(1)) -> Int {
+  (if n > max { max } else { n }) + value(tag)
+}
+
+async func later(n: Int, add: Int = 5) -> Int { n + add }
+
+struct Counter { n: Int }
+
+impl Counter {
+  func plus(by: Int = 1) -> Int { self.n + by }
+  func bump!(by: Int = 1) -> Unit { self.n = self.n + by }
+  func swap!(other!: Int, extra: Int = 100) -> Unit {
+    let mine = self.n
+    self.n = other + extra
+    other = mine
+  }
+  static func start(n: Int = 7) -> Counter { Counter(n) }
+}
+
+struct Log { lines: Array<String> }
+
+impl Log {
+  async func add!(line: String, prefix: String = "> ") -> Int {
+    self.lines.append!("${prefix}${line}")
+    self.lines.size()
+  }
+}
+
+test "defaults by position and by name" {
+  expect(greet("Ala") == "Hello, Ala!")
+  expect(greet("Ala", "Hey") == "Hey, Ala!")
+  expect(greet("Ala", "Hey", "?") == "Hey, Ala?")
+  expect(greet("Ala", mark: ".") == "Hello, Ala.")
+  expect(greet(mark: "...", name: "Ola") == "Hello, Ola...")
+}
+
+test "a default array and a comma after the last element" {
+  expect(el("p", ["text"]) == "<p>text</p>")
+  expect(el("a", ["link"], attrs: [Attr("href", "/x")]) == "<a href=\"/x\">link</a>")
+  expect(el("ul", [
+    el("li", ["one"]),
+    el("li", ["two"], attrs: [
+      Attr("class", "last"),
+    ]),
+  ]) == "<ul><li>one</li><li class=\"last\">two</li></ul>")
+}
+
+test "defaults from constants, functions and variants" {
+  expect(capped(50) == 21)
+  expect(capped(50, 30) == 31)
+  expect(capped(5, tag: Tag(100)) == 105)
+}
+
+test "defaults of an async function" {
+  expect((await later(1)) == 6)
+  expect((await later(1, 2)) == 3)
+}
+
+test "defaults of methods" {
+  let! c = Counter.start()
+  expect(c.plus() == 8)
+  expect(c.plus(10) == 17)
+  c.bump!()
+  c.bump!(by: 5)
+  expect(c.n == 13)
+  let! other = 1
+  c.swap!(other!)
+  expect(c.n == 101)
+  expect(other == 13)
+  c.swap!(other!, extra: 0)
+  expect(c.n == 13)
+  expect(other == 101)
+}
+
+test "defaults of an actor method" {
+  let log = spawn Log([])
+  let first = await log->add!("a")
+  let second = await log->add!("b", prefix: "# ")
+  expect(first + second == 3)
+}
+
+// A function as a value has the full type: all parameters.
+test "a function value takes all parameters" {
+  let f: (String, String, String) -> String = greet
+  expect(f("X", "Y", "Z") == "Y, XZ")
+}

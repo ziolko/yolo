@@ -1,0 +1,8 @@
+// a struct pattern lists every field
+struct Point { x: Int, y: Int }
+
+pub func main() -> Unit {
+  match Point(x: 1, y: 2) {
+    Point(let x) => print(x)
+  }
+}

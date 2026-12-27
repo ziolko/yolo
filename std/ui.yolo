@@ -1,0 +1,1516 @@
+// A user interface in a window, described as elements and styled with CSS (M468).
+// The program says what is on the screen as a tree of elements, the way a page does,
+// builds it again from its own state after every change, and std/ui lays it out,
+// draws it and tells it what the person did.
+//
+//   let! screen = (await ui.open("Notes", 900, 600, css))?
+//   let! state = State(...)
+//   while running {
+//     screen.draw!(view(state))                   // elements from the state
+//     for let action in screen.handle!(await screen.event()) {
+//       match action {
+//         Clicked("add") => state.add!(screen.text("note"))   // a field's text
+//         Submitted("note") => ...                  // Enter in the field "note"
+//         Closed => { running = false }
+//         _ => {}
+//       }
+//     }
+//   }
+//
+//   func view(state: State) -> Item {
+//     el("main.page", [
+//       el("h1", [text("Notes")]),
+//       el("ul", state.notes.map(n => el("li", [text(n)]))),
+//       field("textarea#note", "Write a note"),
+//       el("button.primary", [text("Add")]).on("add")
+//     ])
+//   }
+//
+// - Elements: any tag; `el` takes "tag.class#id"; `markup` reads HTML-like text
+//   (class, id, style, on="action", placeholder, title). Defaults for common tags
+//   (block, inline, headings, code, buttons) come first in the cascade.
+// - CSS: the subset std/ui/style describes: selectors with classes, ids, :hover,
+//   :active, :focus; block and flex layout (row, column, grow, shrink, gap,
+//   alignment), the box model, overflow scrolling, absolute and fixed positions,
+//   colours, borders with round corners, shadows, fonts, white-space, ellipsis.
+// - Utility classes (M506, std/ui/utility): a class the style sheet has no rule for
+//   is read as Tailwind CSS 3 names it, so a view can be styled where it is written:
+//   el("div.flex.items-center.gap-2", kids).cls("px-2.5 bg-[#f8f6f2] hover:bg-stone-100")
+//   (.cls takes a list; el's "tag.class" cannot hold "." or "#" inside a class).
+// - Parts with state of their own (M507): local(id, s => view) is a component with
+//   useState: std/ui keeps its Local under the id, and the part's elements change it
+//   (.on(s.flip("open")), .on(s.set("tab", "why"))) without the program.
+// - State the person changes without the program (scroll offsets, what the mouse is
+//   over, the focused field, the text in fields) is std/ui's, kept by element id; give
+//   an id to every scroller and field. A scroller with `--stick: bottom` stays at its
+//   bottom as content grows, unless the person scrolled up (a chat).
+// - Text can be selected with the mouse and copied with Command-C (M542): dragging, a
+//   double click for a word, a triple one for a paragraph; user-select: none on what
+//   should not be. selected() is the text.
+// - Drawn on the processor at the display's scale; every frame anew, or only the elements
+//   the program says it changed (redraw!, M588).
+// - Like Elm and Dear ImGui (the view a function of the state), with HTML and CSS
+//   as the language of the view, as in Tauri and Electron, without a browser.
+
+import std/math
+import std/task
+import std/image.{Image, rgba}
+import std/window.{Window, Event, Point, Pressed, MouseDown, MouseUp, MouseMoved, MouseLeft, Scrolled, Resized, Visible, Closed, Raw, KeysGone, Ticked, LeftButton, RightButton, Picture, Pointer, Size, Arrow, TextBar}
+import std/term.{Key, KeyCode, Character, Enter, Tab, Esc, Up, Down, Left, Right, Home, End, Backspace, Delete, PageUp, PageDown, Insert, F}
+import std/line.{LineEdit, Edit, Handled, Copy, Paste, Ignored}
+import std/html.{ElementNode, TextNode, CommentNode}
+import std/time
+import std/ui/item.{Item, Elem, Words, Part, Element, Local, Drag, Hover, elementOf, partOf}
+import std/ui/defaults.{defaults}
+import std/ui/style.{Sheet, Style, emptySheet, Absolute, Fixed, NoDisplay, windowWide, windowTall}
+import std/ui/layout.{Node, States, Box, Rect, Run, Offset, Layout, Styler, kidsOf, piecesOf}
+import std/ui/paint.{Canvas, Clip, Marks, Pixels, canvasOf, caretPlace, indexAt}
+import std/ui/select.{Selection, Marked, textsIn, placeAt, wordAt, allOf, marked, wordsOf}
+import std/ui/text.{Fonts, Family, systemFonts, familiesFor}
+
+// --- building elements ---
+
+// An element from "tag.class.other#id" and its children.
+pub func el(spec: String, children: Array<Item>) -> Item { Elem(elementOf(spec, children)) }
+
+// A part of the view with state of its own (M507), as a React component with
+// useState: std/ui keeps its Local under the id, and the part's elements change it
+// without the program, which sees none of their clicks.
+//
+//   local("more-${d.id}", s => el("div", [
+//     span("div.toggle", if s.flag("open") { "▾ Less" } else { "▸ More" }).on(s.flip("open")),
+//   ].concat(if s.flag("open") { [markdown(d.why)] } else { [] })))
+//
+// The view is called with the state at every draw, so what it captures from the
+// program is always current; an id the program changes starts a fresh state.
+pub func local(id: String, view: (Local) -> Item) -> Item { Part(id, view) }
+
+// Text.
+pub func text(words: String) -> Item { Words(words) }
+
+// An element holding one text: span("b", "bold words").
+pub func span(spec: String, words: String) -> Item { el(spec, [text(words)]) }
+
+// A text field; spec must give an id ("textarea#prompt"), under which std/ui keeps
+// its text. Enter says Submitted(id); Shift-Enter starts a new line.
+// With value, the text as the program has it (std/ui/item.field, M544).
+pub func field(spec: String, placeholder: String, value: String = item.unset) -> Item { item.field(spec, placeholder, value: value) }
+
+// A place another program paints (std/ui/item.surface, M544).
+pub func surface(spec: String, children: Array<Item>) -> Item { item.surface(spec, children) }
+
+// An SVG picture, its text given (std/ui/item.svg, M552).
+pub func svg(spec: String, width: Float, height: Float, text: String) -> Item { item.svg(spec, width, height, text) }
+
+// A key's name (std/term.keyName).
+pub func keyName(key: Key) -> String { term.keyName(key) }
+
+// Elements from HTML-like markup: class, id, style, on (the action), placeholder,
+// title; a textarea or an input with an id is a field.
+pub func markup(text: String) -> Array<Item> { html.parseFragment(text).filterMap(n => fromHtml(n)) }
+
+func fromHtml(node: html.Node) -> Option<Item> {
+  match node {
+    TextNode(let words) => Some(Words(words))
+    CommentNode(_) => None
+    ElementNode(let e) => {
+      let classes = (e.attr("class") ?? "").words()
+      let isField = (e.tag == "textarea" || e.tag == "input") && e.attr("id") != None
+      Some(Elem(Element(
+        e.tag, id: e.attr("id") ?? "", classes: classes, style: e.attr("style") ?? "", action: e.attr("on") ?? "",
+        field: isField, placeholder: e.attr("placeholder") ?? "", tip: e.attr("title") ?? "",
+        children: e.children.filterMap(c => fromHtml(c))
+      )))
+    }
+  }
+}
+
+// --- what the person did ---
+
+pub enum Action {
+  Clicked(String)               // an element with this action was clicked
+  Submitted(String)             // Enter in the field with this id
+  Changed(String)               // the text of the field with this id changed
+  // A key no field took: every key when none has the focus, and of those pressed in one
+  // Esc, Tab, PageUp and PageDown, Up, Down and Shift-Enter in one line (an input), Left at
+  // the text's start, Right and Delete at its end, and the field's own list (Item.keys).
+  KeyPressed(Key)
+  PastedPicture(String, Bytes)  // Command-V in the field with this id with a picture and no text on the clipboard: the picture as a PNG file
+  OnSurface(String, Event)      // what happened on the surface with this id, places measured from its corner (M544)
+  Dragged(String, Drag)         // an element with this drag action held and moved (Item.onDrag, M562)
+  Hovered(String, Hover)        // the mouse over an element with this hover action, or just off it (Item.onHover, M569)
+  Quit                          // the window's close button or Command-Q
+}
+
+
+// A window with a user interface.
+pub struct Ui {
+  pub window: Option<Window>        // None: drawn for tests only (headless)
+  pub scale: Int
+  pub sheet: Sheet
+  pub layout: Layout
+  pub root: Option<Box>
+  pub hover: Set<String>
+  pub active: Set<String>
+  pub focus: String
+  pub pressed: String               // the action under the mouse when it went down
+  pub selecting: Bool               // the mouse is selecting text in the focused field
+  pub mouse: Rect
+  pub shown: Bool                   // the caret is drawn (it blinks)
+  pub dirty: Bool                   // something std/ui keeps changed: draw again
+  pub frameTime: Int                // how long the last draw took, ms
+  pub canvas: Canvas                // the last frame, kept when headless or there are surfaces; else empty
+  pub caretDue: Bool = false        // the caret blinked (blink! with alone): redraw! with its field
+  pub css: String = ""              // the program's style sheet, as the sheet was made from it
+  pub known: Set<String> = setOf([])  // the classes the sheet was given a utility rule for, or found none (M506)
+  pub styledIn: String = ""          // the window's size the styled tree was made in
+  pub locals: Map<String, Local> = mapOf([])  // the parts' own state, by id (M507)
+  pub picked: Option<Selection> = None        // text selected outside fields (M542)
+  pub press: Option<Press> = None             // the mouse is down on text that can be selected
+  // The styled tree of the last frame, whose nodes and boxes are used again (M545).
+  pub styled: Option<Node> = None
+  pub stamp: Int = 0
+  pub clicked: Option<Press> = None           // the last press anywhere, to know a double click (M544)
+  // Fields whose text the program says (M544): the values in the last view and in the one
+  // being drawn, and the fields to leave as they are now.
+  pub valued: Map<String, String> = mapOf([])
+  pub offered: Map<String, String> = mapOf([])
+  pub held: Set<String> = setOf([])
+  pub wanted: Option<Caret> = None            // where the caret is to be put at the next draw
+  // Font families the styles name (M623): those not looked for yet, and all that were.
+  pub families: Array<String> = []
+  pub sought: Set<String> = setOf([])
+  pub keyboard: Bool = true                   // keys come here: the caret is shown
+  // Surfaces, by id: what was painted, the pointer over them, and the one holding the
+  // mouse while a button is down.
+  pub pictures: Map<String, Pixels> = mapOf([])
+  pub pointers: Map<String, Pointer> = mapOf([])
+  pub grabbed: String = ""
+  pub over: String = ""             // the surface the mouse was over last
+  pub pointer: Pointer = Arrow      // its shape now
+  // Without a window of its own the clipboard is someone else's: what was copied.
+  pub copied: Option<String> = None
+  // The element dragged on (onDrag) while the left button is down: its key, its action, and
+  // where it was last drawn.
+  pub dragging: String = ""
+  pub dragAction: String = ""
+  pub dragBox: Rect = Rect(0.0, 0.0, 0.0, 0.0)
+  // The same of the element the mouse is over that asks to know (onHover); and what a
+  // drawing had to say, which returns nothing itself (late!).
+  pub hovering: String = ""
+  pub hoverAction: String = ""
+  pub hoverBox: Rect = Rect(0.0, 0.0, 0.0, 0.0)
+  pub lateActions: Array<Action> = []
+  pub tipped: Option<Tipped> = None // the element with a tooltip the mouse is on (M579)
+  pub tipBox: Rect = Rect(0.0, 0.0, 0.0, 0.0)  // where its tooltip was drawn, empty for none
+  pub tipWords: String = ""         // and what it says
+}
+
+// The mouse on an element with a tooltip (Item.tip).
+struct Tipped {
+  key: String
+  since: Int                    // when the mouse last moved, ms
+  shown: Bool = false
+  quiet: Bool = false           // pressed, scrolled or typed since: none until the mouse has left
+}
+
+// How long the mouse rests before a tooltip shows, ms.
+let tipRest = 400
+
+// An element the graphics card paints: its id and where it is.
+pub struct SceneBox {
+  pub id: String
+  pub at: Rect
+}
+
+func scenesIn(box: Box) -> Array<SceneBox> {
+  let own = if box.node.scene { [SceneBox(box.node.key, box.rect())] } else { [] }
+  own.concat(kidsOf(box).flatMap(scenesIn))
+}
+
+// Where the mouse went down on text: a selection starts once it moves a little.
+struct Press {
+  x: Float
+  y: Float
+  scope: String
+  at: Int                       // when, ms
+  count: Int                    // which click in a row
+  moved: Bool = false
+  down: Bool = true             // still held
+}
+
+// A caret to put in a field at the next draw, once the field has its text: before
+// character at, or all of the text selected.
+struct Caret {
+  id: String
+  at: Int
+  all: Bool
+}
+
+// Opens a window with a user interface styled by css. Err when there is no display
+// or no font.
+pub async func open(title: String, width: Int, height: Int, css: String) -> Result<Ui, String> {
+  let fonts = (await systemFonts())?
+  let shown = window.open(title, width, height).okOr("there is no display to open a window on")?
+  Ok(made(Some(shown), shown.scale, fonts, width, height, css))
+}
+
+// A user interface without a window, for tests: draw! keeps the frame (image), and
+// handle! takes events made by the test.
+pub async func headless(width: Int, height: Int, scale: Int, css: String) -> Result<Ui, String> {
+  let fonts = (await systemFonts())?
+  Ok(made(None, scale, fonts, width, height, css))
+}
+
+let noCanvas: Canvas = canvasOf(0, 0, 1.0, 0)
+
+let noPicture: Pixels = Pixels(0, 0, [])
+
+func made(shown: Option<Window>, scale: Int, fonts: Fonts, width: Int, height: Int, css: String) -> Ui {
+  Ui(
+    shown, scale, emptySheet().add(defaults).add(css),
+    Layout(fonts, width.toFloat(), height.toFloat(), mapOf([]), setOf([]), mapOf([])),
+    None, setOf([]), setOf([]), "", "", false, Rect(-1.0, -1.0, 0.0, 0.0), true, true, 0, noCanvas, css: css
+  )
+}
+
+impl Ui {
+  // The program's style sheet, read again when its text is not the one the sheet was made
+  // from; the next draw uses it.
+  pub func restyle!(css: String) -> Unit {
+    if css == self.css { return }
+    self.sheet = emptySheet().add(defaults).add(css)
+    self.css = css
+    self.known = setOf([])
+    self.styled = None
+    self.dirty = true
+  }
+
+  // The window's next event; never one without a window.
+  pub func event() -> Future<Event> {
+    match self.window {
+      Some(let w) => w.event()
+      None => task.forever()
+    }
+  }
+
+  // The last frame as an image (headless only; an empty one otherwise).
+  pub func image() -> Image {
+    let c = self.canvas
+    let! pixels: Array<Int> = Array.filled(c.width * c.height, 0)
+    for let i in 0..c.width * c.height {
+      pixels.set!(i, rgba(c.pixels.get(i * 4).toInt(), c.pixels.get(i * 4 + 1).toInt(), c.pixels.get(i * 4 + 2).toInt(), 255))
+    }
+    Image(c.width, c.height, pixels)
+  }
+
+  func setPointer!(shape: Pointer) -> Unit {
+    self.pointer = shape
+    match self.window {
+      Some(let w) => w.setPointer(shape)
+      None => {}
+    }
+  }
+
+  // --- fields ---
+
+  // The text of a field.
+  pub func text(id: String) -> String { self.layout.fields.find(id).map(e => e.text) ?? "" }
+
+  // Sets the text of a field, the caret at its end.
+  pub func setText!(id: String, value: String) -> Unit {
+    let end = value.chars().size()
+    self.layout.fields.set!(id, LineEdit(value, end, end))
+    self.dirty = true
+  }
+
+  // Puts the keyboard's focus on a field ("" for none), its caret where it was, before
+  // character `at`, or with all of the text selected. The field may be new in the next view.
+  pub func focusOn!(id: String, at: Int = -1, all: Bool = false) -> Unit {
+    self.focus = id
+    self.wanted = if at >= 0 || all { Some(Caret(id, at, all)) } else { None }
+    self.shown = true
+    self.dirty = true
+  }
+
+  // Scrolls a scroller to an offset in CSS pixels, as far as it goes.
+  pub func scrollTo!(id: String, top: Int, left: Int) -> Unit {
+    self.layout.stuck.remove!(id)
+    self.layout.scrolls.set!(id, top.toFloat())
+    self.layout.scrolls.set!("${id}:x", left.toFloat())
+    self.dirty = true
+  }
+
+  // Where the scrollers with an id are, as last drawn.
+  pub func offsets() -> Map<String, Offset> { self.layout.offsets }
+
+  // Whether the last drawing has a field with this id.
+  pub func hasField(id: String) -> Bool { self.fieldBox(id).map(b => b.node.field) ?? false }
+
+  // --- surfaces (M544) ---
+
+  // Where the element with this id is, as last drawn.
+  pub func place(id: String) -> Option<Rect> { self.fieldBox(id).map(b => b.rect()) }
+
+  // The elements the graphics card paints (std/scene.view), as last drawn (M607).
+  pub func scenes() -> Array<SceneBox> { self.root.map(scenesIn) ?? [] }
+
+  // What another program painted for a surface, in the pixels of the display. Shown at
+  // once, the rest of the window as it was last drawn.
+  pub func setPicture!(id: String, picture: Picture) -> Unit {
+    if picture.pixels.size() < picture.width * picture.height * 4 { return }
+    let pixels = Pixels(picture.width, picture.height, picture.pixels.toArray())
+    self.pictures.set!(id, pixels)
+    self.showPart!(id, pixels, 0, 0)
+  }
+
+  // A part of a surface's picture painted anew, its corner at x, y in it; the rest is as it
+  // was. Nothing happens unless the surface has a picture of this size and the part is in it:
+  // the program that says so is not trusted.
+  pub func setPart!(id: String, part: Picture, x: Int, y: Int, of: Size) -> Unit {
+    if !self.pictures.contains(id) || !liesIn(x, y, part, of) { return }
+    let! whole = self.pictures.get(id, default: noPicture)
+    if whole.width != of.width || whole.height != of.height { return }
+    let pixels = Pixels(part.width, part.height, part.pixels.toArray())
+    // Out of the map while it is changed, so that it is changed in place.
+    self.pictures.set!(id, noPicture)
+    whole.paste!(pixels, x, y)
+    self.pictures.set!(id, whole)
+    self.showPart!(id, pixels, x, y)
+  }
+
+  func showPart!(id: String, part: Pixels, x: Int, y: Int) -> Unit {
+    match self.fieldBox(id) {
+      // Straight onto the last frame, unless something lies over the surface (a menu).
+      Some(let box) when self.canvas.width > 0 && !self.dirty && !self.isCovered(box) => {
+        let changed = self.canvas.part!(part, x, y, box.rect())
+        self.present(changed)
+      }
+      Some(_) => { self.dirty = true }
+      None => {}
+    }
+  }
+
+  // The pointer's shape over a surface, as its program wants it.
+  pub func setPointerOver!(id: String, shape: Pointer) -> Unit {
+    self.pointers.set!(id, shape)
+    self.track!()
+  }
+
+  // Lets go of a surface's picture, megabytes of it, while it is not shown; its program
+  // sends it whole when it is shown again (M621).
+  pub func dropPicture!(id: String) -> Unit { self.pictures.remove!(id) }
+
+  // Forgets a surface whose program ended.
+  pub func forget!(id: String) -> Unit {
+    self.pictures.remove!(id)
+    self.pointers.remove!(id)
+    if self.focus == id { self.focus = "" }
+    if self.grabbed == id { self.grabbed = "" }
+    if self.over == id { self.over = "" }
+    self.dirty = true
+  }
+
+  // Shows the frame, of which only this part is not as shown before.
+  // The canvas is read where it is: a name for it here would be a second holder of its
+  // pixels, and the next part painted on it would copy them all, a window's worth for
+  // every frame of a tool (M630).
+  func present(part: Clip) -> Unit {
+    match self.window {
+      Some(let w) when part == Clip(0, 0, self.canvas.width, self.canvas.height) => w.show(self.canvas.cutOut(part), scale: self.scale)
+      Some(let w) when !part.isEmpty() => w.showPart(self.canvas.cutOut(part), part.left, part.top, Size(self.canvas.width, self.canvas.height), scale: self.scale)
+      _ => {}
+    }
+  }
+
+  // Scrolls a scroller to its end (stuck there, as --stick: bottom) or its start.
+  pub func scrollToEnd!(id: String) -> Unit {
+    self.layout.stuck.add!(id)
+    self.layout.scrolls.set!(id, 1000000000.0)
+    self.dirty = true
+  }
+
+  pub func scrollToStart!(id: String) -> Unit {
+    self.layout.stuck.remove!(id)
+    self.layout.scrolls.set!(id, 0.0)
+    self.dirty = true
+  }
+
+  // Scrolls the scroller with id `scroller` so that the element with id `target`
+  // inside it starts near its top, as the last drawing laid them out.
+  pub func reveal!(scroller: String, target: String) -> Unit {
+    let root = match self.root {
+      Some(let r) => r
+      None => return
+    }
+    match boxOf(root, scroller) {
+      Some(let outer) => match boxOf(outer, target) {
+        Some(let inner) => {
+          let at = math.max(0.0, outer.scrollTop + inner.y - outer.inner().y - 12.0)
+          self.layout.scrolls.set!(scroller, math.min(at, outer.scrollMax))
+          self.layout.stuck.remove!(scroller)
+          self.dirty = true
+        }
+        None => {}
+      }
+      None => {}
+    }
+  }
+
+  // Where a click reaches the element with this action, for tests and scripted
+  // runs: the middle of its part on screen. None when it is not shown. An action
+  // ending in * is a prefix: the first element whose action starts with it.
+  pub func spot(action: String) -> Option<Point> {
+    let root = self.root?
+    let at = spotOf(root, action, Rect(0.0, 0.0, self.layout.width, self.layout.height))?
+    Some(Point(at.x.toInt(), at.y.toInt()))
+  }
+
+  // --- drawing ---
+
+  // Lays out and draws the elements and shows them in the window.
+  pub func draw!(view: Item) -> Unit { let part = self.redraw!(view, []) }
+
+  // The font families the last drawing named that have not been looked for (M623). Who
+  // owns the Ui looks for them (loadFonts!, or text.familiesFor and gotFonts!) and draws again.
+  pub func wantedFonts() -> Array<String> { self.families }
+
+  // The families found for those wanted: text that names them is laid out and drawn anew.
+  pub func gotFonts!(asked: Array<String>, found: Array<Family>) -> Unit {
+    for let name in asked { self.sought.add!(name) }
+    self.families = self.families.filter(f => !asked.contains(f))
+    if found.size() == 0 { return }
+    let! fonts = self.layout.fonts
+    for let family in found { fonts = fonts.withFamily(family.name, family.faces) }
+    self.layout.keepFonts!(fonts)
+    self.layout.forget!()
+    self.dirty = true
+  }
+
+  // Looks for the wanted families among the machine's fonts. True: some were found, and
+  // the next drawing shows them.
+  pub async func loadFonts!() -> Bool {
+    let asked = self.families
+    if asked.size() == 0 { return false }
+    let found = await familiesFor(asked)
+    self.gotFonts!(asked, found)
+    found.size() > 0
+  }
+
+  // draw! for a view that is the last one but for the elements with these ids: when the rest
+  // is laid out as it was, only where they are is painted. Gives the part of the frame
+  // painted, in its pixels; None: all of it.
+  pub func redraw!(view: Item, only: Array<String>) -> Option<Clip> {
+    let asBefore = only.size() > 0 && !self.dirty && self.picked == None
+    let before = self.root
+    let tipBefore = self.tipBox
+    let wordsBefore = self.tipWords
+    let started = time.now()
+    let states = States(self.hover, self.active, self.focus)
+    self.layout.nextFrame!()
+    self.offered = mapOf([])
+    let shown = self.prepared!(view).item
+    self.settleFields!()
+    let! styler = Styler(self.sheet, states, self.layout.fields, self.stamp)
+    // The window's size is handed down for vw and vh; in another size all is styled anew.
+    let size = "${self.layout.width} ${self.layout.height}"
+    let around = Style(vars: mapOf([Entry(windowWide, "${self.layout.width}"), Entry(windowTall, "${self.layout.height}")]))
+    let root = styler.styled!(shown, if size == self.styledIn { self.styled } else { None }, around, [], "0", "")
+    self.styledIn = size
+    self.stamp = styler.stamp
+    for let family in styler.families.toArray() {
+      if !self.sought.contains(family) && !self.families.contains(family) { self.families.append!(family) }
+    }
+    self.styled = Some(root)
+    self.layout.tidy!(root)
+    let w = self.layout.width
+    let h = self.layout.height
+    let box = self.layout.box!(root, 0.0, 0.0, w, Some(h), h)
+    self.layout.settle!(box)
+    let scale = self.scale
+    let width = (w * scale.toFloat()).toInt()
+    let height = (h * scale.toFloat()).toInt()
+    let field = self.layout.fields.find(self.focus) ?? LineEdit("", 0, 0)
+    let marks = Marks(self.focus, field.caret, field.anchor, self.shown && self.keyboard, selected: self.markedIn(box), pictures: self.pictures)
+    self.root = Some(box)
+    let tip = self.placeTip!(root.style)
+    let caret = self.caretPart(scale.toFloat())
+    let parts = match before {
+      Some(let old) when asBefore && self.tipBox == tipBefore && self.tipWords == wordsBefore => changedParts(old, box, only, Rect(0.0, 0.0, w, h), Rect(0.0, 0.0, w, h), scale.toFloat())
+        .map(p => caret.map(c => p.concat([c]))).flat()
+      _ => None
+    }
+    let whole = Clip(0, 0, width, height)
+    let reused = parts != None && self.canvas.width == width && self.canvas.height == height
+    // Each part by itself when they lie far apart (M622): a spinner at one edge and a line of
+    // text at the other are two small pictures, not the window between them.
+    let painting = if reused { apart((parts ?? []).map(p => p.cut(whole)).filter(p => !p.isEmpty())) } else { [whole] }
+    let! painted = Clip(0, 0, 0, 0)
+    for let p in painting { painted = painted.with(p) }
+    // In its field while it is painted: taken out it would have two holders, and be copied.
+    if !reused { self.canvas = canvasOf(width, height, scale.toFloat(), root.style.background | 0) }
+    let! fonts = self.layout.fonts
+    for let p in painting {
+      if p != whole { self.canvas.anew!(p, root.style.background | 0) }
+      self.canvas.paint!(fonts!, box, marks, 1.0)
+      match tip {
+        Some(let t) => self.canvas.paint!(fonts!, t, Marks("", 0, 0, false), 1.0)
+        None => {}
+      }
+    }
+    self.layout.keepFonts!(fonts)
+    self.canvas.everything!()
+    for let p in painting { self.present(p) }
+    // Kept for the parts painted over it, and without a window for image().
+    if self.window != None && self.pictures.size() == 0 { self.canvas = noCanvas }
+    self.dirty = false
+    self.caretDue = false
+    // What is under the mouse may have changed with the layout.
+    let under = self.track!()
+    if self.hoverAction != "" { self.stillHovered!(under) }
+    self.frameTime = time.now() - started
+    if painted == whole { None } else { Some(painted) }
+  }
+
+  // Where the caret is to be painted, when it blinked: its field.
+  func caretPart(scale: Float) -> Option<Clip> {
+    if !self.caretDue { return Some(Clip(0, 0, 0, 0)) }
+    Some(pixelsOf(reachOf(self.fieldBox(self.focus)?)?.cut(Rect(0.0, 0.0, self.layout.width, self.layout.height)), scale))
+  }
+
+  // A field's value in the view: taken when it is not the one of the view before.
+  func offer!(id: String, value: String) -> Unit {
+    let before = self.valued.find(id)
+    if self.held.contains(id) {
+      self.offered.set!(id, before ?? value)
+      return
+    }
+    self.offered.set!(id, value)
+    if before == Some(value) { return }
+    let edit = self.layout.fields.find(id) ?? LineEdit("", 0, 0)
+    if edit.text == value { return }
+    // The caret keeps its place, or stays at the end.
+    let size = value.chars().size()
+    let caret = if edit.caret == edit.text.chars().size() { size } else { edit.caret.min(size) }
+    self.layout.fields.set!(id, LineEdit(value, caret, caret))
+  }
+
+  // Once the view was gone through: fields with a value that are gone from it are
+  // forgotten, and the caret goes where it was wanted.
+  func settleFields!() -> Unit {
+    let offered = self.offered
+    let gone = self.valued.keys().filter(id => !offered.contains(id))
+    for let id in gone { self.layout.fields.remove!(id) }
+    self.valued = self.offered
+    match self.wanted {
+      Some(let c) => {
+        let! edit = self.layout.fields.find(c.id) ?? LineEdit("", 0, 0)
+        if c.all { edit.selectAll!() } else { edit.moveTo!(c.at) }
+        self.layout.fields.set!(c.id, edit)
+        self.wanted = None
+      }
+      None => {}
+    }
+  }
+
+  // The view to lay out: parts made into their elements with their state (M507), and
+  // utility rules (std/ui/utility) for the classes the sheet has not met (M506).
+  // An element is made anew only when a part is below it.
+  func prepared!(item: Item) -> Prepared {
+    match item {
+      Elem(let e) => {
+        for let c in e.classes {
+          if !self.known.contains(c) {
+            self.known.add!(c)
+            self.sheet = self.sheet.withUtility(c)
+          }
+        }
+        match e.value {
+          Some(let v) => self.offer!(e.id, v)
+          None => {}
+        }
+        let! kids: Array<Item> = []
+        let! changed = false
+        for let kid in e.children {
+          let p = self.prepared!(kid)
+          if p.changed { changed = true }
+          kids.append!(p.item)
+        }
+        if changed { Prepared(Elem(Element(...e, children: kids)), true) } else { Prepared(item, false) }
+      }
+      Part(let id, let view) => Prepared(self.prepared!(view(self.local(id))).item, true)
+      Words(_) => Prepared(item, false)
+    }
+  }
+
+  // A part's state (M507): what its elements changed, as the program may read it.
+  pub func local(id: String) -> Local { self.locals.find(id) ?? Local(id) }
+
+  // Actions without those of parts (M507), which change their state here.
+  func taken!(actions: Array<Action>) -> Array<Action> {
+    if !actions.any(a => isLocal(a)) { return actions }
+    let! out: Array<Action> = []
+    for let a in actions {
+      match a {
+        Clicked(let what) => match partOf(what) {
+          Some(let id) => {
+            self.locals.set!(id, self.local(id).after(what))
+            self.dirty = true
+          }
+          None => out.append!(a)
+        }
+        _ => out.append!(a)
+      }
+    }
+    out
+  }
+
+  // The boxes under a point, outermost first.
+  func under(x: Float, y: Float) -> Array<Box> {
+    match self.root {
+      Some(let root) => {
+        let screen = Rect(0.0, 0.0, self.layout.width, self.layout.height)
+        hits(root, x, y, screen, screen)
+      }
+      None => []
+    }
+  }
+
+  // Hover and the pointer's shape from where the mouse is; the boxes there.
+  func track!() -> Array<Box> {
+    let path = self.under(self.mouse.x, self.mouse.y)
+    let pointers = self.pointers
+    let keys = setOf(path.map(b => b.node.key))
+    if keys != self.hover {
+      self.hover = keys
+      self.dirty = true
+    }
+    // A surface's picture covers what the view has inside it (M566).
+    let pictures = self.pictures
+    let covered = path.filter(b => b.node.surface && pictures.find(b.node.key) != None).last()
+    let pointer = (covered ?? path.last()).map(b => match {
+      when b.node.surface => pointers.find(b.node.key) ?? Arrow
+      when b.node.field => TextBar
+      when b.frags.size() > 0 && b.node.style.selectable && b.node.action == "" && b.node.style.cursor == Arrow => TextBar
+      _ => b.node.style.cursor
+    }) ?? Arrow
+    self.setPointer!(pointer)
+    path
+  }
+
+  // --- the mouse over elements that ask (onHover, M569) ---
+
+  // The mouse moved, and these boxes are under it: the leave of an element it left, then
+  // where it is on the one it is on.
+  func hovered!(under: Array<Box>) -> Array<Action> {
+    let! out: Array<Action> = []
+    match under.filter(b => b.node.hover != "").last() {
+      Some(let box) => {
+        if self.hoverAction != "" && (box.node.key != self.hovering || box.node.hover != self.hoverAction) { out = self.unhovered!() }
+        self.hovering = box.node.key
+        self.hoverAction = box.node.hover
+        self.hoverBox = box.rect()
+        out.append!(self.hoverNow(false))
+      }
+      None => { out = self.unhovered!() }
+    }
+    out
+  }
+
+  // The hover under way ends, where the mouse was last seen.
+  func unhovered!() -> Array<Action> {
+    if self.hoverAction == "" { return [] }
+    let key = self.hovering
+    match self.root.map(root => boxOf(root, key)).flat() {
+      Some(let box) => { self.hoverBox = box.rect() }
+      None => {}
+    }
+    let last = self.hoverNow(true)
+    self.hovering = ""
+    self.hoverAction = ""
+    [last]
+  }
+
+  func hoverNow(done: Bool) -> Action {
+    let r = self.hoverBox
+    Hovered(self.hoverAction, Hover(self.mouse.x - r.x, self.mouse.y - r.y, r.w, r.h, done: done))
+  }
+
+  // Drawn anew under a mouse that did not move: a hover may end by that, but none starts
+  // and none goes on. A program draws at each Hovered, so one from a drawing could go round
+  // for ever (a tooltip drawn under the mouse, gone, drawn again). An element with the same
+  // action there is the same one, though what came before it in the view changed its key.
+  func stillHovered!(under: Array<Box>) -> Unit {
+    match under.filter(b => b.node.hover != "").last() {
+      Some(let box) when box.node.hover == self.hoverAction => {
+        self.hovering = box.node.key
+        self.hoverBox = box.rect()
+      }
+      _ => { for let action in self.unhovered!() { self.lateActions.append!(action) } }
+    }
+  }
+
+  // --- tooltips (Item.tip, M579) ---
+
+  // The mouse moved, and these boxes are under it.
+  func overTip!(under: Array<Box>) -> Unit {
+    let before = self.tipped
+    let now = tipOf(under).map(b => match before {
+      Some(let t) when t.key == b.node.key => if t.shown { t } else { Tipped(...t, since: time.now()) }
+      _ => Tipped(b.node.key, time.now())
+    })
+    if self.tipBox.w > 0.0 && !(now.map(t => t.shown) ?? false) { self.dirty = true }
+    self.tipped = now
+  }
+
+  // The person does something else than look.
+  func hushTip!() -> Unit {
+    if self.tipBox.w > 0.0 { self.dirty = true }
+    self.tipped = self.tipped.map(t => Tipped(...t, shown: false, quiet: true))
+  }
+
+  // Over everything: under the element, above it when there is no room, or beside it; under
+  // the mouse when the element is tall.
+  func placeTip!(around: Style) -> Option<Box> {
+    self.tipBox = Rect(0.0, 0.0, 0.0, 0.0)
+    self.tipWords = ""
+    if !(self.tipped.map(t => t.shown) ?? false) { return None }
+    let on = match tipOf(self.under(self.mouse.x, self.mouse.y)) {
+      Some(let b) => b
+      None => {
+        self.tipped = None
+        return None
+      }
+    }
+    let! styler = Styler(self.sheet, States(setOf([]), setOf([]), ""), mapOf([]), self.stamp)
+    let node = styler.styled!(el("div.ui-tip", [text(on.node.tip)]), None, around.inherited(), [], "ui-tip", "")
+    self.stamp = styler.stamp
+    let w = math.min(math.ceil(self.layout.widest!(node)), self.layout.width - 8.0)
+    let h = self.layout.box!(node, 0.0, 0.0, w, None, 0.0).h
+    let small = on.h <= 60.0
+    let below = if small { on.y + on.h + 5.0 } else { self.mouse.y + 20.0 }
+    let above = (if small { on.y } else { self.mouse.y }) - h - 5.0
+    let x = if on.w <= 60.0 { on.x + on.w / 2.0 } else { self.mouse.x }
+    let centred = math.round(x - w / 2.0)
+    let left = math.max(4.0, math.min(self.layout.width - w - 4.0, centred))
+    let top = if below + h + 4.0 <= self.layout.height { below } else { math.max(4.0, above) }
+    // A small element at the window's side (a bar of icons) has it beside it, not over the
+    // next one.
+    let beside = if centred < 4.0 { on.x + on.w + 8.0 } else { on.x - w - 8.0 }
+    let aside = small && on.w <= 60.0 && left != centred && beside >= 4.0 && beside + w + 4.0 <= self.layout.width
+    let at = if aside { Rect(beside, on.y + (on.h - h) / 2.0, w, h) } else { Rect(left, top, w, h) }
+    let box = self.layout.box!(node, math.round(at.x), math.round(at.y), w, None, 0.0)
+    self.tipBox = box.rect()
+    self.tipWords = on.node.tip
+    Some(box)
+  }
+
+  // What the last drawing had to say (an element gone from under the mouse), once. For a
+  // program that wants it at once; else the next handle! says it first.
+  pub func late!() -> Array<Action> {
+    let out = self.lateActions
+    self.lateActions = []
+    out
+  }
+
+  // --- selected text (M542) ---
+
+  // The text selected with the mouse outside fields; "" for none.
+  pub func selected() -> String {
+    match self.picked {
+      Some(let s) => wordsOf(self.textsOf(s.scope), s)
+      None => ""
+    }
+  }
+
+  func textsOf(scope: String) -> Array<Box> {
+    match self.root {
+      Some(let root) => textsIn(find(root, scope) ?? root)
+      None => []
+    }
+  }
+
+  func markedIn(root: Box) -> Map<String, Marked> {
+    match self.picked {
+      Some(let s) => marked(textsIn(find(root, s.scope) ?? root), s)
+      None => mapOf([])
+    }
+  }
+
+  // The mouse went down outside fields: what was selected no longer is; text here can be.
+  func pressed!(path: Array<Box>, x: Float, y: Float) -> Unit {
+    self.picked = None
+    let before = self.press
+    self.press = None
+    if !(path.last().map(b => b.node.style.selectable) ?? false) { return }
+    let scope = path.find(b => b.node.style.scrolls()).map(b => b.node.key) ?? path.get(0).node.key
+    let now = time.now()
+    let count = match before {
+      Some(let p) when !p.moved && now - p.at < 400 && math.abs(x - p.x) < 4.0 && math.abs(y - p.y) < 4.0 => p.count + 1
+      _ => 1
+    }
+    self.press = Some(Press(x, y, scope, now, count))
+    if count > 1 {
+      let texts = self.textsOf(scope)
+      match placeAt(self.layout.fonts!, texts, x, y) {
+        Some(let place) => { self.picked = if count == 2 { wordAt(texts, place, scope) } else { allOf(texts, place, scope) } }
+        None => {}
+      }
+    }
+  }
+
+  // The mouse moved with the button down: the selection reaches it, and its scroller
+  // scrolls when the mouse is past its edge.
+  func pickTo!(x: Float, y: Float) -> Unit {
+    let press = match self.press {
+      Some(let p) when p.down => p
+      _ => return
+    }
+    if !press.moved {
+      if math.abs(x - press.x) < 4.0 && math.abs(y - press.y) < 4.0 { return }
+      self.press = Some(Press(...press, moved: true))
+    }
+    let texts = self.textsOf(press.scope)
+    let anchor = match self.picked {
+      Some(let s) => Some(s.anchor)
+      None => placeAt(self.layout.fonts!, texts, press.x, press.y)
+    }
+    match anchor, placeAt(self.layout.fonts!, texts, x, y) {
+      Some(let a), Some(let head) => {
+        let next = Some(Selection(press.scope, a, head))
+        if next != self.picked {
+          self.picked = next
+          self.dirty = true
+        }
+      }
+      _, _ => {}
+    }
+    match self.fieldBox(press.scope) {
+      Some(let box) when box.scrollMax > 0.0 => {
+        let past = if y < box.y { y - box.y } else { math.max(0.0, y - box.y - box.h) }
+        if past != 0.0 { self.scrollBox!(box, math.max(-40.0, math.min(40.0, past))) }
+      }
+      _ => {}
+    }
+  }
+
+  // --- events ---
+
+  // What an event means: actions for the program. Whether to draw again: dirty, or
+  // any action (the program's state may have changed).
+  pub func handle!(event: Event) -> Array<Action> {
+    let late = self.late!()
+    let now = self.handled!(event)
+    if late.size() == 0 { now } else { late.concat(now) }
+  }
+
+  func handled!(event: Event) -> Array<Action> {
+    match event {
+      MouseDown(_, _) | Scrolled(_, _) | Pressed(_) => self.hushTip!()
+      _ => {}
+    }
+    match event {
+      MouseMoved(let at) when self.dragging != "" => {
+        self.mouse = Rect(at.x.toFloat(), at.y.toFloat(), 0.0, 0.0)
+        [self.dragged!(false)]
+      }
+      MouseMoved(let at) => {
+        self.mouse = Rect(at.x.toFloat(), at.y.toFloat(), 0.0, 0.0)
+        if self.selecting { self.dragTo!(self.mouse.x, self.mouse.y) }
+        self.pickTo!(self.mouse.x, self.mouse.y)
+        let under = self.track!()
+        self.overTip!(under)
+        let hovers = self.hovered!(under)
+        // A surface hears of the mouse over it, that it left, and wherever it goes while a
+        // button pressed there is down.
+        let now = if self.grabbed != "" { self.grabbed } else { self.surfaceAt(self.mouse.x, self.mouse.y) }
+        let! out = hovers
+        if self.over != now && self.over != "" { out.append!(OnSurface(self.over, MouseLeft)) }
+        self.over = now
+        if now != "" { out.append!(self.onSurface(now, event)) }
+        out
+      }
+      // No button is held then: one let go outside the window ends what it held.
+      MouseLeft => {
+        let! out = self.unhovered!()
+        if self.dragging != "" { out.append!(self.dropped!()) }
+        self.selecting = false
+        self.press = self.press.map(p => Press(...p, down: false))
+        if self.active.size() > 0 {
+          self.active = setOf([])
+          self.dirty = true
+        }
+        let from = if self.grabbed != "" { self.grabbed } else { self.over }
+        self.grabbed = ""
+        self.over = ""
+        self.mouse = Rect(-1.0, -1.0, 0.0, 0.0)
+        self.overTip!(self.track!())
+        if from != "" { out.append!(OnSurface(from, MouseLeft)) }
+        out
+      }
+      // The right button asks for the menu of what it is on (onMenu) and presses nothing.
+      MouseDown(RightButton, let at) when self.surfaceAt(at.x.toFloat(), at.y.toFloat()) == "" => {
+        let menu = self.under(at.x.toFloat(), at.y.toFloat()).filter(b => b.node.menu != "").last().map(b => b.node.menu) ?? ""
+        if menu == "" { [] } else { self.taken!([Clicked(menu)]) }
+      }
+      MouseDown(_, let at) => self.down!(event, at.x.toFloat(), at.y.toFloat())
+      MouseUp(_, let at) when self.grabbed != "" => {
+        let id = self.grabbed
+        self.grabbed = ""
+        self.active = setOf([])
+        [self.onSurface(id, event)]
+      }
+      MouseUp(RightButton, _) => []
+      MouseUp(_, let at) when self.dragging != "" => {
+        self.mouse = Rect(at.x.toFloat(), at.y.toFloat(), 0.0, 0.0)
+        [self.dropped!()]
+      }
+      MouseUp(_, let at) => {
+        let done = self.up!(at.x.toFloat(), at.y.toFloat())
+        self.taken!(done)
+      }
+      Scrolled(_, let at) when self.surfaceAt(at.x.toFloat(), at.y.toFloat()) != "" => [self.onSurface(self.surfaceAt(at.x.toFloat(), at.y.toFloat()), event)]
+      Scrolled(let by, let at) => {
+        self.scroll!(at.x.toFloat(), at.y.toFloat(), by.x.toFloat(), by.y.toFloat())
+        []
+      }
+      Resized(let size) => {
+        self.layout = Layout(...self.layout, width: size.width.toFloat(), height: size.height.toFloat())
+        self.layout.forget!()
+        self.dirty = true
+        []
+      }
+      Pressed(let key) => {
+        let done = self.key!(key)
+        self.taken!(done)
+      }
+      Closed => [Quit]
+      Visible(_) | Ticked(_) => []
+      // For a surface that has the keyboard; nothing here holds keys.
+      Raw(_) | KeysGone => if self.fieldBox(self.focus).map(b => b.node.surface) ?? false { [OnSurface(self.focus, event)] } else { [] }
+    }
+  }
+
+  // The surface at a point; "" for none.
+  func surfaceAt(x: Float, y: Float) -> String { self.under(x, y).filter(b => b.node.surface).last().map(b => b.node.key) ?? "" }
+
+  // An event of a surface's, its place measured from the surface's corner.
+  func onSurface(id: String, event: Event) -> Action {
+    let from = self.place(id) ?? Rect(0.0, 0.0, 0.0, 0.0)
+    let moved: (Point) -> Point = p => Point(p.x - math.round(from.x).toInt(), p.y - math.round(from.y).toInt())
+    OnSurface(id, match event {
+      MouseMoved(let at) => MouseMoved(moved(at))
+      MouseDown(let button, let at) => MouseDown(button, moved(at))
+      MouseUp(let button, let at) => MouseUp(button, moved(at))
+      Scrolled(let by, let at) => Scrolled(by, moved(at))
+      _ => event
+    })
+  }
+
+  // Where the mouse is on the element dragged on, as it was last drawn (it may be drawn
+  // anew, or moved by scrolling, while it is dragged).
+  func dragged!(done: Bool) -> Action {
+    let key = self.dragging
+    match self.root.map(root => boxOf(root, key)).flat() {
+      Some(let box) => { self.dragBox = box.rect() }
+      None => {}
+    }
+    let r = self.dragBox
+    Dragged(self.dragAction, Drag(self.mouse.x - r.x, self.mouse.y - r.y, r.w, r.h, done: done))
+  }
+
+  // The drag's last.
+  func dropped!() -> Action {
+    let last = self.dragged!(true)
+    self.dragging = ""
+    self.dragAction = ""
+    self.active = setOf([])
+    self.dirty = true
+    last
+  }
+
+  // Which click in a row a press at a point is: 2 for a double click.
+  func clickCount!(x: Float, y: Float) -> Int {
+    let now = time.now()
+    let count = match self.clicked {
+      Some(let p) when now - p.at < 400 && math.abs(x - p.x) < 4.0 && math.abs(y - p.y) < 4.0 => p.count + 1
+      _ => 1
+    }
+    self.clicked = Some(Press(x, y, "", now, count))
+    count
+  }
+
+  func down!(event: Event, x: Float, y: Float) -> Array<Action> {
+    self.mouse = Rect(x, y, 0.0, 0.0)
+    let path = self.under(x, y)
+    let on = self.surfaceAt(x, y)
+    if on != "" {
+      self.picked = None
+      self.press = None
+      self.focus = on
+      self.grabbed = on
+      self.dirty = true
+      return [self.onSurface(on, event)]
+    }
+    // An element to drag on takes the press: no click, no selection, no focus.
+    match path.filter(b => b.node.drag != "").last() {
+      Some(let box) when isLeft(event) => {
+        self.active = setOf(path.map(b => b.node.key))
+        self.pressed = ""
+        self.picked = None
+        self.press = None
+        self.dragging = box.node.key
+        self.dragAction = box.node.drag
+        self.dragBox = box.rect()
+        self.dirty = true
+        // The hover ends here: the drag says where the mouse is from now on.
+        return self.unhovered!().append(self.dragged!(false))
+      }
+      _ => {}
+    }
+    self.clickCount!(x, y)
+    self.active = setOf(path.map(b => b.node.key))
+    self.pressed = self.actionAt(path)
+    self.dirty = true
+    match path.filter(b => b.node.field).last() {
+      Some(let box) => {
+        self.picked = None
+        self.press = None
+        self.focus = box.node.key
+        self.shown = true
+        let at = indexAt(self.layout.fonts!, box, x, y)
+        let! edit = self.layout.fields.find(box.node.key) ?? LineEdit("", 0, 0)
+        edit.moveTo!(at)
+        self.layout.fields.set!(box.node.key, edit)
+        self.selecting = true
+        []
+      }
+      None => {
+        self.focus = ""
+        // A double click with an action of its own does that, and selects no word.
+        if path.any(b => b.node.double != "") && (self.clicked.map(p => p.count >= 2) ?? false) {
+          self.picked = None
+          self.press = None
+        } else {
+          self.pressed!(path, x, y)
+        }
+        []
+      }
+    }
+  }
+
+  func up!(x: Float, y: Float) -> Array<Action> {
+    self.selecting = false
+    let path = self.under(x, y)
+    let action = self.actionAt(path)
+    self.active = setOf([])
+    self.dirty = true
+    // Text was selected: no click on what it lies in.
+    let dragged = self.press.map(p => p.moved) ?? false
+    self.press = self.press.map(p => Press(...p, down: false))
+    if !dragged && action != "" && action == self.pressed { [Clicked(action)] } else { [] }
+  }
+
+  // What a click on the innermost of these boxes says: its action, or the one for a double
+  // click when it is the second in a row.
+  func actionAt(path: Array<Box>) -> String {
+    let double = path.filter(b => b.node.double != "").last().map(b => b.node.double) ?? ""
+    let second = self.clicked.map(p => p.count == 2) ?? false
+    if second && double != "" { double } else { path.last().map(b => b.node.action) ?? "" }
+  }
+
+  // The mouse moved while selecting in a field: the selection reaches it.
+  func dragTo!(x: Float, y: Float) -> Unit {
+    match self.fieldBox(self.focus) {
+      Some(let box) => {
+        let at = indexAt(self.layout.fonts!, box, x, y)
+        let! edit = self.layout.fields.find(self.focus) ?? LineEdit("", 0, 0)
+        edit.moveTo!(at, extend: true)
+        self.layout.fields.set!(self.focus, edit)
+        self.dirty = true
+      }
+      None => {}
+    }
+  }
+
+  // The box of the field with this key in the last layout.
+  // Whether an absolute or fixed box, of those drawn after this one, reaches over it.
+  func isCovered(box: Box) -> Bool {
+    if self.tipBox.cut(box.rect()).w > 0.0 && self.tipBox.cut(box.rect()).h > 0.0 { return true }
+    match self.root {
+      Some(let root) => {
+        let! passed = false
+        covers(root, box.node.key, box.rect(), passed!)
+      }
+      None => false
+    }
+  }
+
+  func fieldBox(key: String) -> Option<Box> {
+    match self.root {
+      Some(let root) => find(root, key)
+      None => None
+    }
+  }
+
+  func scroll!(x: Float, y: Float, across: Float, by: Float) -> Unit {
+    if by != 0.0 {
+      match self.under(x, y).filter(b => b.node.style.scrolls() && b.scrollMax > 0.0).last() {
+        Some(let box) => {
+          self.scrollBox!(box, by)
+        }
+        None => {}
+      }
+    }
+    if across != 0.0 {
+      match self.under(x, y).filter(b => b.node.style.scrolls() && b.scrollWide > 0.0).last() {
+        Some(let box) => {
+          self.layout.scrolls.set!("${box.node.key}:x", math.max(0.0, math.min(box.scrollWide, box.scrollLeft + across)))
+          self.dirty = true
+        }
+        None => {}
+      }
+    }
+  }
+
+  func scrollBox!(box: Box, by: Float) -> Unit {
+    let at = math.max(0.0, math.min(box.scrollMax, box.scrollTop + by))
+    self.layout.scrolls.set!(box.node.key, at)
+    if at < box.scrollMax - 1.0 { self.layout.stuck.remove!(box.node.key) } else { self.layout.stuck.add!(box.node.key) }
+    self.dirty = true
+  }
+
+  func key!(key: Key) -> Array<Action> {
+    match self.fieldBox(self.focus) {
+      Some(let b) when b.node.surface => return [OnSurface(self.focus, Pressed(key))]
+      _ => {}
+    }
+    // Text selected in the view is copied, also when a field has the focus but nothing
+    // selected in it.
+    if key.code == Character('c') && (key.command || key.ctrl) && !(self.layout.fields.find(self.focus).map(e => e.hasSelection()) ?? false) {
+      let words = self.selected()
+      if words != "" {
+        self.copy!(words)
+        return []
+      }
+    }
+    if self.focus == "" { return [KeyPressed(key)] }
+    let id = self.focus
+    let! edit = self.layout.fields.find(id) ?? LineEdit("", 0, 0)
+    if self.leaves(key, edit) { return [KeyPressed(key)] }
+    if key.code == Character('v') && (key.command || key.ctrl) { return self.paste!(window.clipboard(), window.clipboardPicture()) }
+    let before = edit.text
+    self.shown = true
+    self.dirty = true
+    let result = match key.code {
+      Enter when key.shift || key.alt => {
+        edit.insert!("\n")
+        []
+      }
+      Enter => [Submitted(id)]
+      Esc | Tab | PageUp | PageDown => [KeyPressed(key)]
+      Up | Down when !key.command => {
+        self.vertical!(edit!, id, key)
+        []
+      }
+      _ => match edit.key!(key) {
+        Copy(let words) => {
+          self.copy!(words)
+          []
+        }
+        Paste => []
+        Ignored => [KeyPressed(key)]
+        Handled => []
+      }
+    }
+    self.layout.fields.set!(id, edit)
+    if edit.text != before { result.append(Changed(id)) } else { result }
+  }
+
+  // Whether the field with the focus leaves a key to the program (KeyPressed).
+  func leaves(key: Key, edit: LineEdit) -> Bool {
+    let box = match self.fieldBox(self.focus) {
+      Some(let b) => b
+      None => return false
+    }
+    let oneLine = box.node.tag == "input"
+    let atEnd = !edit.hasSelection() && edit.caret == edit.text.chars().size()
+    match key.code {
+      _ when box.node.keys.contains(keyName(key)) => true
+      Enter => oneLine && key.shift
+      Up | Down => oneLine && !key.command
+      Left => !edit.hasSelection() && edit.caret == 0
+      Right | Delete => atEnd
+      _ => false
+    }
+  }
+
+  // Puts text from the clipboard in the field with the focus, or tells of the picture
+  // there when there is no text.
+  pub func paste!(words: String, picture: Option<Bytes>) -> Array<Action> {
+    let id = self.focus
+    if id == "" { return [] }
+    match picture {
+      Some(let png) when words == "" => return [PastedPicture(id, png)]
+      _ => {}
+    }
+    let! edit = self.layout.fields.find(id) ?? LineEdit("", 0, 0)
+    let before = edit.text
+    edit.insert!(words)
+    self.layout.fields.set!(id, edit)
+    self.shown = true
+    self.dirty = true
+    if edit.text != before { [Changed(id)] } else { [] }
+  }
+
+  // Puts text on the clipboard, for a button that copies.
+  pub func copy!(words: String) -> Unit {
+    if self.window == None { self.copied = Some(words) } else { window.setClipboard(words) }
+  }
+
+  // Up and Down move the caret a line, keeping its place across.
+  func vertical!(edit!: LineEdit, id: String, key: Key) -> Unit {
+    match self.fieldBox(id) {
+      Some(let box) => {
+        let at = caretPlace(self.layout.fonts!, box, edit.caret)
+        let y = if key.code == Up { at.y - 2.0 } else { at.y + at.h + 2.0 }
+        let first = box.lines.at(0).map(l => box.textY() + l.y) ?? 0.0
+        let index = match {
+          when y < first => 0
+          when y > (box.lines.last().map(l => box.textY() + l.y + l.h) ?? 0.0) => edit.text.chars().size()
+          _ => indexAt(self.layout.fonts!, box, at.x, y)
+        }
+        edit.moveTo!(index, extend: key.shift)
+      }
+      None => {}
+    }
+  }
+
+  // Whether the person has the system show less motion (Window.lessMotion); not without a window.
+  pub func lessMotion() -> Bool { self.window.map(w => w.lessMotion()) ?? false }
+
+  // Called every half second: the caret goes on and off, and the tooltip of an element the
+  // mouse rests on shows (a program that does not call it has neither). With alone, a blink
+  // sets caretDue and not dirty: the program draws with redraw!, naming the focused field.
+  pub func blink!(alone: Bool = false) -> Unit {
+    if self.keyboard && self.hasField(self.focus) {
+      self.shown = !self.shown
+      if alone { self.caretDue = true } else { self.dirty = true }
+    }
+    match self.tipped {
+      Some(let t) when !t.shown && !t.quiet && time.now() - t.since >= tipRest => {
+        self.tipped = Some(Tipped(...t, shown: true))
+        self.dirty = true
+      }
+      _ => {}
+    }
+  }
+}
+
+// Whether a part of a picture, its corner at x, y, lies in one of this size and has all its
+// pixels. The numbers may be anything.
+func liesIn(x: Int, y: Int, part: Picture, of: Size) -> Bool {
+  let fits: (Int, Int, Int) -> Bool = (at, size, room) => at >= 0 && size > 0 && size <= room && at <= room - size
+  fits(x, part.width, of.width) && fits(y, part.height, of.height) && part.pixels.size() >= part.width * part.height * 4
+}
+
+// --- what one element changed (M588) ---
+
+// The parts of the frame that differ between two layouts of a view of which only the elements
+// with these ids changed: where each is painted, in device pixels. None when something else
+// differs too, or it is not known how far they reach.
+func changedParts(old: Box, new: Box, ids: Array<String>, clip: Rect, screen: Rect, scale: Float) -> Option<Array<Clip>> {
+  if ids.contains(old.node.id) || ids.contains(new.node.id) {
+    if old.rect() != new.rect() { return None }
+    return Some([pixelsOf(reachOf(old)?.cut(clip), scale).with(pixelsOf(reachOf(new)?.cut(clip), scale))])
+  }
+  if old.rect() != new.rect() { return None }
+  let same = old.node.stamp == new.node.stamp && new.node.stamp != 0
+  if same && new.node.still { return Some([]) }
+  if old.scrollTop != new.scrollTop || old.scrollMax != new.scrollMax || old.scrollLeft != new.scrollLeft || old.scrollWide != new.scrollWide { return None }
+  if !same && (old.node.key != new.node.key || old.node.style != new.node.style) { return None }
+  // What it draws of its own, too (M622): so an element that changed and was not named
+  // is found, and all is painted. The caller may then name what it thinks changed.
+  if !same && (old.node.svg != new.node.svg || old.node.curves != new.node.curves || old.node.shapes != new.node.shapes || old.node.placeholder != new.node.placeholder) { return None }
+  if old.kids.size() != new.kids.size() || old.frags != new.frags || old.lines != new.lines || !sameRuns(old.runs, new.runs) { return None }
+  // Inside a scroller only what is in sight, but a fixed element is not cut.
+  let within = if new.node.style.clips() { new.inner().cut(clip) } else { clip }
+  let! out: Array<Clip> = []
+  let before = kidsOf(old)
+  for let kid in kidsOf(new).enumerate() {
+    let cut = if kid.item.node.style.position == Fixed { screen } else { within }
+    out = out.concat(changedParts(before.get(kid.index), kid.item, ids, cut, screen, scale)?)
+  }
+  Some(out)
+}
+
+// The parts to paint, each by itself or as one: one when they are few pixels apart, or so
+// many that painting each would cost more than the room between them.
+func apart(parts: Array<Clip>) -> Array<Clip> {
+  if parts.size() < 2 { return parts }
+  let! all = parts.get(0)
+  let! sum = 0
+  for let p in parts {
+    all = all.with(p)
+    sum += (p.right - p.left) * (p.bottom - p.top)
+  }
+  if parts.size() > 4 || (all.right - all.left) * (all.bottom - all.top) <= 2 * sum { [all] } else { parts }
+}
+
+// Whether two rows of words look the same. What is in an inline-block is a box of its own.
+func sameRuns(a: Array<Run>, b: Array<Run>) -> Bool {
+  a.size() == b.size() && a.enumerate().all(r => {
+    let other = b.get(r.index)
+    r.item.text == other.text && r.item.style == other.style && r.item.background == other.background && r.item.placeholder == other.placeholder
+  })
+}
+
+// Where a box may paint, with what is inside it. None: anywhere (a fixed element, a curve).
+func reachOf(box: Box) -> Option<Rect> {
+  let s = box.node.style
+  if s.position == Fixed || box.node.curves.size() > 0 { return None }
+  let! out = box.rect()
+  match s.shadow {
+    Some(let shadow) => {
+      let more = shadow.spread + math.max(1.0, shadow.blur)
+      out = around(out, Rect(box.x + shadow.x - more, box.y + shadow.y - more, box.w + 2.0 * more, box.h + 2.0 * more))
+    }
+    None => {}
+  }
+  // The caret of a field stands a little past its text.
+  // So may an SVG picture, whose corner and size are each rounded to pixels.
+  if box.node.field || box.node.svg != "" { out = around(out, Rect(box.x - 2.0, box.y - 2.0, box.w + 4.0, box.h + 4.0)) }
+  if s.clips() { return if box.kids.any(k => hasFixed(k)) { None } else { Some(out) } }
+  for let f in box.frags {
+    // Letters may stand out of their line, by less than their size.
+    let size = box.runs.get(f.run).style.fontSize
+    out = around(out, Rect(box.textX() + f.x - size, box.textY() + f.y - size, f.w + 2.0 * size, box.runs.get(f.run).style.lineHeightPx() + 2.0 * size))
+  }
+  for let kid in kidsOf(box) { out = around(out, reachOf(kid)?) }
+  Some(out)
+}
+
+func hasFixed(box: Box) -> Bool { box.node.style.position == Fixed || box.kids.any(k => hasFixed(k)) }
+
+func around(a: Rect, b: Rect) -> Rect {
+  let x = math.min(a.x, b.x)
+  let y = math.min(a.y, b.y)
+  Rect(x, y, math.max(a.x + a.w, b.x + b.w) - x, math.max(a.y + a.h, b.y + b.h) - y)
+}
+
+// The device pixels a rectangle touches.
+func pixelsOf(r: Rect, scale: Float) -> Clip {
+  if r.w <= 0.0 || r.h <= 0.0 { return Clip(0, 0, 0, 0) }
+  Clip(math.floor(r.x * scale).toInt(), math.floor(r.y * scale).toInt(), math.ceil((r.x + r.w) * scale).toInt(), math.ceil((r.y + r.h) * scale).toInt())
+}
+
+// The innermost of the boxes under the mouse with a tooltip; what is on a surface is its
+// program's to explain.
+func tipOf(under: Array<Box>) -> Option<Box> {
+  if under.any(b => b.node.surface) { return None }
+  under.filter(b => b.node.tip != "").last()
+}
+
+// The boxes under a point, outermost first, found as they are painted (Canvas.paint): what
+// sticks out of its parent is there too, with the boxes it is in, whether the point is on
+// them or not (M570); a parent that clips cuts it off, but not a fixed one.
+func hits(box: Box, x: Float, y: Float, clip: Rect, screen: Rect) -> Array<Box> {
+  if box.node.style.display == NoDisplay { return [] }
+  let area = if box.node.style.position == Fixed { screen } else { clip }
+  let inner = if box.node.style.clips() { area.cut(box.inner()) } else { area }
+  // In text, the inline elements the words there are in.
+  let here: () -> Array<Box> = () => [box].concat(piecesOf(box).filter(piece => piece.rect().contains(x, y)))
+  // The last child is drawn over the ones before it, a fixed one over the others.
+  let kids = kidsOf(box).reversed()
+  for let fixed in [true, false] {
+    for let kid in kids {
+      if (kid.node.style.position == Fixed) == fixed {
+        let found = hits(kid, x, y, inner, screen)
+        if found.size() > 0 { return here().concat(found) }
+      }
+    }
+  }
+  if box.rect().contains(x, y) && area.contains(x, y) { here() } else { [] }
+}
+
+// Whether something in `box` is drawn over the area of the box named `key`; passed: that one
+// was met, so that what comes now is drawn after it.
+func covers(box: Box, key: String, area: Rect, passed!: Bool) -> Bool {
+  if box.node.key == key {
+    passed = true
+    return false
+  }
+  let place = box.node.style.position
+  let r = box.rect()
+  let meets = r.x < area.x + area.w && area.x < r.x + r.w && r.y < area.y + area.h && area.y < r.y + r.h
+  if passed && meets && (place == Absolute || place == Fixed) { return true }
+  for let kid in kidsOf(box) {
+    if covers(kid, key, area, passed!) { return true }
+  }
+  false
+}
+
+// The middle of the first box with an action that a click there reaches.
+// The box of the element with this key, in box or under it.
+func boxOf(box: Box, key: String) -> Option<Box> {
+  if box.node.key == key { return Some(box) }
+  for let kid in kidsOf(box) {
+    match boxOf(kid, key) {
+      Some(let found) => return Some(found)
+      None => {}
+    }
+  }
+  None
+}
+
+func spotOf(box: Box, action: String, clip: Rect) -> Option<Rect> {
+  if box.node.style.display == NoDisplay { return None }
+  for let b in [box].concat(piecesOf(box)) {
+    let wanted = match action.stripSuffix("*") {
+      Some(let prefix) => b.node.action.startsWith(prefix)
+      None => b.node.action == action
+    }
+    let seen = clip.cut(b.rect())
+    if wanted && seen.w > 0.0 && seen.h > 0.0 { return Some(Rect(seen.x + seen.w / 2.0, seen.y + seen.h / 2.0, 0.0, 0.0)) }
+  }
+  let inner = if box.node.style.clips() { clip.cut(box.inner()) } else { clip }
+  for let kid in kidsOf(box) {
+    match spotOf(kid, action, inner) {
+      Some(let spot) => return Some(spot)
+      None => {}
+    }
+  }
+  None
+}
+
+// The box with a key.
+func find(box: Box, key: String) -> Option<Box> {
+  if box.node.key == key { return Some(box) }
+  for let kid in kidsOf(box) {
+    match find(kid, key) {
+      Some(let found) => return Some(found)
+      None => {}
+    }
+  }
+  None
+}
+
+struct Prepared {
+  item: Item
+  changed: Bool                 // a part was made into elements below it
+}
+
+// Whether an event is the left button going down.
+func isLeft(event: Event) -> Bool {
+  match event {
+    MouseDown(LeftButton, _) => true
+    _ => false
+  }
+}
+
+func isLocal(action: Action) -> Bool {
+  match action {
+    Clicked(let what) => partOf(what) != None
+    _ => false
+  }
+}

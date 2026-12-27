@@ -1,0 +1,13 @@
+trait Part { func text() -> String }
+
+impl Part for Int {
+  func text() -> String { "n" }
+}
+
+func tag(parts: Array<String>, values: Array<Part>) -> Int { values.size() }
+
+pub func main() -> Unit {
+  let ok = tag"a ${1} b"
+  let bad = tag"a ${1} b ${true}"
+  print(ok + bad)
+}

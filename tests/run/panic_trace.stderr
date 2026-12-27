@@ -1,0 +1,7 @@
+panic: index 7 out of bounds for array of size 3
+  in Tree.weigh (panic_trace)
+  in Tree.weigh (panic_trace)
+  in Tree.weigh (panic_trace)
+  in climb (panic_trace)
+  in climb (panic_trace)
+  in climb (panic_trace)

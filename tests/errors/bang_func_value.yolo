@@ -1,0 +1,6 @@
+func touch(n!: Int) -> Unit { n += 1 }
+
+pub func main() -> Unit {
+  let f: (Int) -> Unit = touch
+  f(1)
+}

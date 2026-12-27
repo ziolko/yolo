@@ -1,0 +1,22 @@
+// Byte and Bytes: explicit conversions only
+import std/test.{expect}
+
+test "byte converts to and from int" {
+  let b: Byte = 200.toByte()
+  expect("${b}" == "200")
+  expect(b.toInt() + 100 == 300)
+  expect(b == 200.toByte())
+  expect(b < 201.toByte())
+}
+
+test "bytes from an array and concatenated" {
+  let raw: Bytes = Bytes.fromArray([0.toByte(), 97.toByte(), 255.toByte()])
+  expect(raw.size() == 3)
+  expect(raw.get(2) == 255.toByte())
+  let twice: Bytes = Bytes.concat([raw, raw])
+  expect(twice.size() == 6)
+  expect(twice.get(4) == 97.toByte())
+  expect(raw == Bytes.fromArray([0.toByte(), 97.toByte(), 255.toByte()]))
+  let empty: Bytes = Bytes.concat([])
+  expect(empty.size() == 0)
+}

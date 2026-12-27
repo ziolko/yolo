@@ -1,0 +1,121 @@
+// The "shared" flag of a value whose other holder went away (M137): writes go in
+// place again, but never where a value read earlier in the same expression, a loop
+// over the value or a defer still sees it. Each case lets a temporary holder appear
+// and disappear inside the protected stretch.
+import std/test.{expect}
+
+struct Holder { items: Array<Int> }
+
+struct Point { x: Int, y: Int }
+
+impl Point {
+  func setX!(v: Int) -> Unit { self.x = v }
+}
+
+struct Pair { left: Point, right: Point }
+
+// Takes the array into a struct that dies on return.
+func held(xs: Array<Int>) -> Int {
+  let h = Holder(xs)
+  h.items.size()
+}
+
+func touch(p: Point) -> Int {
+  let pair = Pair(p, p)
+  pair.left.x + pair.right.y
+}
+
+func viaClosure(xs: Array<Int>) -> Int {
+  let f: () -> Int = () => xs.size()
+  f()
+}
+
+struct Acc { items: Array<Int> }
+
+impl Acc {
+  func absorb!(other: Acc) -> Unit {
+    let n = held(other.items)
+    for let x in other.items { self.items.append!(x + n) }
+  }
+}
+
+test "a holder that went away: later writes see only the one name" {
+  let! a = [1, 2, 3]
+  for let i in 0..3 {
+    let n = held(a)
+    a.set!(i, a.get(i) * 10 + n)
+  }
+  expect(a == [13, 23, 33])
+}
+
+test "a holder that stays: the write copies" {
+  let! b = [1, 2, 3]
+  let keep = Holder(b)
+  let n = held(b)
+  b.set!(0, 100 + n)
+  expect(b == [103, 2, 3])
+  expect(keep.items == [1, 2, 3])
+}
+
+// A loop over the array sees it from before the changes, although a holder comes and goes.
+test "a loop sees the array from before the changes" {
+  let! c = [1, 2, 3, 4]
+  let! seen: Array<Int> = []
+  for let x in c {
+    let m = held(c)
+    c.set!(3, 40 + m)
+    c.append!(x)
+    seen.append!(x)
+  }
+  expect(seen == [1, 2, 3, 4])
+  expect(c == [1, 2, 3, 47, 1, 2, 3, 4])
+}
+
+test "a receiver given itself as an argument" {
+  let! acc = Acc([1, 2])
+  acc.absorb!(acc)
+  expect(acc.items == [1, 2, 3, 4])
+}
+
+test "a temporary pair holds the point, then the point changes" {
+  let! p = Point(1, 2)
+  let t = touch(p)
+  p.setX!(7)
+  expect(p == Point(7, 2))
+  expect(t == 3)
+}
+
+test "a struct read in a match whose arm changes it" {
+  let! q = Point(3, 4)
+  let! seen: Array<Int> = []
+  match q {
+    let v when v.x > 0 => {
+      let s = touch(q)
+      q.setX!(30)
+      seen = [v.x, v.y, s, q.x]
+    }
+    _ => {}
+  }
+  expect(seen == [3, 4, 7, 30])
+}
+
+test "an element taken out of an array changes, the array does not" {
+  let rows = [[1, 2], [3, 4]]
+  let! r = rows.get(0)
+  let w = held(r)
+  r.set!(0, 9 + w)
+  expect(r == [11, 2])
+  expect(rows.get(0) == [1, 2])
+}
+
+// A closure that held the array is gone; a copy that a closure still holds keeps the old value.
+test "a copy held by a closure keeps the old value" {
+  let! e = [1, 2]
+  let size = viaClosure(e)
+  e.set!(0, 50)
+  let before = e
+  let late: () -> Array<Int> = () => before
+  e.set!(1, 60 + size)
+  expect(late() == [50, 2])
+  expect(e == [50, 62])
+}

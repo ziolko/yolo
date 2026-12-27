@@ -1,0 +1,60 @@
+// An ordinary argument of a call that changes something else is not flagged when it is
+// read from another name (M214); every way a value can stand under two names still
+// keeps the earlier value whole.
+struct Bag { items: Array<Int>, kept: Array<Int> = [] }
+
+impl Bag {
+  func take!(xs: Array<Int>) -> Unit {
+    self.kept = xs
+    self.kept.set!(0, 99)
+  }
+  func addAll!(xs: Array<Int>) -> Unit {
+    for let x in xs { self.items.append!(x) }
+    self.items.set!(0, -1)
+  }
+  func count(xs: Array<Int>, from: Int) -> Int { xs.size() - from }
+}
+
+func show(xs: Array<Int>) -> String { xs.map(x => "${x}").join(",") }
+
+pub func main() -> Unit {
+  // Another name: the callee stores the argument and changes its copy.
+  let! own = [1, 2]
+  let! bag = Bag([5, 6])
+  bag.take!(own)
+  print("${show(own)} ${show(bag.kept)}")
+  own.set!(1, 7)
+  print("${show(own)} ${show(bag.kept)}")
+
+  // The same name: the argument is part of what changes.
+  bag.addAll!(bag.items)
+  print(show(bag.items))
+
+  // A let of a part of what changes.
+  let part = bag.items
+  bag.addAll!(part)
+  print("${show(part)} ${show(bag.items)}")
+
+  // A name from a pattern.
+  let got = match bag {
+    Bag(let items, _) => {
+      bag.addAll!(items)
+      items.size()
+    }
+  }
+  print("${got} ${bag.items.size()}")
+
+  // A loop variable over arrays of the bag.
+  let! other = Bag([0])
+  for let xs in [bag.kept, own] {
+    other.addAll!(xs)
+    print("${show(xs)} ${show(other.items)}")
+  }
+
+  // A struct read from another name, given to a method with ! that changes the first.
+  let! first = Bag([1])
+  let! second = Bag([2])
+  first.take!(second.items)
+  second.addAll!(first.kept)
+  print("${show(first.kept)} ${show(second.items)}")
+}

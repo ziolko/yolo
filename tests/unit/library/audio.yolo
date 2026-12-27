@@ -1,0 +1,265 @@
+// std/audio's decoders. The fixtures in tests/fixtures/audio are written by
+// tools/audio-fixtures.js: short FLAC files made by ffmpeg in every shape a decoder
+// must handle, and the CRC-32 of ffmpeg's own decoding of each (samples as 32-bit
+// little-endian numbers, channels interleaved), which ours must match; short MP3 files
+// made by lame, and minimp3's decoding of each (.s16), which ours matches to within one
+// step of a sample (minimp3 counts with 32-bit floats, we with 64).
+import std/fs
+import std/test.{expect}
+import std/compress.{crc32Update}
+import std/audio/base.{DecodeError, Block, Truncated, Corrupt, tagOf, pcm16, scaled, mixed}
+import std/audio/flac
+import std/audio/mp3
+
+func hex(n: Int) -> String {
+  let digits = "0123456789abcdef".chars()
+  let! out: Array<Char> = []
+  for let i in 0..8 { out.append!(digits.get((n >> (28 - 4 * i)) & 15)) }
+  String.fromChars(out)
+}
+
+async func fixture(name: String) -> Bytes {
+  match await fs.read("tests/fixtures/audio/${name}") {
+    Ok(let data) => data
+    Err(let e) => panic("${e}")
+  }
+}
+
+// The CRC-32 of samples as tools/audio-fixtures.js computes it, continued block by block.
+func crcOf(crc: Int, samples: Array<Int>) -> Int {
+  let! bytes: Array<Byte> = []
+  for let s in samples {
+    for let k in 0..4 { bytes.append!(((s >> (8 * k)) & 255).toByte()) }
+  }
+  crc32Update(crc, Bytes.fromArray(bytes))
+}
+
+func decodeAll(data: Bytes) -> Result<String, DecodeError> {
+  let stream = flac.readStream(data)?
+  let info = stream.info
+  let! at = stream.audioStart
+  let! frames = 0
+  let! crc = 0
+  let! next = 0
+  while at < data.size() {
+    let block = flac.decodeFrame(data, at, stream)?
+    ensure(block.first == next, base.corrupt("block at frame ${block.first}, expected ${next}"))?
+    next += block.frames
+    frames += block.frames
+    crc = crcOf(crc, block.samples)
+    at = block.end
+  }
+  Ok("${info.rate} Hz, ${info.channels} ch, ${info.bits} bits, ${frames} frames, crc ${hex(crc)}")
+}
+
+test "flac files decode as ffmpeg decodes them" {
+  let! got: Array<String> = []
+  for let name in ["s16-stereo-44k-l0", "s16-stereo-44k-l5", "s16-stereo-44k-l8", "s16-stereo-44k-l12", "s16-mono-8k-l5", "s24-stereo-48k-l5", "s24-mono-96k-l8"] {
+    let text = match decodeAll(await fixture("${name}.flac")) {
+      Ok(let t) => t
+      Err(let e) => "error: ${e}"
+    }
+    got.append!("${name}: ${text}")
+  }
+  expect(got == [
+    "s16-stereo-44k-l0: 44100 Hz, 2 ch, 16 bits, 17640 frames, crc f0b0fe9b",
+    "s16-stereo-44k-l5: 44100 Hz, 2 ch, 16 bits, 17640 frames, crc f0b0fe9b",
+    "s16-stereo-44k-l8: 44100 Hz, 2 ch, 16 bits, 17640 frames, crc f0b0fe9b",
+    "s16-stereo-44k-l12: 44100 Hz, 2 ch, 16 bits, 17640 frames, crc f0b0fe9b",
+    "s16-mono-8k-l5: 8000 Hz, 1 ch, 16 bits, 3200 frames, crc 4aed5519",
+    "s24-stereo-48k-l5: 48000 Hz, 2 ch, 24 bits, 19200 frames, crc 7d1d11e6",
+    "s24-mono-96k-l8: 96000 Hz, 1 ch, 24 bits, 38400 frames, crc 0fc1c219",
+  ])
+}
+
+func kindOf(result: Result<Block, DecodeError>) -> String {
+  match result {
+    Ok(let b) => "frame ${b.first}, ${b.frames} frames"
+    Err(let e) => match e.kind {
+      Truncated => "truncated"
+      Corrupt => "corrupt: ${e}"
+      base.Unsupported => "unsupported: ${e}"
+    }
+  }
+}
+
+func streamOf(data: Bytes) -> flac.Stream {
+  match flac.readStream(data) {
+    Ok(let s) => s
+    Err(let e) => panic("${e}")
+  }
+}
+
+func blockAt(data: Bytes, at: Int, stream: flac.Stream) -> Block {
+  match flac.decodeFrame(data, at, stream) {
+    Ok(let b) => b
+    Err(let e) => panic("${e}")
+  }
+}
+
+func flipped(data: Bytes, at: Int) -> Bytes {
+  let! all: Array<Byte> = []
+  for let b in data { all.append!(b) }
+  all.set!(at, (all.get(at).toInt() ^ 0x10).toByte())
+  Bytes.fromArray(all)
+}
+
+// What a player that streams a file sees: the description needs its bytes, a frame cut
+// off says Truncated, and with the rest it decodes.
+test "flac read from a part of the file" {
+  let data = await fixture("s16-stereo-44k-l5.flac")
+  expect(flac.readStream(data.slice(0, 20)) == Err(_))
+  let stream = streamOf(data)
+  let first = blockAt(data, stream.audioStart, stream)
+  let cut = data.slice(0, first.end - 3)
+  expect(kindOf(flac.decodeFrame(cut, stream.audioStart, stream)) == "truncated")
+  expect(kindOf(flac.decodeFrame(data, stream.audioStart, stream)) == "frame 0, 1024 frames")
+  expect(kindOf(flac.decodeFrame(flipped(data, first.end - 40), stream.audioStart, stream)) == "corrupt: flac: the frame's checksum does not match")
+}
+
+// After a jump into the middle of a file, findFrame finds the next frame.
+test "flac frames found from any place" {
+  let data = await fixture("s16-stereo-44k-l5.flac")
+  let stream = streamOf(data)
+  let first = blockAt(data, stream.audioStart, stream)
+  let second = blockAt(data, first.end, stream)
+  expect(flac.findFrame(data, stream.audioStart, stream) == Some(stream.audioStart))
+  expect(flac.findFrame(data, stream.audioStart + 1, stream) == Some(first.end))
+  expect(flac.findFrame(data, first.end + 1, stream) == Some(second.end))
+  expect(flac.findFrame(data, data.size() - 2, stream) == None)
+}
+
+// Each point of the seek table names a frame that starts there; the placeholder point
+// at its end is left out.
+test "flac seek table" {
+  let data = await fixture("s16-stereo-44k-seek.flac")
+  let stream = streamOf(data)
+  expect(stream.seekPoints.map(p => p.frame) == [0, 4096, 8192, 12288, 16384])
+  for let point: flac.SeekPoint in stream.seekPoints {
+    expect(blockAt(data, stream.audioStart + point.offset, stream).first == point.frame)
+  }
+}
+
+// --- MP3 ---
+
+func mp3StreamOf(data: Bytes) -> mp3.Stream {
+  match mp3.readStream(data) {
+    Ok(let s) => s
+    Err(let e) => panic("${e}")
+  }
+}
+
+// Every frame from the first with sound, against minimp3's samples: how many there
+// are, the largest difference, and how many differ at all.
+func mp3Compare(data: Bytes, reference: Bytes) -> Result<String, DecodeError> {
+  let stream = mp3.readStream(data)?
+  let info = stream.info
+  let! decoder = mp3.Decoder()
+  let! at = stream.audioStart
+  let! got: Array<Int> = []
+  while at < data.size() {
+    let block = decoder.decode!(data, at)?
+    got = got.concat(block.samples)
+    at = block.end
+  }
+  let! most = 0
+  let! differ = 0
+  for let i in 0..got.size().min(reference.size() / 2) {
+    let low = reference.get(2 * i).toInt()
+    let high = reference.get(2 * i + 1).toInt()
+    let expected = ((high << 8) | low) - if high >= 128 { 65536 } else { 0 }
+    let d = (got.get(i) - expected).abs()
+    most = most.max(d)
+    if d > 0 { differ += 1 }
+  }
+  let close = most <= 1 && differ * 100 < got.size()
+  Ok("${info.rate} Hz, ${info.channels} ch, ${got.size()} of ${reference.size() / 2} samples, ${if close { "close" } else { "differ ${differ}, most ${most}" }}")
+}
+
+test "mp3 files decode as minimp3 decodes them" {
+  let! got: Array<String> = []
+  for let name in ["joint-44k-128-tags", "stereo-48k-vbr", "stereo-32k-crc", "mono-22k-mpeg2", "mono-8k-mpeg25"] {
+    let text = match mp3Compare(await fixture("${name}.mp3"), await fixture("${name}.s16")) {
+      Ok(let t) => t
+      Err(let e) => "error: ${e}"
+    }
+    got.append!("${name}: ${text}")
+  }
+  expect(got == [
+    "joint-44k-128-tags: 44100 Hz, 2 ch, 39168 of 39168 samples, close",
+    "stereo-48k-vbr: 48000 Hz, 2 ch, 41472 of 41472 samples, close",
+    "stereo-32k-crc: 32000 Hz, 2 ch, 29952 of 29952 samples, close",
+    "mono-22k-mpeg2: 22050 Hz, 1 ch, 10368 of 10368 samples, close",
+    "mono-8k-mpeg25: 8000 Hz, 1 ch, 4608 of 4608 samples, close",
+  ])
+}
+
+// The ID3v2 tags, and what the Xing and LAME headers say: frames, bytes, the encoder's
+// delay and padding, the table of contents.
+test "mp3 stream description" {
+  let tagged = mp3StreamOf(await fixture("joint-44k-128-tags.mp3"))
+  expect(["title", "artist", "album", "tracknumber"].map(n => tagOf(tagged.tags, n)) == ["A Title", "Somebody", "Some Album", "3"])
+  expect(tagged.info.frameSamples == 1152 && tagged.info.bitrate == 128)
+  let vbr = mp3StreamOf(await fixture("stereo-48k-vbr.mp3"))
+  expect(vbr.info.frames > 0 && vbr.info.delay > 0 && vbr.toc.size() == 100)
+  expect(vbr.audioStart > vbr.first)
+  let half = mp3.tocPlace(vbr, 0.5) ?? 0
+  expect(half > vbr.first && half < vbr.first + vbr.info.bytes)
+  let mono = mp3StreamOf(await fixture("mono-8k-mpeg25.mp3"))
+  expect(mono.info.rate == 8000 && mono.info.frameSamples == 576 && mono.toc.size() == 0)
+}
+
+func mp3KindOf(result: Result<Block, DecodeError>) -> String {
+  match result {
+    Ok(let b) => "frame ${b.first}, ${b.frames} frames"
+    Err(let e) => match e.kind {
+      Truncated => "truncated"
+      Corrupt => "corrupt: ${e}"
+      base.Unsupported => "unsupported: ${e}"
+    }
+  }
+}
+
+// A frame cut off says Truncated; a decoder reset for a jump finds its way in: the
+// first frames may give no samples (their audio began in frames before), then it plays
+// on from the frame it was told.
+test "mp3 read from a part of the file and after a jump" {
+  let data = await fixture("joint-44k-128-tags.mp3")
+  let stream = mp3StreamOf(data)
+  let! decoder = mp3.Decoder()
+  expect(mp3KindOf(decoder.decode!(data.slice(0, stream.audioStart + 100), stream.audioStart)) == "truncated")
+  expect(mp3KindOf(decoder.decode!(data, stream.audioStart)) == "frame 0, 1152 frames")
+  expect(mp3KindOf(decoder.decode!(data, 3)) == "corrupt: mp3: no frame header at 3")
+  let middle = data.size() / 2
+  let found = mp3.findFrame(data, middle) ?? 0
+  expect(found >= middle && found < middle + 500)
+  decoder.reset!(10000)
+  let! at = found
+  let! firsts: Array<Int> = []
+  for _ in 0..4 {
+    match decoder.decode!(data, at) {
+      Ok(let b) => {
+        if b.frames > 0 { firsts.append!(b.first) }
+        at = b.end
+      }
+      Err(let e) => panic("${e}")
+    }
+  }
+  expect(firsts.size() >= 2 && firsts.get(0) == 10000 && firsts.get(1) == 11152)
+  expect(mp3.findFrame(data, data.size() - 3) == None)
+}
+
+test "samples scaled, mixed and packed" {
+  let some = Array.generate(1001, i => i * 97 % 65536 - 32768)
+  expect(scaled(some, 1.0) == some && scaled(some, 0.0).all(s => s == 0))
+  expect(scaled([10, -10, 5, 32767, 8388607], 0.5) == [5, -5, 2, 16384, 4194304])
+  expect(mixed(some, scaled(some, -1.0)).all(s => s == 0))
+  expect(mixed([1, 2, 3], [10]) == [11, 2, 3] && mixed([10], [1, 2, 3]) == [11, 2, 3] && mixed([], []) == [])
+  expect(pcm16([1, -1, 40000, -40000, 258]) == Bytes.fromArray([1, 0, 255, 255, 255, 127, 0, 128, 2, 1].map(n => n.toByte())))
+  // An array written in many places since (a tree inside) and one with room to grow.
+  let! grown = some
+  let held = grown
+  grown.set!(500, 7)
+  grown.append!(9)
+  expect(scaled(grown, 2.0).get(500) == 14 && scaled(grown, 2.0).last() == Some(18) && held == some)
+}

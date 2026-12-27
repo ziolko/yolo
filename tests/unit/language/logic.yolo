@@ -1,0 +1,32 @@
+// && and || evaluate the right side only when needed
+import std/test.{expect}
+
+func check(log!: Array<String>, name: String, value: Bool) -> Bool {
+  log.append!(name)
+  value
+}
+
+test "and, or, not" {
+  expect((true && false) == false)
+  expect((true || false) == true)
+  expect(!true == false)
+  expect((1 < 2 && 2 <= 2 && 3 > 2 && 3 >= 3 && 1 != 2 && 2 == 2) == true)
+  expect((!(1 < 2) || 5 % 2 == 1) == true)
+  // && binds tighter than ||
+  expect((false || true && false) == false)
+}
+
+test "the right side runs only when needed" {
+  let! log: Array<String> = []
+  expect((check(log!, "a", false) && check(log!, "b", true)) == false)
+  expect(log == ["a"])
+  log = []
+  expect((check(log!, "c", true) || check(log!, "d", true)) == true)
+  expect(log == ["c"])
+  log = []
+  let chained: Bool = check(log!, "e", true)
+    && check(log!, "f", false)
+    || check(log!, "g", true)
+  expect(chained == true)
+  expect(log == ["e", "f", "g"])
+}

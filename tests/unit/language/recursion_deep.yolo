@@ -1,0 +1,32 @@
+// recursion 10 000 deep must work at every stage
+import std/test.{expect}
+
+func depth(n: Int) -> Int {
+  match n {
+    0 => 0
+    _ => 1 + depth(n - 1)
+  }
+}
+
+enum Chain { End, Link(Int, Chain) }
+
+func build(n: Int) -> Chain {
+  let! acc = Var<Chain>(End)
+  for let i: Int in 0..n { acc.set!(Link(i, acc.get())) }
+  acc.get()
+}
+
+func sum(c: Chain) -> Int {
+  match c {
+    End => 0
+    Link(let x, let rest) => x + sum(rest)
+  }
+}
+
+test "a function calls itself 10000 deep" {
+  expect(depth(10000) == 10000)
+}
+
+test "a chain 10000 long is summed and dropped" {
+  expect(sum(build(10000)) == 49995000)
+}

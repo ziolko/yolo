@@ -1,0 +1,23 @@
+// An import with a list also gives a qualifier: names from the list are written without it,
+// the others with it.
+import lib/text.{shout}
+import lib/geometry
+import std/test.{expect}
+
+// A local variable named like the qualifier takes precedence.
+func local(text: String) -> Int { text.chars().size() }
+
+test "a listed name is used with or without the qualifier" {
+  expect(shout("hey") == "hey!")
+  expect(text.shout("ho") == "ho!")
+}
+
+test "names not in the list are used with the qualifier" {
+  let label: text.Label = text.Label("label", 2)
+  expect(label.render() == "label x2")
+  expect(text.pointLabel(geometry.Point(1, 2)).render() == "point x3")
+}
+
+test "a local named like the qualifier wins" {
+  expect(local("abc") == 3)
+}

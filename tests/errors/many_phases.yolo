@@ -1,0 +1,37 @@
+// One pass reports name, type and form errors at once (M103), in line order.
+// An unknown name does not cause secondary type errors in the places that use it.
+struct Point {
+  x: Int
+  y: Unknown
+}
+
+func area(p: Point, k: Nope) -> Int { p.x * p.y + k }
+
+func first(xs: Array<Int>) -> Int {
+  let a = undefinedName + 1
+  let b: String = 5
+  let c = xs.nope()
+  a + b.size() + c
+}
+
+func second() -> Wrong {
+  let p = Point(1, 2)
+  let q = other(p)
+  let s: Int = "text"
+  print(q.field)
+  p
+}
+
+func third(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> Int {
+  for let i in 0..unknownEnd { print(i) }
+  match a {
+    1 => undefinedTwo
+    _ => "x"
+  }
+}
+
+pub func main() -> Unit {
+  let v: Int = first([1]) + "a"
+  print(area(Point(1, 2), 3))
+  print(third(1, 2, 3, 4, 5, 6, 7))
+}

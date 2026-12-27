@@ -1,0 +1,884 @@
+// SVG pictures: read from text and drawn into an Image at any size.
+//
+//   match svg.read(text) {
+//     Some(let drawing) => drawing.render(40, 40)
+//     None => ...                       // no <svg> in it
+//   }
+//
+// In a view: svg("div.icon", 20.0, 20.0, text) from std/ui/item.
+//
+// Drawn: path, rect, circle, ellipse, line, polyline, polygon, g, use, svg; fill and
+// stroke in one colour (a gradient gives its first colour), fill-rule, opacities,
+// transform, viewBox. Not drawn: text, pictures inside, clipping, masks, filters,
+// patterns, and what a <style> element says.
+import std/html.{Element}
+import std/color
+import std/font.{Point}
+import std/image.{Image, Size}
+import std/math
+import std/uri
+
+// A step of an outline, in the units of the drawing.
+enum Seg {
+  Move(Float, Float)
+  Line(Float, Float)
+  Cubic(Float, Float, Float, Float, Float, Float)   // two points that bend it, and its end
+  Close
+}
+
+// Where a point goes: x' = a x + c y + e, y' = b x + d y + f.
+struct Matrix {
+  a: Float
+  b: Float
+  c: Float
+  d: Float
+  e: Float
+  f: Float
+}
+
+// What a drawing says may be anything, from anyone (M594): a number in it is at most
+// `largest`, a point at most `farthest` pixels away, and what `use` repeats costs at most
+// `patience` in all (work: a unit is about 10 us).
+let largest: Float = 1000000000000.0
+let farthest: Float = 10000000.0
+let patience: Int = 100000
+
+func within(x: Float, most: Float) -> Float { if x == x { math.min(math.max(x, 0.0 - most), most) } else { 0.0 } }
+
+let same: Matrix = Matrix(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+impl Matrix {
+  // First `inner`, then this one.
+  func after(inner: Matrix) -> Matrix {
+    Matrix(
+      self.a * inner.a + self.c * inner.b, self.b * inner.a + self.d * inner.b,
+      self.a * inner.c + self.c * inner.d, self.b * inner.c + self.d * inner.d,
+      self.a * inner.e + self.c * inner.f + self.e, self.b * inner.e + self.d * inner.f + self.f
+    )
+  }
+
+  func at(x: Float, y: Float) -> Point { Point(within(self.a * x + self.c * y + self.e, farthest), within(self.b * x + self.d * y + self.f, farthest), true) }
+
+  // How much longer a length becomes.
+  func growth() -> Float { math.pow(math.abs(self.a * self.d - self.b * self.c), 0.5) }
+}
+
+// How shapes are painted; what a group says holds for what is in it.
+struct Look {
+  fill: Option<Int>             // 0xRRGGBBAA; None: not filled
+  stroke: Option<Int>
+  strokeWidth: Float
+  evenOdd: Bool
+  fillOpacity: Float
+  strokeOpacity: Float
+  opacity: Float                // of the element and all above it
+  color: Int                    // what currentColor means
+  fixed: Bool = false           // vector-effect: non-scaling-stroke: the stroke is as wide on the picture, however the drawing is scaled (not inherited)
+}
+
+// The numbers of a path or a list of points, read one after another.
+struct Numbers {
+  chars: Array<Char>
+  at: Int
+}
+
+func isBlank(c: Char) -> Bool { c == ' ' || c == ',' || c == '\n' || c == '\t' || c == '\r' }
+
+impl Numbers {
+  func skip!() -> Unit {
+    while self.at < self.chars.size() && isBlank(self.chars.get(self.at)) { self.at += 1 }
+  }
+
+  // The next character that is not a blank.
+  func peek!() -> Option<Char> {
+    self.skip!()
+    self.chars.at(self.at)
+  }
+
+  func next!() -> Unit { self.at += 1 }
+
+  func digits!() -> Unit {
+    while self.at < self.chars.size() && self.chars.get(self.at).digitValue() != None { self.at += 1 }
+  }
+
+  // "-1.5", ".5", "1e-3"; two numbers may touch: "1.5.5", "1-2".
+  func number!() -> Option<Float> {
+    self.skip!()
+    let from = self.at
+    if self.chars.at(self.at) == Some('-') || self.chars.at(self.at) == Some('+') { self.at += 1 }
+    self.digits!()
+    if self.chars.at(self.at) == Some('.') {
+      self.at += 1
+      self.digits!()
+    }
+    let exponent = self.chars.at(self.at) == Some('e') || self.chars.at(self.at) == Some('E')
+    let signed = self.chars.at(self.at + 1) == Some('-') || self.chars.at(self.at + 1) == Some('+')
+    if exponent && (self.chars.at(self.at + (if signed { 2 } else { 1 })) ?? ' ').digitValue() != None {
+      self.at += if signed { 2 } else { 1 }
+      self.digits!()
+    }
+    // ".5" and "5." are numbers here.
+    let negative = self.chars.at(from) == Some('-')
+    let signed2 = negative || self.chars.at(from) == Some('+')
+    let digits = String.fromChars(self.chars.slice(if signed2 { from + 1 } else { from }, self.at))
+    let whole = if digits.startsWith(".") { "0${digits}" } else { digits }
+    let value = (if whole.endsWith(".") { "${whole}0" } else { whole.replace(".e", ".0e").replace(".E", ".0E") }).toFloat().map(v => within(v, largest))?
+    Some(if negative { 0.0 - value } else { value })
+  }
+
+  // The 0 or 1 of an arc, which may touch what follows: "011 1".
+  func flag!() -> Option<Float> {
+    match self.peek!() {
+      Some('0') => {
+        self.at += 1
+        Some(0.0)
+      }
+      Some('1') => {
+        self.at += 1
+        Some(1.0)
+      }
+      _ => None
+    }
+  }
+
+  // `count` numbers; for an arc the fourth and fifth are flags.
+  func several!(count: Int, arc: Bool) -> Option<Array<Float>> {
+    let! found: Array<Float> = []
+    let! ok = true
+    for let i in 0..count while ok {
+      match if arc && (i == 3 || i == 4) { self.flag!() } else { self.number!() } {
+        Some(let value) => found.append!(value)
+        None => { ok = false }
+      }
+    }
+    if ok { Some(found) } else { None }
+  }
+
+  func all!() -> Array<Float> {
+    let! found: Array<Float> = []
+    let! going = true
+    while going {
+      match self.number!() {
+        Some(let value) => found.append!(value)
+        None => { going = false }
+      }
+    }
+    found
+  }
+}
+
+func numbersIn(text: String) -> Array<Float> {
+  let! numbers = Numbers(text.chars(), 0)
+  numbers.all!()
+}
+
+// Follows the commands of a path: where the pen is, where the outline began, and the
+// last bending point, which S and T mirror.
+struct Tracer {
+  segs: Array<Seg>
+  x: Float
+  y: Float
+  startX: Float
+  startY: Float
+  bendX: Float
+  bendY: Float
+  bent: Char                    // 'C' after a cubic curve, 'Q' after a quadratic one, ' ' otherwise
+}
+
+func argumentsOf(command: Char) -> Int {
+  match command {
+    'M' | 'L' | 'T' => 2
+    'H' | 'V' => 1
+    'C' => 6
+    'S' | 'Q' => 4
+    'A' => 7
+    _ => 0
+  }
+}
+
+func upper(c: Char) -> Char { if c >= 'a' && c <= 'z' { Char.fromInt(c.toInt() - 32) ?? c } else { c } }
+
+impl Tracer {
+  func line!(x: Float, y: Float) -> Unit {
+    self.segs.append!(Line(x, y))
+    self.x = x
+    self.y = y
+    self.bent = ' '
+  }
+
+  func cubic!(points: Array<Float>) -> Unit {
+    self.segs.append!(Cubic(points.get(0), points.get(1), points.get(2), points.get(3), points.get(4), points.get(5)))
+    self.bendX = points.get(2)
+    self.bendY = points.get(3)
+    self.x = points.get(4)
+    self.y = points.get(5)
+    self.bent = 'C'
+  }
+
+  // A curve with one bending point, as one with two.
+  func quad!(bx: Float, by: Float, x: Float, y: Float) -> Unit {
+    let fromX = self.x
+    let fromY = self.y
+    self.cubic!([fromX + (bx - fromX) * 2.0 / 3.0, fromY + (by - fromY) * 2.0 / 3.0, x + (bx - x) * 2.0 / 3.0, y + (by - y) * 2.0 / 3.0, x, y])
+    self.bendX = bx
+    self.bendY = by
+    self.bent = 'Q'
+  }
+
+  // The bending point S and T take: the last one mirrored in the pen.
+  func mirrored(kind: Char) -> Point {
+    if self.bent == kind { Point(2.0 * self.x - self.bendX, 2.0 * self.y - self.bendY, true) } else { Point(self.x, self.y, true) }
+  }
+
+  // A part of an ellipse from the pen to (x, y): radii, how far the ellipse is
+  // turned (degrees), whether the long way round, whether clockwise.
+  func arc!(given: Array<Float>) -> Unit {
+    let toX = given.get(5)
+    let toY = given.get(6)
+    let turn = given.get(2) * math.pi / 180.0
+    let cos = math.cos(turn)
+    let sin = math.sin(turn)
+    // The pen as seen from the middle between both ends, with the ellipse upright.
+    let halfX = (self.x - toX) / 2.0
+    let halfY = (self.y - toY) / 2.0
+    let px = cos * halfX + sin * halfY
+    let py = cos * halfY - sin * halfX
+    // Radii too small to reach are made large enough.
+    let reach = math.pow(px * px / (given.get(0) * given.get(0)) + py * py / (given.get(1) * given.get(1)), 0.5)
+    let rx = math.abs(given.get(0)) * math.max(reach, 1.0)
+    let ry = math.abs(given.get(1)) * math.max(reach, 1.0)
+    // An arc to where the pen is has no one circle: nothing is drawn.
+    if rx == 0.0 || ry == 0.0 || !math.isFinite(reach) || reach == 0.0 {
+      self.line!(toX, toY)
+    } else {
+      let above = rx * rx * ry * ry - rx * rx * py * py - ry * ry * px * px
+      let below = rx * rx * py * py + ry * ry * px * px
+      let side = if (given.get(3) != 0.0) == (given.get(4) != 0.0) { -1.0 } else { 1.0 }
+      let far = side * math.pow(math.max(above, 0.0) / below, 0.5)
+      let cx = far * rx * py / ry
+      let cy = 0.0 - far * ry * px / rx
+      let middle = Point(cos * cx - sin * cy + (self.x + toX) / 2.0, sin * cx + cos * cy + (self.y + toY) / 2.0, true)
+      let from = math.atan2((py - cy) / ry, (px - cx) / rx)
+      let to = math.atan2((0.0 - py - cy) / ry, (0.0 - px - cx) / rx)
+      let around = 2.0 * math.pi
+      let swept = if given.get(4) != 0.0 {
+        if to < from { to - from + around } else { to - from }
+      } else {
+        if to > from { to - from - around } else { to - from }
+      }
+      self.sweep!(Matrix(cos * rx, sin * rx, 0.0 - sin * ry, cos * ry, middle.x, middle.y), from, swept)
+      self.x = toX
+      self.y = toY
+      self.bent = ' '
+    }
+  }
+
+  // An arc of the circle of radius 1 that `shape` makes the ellipse, from the angle
+  // `from` on by `swept`: in pieces of a quarter turn at most.
+  func sweep!(shape: Matrix, from: Float, swept: Float) -> Unit {
+    let pieces = math.ceil(math.abs(swept) / (math.pi / 2.0) - 0.0001).toInt().clamp(1, 4)
+    let step = swept / pieces.toFloat()
+    let handle = 4.0 / 3.0 * math.tan(step / 4.0)
+    for let i in 0..pieces {
+      let a = from + step * i.toFloat()
+      let b = a + step
+      let first = shape.at(math.cos(a) - handle * math.sin(a), math.sin(a) + handle * math.cos(a))
+      let second = shape.at(math.cos(b) + handle * math.sin(b), math.sin(b) - handle * math.cos(b))
+      let end = shape.at(math.cos(b), math.sin(b))
+      self.segs.append!(Cubic(first.x, first.y, second.x, second.y, end.x, end.y))
+    }
+  }
+
+  func close!() -> Unit {
+    self.segs.append!(Close)
+    self.x = self.startX
+    self.y = self.startY
+    self.bent = ' '
+  }
+
+  // One command with its numbers, already counted from the drawing's corner.
+  func step!(command: Char, n: Array<Float>) -> Unit {
+    match command {
+      'M' => {
+        self.segs.append!(Move(n.get(0), n.get(1)))
+        self.x = n.get(0)
+        self.y = n.get(1)
+        self.startX = self.x
+        self.startY = self.y
+        self.bent = ' '
+      }
+      'L' => self.line!(n.get(0), n.get(1))
+      'H' => self.line!(n.get(0), self.y)
+      'V' => self.line!(self.x, n.get(0))
+      'C' => self.cubic!(n)
+      'S' => {
+        let bend = self.mirrored('C')
+        self.cubic!([bend.x, bend.y].concat(n))
+      }
+      'Q' => self.quad!(n.get(0), n.get(1), n.get(2), n.get(3))
+      'T' => {
+        let bend = self.mirrored('Q')
+        self.quad!(bend.x, bend.y, n.get(0), n.get(1))
+      }
+      'A' => self.arc!(n)
+      _ => {}
+    }
+  }
+
+  // The numbers of a command written from the pen (lower-case), as from the corner.
+  func fromCorner(command: Char, n: Array<Float>) -> Array<Float> {
+    match command {
+      'H' => [n.get(0) + self.x]
+      'V' => [n.get(0) + self.y]
+      'A' => [n.get(0), n.get(1), n.get(2), n.get(3), n.get(4), n.get(5) + self.x, n.get(6) + self.y]
+      _ => n.enumerate().map(one => one.item + (if one.index % 2 == 0 { self.x } else { self.y }))
+    }
+  }
+}
+
+// The steps of a path's `d`. What follows a mistake is left out, as browsers do.
+func segments(d: String) -> Array<Seg> {
+  let! numbers = Numbers(d.chars(), 0)
+  let! tracer = Tracer([], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ' ')
+  let! command = ' '
+  let! going = true
+  while going {
+    match numbers.peek!() {
+      None => { going = false }
+      Some(let c) when (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') => {
+        command = c
+        numbers.next!()
+        if upper(c) == 'Z' { tracer.close!() }
+        going = upper(c) == 'Z' || argumentsOf(upper(c)) > 0
+      }
+      // Numbers without a letter repeat the command; after a move they are lines.
+      Some(_) => { going = argumentsOf(upper(command)) > 0 }
+    }
+    if going && upper(command) != 'Z' {
+      match numbers.several!(argumentsOf(upper(command)), upper(command) == 'A') {
+        Some(let given) => {
+          tracer.step!(upper(command), if command >= 'a' { tracer.fromCorner(upper(command), given) } else { given })
+          command = match command {
+            'M' => 'L'
+            'm' => 'l'
+            let other => other
+          }
+        }
+        None => { going = false }
+      }
+    }
+  }
+  tracer.segs
+}
+
+func ellipse(cx: Float, cy: Float, rx: Float, ry: Float) -> Array<Seg> {
+  let! tracer = Tracer([Move(cx + rx, cy)], cx + rx, cy, cx + rx, cy, 0.0, 0.0, ' ')
+  tracer.sweep!(Matrix(rx, 0.0, 0.0, ry, cx, cy), 0.0, 2.0 * math.pi)
+  tracer.close!()
+  tracer.segs
+}
+
+// A rectangle, its corners rounded by rx and ry.
+func rectangle(x: Float, y: Float, width: Float, height: Float, radii: Point) -> Array<Seg> {
+  let rx = math.min(radii.x, width / 2.0)
+  let ry = math.min(radii.y, height / 2.0)
+  if rx <= 0.0 || ry <= 0.0 {
+    [Move(x, y), Line(x + width, y), Line(x + width, y + height), Line(x, y + height), Close]
+  } else {
+    segments("M${x + rx} ${y} H${x + width - rx} A${rx} ${ry} 0 0 1 ${x + width} ${y + ry} V${y + height - ry} A${rx} ${ry} 0 0 1 ${x + width - rx} ${y + height} H${x + rx} A${rx} ${ry} 0 0 1 ${x} ${y + height - ry} V${y + ry} A${rx} ${ry} 0 0 1 ${x + rx} ${y} Z")
+  }
+}
+
+// --- Attributes ---
+
+// What an element says about a property: in its style attribute, else as an attribute.
+func said(element: Element, name: String) -> Option<String> {
+  let inStyle = (element.attr("style") ?? "").split(";").filterMap(part => match part.splitOnce(":") {
+    Some(Split(let key, let value)) when key.trim().lower() == name => Some(value.trim())
+    _ => None
+  }).last()
+  match inStyle {
+    Some(let found) => Some(found)
+    None => element.attr(name).map(value => value.trim())
+  }
+}
+
+// A length in the drawing's units: "20", "20px", "1.5em"; None for a part of something ("50%").
+func lengthOf(text: String) -> Option<Float> {
+  let! numbers = Numbers(text.chars(), 0)
+  let value = numbers.number!()?
+  match String.fromChars(numbers.chars.slice(numbers.at, numbers.chars.size())).trim().lower() {
+    "" | "px" => Some(value)
+    "em" | "rem" => Some(value * 16.0)
+    "pt" => Some(value * 4.0 / 3.0)
+    "mm" => Some(value * 96.0 / 25.4)
+    "cm" => Some(value * 96.0 / 2.54)
+    "in" => Some(value * 96.0)
+    _ => None
+  }
+}
+
+func number(element: Element, name: String) -> Float { element.attr(name).map(text => lengthOf(text.trim())).flat() ?? 0.0 }
+
+// A part of the whole: "0.5" or "50%".
+func partOf(text: String) -> Option<Float> {
+  let value = numbersIn(text).at(0)?
+  Some(math.min(math.max(if text.trim().endsWith("%") { value / 100.0 } else { value }, 0.0), 1.0))
+}
+
+// "translate(10 20) scale(2)": the first written is the outermost.
+func transformOf(text: String) -> Matrix {
+  let! matrix = same
+  for let part in text.split(")") {
+    if part.splitOnce("(") == Some(Split(let name, let inside)) {
+      let n = numbersIn(inside)
+      let radians = (n.at(0) ?? 0.0) * math.pi / 180.0
+      let one = match name.replace(",", " ").trim().lower(), n.size() {
+        "matrix", 6 => Matrix(n.get(0), n.get(1), n.get(2), n.get(3), n.get(4), n.get(5))
+        "translate", 1 | "translate", 2 => Matrix(1.0, 0.0, 0.0, 1.0, n.get(0), n.at(1) ?? 0.0)
+        "scale", 1 | "scale", 2 => Matrix(n.get(0), 0.0, 0.0, n.at(1) ?? n.get(0), 0.0, 0.0)
+        "rotate", 1 => Matrix(math.cos(radians), math.sin(radians), 0.0 - math.sin(radians), math.cos(radians), 0.0, 0.0)
+        // Around a point: there, turned, and back.
+        "rotate", 3 => Matrix(1.0, 0.0, 0.0, 1.0, n.get(1), n.get(2)).after(Matrix(math.cos(radians), math.sin(radians), 0.0 - math.sin(radians), math.cos(radians), 0.0, 0.0)).after(Matrix(1.0, 0.0, 0.0, 1.0, 0.0 - n.get(1), 0.0 - n.get(2)))
+        "skewx", 1 => Matrix(1.0, 0.0, math.tan(radians), 1.0, 0.0, 0.0)
+        "skewy", 1 => Matrix(1.0, math.tan(radians), 0.0, 1.0, 0.0, 0.0)
+        _, _ => same
+      }
+      matrix = matrix.after(one)
+    }
+  }
+  matrix
+}
+
+// The elements of a drawing that have a name, for use and for gradients.
+func named!(element: Element, names!: Map<String, Element>) -> Unit {
+  if element.attr("id") == Some(let id) { names.set!(id, element) }
+  for let child in element.elements() { named!(child, names!) }
+}
+
+// The element "#name" or "url(#name)" points at.
+func pointed(text: String, names: Map<String, Element>) -> Option<Element> {
+  let from = text.splitOnce("#")?.after
+  names.find(from.replace(")", "").replace("\"", "").replace("'", "").trim())
+}
+
+// A colour: None for "none". A gradient gives the colour it starts with.
+func paintOf(text: String, look: Look, names: Map<String, Element>) -> Option<Int> {
+  match text.lower() {
+    "none" | "transparent" => None
+    "currentcolor" => Some(look.color)
+    let plain when plain.startsWith("url(") => {
+      let stop = pointed(text, names)?.findAll("stop").at(0)?
+      // A stop is a plain colour: a gradient in it could lead back here.
+      let own = said(stop, "stop-color") ?? "black"
+      let colour = if own.lower().startsWith("url(") { None } else { paintOf(own, look, names) }?
+      Some(faded(colour, said(stop, "stop-opacity").map(partOf).flat() ?? 1.0))
+    }
+    _ => color.parse(text)
+  }
+}
+
+func faded(colour: Int, part: Float) -> Int { (colour & 0xFFFFFF00) | math.round((colour & 255).toFloat() * part).toInt().clamp(0, 255) }
+
+// How an element is painted, given how what it is in is.
+func lookOf(element: Element, above: Look, names: Map<String, Element>) -> Look {
+  let color = said(element, "color").map(text => paintOf(text, above, names)).flat() ?? above.color
+  let own = Look(...above, color: color)
+  Look(
+    fill: match said(element, "fill") {
+      Some(let text) => paintOf(text, own, names)
+      None => above.fill
+    },
+    stroke: match said(element, "stroke") {
+      Some(let text) => paintOf(text, own, names)
+      None => above.stroke
+    },
+    strokeWidth: said(element, "stroke-width").map(lengthOf).flat() ?? above.strokeWidth,
+    evenOdd: match said(element, "fill-rule") {
+      Some(let rule) => rule.lower() == "evenodd"
+      None => above.evenOdd
+    },
+    fillOpacity: said(element, "fill-opacity").map(partOf).flat() ?? above.fillOpacity,
+    strokeOpacity: said(element, "stroke-opacity").map(partOf).flat() ?? above.strokeOpacity,
+    opacity: above.opacity * (said(element, "opacity").map(partOf).flat() ?? 1.0),
+    color: color,
+    fixed: said(element, "vector-effect") == Some("non-scaling-stroke")
+  )
+}
+
+// --- Drawing ---
+
+// An outline in pixels.
+struct Outline {
+  points: Array<Point>
+  closed: Bool
+}
+
+// The outlines of a shape in pixels: curves as straight pieces, more of them the
+// longer the curve is on the picture.
+func outlinesOf(segs: Array<Seg>, matrix: Matrix) -> Array<Outline> {
+  let! outlines: Array<Outline> = []
+  let! points: Array<Point> = []
+  let! closed = false
+  for let seg in segs.append(Move(0.0, 0.0)) {
+    match seg {
+      Move(let x, let y) => {
+        if points.size() > 1 { outlines.append!(Outline(points, closed)) }
+        points = [matrix.at(x, y)]
+        closed = false
+      }
+      Line(let x, let y) => points.append!(matrix.at(x, y))
+      Cubic(let ax, let ay, let bx, let by, let x, let y) => {
+        let from = points.last() ?? matrix.at(0.0, 0.0)
+        points = points.concat(curved(from, matrix.at(ax, ay), matrix.at(bx, by), matrix.at(x, y)))
+      }
+      Close => {
+        closed = true
+        // What follows without a move starts where this outline began.
+        if points.size() > 1 { outlines.append!(Outline(points, true)) }
+        points = points.slice(0, points.size().min(1))
+        closed = false
+      }
+    }
+  }
+  outlines
+}
+
+func curved(from: Point, a: Point, b: Point, to: Point) -> Array<Point> {
+  let long = math.hypot(a.x - from.x, a.y - from.y) + math.hypot(b.x - a.x, b.y - a.y) + math.hypot(to.x - b.x, to.y - b.y)
+  let pieces = (2 + (long / 3.0).toInt()).clamp(2, 48)
+  let! points: Array<Point> = []
+  for let i in 1..pieces + 1 {
+    let t = i.toFloat() / pieces.toFloat()
+    let u = 1.0 - t
+    points.append!(Point(
+      u * u * u * from.x + 3.0 * u * u * t * a.x + 3.0 * u * t * t * b.x + t * t * t * to.x,
+      u * u * u * from.y + 3.0 * u * u * t * a.y + 3.0 * u * t * t * b.y + t * t * t * to.y, true
+    ))
+  }
+  points
+}
+
+// A line of some width along the outlines, as shapes to fill: a band for every
+// piece and a disc where two meet. All run the same way round, so that together
+// they fill as one.
+func stroked(outlines: Array<Outline>, width: Float) -> Array<Array<Point>> {
+  let half = math.max(within(width, farthest), 0.1) / 2.0
+  let! shapes: Array<Array<Point>> = []
+  for let outline in outlines {
+    let points = if outline.closed { outline.points.append(outline.points.get(0)) } else { outline.points }
+    for let i in 1..points.size() {
+      let from = points.get(i - 1)
+      let to = points.get(i)
+      let long = math.hypot(to.x - from.x, to.y - from.y)
+      if long > 0.0 {
+        let nx = 0.0 - (to.y - from.y) / long * half
+        let ny = (to.x - from.x) / long * half
+        shapes.append!([Point(from.x + nx, from.y + ny, true), Point(to.x + nx, to.y + ny, true), Point(to.x - nx, to.y - ny, true), Point(from.x - nx, from.y - ny, true)])
+      }
+      // An open outline's ends are cut straight.
+      if half > 0.4 && (outline.closed || i < points.size() - 1) { shapes.append!(disc(to, half)) }
+    }
+  }
+  shapes
+}
+
+func disc(middle: Point, radius: Float) -> Array<Point> {
+  let corners = (8 + (radius * 2.0).toInt()).clamp(8, 160)
+  let! points: Array<Point> = []
+  for let i in 0..corners {
+    let angle = 0.0 - 2.0 * math.pi * i.toFloat() / corners.toFloat()
+    points.append!(Point(middle.x + radius * math.cos(angle), middle.y + radius * math.sin(angle), true))
+  }
+  points
+}
+
+// The picture while it is drawn.
+struct Sheet {
+  width: Int
+  height: Int
+  pixels: Array<Int>
+  names: Map<String, Element>
+  left: Int = patience          // for what use repeats
+  view: Array<Float> = []       // the viewport in user units, width and height: what lengths in percent are of
+}
+
+// Which side of the viewport a length in percent is of.
+enum Axis {
+  Across                        // x, width
+  Down                          // y, height
+  Slant                         // r and the like: the diagonal over the square root of 2
+}
+
+impl Sheet {
+  // An attribute's length in user units; in percent, of the viewport's side.
+  func length(element: Element, name: String, axis: Axis) -> Float {
+    let text = (element.attr(name) ?? "").trim()
+    match text.endsWith("%"), self.view {
+      true, [let wide, let high] => {
+        let part = (numbersIn(text).at(0) ?? 0.0) / 100.0
+        part * match axis {
+          Across => wide
+          Down => high
+          Slant => math.hypot(wide, high) / math.pow(2.0, 0.5)
+        }
+      }
+      _, _ => number(element, name)
+    }
+  }
+
+  // Shapes in one colour over what is there, only where they are.
+  func paint!(shapes: Array<Array<Point>>, colour: Int, evenOdd: Bool) -> Unit {
+    let all = shapes.flatMap(shape => shape)
+    let left = math.floor(all.map(p => p.x).min() ?? 0.0).toInt().clamp(0, self.width)
+    let top = math.floor(all.map(p => p.y).min() ?? 0.0).toInt().clamp(0, self.height)
+    let right = math.ceil(all.map(p => p.x).max() ?? 0.0).toInt().clamp(0, self.width)
+    let bottom = math.ceil(all.map(p => p.y).max() ?? 0.0).toInt().clamp(0, self.height)
+    if (colour & 255) > 0 && right > left && bottom > top {
+      let moved = shapes.map(shape => shape.map(p => Point(p.x - left.toFloat(), p.y - top.toFloat(), true)))
+      let cover = font.fill(moved, right - left, bottom - top, evenOdd: evenOdd)
+      for let y in 0..bottom - top {
+        for let x in 0..right - left {
+          let part = cover.get(y * (right - left) + x) * (colour & 255)
+          if part > 0 { self.dot!((top + y) * self.width + left + x, colour, part) }
+        }
+      }
+    }
+  }
+
+  // A colour over a pixel; `part` of 255 * 255 is how much of it.
+  func dot!(at: Int, colour: Int, part: Int) -> Unit {
+    let under = self.pixels.get(at)
+    let over = part / 255
+    let below = (under & 255) * (255 - over) / 255
+    let alpha = over + below
+    if alpha > 0 {
+      let mix: (Int) -> Int = shift => (((colour >> shift) & 255) * over + ((under >> shift) & 255) * below) / alpha
+      self.pixels.set!(at, (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | alpha.min(255))
+    }
+  }
+
+  func shape!(segs: Array<Seg>, look: Look, matrix: Matrix) -> Unit {
+    let outlines = outlinesOf(segs, matrix)
+    if look.fill == Some(let colour) { self.paint!(outlines.map(outline => outline.points), faded(colour, look.fillOpacity * look.opacity), look.evenOdd) }
+    if look.stroke == Some(let colour) && look.strokeWidth > 0.0 {
+      self.paint!(stroked(outlines, if look.fixed { look.strokeWidth } else { look.strokeWidth * matrix.growth() }), faded(colour, look.strokeOpacity * look.opacity), false)
+    }
+  }
+
+  // An element and what is in it. `depth` ends what points at itself. `again`: it is drawn
+  // by a use, and there may be ten uses of ten uses: that ends when patience does.
+  func element!(element: Element, above: Look, outer: Matrix, depth: Int, again: Bool = false) -> Unit {
+    if again {
+      self.left -= 1 + element.attrs.map(a => a.value.utf8().size() / 8).sum()
+      if self.left < 0 { return }
+    }
+    let look = lookOf(element, above, self.names)
+    let matrix = outer.after(transformOf(element.attr("transform") ?? ""))
+    let points = numbersIn(element.attr("points") ?? "")
+    let corners = points.enumerate().filter(one => one.index % 2 == 1).map(one => if one.index == 1 { Move(points.get(0), one.item) } else { Line(points.get(one.index - 1), one.item) })
+    let hidden = said(element, "display") == Some("none") || said(element, "visibility") == Some("hidden") || depth > 12
+    match element.tag {
+      _ when hidden => {}
+      "g" | "svg" | "a" | "switch" => {
+        for let child in element.elements() { self.element!(child, look, matrix, depth + 1, again: again) }
+      }
+      "path" => self.shape!(segments(element.attr("d") ?? ""), look, matrix)
+      "rect" => {
+        let rx = element.attr("rx").map(lengthOf).flat()
+        let ry = element.attr("ry").map(lengthOf).flat()
+        self.shape!(rectangle(self.length(element, "x", Across), self.length(element, "y", Down), self.length(element, "width", Across), self.length(element, "height", Down), Point(rx ?? ry ?? 0.0, ry ?? rx ?? 0.0, true)), look, matrix)
+      }
+      "circle" => self.shape!(ellipse(self.length(element, "cx", Across), self.length(element, "cy", Down), self.length(element, "r", Slant), self.length(element, "r", Slant)), look, matrix)
+      "ellipse" => self.shape!(ellipse(self.length(element, "cx", Across), self.length(element, "cy", Down), self.length(element, "rx", Across), self.length(element, "ry", Down)), look, matrix)
+      "line" => self.shape!([Move(self.length(element, "x1", Across), self.length(element, "y1", Down)), Line(self.length(element, "x2", Across), self.length(element, "y2", Down))], look, matrix)
+      "polyline" => self.shape!(corners, look, matrix)
+      "polygon" => self.shape!(corners.append(Close), look, matrix)
+      "use" => {
+        let moved = matrix.after(Matrix(1.0, 0.0, 0.0, 1.0, number(element, "x"), number(element, "y")))
+        // A symbol is drawn only where it is used.
+        match pointed(element.attr("href") ?? element.attr("xlink:href") ?? "", self.names) {
+          Some(let target) when target.tag == "symbol" => {
+            for let child in target.elements() { self.element!(child, lookOf(target, look, self.names), moved, depth + 1, again: true) }
+          }
+          Some(let target) => self.element!(target, look, moved, depth + 1, again: true)
+          None => {}
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+// An SVG picture as read.
+pub struct Drawing {
+  pub root: Element                 // <svg>
+  pub width: Float                  // the size it asks for, in pixels
+  pub height: Float
+  pub view: Array<Float>            // viewBox: left, top, width, height; empty when it has none
+}
+
+// The drawing in a text; None when there is no <svg> in it.
+pub func read(text: String) -> Option<Drawing> { Some(drawingOf(html.parse(text).root.findAll("svg").at(0)?)) }
+
+// The drawing an <svg> element is. An element of a page may have its viewBox as
+// written; one read from text has it in lower case.
+pub func drawingOf(root: Element) -> Drawing {
+  let box = numbersIn(root.attr("viewbox") ?? root.attr("viewBox") ?? "")
+  let view = if box.size() == 4 && box.get(2) > 0.0 && box.get(3) > 0.0 { box } else { [] }
+  let width = root.attr("width").map(lengthOf).flat()
+  let height = root.attr("height").map(lengthOf).flat()
+  // One side given: the other keeps the shape of the viewBox. Without a viewBox
+  // there is no shape to keep: 300 wide and 150 high unless it says.
+  let shape = if view.size() == 4 { view.get(3) / view.get(2) } else { 0.5 }
+  let wide = match width, view.size() == 4 {
+    Some(let given), _ => given
+    None, true => height.map(high => high / shape) ?? view.get(2)
+    None, false => 300.0
+  }
+  let high = match height, view.size() == 4 {
+    Some(let given), _ => given
+    None, true => wide * shape
+    None, false => 150.0
+  }
+  Drawing(root, within(wide, largest), within(high, largest), view)
+}
+
+// An element as text again: what a drawing inside a page is kept as.
+func markup(element: Element) -> String {
+  let attrs = element.attrs.map(a => " ${a.name}=\"${html.escape(a.value)}\"").join("")
+  let inside = element.children.map(child => match child {
+    html.ElementNode(let inner) => markup(inner)
+    html.TextNode(let text) => html.escape(text)
+    html.CommentNode(_) => ""
+  }).join("")
+  "<${element.tag}${attrs}>${inside}</${element.tag}>"
+}
+
+// The address of a drawing written in a page: its text after "svg:". What it uses
+// from other drawings of the page (`page`: their elements by id), as an icon drawn by
+// <use href="#id"> from a sprite of symbols, goes into it in a <defs>, with what
+// that uses in turn; at most 64 elements.
+pub func addressOf(element: Element, page: Map<String, Element> = mapOf([])) -> String {
+  let! own: Map<String, Element> = mapOf([])
+  named!(element, own!)
+  let! wanted: Array<String> = []
+  usedIds!(element, wanted!)
+  let! taken: Array<Element> = []
+  let! at = 0
+  while at < wanted.size() && taken.size() < 64 {
+    let id = wanted.get(at)
+    match own.find(id), page.find(id) {
+      None, Some(let found) => {
+        named!(found, own!)
+        taken.append!(found)
+        usedIds!(found, wanted!)
+      }
+      _, _ => {}
+    }
+    at += 1
+  }
+  let whole = if taken.size() == 0 { element } else { Element(element.tag, element.attrs, element.children.append(html.ElementNode(Element("defs", [], taken.map(one => html.ElementNode(one)))))) }
+  "svg:${markup(whole)}"
+}
+
+// Whether a drawing uses other elements of the page by id: its address then
+// depends on them, not on it alone.
+pub func usesOthers(element: Element) -> Bool {
+  let! ids: Array<String> = []
+  usedIds!(element, ids!)
+  ids.size() > 0
+}
+
+// The ids a drawing's <use> elements point to in the same page ("#id").
+func usedIds!(element: Element, ids!: Array<String>) -> Unit {
+  if element.tag == "use" {
+    match element.attr("href") ?? element.attr("xlink:href") {
+      Some(let href) when href.stripPrefix("#") == Some(let id) => ids.append!(id)
+      _ => {}
+    }
+  }
+  for let child in element.elements() { usedIds!(child, ids!) }
+}
+
+// The elements with an id in the drawings of a page, which a drawing may use.
+pub func drawingIds(root: Element) -> Map<String, Element> {
+  let! ids: Map<String, Element> = mapOf([])
+  inDrawings!(root, ids!)
+  ids
+}
+
+func inDrawings!(element: Element, ids!: Map<String, Element>) -> Unit {
+  if element.tag == "svg" {
+    named!(element, ids!)
+  } else {
+    for let child in element.elements() { inDrawings!(child, ids!) }
+  }
+}
+
+// The text of a drawing that is in its address itself: "svg:..." or a data: address
+// of an SVG picture (as text; base64 is not read). None for any other address.
+pub func textAt(address: String) -> Option<String> {
+  match {
+    when address.stripPrefix("svg:") == Some(let rest) => Some(rest)
+    when address.startsWith("data:image/svg+xml") => {
+      let parts = address.splitOnce(",")?
+      if parts.before.lower().contains(";base64") { None } else { Some(uri.percentDecodeLoose(parts.after)) }
+    }
+    _ => None
+  }
+}
+
+// Whether the bytes look like an SVG picture.
+pub func isSvg(data: Bytes) -> Bool {
+  let start = utf8Decode(data.slice(0, data.size().min(1024))) ?? ""
+  start.contains("<svg") || (start.trim().startsWith("<?xml") && !start.contains("<html"))
+}
+
+impl Drawing {
+  pub func size() -> Size { Size(math.ceil(self.width).toInt().clamp(1, 4096), math.ceil(self.height).toInt().clamp(1, 4096)) }
+
+  // Whether the drawing says which part of it is seen (a viewBox).
+  pub func framed() -> Bool { self.view.size() == 4 }
+
+  // Whether the drawing has a shape to keep: a viewBox, or both its sides given.
+  pub func shaped() -> Bool {
+    self.view.size() == 4 || (self.root.attr("width").map(lengthOf).flat() != None && self.root.attr("height").map(lengthOf).flat() != None)
+  }
+
+  // The drawing as a picture `width` by `height`: the viewBox fills it, keeping its
+  // shape and standing in the middle (stretched when the drawing says so).
+  // `plain`: a drawing without a viewBox is as large as it is written, from the
+  // picture's corner, whatever size it says (as one written in a page is).
+  // A drawing that is a document of its own is filled with its root's background
+  // first; one in a page leaves that to the page.
+  pub func render(width: Int, height: Int, color: Int = 0x000000FF, plain: Bool = false, document: Bool = false) -> Image {
+    let wide = width.clamp(1, 4096)
+    let high = height.clamp(1, 4096)
+    // Without a shape to keep it is drawn as large as it is written.
+    let box = match self.view.size() == 4, self.shaped() && !plain {
+      true, _ => self.view
+      false, true => [0.0, 0.0, self.width, self.height]
+      false, false => [0.0, 0.0, wide.toFloat(), high.toFloat()]
+    }
+    let sx = wide.toFloat() / box.get(2)
+    let sy = high.toFloat() / box.get(3)
+    let stretched = (self.root.attr("preserveaspectratio") ?? "").trim().lower() == "none"
+    let scaleX = if stretched { sx } else { math.min(sx, sy) }
+    let scaleY = if stretched { sy } else { math.min(sx, sy) }
+    let matrix = Matrix(scaleX, 0.0, 0.0, scaleY, (wide.toFloat() - box.get(2) * scaleX) / 2.0 - box.get(0) * scaleX, (high.toFloat() - box.get(3) * scaleY) / 2.0 - box.get(1) * scaleY)
+    let! names: Map<String, Element> = mapOf([])
+    named!(self.root, names!)
+    let look = Look(Some(0x000000FF), None, 1.0, false, 1.0, 1.0, 1.0, color)
+    let back = if document { (said(self.root, "background-color") ?? said(self.root, "background")).map(text => paintOf(text, look, names)).flat() ?? 0 } else { 0 }
+    let! sheet = Sheet(...Sheet(wide, high, Array.filled(wide * high, back), names), view: [box.get(2), box.get(3)])
+    for let child in self.root.elements() { sheet.element!(child, lookOf(self.root, look, names), matrix, 0) }
+    Image(wide, high, sheet.pixels)
+  }
+
+  // A colour seen through the drawing: where the drawing is, as much as it covers.
+  pub func stencil(width: Int, height: Int, colour: Int) -> Image {
+    let drawn = self.render(width, height)
+    Image(drawn.width, drawn.height, drawn.pixels.map(pixel => (colour & 0xFFFFFF00) | ((pixel & 255) * (colour & 255) / 255)))
+  }
+}

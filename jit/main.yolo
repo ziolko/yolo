@@ -1,0 +1,188 @@
+// jit check FILE.yolo [--root DIR]: only checks a tool, as `compiler check --tool` does, so that
+// YOLO.app needs no compiler beside it (M584).
+// jit FILE.yolo [--root DIR] [--std DIR] [--time] [--tool] [--cache DIR] [-- ARGS]: compiles a program with the
+// compiler's own front end, lowering and emit, turns emit's LLVM IR into arm64 code in
+// memory (jit/arm64) and hands the process over to it (M476). No LLVM, no clang, no
+// files written: what a program built by `compiler build` does, it does here.
+//
+// The process must have a runtime built with LANG_MANY (see jit/README.md).
+import std/env
+import std/time
+import std/fs
+import std/task.{Pool}
+import std/sha.{Sha256, digest}
+import std/jit
+import std/process
+import compiler/front.{gather, check}
+import compiler/tool.{toolImports}
+import compiler/views.{viewWarnings}
+import compiler/main.{compile}
+import compiler/diagnostic.{Diagnostic}
+import jit/ll/parse.{parsePart}
+import jit/ll/ir.{Part}
+import jit/link.{link, Keeping}
+import jit/cache.{idOf}
+import compiler/kept.{derived}
+
+struct Setup {
+  file: String
+  root: Option<String>
+  std: String
+  timing: Bool
+  cache: String = ""            // the directory the machine code is kept in (jit/cache); "" for none
+  tool: Bool = false            // the tool profile (compiler/tool)
+  checking: Bool = false        // only check it
+  args: Array<String> = []      // the program's, after --
+}
+
+func setupOf(args: Array<String>) -> Result<Setup, String> {
+  // The repository the binary lies in (build/jit/jit): its std, as the compiler finds it.
+  let exe = env.executable()
+  // In YOLO.app it is among the resources.
+  let home = exe.stripSuffix("/build/jit/jit") ?? exe.stripSuffix("/MacOS/jit").map(c => "${c}/Resources") ?? (exe.splitOnceLast("/").map(s => s.before) ?? ".")
+  let! setup = Setup("", None, "${home}/std", false)
+  let! at = 0
+  if args.at(0) == Some("check") {
+    setup = Setup(...setup, checking: true, tool: true)
+    at = 1
+  }
+  while at < args.size() {
+    let one = args.get(at)
+    match one {
+      "--root" => {
+        setup = Setup(...setup, root: Some(args.at(at + 1) ?? ""))
+        at += 1
+      }
+      "--std" => {
+        setup = Setup(...setup, std: args.at(at + 1) ?? "")
+        at += 1
+      }
+      "--cache" => {
+        setup = Setup(...setup, cache: args.at(at + 1) ?? "")
+        at += 1
+      }
+      "--time" => {
+        setup = Setup(...setup, timing: true)
+      }
+      "--tool" => {
+        setup = Setup(...setup, tool: true)
+      }
+      "--" => {
+        setup = Setup(...setup, args: args.slice(at + 1, args.size()))
+        at = args.size()
+      }
+      _ => {
+        setup = Setup(...setup, file: one)
+      }
+    }
+    at += 1
+  }
+  ensure(setup.file.endsWith(".yolo"), "usage: jit FILE.yolo [--root DIR] [--std DIR] [--time] [--tool] [--cache DIR] [-- ARGS]")?
+  Ok(setup)
+}
+
+// The source directory and the entry module, as compiler build takes them.
+func entryOf(file: String, root: Option<String>) -> Result<Split, String> {
+  let stem = file.stripSuffix(".yolo") ?? file
+  match root {
+    None => match stem.splitOnceLast("/") {
+      Some(let s) => Ok(s)
+      None => Ok(Split(".", stem))
+    }
+    Some(let dir) when (dir.stripSuffix("/") ?? dir) == "." => Ok(Split(".", stem.stripPrefix("./") ?? stem))
+    Some(let dir) => {
+      let inside = stem.stripPrefix("${dir.stripSuffix("/") ?? dir}/")
+      inside.map(entry => Split(dir, entry)).okOr("file ${file} does not lie in the directory ${dir} given in --root")
+    }
+  }
+}
+
+func shown(d: Diagnostic) -> String { "${d.code} ${d.file}:${d.line}:${d.column} ${d.message}" }
+
+// Reads some parts' text, on a thread of its own.
+struct Reader {}
+
+impl Reader {
+  func run(texts: Array<Bytes>, hashed: Bool) -> Result<Array<Part>, String> {
+    let! out: Array<Part> = []
+    for let text in texts {
+      let source = utf8Decode(text).okOr("emit wrote text that is not UTF-8")?
+      out.append!(parsePart(source, hashed: hashed)?)
+    }
+    Ok(out)
+  }
+}
+
+// The parts read at once, by one reader for each core, each taking every n-th part.
+async func readAll(texts: Array<Bytes>, hashed: Bool, threads: Pool) -> Result<Array<Part>, String> {
+  let n = env.cores().max(1).min(texts.size().max(1))
+  let jobs = Array.generate(n, w => spawn Reader() in threads).enumerate().map(r => r.item->run(texts.enumerate().filter(t => t.index % n == r.index).map(t => t.item), hashed))
+  let done = await Future.all(jobs)
+  let! parts: Array<Option<Part>> = Array.filled(texts.size(), None)
+  for let w in done.enumerate() {
+    let mine = w.item?
+    for let k in mine.enumerate() { parts.set!(w.index + k.index * n, Some(k.item)) }
+  }
+  Ok(parts.map(p => p ?? Part([], [])))
+}
+
+pub async func main() -> Result<Unit, String> {
+  let setup = setupOf(env.args())?
+  let place = entryOf(setup.file, setup.root)?
+  let started = time.now()
+  // With the methods std/json's encode and decode work by (compiler/kept).
+  let sources = derived(await gather(place.before, setup.std, place.after, mapOf([])))
+  // Code kept from before (M546). The variables that show or change the code turn it off.
+  if setup.checking {
+    let closed = toolImports(sources)
+    ensure(closed.size() == 0, closed.map(shown).join("\n"))?
+    let checked = check(sources, place.after).mapErr(ds => ds.map(shown).join("\n"))?
+    // What its views say that std/ui would skip: warnings, the tool still runs.
+    for let warning in viewWarnings(sources) { print(shown(warning)) }
+    print("ok")
+    return Ok(())
+  }
+  let caching = setup.cache != "" && !env.all().keys().any(k => k.startsWith("JIT_"))
+  let maker = if caching { await makerOf() } else { Bytes.empty() }
+  let id = if caching { idOf(sources.set("--tool", "${setup.tool}")) } else { Bytes.empty() }
+  let file = cache.fileOf(setup.cache, "${place.before} ${place.after}")
+  let old = if caching { await cache.read(setup.cache, file, maker) } else { None }
+  match old {
+    Some(let pack) when pack.isOf(id) => {
+      let whole = pack.load()?
+      if setup.timing { printError("jit: from the cache in ${time.now() - started} ms") }
+      return Err(refusal(jit.become(whole.names, whole.addresses, setup.args)))
+    }
+    _ => {}
+  }
+  let closed = if setup.tool { toolImports(sources) } else { [] }
+  ensure(closed.size() == 0, closed.map(shown).join("\n"))?
+  let done = compile(sources, place.after, false).mapErr(ds => ds.map(shown).join("\n"))?
+  let compiled = time.now()
+  let m1 = process.usage().map(u => u.memory / 1000000) ?? 0
+  // One pool for reading and for making code: a thread uses again what it freed.
+  let threads = task.pool(env.cores().max(1))
+  let parts = (await readAll(done.parts, caching, threads))?
+  let parsed = time.now()
+  let m2 = process.usage().map(u => u.memory / 1000000) ?? 0
+  let linked = (await link(parts, threads, keeping: if caching { Some(Keeping(old, id, maker)) } else { None }))?
+  let ready = time.now()
+  let m3 = process.usage().map(u => u.memory / 1000000) ?? 0
+  match linked.pack {
+    Some(let bytes) => await cache.write(setup.cache, file, started, bytes)
+    None => {}
+  }
+  if setup.timing {
+    printError("jit: compiled in ${compiled - started} ms, read in ${parsed - compiled} ms, ${linked.timing}; ${ready - started} ms in all, kept in ${time.now() - ready} ms; memory after each ${m1}, ${m2}, ${m3} MB")
+  }
+  Err(refusal(jit.become(linked.names, linked.addresses, setup.args)))
+}
+
+func refusal(code: Int) -> String { "the runtime cannot hand the process over (${code}): build jit with a runtime made with -DLANG_MANY" }
+
+// Which jit this is: another build may make other code.
+async func makerOf() -> Bytes {
+  let exe = env.executable()
+  let info = (await fs.info(exe)).ok()
+  digest(Sha256, "${exe} ${info.map(i => i.size) ?? 0} ${info.map(i => i.modified) ?? 0}".utf8())
+}

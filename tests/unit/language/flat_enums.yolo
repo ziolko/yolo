@@ -1,0 +1,277 @@
+// A small enum is stored in place (M88, stage C): variant number and fields side by side.
+// An enum that contains itself (list, tree) stays an object.
+import std/test.{expect}
+
+enum Color { Red, Green, Blue }
+enum Shape { Dot, Circle(Int), Box(Int, Int) }
+enum Named { Anon, Name(String), Both(String, Int) }
+enum Chain { End, Link(Int, Chain) }                       // contains itself: object
+enum Wide { Small(Int), Large(Int, Int, Int, Int, Int) }   // too large: object
+struct Node { next: Option<Node>, value: Int }             // Option<Node> contains itself through Node
+struct Slot { item: Option<String>, hits: Int }
+struct Bag { items: Array<Int>, label: String }
+struct Cell { shape: Shape, color: Color, note: Option<Bag> }
+
+impl Shape {
+  func area() -> Int {
+    match self {
+      Dot => 0
+      Circle(let r) => 3 * r * r
+      Box(let w, let h) => w * h
+    }
+  }
+  func grown(by: Int) -> Shape {
+    match self {
+      Dot => Circle(by)
+      Circle(let r) => Circle(r + by)
+      Box(let w, let h) => Box(w + by, h + by)
+    }
+  }
+}
+
+impl Bag {
+  func add!(x: Int) -> Unit { self.items.append!(x) }
+  func show() -> String { "${self.label}:${self.items.map<String>(x => "${x}").join(",")}" }
+}
+
+impl Slot {
+  func put!(text: String) -> Option<String> {
+    let before = self.item
+    self.item = Some(text)
+    self.hits += 1
+    before
+  }
+  func clear!() -> Unit { self.item = None }
+}
+
+impl Cell {
+  func fill!(x: Int) -> Unit {
+    self.note = match self.note {
+      Some(let bag) => {
+        let! mine = bag
+        mine.add!(x)
+        Some(mine)
+      }
+      None => Some(Bag([x], "new"))
+    }
+    self.shape = self.shape.grown(x)
+  }
+  func show() -> String {
+    let note = match self.note {
+      Some(let bag) => bag.show()
+      None => "-"
+    }
+    "${self.shape.area()} ${colorName(self.color)} ${note}"
+  }
+}
+
+func colorName(c: Color) -> String {
+  match c {
+    Red => "red"
+    Green => "green"
+    Blue => "blue"
+  }
+}
+
+func nameOf(n: Named) -> String {
+  match n {
+    Anon => "?"
+    Name(let text) => text
+    Both(let text, let k) => "${text}#${k}"
+  }
+}
+
+func length(c: Chain) -> Int {
+  match c {
+    End => 0
+    Link(_, let rest) => 1 + length(rest)
+  }
+}
+
+func depth(n: Node) -> Int {
+  match n.next {
+    Some(let inner) => 1 + depth(inner)
+    None => 1
+  }
+}
+
+func half(n: Int) -> Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }
+
+func parse(text: String) -> Result<Int, String> {
+  match text {
+    "one" => Ok(1)
+    "two" => Ok(2)
+    _ => Err("unknown: ${text}")
+  }
+}
+
+func both(a: String, b: String) -> Result<Int, String> {
+  let x = parse(a)?
+  let y = parse(b)?
+  Ok(x * 10 + y)
+}
+
+func quarter(n: Int) -> Option<Int> {
+  let h = half(n)?
+  half(h)
+}
+
+func shown(bag: Option<Bag>) -> String {
+  match bag {
+    Some(let inner) => inner.show()
+    None => "-"
+  }
+}
+
+func pick(flag: Bool, a: Option<Bag>, b: Option<Bag>) -> Option<Bag> { if flag { a } else { b } }
+
+async func later(shape: Shape, name: Named) -> Option<String> {
+  if shape.area() > 10 { Some("${nameOf(name)} ${shape.area()}") } else { None }
+}
+
+struct Keeper { last: Option<Bag> = None, shape: Shape = Dot, seen: Int = 0 }
+
+impl Keeper {
+  func take!(bag: Option<Bag>, shape: Shape) -> Option<Bag> {
+    let before = self.last
+    self.last = bag
+    self.shape = shape
+    self.seen += 1
+    before
+  }
+  func state() -> String {
+    let last = match self.last {
+      Some(let bag) => bag.show()
+      None => "-"
+    }
+    "${last} ${self.shape.area()} ${self.seen}"
+  }
+}
+
+let home: Option<Bag> = Some(Bag([7], "home"))
+let tint: Color = Green
+
+test "variants without fields compare" {
+  let colors = [Red, Green, Blue, Green]
+  expect(colors.map<String>(c => colorName(c)) == ["red", "green", "blue", "green"])
+  expect(Red == Red)
+  expect(!(Red == Blue))
+  expect(colors.get(1) == colors.get(3))
+  expect(colorName(tint) == "green")
+}
+
+test "variants with fields compare" {
+  let shapes = [Dot, Circle(2), Box(3, 4), Circle(2).grown(1)]
+  expect(shapes.map<Int>(s => s.area()) == [0, 12, 12, 27])
+  expect(Circle(2) == Circle(2))
+  expect(!(Circle(2) == Circle(3)))
+  expect(Box(1, 2) == Box(1, 2))
+  expect(!(Dot == Circle(0)))
+  let names = [Anon, Name("Ala"), Both("Ola", 3)]
+  expect(names.map<String>(n => nameOf(n)) == ["?", "Ala", "Ola#3"])
+  expect(Name("a") == Name("a"))
+  expect(!(Name("a") == Both("a", 0)))
+  expect(Both("x", 1) == Both("x", 1))
+}
+
+test "an option in a field" {
+  let! slot = Slot(None, 0)
+  let first = slot.put!("one")
+  let second = slot.put!("two")
+  let held = slot
+  slot.clear!()
+  expect(first == None)
+  expect(second == Some("one"))
+  expect(held.item == Some("two"))
+  expect(slot.item == None)
+  expect(slot.hits == 2)
+}
+
+test "options and results in arrays and through ?" {
+  let! found: Array<Option<Int>> = []
+  for let i in 0..6 { found.append!(quarter(i * 2)) }
+  expect(found == [Some(0), None, Some(1), None, Some(2), None])
+  let results = [both("one", "two"), both("two", "three"), both("zero", "one")]
+  expect(results == [Ok(12), Err("unknown: three"), Err("unknown: zero")])
+}
+
+test "options in maps and nested options" {
+  let! byName: Map<String, Option<Shape>> = mapOf([])
+  byName.set!("circle", Some(Circle(1)))
+  byName.set!("nothing", None)
+  let got = byName.get("circle", default: None)
+  expect(got != None)
+  expect(byName.get("nothing", default: Some(Dot)) == None)
+  expect(byName.find("missing") == None)
+  let nested: Option<Option<Int>> = Some(None)
+  let deep: Option<Option<Int>> = Some(Some(4))
+  expect(nested != None)
+  expect(nested == Some(None))
+  expect(deep == Some(Some(4)))
+  expect(!(deep == nested))
+}
+
+// an object in a field of an in-place enum: a copy does not see changes
+test "a copy does not see changes of an object in an enum field" {
+  let! cell = Cell(Dot, Blue, None)
+  cell.fill!(1)
+  let before = cell
+  cell.fill!(2)
+  cell.fill!(3)
+  expect(cell == Cell(Circle(6), Blue, Some(Bag([1, 2, 3], "new"))))
+  expect(before == Cell(Circle(1), Blue, Some(Bag([1], "new"))))
+  expect(cell.show() == "108 blue new:1,2,3")
+  expect(before.show() == "3 blue new:1")
+}
+
+test "an option of an object keeps the value it was given" {
+  let! bag = Bag([1], "b")
+  let kept = Some(bag)
+  bag.add!(2)
+  let chosen = pick(true, kept, None)
+  let other = pick(false, kept, Some(bag))
+  bag.add!(3)
+  expect(kept == Some(Bag([1], "b")))
+  expect(chosen == Some(Bag([1], "b")))
+  expect(other == Some(Bag([1, 2], "b")))
+  expect(bag == Bag([1, 2, 3], "b"))
+  expect(shown(other) == "b:1,2")
+}
+
+test "a global option is not changed through a copy" {
+  let! mine = home
+  match mine {
+    Some(let inner) => {
+      let! changed = inner
+      changed.add!(8)
+      mine = Some(changed)
+    }
+    None => {}
+  }
+  expect(home == Some(Bag([7], "home")))
+  expect(mine == Some(Bag([7, 8], "home")))
+}
+
+// enums that stay objects
+test "enums that contain themselves or are too large" {
+  let chain = Link(1, Link(2, Link(3, End)))
+  let node = Node(Some(Node(Some(Node(None, 3)), 2)), 1)
+  let wide = [Small(1), Large(1, 2, 3, 4, 5)]
+  expect(length(chain) == 3)
+  expect(depth(node) == 3)
+  expect(wide.size() == 2)
+  expect(wide.get(0) == Small(1))
+  expect(!(wide.get(1) == Large(1, 2, 3, 4, 6)))
+}
+
+test "in-place enums through tasks and actors" {
+  expect(await later(Box(4, 5), Both("box", 2)) == Some("box#2 20"))
+  expect(await later(Dot, Anon) == None)
+  let bag = Bag([1, 2, 3], "b")
+  let keeper = spawn Keeper()
+  let none: Option<Bag> = await keeper->take!(Some(bag), Circle(2))
+  let back: Option<Bag> = await keeper->take!(None, Box(2, 2))
+  expect(none == None)
+  expect(back == Some(Bag([1, 2, 3], "b")))
+  expect(await keeper->state() == "- 4 2")
+}

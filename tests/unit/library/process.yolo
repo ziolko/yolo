@@ -1,0 +1,172 @@
+// std/process (M121): command, output, status, env, dir, input, Exit, errors.
+// That status() hands the program this program's own output, in order, is checked
+// by tests/run/std_process.yolo.
+import std/process.{command, Code, Signal, TimedOut, NotFound}
+import std/test.{expect}
+import std/time
+
+func lossy(bytes: Bytes) -> String { utf8Decode(bytes) ?? "?" }
+
+test "output and error of a program" {
+  let hello = (await command("echo", ["hello", "world"]).output())?
+  expect(hello.exit == Code(0))
+  expect(hello.text() == "hello world")
+  expect(lossy(hello.stderr) == "")
+  let both = (await command("sh", ["-c", "echo out; echo err >&2; exit 3"]).output())?
+  expect(both.exit == Code(3))
+  expect(both.text() == "out")
+  expect(lossy(both.stderr) == "err\n")
+}
+
+// A non-zero code is a value, not an error; a signal is not folded into a code.
+test "exit codes and signals" {
+  let failed = (await command("false", []).output())?
+  expect(!failed.exit.success())
+  let killed = (await command("sh", ["-c", "kill -9 $$"]).output())?
+  expect(killed.exit == Signal(9))
+  expect(killed.text() == "")
+  expect(lossy(killed.stderr) == "")
+}
+
+test "exit as text" {
+  expect("${Code(0)}" == "exit code 0")
+  expect("${Code(3)}" == "exit code 3")
+  expect("${Signal(9)}" == "signal 9")
+  expect("${TimedOut}" == "timed out")
+}
+
+test "environment and directory" {
+  let greeting = (await command("sh", ["-c", "echo $GREETING"]).env("GREETING", "hi there").output())?
+  expect(greeting.exit == Code(0))
+  expect(greeting.text() == "hi there")
+  let root = (await command("pwd", []).dir("/").output())?
+  expect(root.exit == Code(0))
+  expect(root.text() == "/")
+}
+
+// Input, also bigger than a pipe holds, while the program also writes a lot.
+test "input" {
+  let upper = (await command("tr", ["a-z", "A-Z"]).input("abc\n".utf8()).output())?
+  expect(upper.exit == Code(0))
+  expect(upper.text() == "ABC")
+  let! chunks: Array<Bytes> = []
+  for _ in 0..30000 { chunks.append!("xxxxxxxxxx".utf8()) }
+  let big = (await command("cat", []).input(Bytes.concat(chunks)).output())?
+  expect(big.stdout.size() == 300000)
+  // Without input the program gets empty input.
+  let empty = (await command("sh", ["-c", "wc -c | tr -d ' '"]).output())?
+  expect(empty.exit == Code(0))
+  expect(empty.text() == "0")
+}
+
+// The last line ending is dropped by text, the bytes stay exact.
+test "text drops the last line ending" {
+  let out = (await command("printf", ["a\\nb\\n\\n"]).output())?
+  expect(out.stdout.size() == 5)
+  expect(out.text() == "a\nb\n")
+}
+
+// Errors: no such program, a program that is not executable.
+test "errors of starting a program" {
+  match await command("no-such-program", []).output() {
+    Ok(_) => expect(false)
+    Err(let error) => {
+      expect(error.kind == NotFound)
+      expect("${error}" == "no-such-program: program not found")
+    }
+  }
+  match await command("/etc/hosts", []).output() {
+    Ok(_) => expect(false)
+    Err(let error) => expect("${error}" == "/etc/hosts: Permission denied")
+  }
+}
+
+test "status" {
+  expect((await command("sh", ["-c", "exit 4"]).status())? == Code(4))
+  expect((await command("true", []).status())? == Code(0))
+}
+
+// A time limit (M457): the program and what it started are killed, what it wrote
+// until then is kept; one that ends in time is not touched.
+test "time limit" {
+  let slow = (await command("sh", ["-c", "echo started; sleep 5 & sleep 5; echo never"]).timeout(300).output())?
+  expect(slow.exit == TimedOut)
+  expect(slow.text() == "started")
+  expect(!slow.exit.success())
+  let quick = (await command("sh", ["-c", "echo done"]).timeout(5000).output())?
+  expect(quick.exit == Code(0))
+  expect(quick.text() == "done")
+  expect((await command("sleep", ["5"]).timeout(200).status())? == TimedOut)
+}
+
+// A running child (M467): a stream to its standard input and from its output.
+test "a running program: write, read, stop" {
+  let child = (await command("cat", []).start())?
+  expect(await child.stream.write("hello\n".utf8()))
+  let echoed = await child.stream.read(100)
+  expect(String.fromUtf8(echoed) == Some("hello\n"))
+  child.stop()
+  expect(await child.wait() == Signal(15))
+  child.stream.close()
+}
+
+test "a running program: its own error stream and exit code" {
+  let child = (await command("sh", ["-c", "read x; echo got $x; echo oops >&2; exit 3"]).separateErrors().start())?
+  expect(await child.stream.write("abc\n".utf8()))
+  expect(String.fromUtf8(await child.stream.read(100)) == Some("got abc\n"))
+  match child.errors {
+    Some(let errors) => expect(String.fromUtf8(await errors.read(100)) == Some("oops\n"))
+    None => expect(false)
+  }
+  expect(await child.wait() == Code(3))
+}
+
+test "a running program bound to this one: works and ends as any other" {
+  let child = (await command("cat", []).endWithThis().start())?
+  expect(await child.stream.write("hello\n".utf8()))
+  expect(String.fromUtf8(await child.stream.read(100)) == Some("hello\n"))
+  child.stream.close()
+  expect(await child.wait() == Code(0))
+}
+
+test "a running program that cannot start" {
+  match await command("no-such-program-anywhere", []).start() {
+    Ok(_) => expect(false)
+    Err(let error) => expect(error.kind == NotFound)
+  }
+}
+
+test "a command line as words" {
+  expect(process.splitWords("npx -y @agentclientprotocol/claude-agent-acp") == ["npx", "-y", "@agentclientprotocol/claude-agent-acp"])
+  expect(process.splitWords("  node  'a b.js'\t--x \"\" ") == ["node", "a b.js", "--x", ""])
+  expect(process.splitWords("") == [])
+}
+
+test "a program with a grant channel, a tool, gets none of this one's other variables" {
+  let names: (String) -> Set<String> = text => setOf(text.lines().map(l => l.splitOnce("=").map(s => s.before) ?? l))
+  let plain = (await process.command("/usr/bin/env", []).env("OWN_KEY", "1").output()).ok().map(o => String.fromUtf8(o.stdout) ?? "") ?? ""
+  let tool = (await process.command("/usr/bin/env", []).env("OWN_KEY", "1").grantChannel().start()).mapErr(e => "${e}")?
+  let! said = ""
+  let! more = true
+  while more {
+    let got = await tool.stream.read(65536)
+    more = got.size() > 0
+    said = "${said}${String.fromUtf8(got) ?? ""}"
+  }
+  let kept = ["PATH", "HOME", "TMPDIR", "TZ", "LANG", "__CF_USER_TEXT_ENCODING", "OWN_KEY"]
+  expect(names(said).contains("PATH") && names(said).contains("OWN_KEY"))
+  expect(said.lines().map(l => l.splitOnce("=").map(s => s.before) ?? l).all(n => kept.contains(n) || n.startsWith("LC_") || n.startsWith("LANG_") || n.startsWith("JIT_")))
+  expect(names(plain).contains("OWN_KEY") && plain.lines().size() > said.lines().size())
+}
+
+test "what this process and a running program have used" {
+  let mine = process.usage() ?? process.Usage(0, 0)
+  expect(mine.cpu > 0 && mine.memory > 100000)
+  let child = (await command("/bin/sh", ["-c", "sleep 5 & read line"]).start()).mapErr(e => "${e}")?
+  await time.sleep(100)
+  let used = child.usage() ?? process.Usage(-1, -1)
+  expect(used.cpu > 0 && used.memory > 0)
+  child.kill()
+  let exit = await child.wait()
+  expect(child.usage() == None)
+}

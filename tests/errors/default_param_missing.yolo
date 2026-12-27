@@ -1,0 +1,5 @@
+func f(a: Int, b: Int = 2) -> Int { a + b }
+
+pub func main() -> Unit {
+  print(f())
+}

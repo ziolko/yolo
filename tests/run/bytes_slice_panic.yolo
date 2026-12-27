@@ -1,0 +1,6 @@
+// A slice out of range ends in a failure, just like get.
+pub func main() -> Unit {
+  let data: Bytes = Bytes.fromArray([1.toByte(), 2.toByte()])
+  print("${data.slice(1, 2).size()}")
+  print("${data.slice(1, 3).size()}")
+}

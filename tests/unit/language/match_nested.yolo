@@ -1,0 +1,46 @@
+// nested variant patterns, match on a tuple
+import std/test.{expect}
+
+enum ConfigError {
+  Missing(String)
+  NotANumber(String)
+}
+
+func check(r: Result<Option<Int>, ConfigError>) -> String {
+  match r {
+    Ok(Some(0)) => "zero"
+    Ok(Some(let n)) => "number ${n}"
+    Ok(None) => "empty"
+    Err(Missing(_)) => "missing"
+    Err(NotANumber(let t)) => "bad string: ${t}"
+  }
+}
+
+enum Token { Num(Int), Op(Char), End }
+
+func pair(a: Token, b: Token) -> String {
+  match a, b {
+    Num(let x), Num(let y) => "two numbers ${x + y}"
+    Num(_), Op('+') => "number and plus"
+    Op(let c), _ => "operator ${c}"
+    _, End => "end"
+    _, _ => "other"
+  }
+}
+
+test "variants nested in result and option" {
+  expect(check(Ok(Some(0))) == "zero")
+  expect(check(Ok(Some(5))) == "number 5")
+  expect(check(Ok(None)) == "empty")
+  expect(check(Err(Missing("x"))) == "missing")
+  expect(check(Err(NotANumber("abc"))) == "bad string: abc")
+}
+
+test "nested patterns on two values" {
+  expect(pair(Num(1), Num(2)) == "two numbers 3")
+  expect(pair(Num(1), Op('+')) == "number and plus")
+  expect(pair(Op('*'), End) == "operator *")
+  expect(pair(Num(1), End) == "end")
+  expect(pair(Num(1), Op('-')) == "other")
+  expect(pair(End, Num(1)) == "other")
+}

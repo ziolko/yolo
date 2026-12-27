@@ -1,0 +1,7 @@
+pub func main() -> Unit {
+  let s: String = `
+    good
+  too little
+    `
+  print(s)
+}

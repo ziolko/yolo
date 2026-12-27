@@ -1,0 +1,17 @@
+// compare for types with a built-in order
+import std/test.{expect}
+
+test "compare numbers" {
+  expect(1.compare(2) == Less)
+  expect(2.compare(2) == Equal)
+  expect(3.compare(2) == Greater)
+  expect(1.5.compare(0.5) == Greater)
+  expect(7.toByte().compare(9.toByte()) == Less)
+}
+
+test "compare chars and strings" {
+  expect('a'.compare('b') == Less)
+  expect("b".compare("a") == Greater)
+  expect("".compare("") == Equal)
+  expect("ab".compare("abc") == Less)
+}

@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let p: Indexed<Int> = Indexed<Int>(1, 2)
+  print(p.first)
+}

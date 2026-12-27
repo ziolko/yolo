@@ -1,0 +1,35 @@
+// A string in backticks (M81): quotes without a backslash, one line or several.
+import std/test.{expect}
+
+func tag(parts: Array<String>, values: Array<Int>) -> String { "${parts.size()}:${values.size()}" }
+
+test "quotes need no backslash" {
+  let n = 2
+  expect(`{"a":${n},"b":"x"}` == "{\"a\":2,\"b\":\"x\"}")
+  expect(`plain "quote" and 'apostrophe'` == "plain \"quote\" and 'apostrophe'")
+  expect(`char \` inside, \${no interpolation}, tab\tend` == "char ` inside, \${no interpolation}, tab\tend")
+  expect(``.chars().size() == 0)
+  expect(`a` == "a")
+  expect("in a plain string ` is a plain character".chars().get(18) == '`')
+}
+
+test "several lines lose the common indent" {
+  let n = 2
+  let page = `
+    <p class="x">
+      ${n + 1}
+    </p>
+    `
+  expect(page == "<p class=\"x\">\n  3\n</p>")
+  expect(`
+    `.chars().size() == 0)
+}
+
+test "a tagged backtick string" {
+  let n = 2
+  expect(tag`{"k":${n}}` == "2:1")
+  expect(tag`
+    several ${1}
+    lines ${2}
+    ` == "3:2")
+}

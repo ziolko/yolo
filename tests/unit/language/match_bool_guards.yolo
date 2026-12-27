@@ -1,0 +1,54 @@
+// Guard chains (M122) and Bool values: a Bool alone is chosen on with if ... else
+// (M196); beside other values a match takes it.
+import std/test.{expect}
+
+func describe(n: Int) -> String {
+  match n {
+    _ when n < 0 => "negative"
+    _ when n == 0 => "zero"
+    _ when n < 10 => "small"
+    _ => "large"
+  }
+}
+
+func sign(positive: Bool) -> String {
+  if positive { "+" } else { "-" }
+}
+
+func pick(named: Array<String>, everything: Bool) -> Array<String> {
+  match named {
+    let given when given.size() > 0 => given
+    _ when everything => ["."]
+    _ => ["-"]
+  }
+}
+
+test "a chain of guards" {
+  expect([-5, 0, 3, 42].map(describe) == ["negative", "zero", "small", "large"])
+}
+
+test "a bool alone is chosen on with if" {
+  expect("${sign(true)}${sign(false)}" == "+-")
+}
+
+test "a bool in a match without a value and beside another value" {
+  let flag = 2 > 1
+  let guarded = match {
+    when flag && describe(7) == "small" => "guarded true"
+    when flag => "plain true"
+    _ => "false"
+  }
+  expect(guarded == "guarded true")
+  let pair = match flag, 1 > 2 {
+    true, true => "both"
+    true, false => "first"
+    false, _ => "not first"
+  }
+  expect(pair == "first")
+}
+
+test "a named value with a guard, then a bool guard" {
+  expect(pick(["a", "b"], true) == ["a", "b"])
+  expect(pick([], true) == ["."])
+  expect(pick([], false) == ["-"])
+}

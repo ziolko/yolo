@@ -1,0 +1,14 @@
+trait Mapper {
+  func apply<T>(x: T) -> T
+}
+
+struct Id { n: Int }
+
+impl Mapper for Id {
+  func apply<T>(x: T) -> T { x }
+}
+
+pub func main() -> Unit {
+  let m: Mapper = Id(1)
+  print(1)
+}

@@ -1,0 +1,46 @@
+// An empty array literal is one constant per element type (M216): every [] starts the
+// same, and a change copies it first, so no name sees another's elements.
+import std/test.{expect}
+
+struct Box { items: Array<String> = [] }
+
+func fresh() -> Array<Int> { [] }
+
+test "arrays from the same empty literal change apart" {
+  let! a = fresh()
+  let! b = fresh()
+  a.append!(1)
+  b.append!(2)
+  b.append!(3)
+  expect(a == [1])
+  expect(b == [2, 3])
+  expect(fresh().size() == 0)
+}
+
+test "a default empty field changes apart from other structs" {
+  let! boxes = [Box(), Box()]
+  let! first = boxes.get(0)
+  first.items.append!("x")
+  boxes.set!(0, first)
+  expect(boxes.get(0).items.size() == 1)
+  expect(boxes.get(1).items.size() == 0)
+  expect(Box().items.size() == 0)
+}
+
+test "rows started empty in a loop are separate" {
+  let! grid: Array<Array<Int>> = []
+  for let i in 0..3 {
+    let! row: Array<Int> = []
+    for let j in 0..i { row.append!(j) }
+    grid.append!(row)
+  }
+  expect(grid == [[], [0], [0, 1]])
+}
+
+test "changes of an empty array that add nothing keep it empty" {
+  let! xs: Array<Int> = []
+  xs.dropLast!()
+  xs.fill!(0, 0, 5)
+  expect(xs.size() == 0)
+  expect(fresh().size() == 0)
+}

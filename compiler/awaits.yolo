@@ -1,0 +1,630 @@
+// await in the body of an async func: counting and reducing to statement form.
+//
+// The code generator suspends a function only in a `let name = await value` statement,
+// where the value no longer contains await: then no computed value is waiting
+// and the function can be resumed from that statement. hoistAwaits rewrites the body
+// into this form: every await inside an expression goes to a helper let
+// before the statement, together with the values computed before it, so that the
+// evaluation order stays as in the source.
+//
+// Helper names contain a colon, so they do not clash with names from the source.
+// New nodes have negative numbers; their types are added to the type checking notes.
+
+import compiler/ast.{Pos, Expr, ExprKind, PVariant, PBind, PWild, EInt, EFloat, EChar, EStr, EBool, EUnit, EName, EUpper, ESelf, EArray, EMap, EBlock, EMatch, EIf, ELambda, EBinary, EUnary, ECall, EMember, ETry, EReturn, ESpawn, EAwait, EAsync, ECopy, ETest, hasTest, StrPiece, PieceText, PieceExpr, MapEntry, Arg, FieldInit, Arm, Block, Stmt, SLet, SDefer, SFor, SAssign, SSet, SExpr, LetStmt, ForStmt, RangeEnd, TypeExpr}
+import compiler/types.{Type, TyError, builtin}
+import compiler/check.{Notes, Use, RMethod, RSend, RField, isBang}
+
+func inAll(list: Array<Expr>) -> Int {
+  let! n = 0
+  for let e in list { n += awaitsIn(e) }
+  n
+}
+
+func inOption(e: Option<Expr>) -> Int {
+  match e {
+    Some(let found) => awaitsIn(found)
+    None => 0
+  }
+}
+
+func inPieces(pieces: Array<StrPiece>) -> Int {
+  let! n = 0
+  for let piece in pieces {
+    match piece {
+      PieceExpr(let e) => { n += awaitsIn(e) }
+      PieceText(_) => {}
+    }
+  }
+  n
+}
+
+func inArms(arms: Array<Arm>) -> Int {
+  let! n = 0
+  for let arm in arms { n += inOption(arm.guard) + awaitsIn(arm.body) }
+  n
+}
+
+// How many awaits are in an expression; a closure contains no await.
+pub func awaitsIn(e: Expr) -> Int {
+  match e.kind {
+    EInt(_) | EFloat(_) | EChar(_) | EBool(_) | EName(_) | EUpper(_) => 0
+    EUnit | ESelf => 0
+    ELambda(_, _, _) => 0
+    EAsync(_) => 0
+    EStr(let pieces) => inPieces(pieces)
+    EArray(let items) => inAll(items)
+    EMap(let entries) => inAll(entries.map(entry => entry.key)) + inAll(entries.map(entry => entry.value))
+    EBlock(let body) => awaitsInBlock(body)
+    EMatch(let subjects, let arms) => inAll(subjects) + inArms(arms)
+    EIf(let condition, let body, let otherwise) => awaitsIn(condition) + awaitsInBlock(body) + inOption(otherwise)
+    EBinary(_, let left, let right) => awaitsIn(left) + awaitsIn(right)
+    EUnary(_, let inner) | ETry(let inner) | EReturn(let inner) | ESpawn(let inner, None) | ETest(let inner, _) => awaitsIn(inner)
+    ESpawn(let inner, Some(let pool)) => awaitsIn(inner) + awaitsIn(pool)
+    EAwait(let inner) => 1 + awaitsIn(inner)
+    ECall(let callee, _, let args) => awaitsIn(callee) + inAll(args.map(arg => arg.value))
+    EMember(let target, _, _) => awaitsIn(target)
+    ECopy(_, _, let value, let inits) => awaitsIn(value) + inAll(inits.map(item => item.value))
+  }
+}
+
+pub func awaitsInBlock(body: Block) -> Int {
+  let! n = 0
+  for let stmt in body.stmts { n += awaitsInStmt(stmt) }
+  n
+}
+
+func inRange(range: Option<RangeEnd>) -> Int {
+  match range {
+    Some(let found) => inOption(found.end)
+    None => 0
+  }
+}
+
+pub func awaitsInStmt(stmt: Stmt) -> Int {
+  match stmt {
+    SLet(let decl) => awaitsIn(decl.value)
+    SDefer(let inner, _) => awaitsInBlock(inner)
+    SFor(let loop) => awaitsIn(loop.source) + inRange(loop.range) + inOption(loop.condition) + awaitsInBlock(loop.body)
+    SAssign(_, _, let value, _) => awaitsIn(value)
+    SSet(_, _, let value, _) => awaitsIn(value)
+    SExpr(let e) => awaitsIn(e)
+  }
+}
+
+// Whether an expression can give some name a new value: a call with ! or an assignment.
+// A closure does not count, because its body does not run at this point.
+// Used by the code generator (M27): a value computed earlier in the same expression
+// must not see such a change.
+pub func changesIn(e: Expr) -> Bool {
+  match e.kind {
+    EInt(_) | EFloat(_) | EChar(_) | EBool(_) | EName(_) | EUpper(_) => false
+    EUnit | ESelf => false
+    ELambda(_, _, _) => false
+    EAsync(_) => false
+    EStr(let pieces) => pieces.any(piece => match piece {
+      PieceExpr(let inner) => changesIn(inner)
+      PieceText(_) => false
+    })
+    EArray(let items) => items.any(item => changesIn(item))
+    EMap(let entries) => entries.any(entry => changesIn(entry.key) || changesIn(entry.value))
+    EBlock(let body) => changesInBlock(body)
+    EMatch(let subjects, let arms) => subjects.any(s => changesIn(s)) || arms.any(arm => changesIn(arm.body))
+    EIf(let condition, let body, let otherwise) => changesIn(condition) || changesInBlock(body) || match otherwise {
+      Some(let other) => changesIn(other)
+      None => false
+    }
+    EBinary(_, let left, let right) => changesIn(left) || changesIn(right)
+    EUnary(_, let inner) | ETry(let inner) | EReturn(let inner) | ESpawn(let inner, None) | EAwait(let inner) | ETest(let inner, _) => changesIn(inner)
+    ESpawn(let inner, Some(let pool)) => changesIn(inner) || changesIn(pool)
+    ECall(let callee, _, let args) => callChanges(callee) || args.any(arg => arg.isMut || changesIn(arg.value))
+    EMember(let target, _, _) => changesIn(target)
+    ECopy(_, _, let value, let inits) => changesIn(value) || inits.any(item => changesIn(item.value))
+  }
+}
+
+func callChanges(callee: Expr) -> Bool {
+  match callee.kind {
+    EMember(let target, let name, _) => isBang(name) || changesIn(target)
+    EName(let name) => isBang(name)
+    _ => changesIn(callee)
+  }
+}
+
+pub func changesInBlock(body: Block) -> Bool {
+  body.stmts.any(stmt => match stmt {
+    SLet(let decl) => changesIn(decl.value)
+    SDefer(_, _) => true
+    SFor(_) => true
+    SAssign(_, _, _, _) => true
+    SSet(_, _, _, _) => true
+    SExpr(let inner) => changesIn(inner)
+  })
+}
+
+// The name a path starts with (x in x.a.b), "self", or "" for other expressions.
+// The name and fields an expression reads, as ["self", "a", "b"] for self.a.b; empty
+// when it is not a place (a call, a literal). Like rootOf, it goes through -> too.
+pub func pathOf(e: Expr) -> Array<String> {
+  match e.kind {
+    EName(let name) => [name]
+    ESelf => ["self"]
+    EMember(let target, let field, _) => {
+      let above = pathOf(target)
+      if above.size() == 0 { [] } else { above.append(field) }
+    }
+    _ => []
+  }
+}
+
+// Whether one place lies on the path of the other: self.a and self.a.b do, self.a and
+// self.b do not.
+pub func overlaps(a: Array<String>, b: Array<String>) -> Bool {
+  let n = a.size().min(b.size())
+  let! same = true
+  for let i in 0..n while same { same = a.get(i) == b.get(i) }
+  same
+}
+
+pub func rootOf(e: Expr) -> String {
+  match e.kind {
+    EName(let name) => name
+    ESelf => "self"
+    EMember(let target, _, _) => rootOf(target)
+    _ => ""
+  }
+}
+
+// Whether an expression can update in place something on a path from the name root: a call with !
+// on such a path or an argument with ! from such a path. A plain assignment does not count,
+// because it gives the name another object and leaves the old one alone.
+pub func touchesIn(e: Expr, root: String) -> Bool { touchesPath(e, [root], false) }
+
+pub func touchesInBlock(body: Block, root: String) -> Bool { touchesPathBlock(body, [root], false) }
+
+// The same for a place deeper than a name: self.a is touched by self.a.f!() and by
+// self.f!() (what changes self may change self.a), not by self.b.g!() (M218). inside:
+// only changes on root or deeper count (self.a.f!(), self.a.b.g!(), not self.f!()).
+pub func touchesPath(e: Expr, root: Array<String>, inside: Bool) -> Bool {
+  match e.kind {
+    EInt(_) | EFloat(_) | EChar(_) | EBool(_) | EName(_) | EUpper(_) => false
+    EUnit | ESelf => false
+    ELambda(_, _, _) => false
+    EAsync(_) => false
+    EStr(let pieces) => pieces.any(piece => match piece {
+      PieceExpr(let inner) => touchesPath(inner, root, inside)
+      PieceText(_) => false
+    })
+    EArray(let items) => items.any(item => touchesPath(item, root, inside))
+    EMap(let entries) => entries.any(entry => touchesPath(entry.key, root, inside) || touchesPath(entry.value, root, inside))
+    EBlock(let body) => touchesPathBlock(body, root, inside)
+    EMatch(let subjects, let arms) => subjects.any(s => touchesPath(s, root, inside)) || arms.any(arm => touchesPath(arm.body, root, inside))
+    EIf(let condition, let body, let otherwise) => touchesPath(condition, root, inside) || touchesPathBlock(body, root, inside) || match otherwise {
+      Some(let other) => touchesPath(other, root, inside)
+      None => false
+    }
+    EBinary(_, let left, let right) => touchesPath(left, root, inside) || touchesPath(right, root, inside)
+    EUnary(_, let inner) | ETry(let inner) | EReturn(let inner) | ESpawn(let inner, None) | EAwait(let inner) | ETest(let inner, _) => touchesPath(inner, root, inside)
+    ESpawn(let inner, Some(let pool)) => touchesPath(inner, root, inside) || touchesPath(pool, root, inside)
+    ECall(let callee, _, let args) => calleeTouches(callee, root, inside) || args.any(arg => (arg.isMut && onPath(arg.value, root, inside)) || touchesPath(arg.value, root, inside))
+    EMember(let target, _, _) => touchesPath(target, root, inside)
+    ECopy(_, _, let value, let inits) => touchesPath(value, root, inside) || inits.any(item => touchesPath(item.value, root, inside))
+  }
+}
+
+// The range end and the while condition of a loop, if present.
+func forEnds(loop: ForStmt) -> Array<Expr> {
+  let none: Array<Expr> = []
+  let end = match loop.range {
+    Some(let found) => match found.end {
+      Some(let last) => [last]
+      None => none
+    }
+    None => none
+  }
+  match loop.condition {
+    Some(let test) => end.append(test)
+    None => end
+  }
+}
+
+func calleeTouches(callee: Expr, root: Array<String>, inside: Bool) -> Bool {
+  match callee.kind {
+    EMember(let target, let name, _) => (isBang(name) && onPath(target, root, inside)) || touchesPath(target, root, inside)
+    _ => touchesPath(callee, root, inside)
+  }
+}
+
+pub func touchesPathBlock(body: Block, root: Array<String>, inside: Bool) -> Bool {
+  body.stmts.any(stmt => match stmt {
+    SLet(let decl) => touchesPath(decl.value, root, inside)
+    SDefer(let inner, _) => touchesPathBlock(inner, root, inside)
+    SFor(let loop) => touchesPath(loop.source, root, inside) || touchesPathBlock(loop.body, root, inside) || forEnds(loop).any(e => touchesPath(e, root, inside))
+    SAssign(_, _, let value, _) => touchesPath(value, root, inside)
+    SSet(_, _, let value, _) => touchesPath(value, root, inside)
+    SExpr(let inner) => touchesPath(inner, root, inside)
+  })
+}
+
+// Whether the place e reads lies on the path of root or root on its path; inside: only
+// root or deeper.
+func onPath(e: Expr, root: Array<String>, inside: Bool) -> Bool {
+  let path = pathOf(e)
+  path.size() > 0 && overlaps(path, root) && (!inside || path.size() >= root.size())
+}
+
+// self stays the receiver: an async method called on self works on the actor's state.
+func isSelf(e: Expr) -> Bool {
+  match e.kind {
+    ESelf => true
+    _ => false
+  }
+}
+
+func isLiteral(e: Expr) -> Bool {
+  match e.kind {
+    EInt(_) | EFloat(_) | EChar(_) | EBool(_) => true
+    EUnit => true
+    _ => false
+  }
+}
+
+pub struct Hoisted {
+  body: Block
+  notes: Notes
+}
+
+struct Hoist {
+  types: Map<Int, Type>
+  refs: Map<Int, Use>
+  next: Int
+  pre: List<Stmt>               // statements that go before the current one
+}
+
+impl Hoist {
+  func newId!() -> Int {
+    self.next += 1
+    0 - self.next
+  }
+
+  // Value to a helper let before the current statement; the result is its name.
+  func temp!(value: Expr) -> Expr {
+    let id = self.newId!()
+    let name = "await:${self.next}"
+    self.types.set!(id, self.types.get(value.id, default: TyError))
+    self.pre.append!(SLet(LetStmt(name, None, value, value.pos, false)))
+    Expr(EName(name), value.pos, id)
+  }
+
+  // Expression without await: if after rewriting it still contains one (if, match, block),
+  // it goes as a whole to a helper let.
+  func atom!(e: Expr) -> Expr {
+    match {
+      when awaitsIn(e) == 0 => e
+      _ => {
+        let made = self.value!(e)
+        if awaitsIn(made) == 0 { made } else { self.temp!(made) }
+      }
+    }
+  }
+
+  // Value computed before a later await: into a variable, so the await does not change the order.
+  func spill!(e: Expr) -> Expr {
+    match {
+      when isLiteral(e) => e
+      _ => {
+        let made = if awaitsIn(e) == 0 { e } else { self.value!(e) }
+        match made.kind {
+          EName(_) when made.id < 0 => made
+          _ => self.temp!(made)
+        }
+      }
+    }
+  }
+
+  func operand!(e: Expr, before: Bool) -> Expr {
+    if before { self.spill!(e) } else { self.atom!(e) }
+  }
+
+  // Values computed in order: everything up to and including the last await goes into variables.
+  func seq!(items: Array<Expr>) -> Array<Expr> {
+    let last = items.lastIndexWhere(item => awaitsIn(item) > 0) ?? -1
+    let! out: Array<Expr> = []
+    for let item in items.enumerate() {
+      match {
+        when item.index < last => out.append!(self.spill!(item.item))
+        when item.index == last => out.append!(self.atom!(item.item))
+        _ => out.append!(item.item)
+      }
+    }
+    out
+  }
+
+  // Conditionally executed expression (else, match arm): helper lets stay inside it.
+  func nested!(e: Expr) -> Expr {
+    match {
+      when awaitsIn(e) == 0 => e
+      _ => {
+        let outer = self.pre
+        self.pre = Empty
+        let made = self.value!(e)
+        let early = Array.fromList(self.pre)
+        self.pre = outer
+        match early.size() {
+          0 => made
+          _ => {
+            let id = self.newId!()
+            self.types.set!(id, self.types.get(e.id, default: TyError))
+            Expr(EBlock(Block(early.concat([SExpr(made)]), e.pos)), e.pos, id)
+          }
+        }
+      }
+    }
+  }
+
+  // Method receiver or function value. Function and type names and places
+  // changed through ! stay in place.
+  func callee!(callee: Expr, before: Bool) -> Expr {
+    match self.refs.find(callee.id), callee.kind {
+      Some(RMethod(let name, _)), EMember(let target, let member, let arrow) => if isBang(name) || isSelf(target) {
+        callee
+      } else {
+        Expr(EMember(self.operand!(target, before), member, arrow), callee.pos, callee.id)
+      }
+      Some(RSend(_, _)), EMember(let target, let member, let arrow) => Expr(EMember(self.operand!(target, before), member, arrow), callee.pos, callee.id)
+      Some(RField), _ => self.operand!(callee, before)
+      None, _ => self.operand!(callee, before)
+      _, _ => callee
+    }
+  }
+
+  func call!(e: Expr, callee: Expr, typeArgs: Array<TypeExpr>, args: Array<Arg>) -> Expr {
+    let last = args.lastIndexWhere(arg => awaitsIn(arg.value) > 0) ?? -1
+    let head = self.callee!(callee, last >= 0)
+    let! out: Array<Arg> = []
+    for let arg in args.enumerate() {
+      if arg.item.isMut || arg.index > last {
+        out.append!(arg.item)
+      } else {
+        let made = self.operand!(arg.item.value, arg.index < last)
+        out.append!(Arg(...arg.item, value: made))
+      }
+    }
+    Expr(ECall(head, typeArgs, out), e.pos, e.id)
+  }
+
+  func pieces!(e: Expr, pieces: Array<StrPiece>) -> Expr {
+    let! inner: Array<Expr> = []
+    for let piece in pieces {
+      match piece {
+        PieceExpr(let found) => inner.append!(found)
+        PieceText(_) => {}
+      }
+    }
+    let made = self.seq!(inner)
+    let! out: Array<StrPiece> = []
+    let! at = 0
+    for let piece in pieces {
+      match piece {
+        PieceExpr(_) => {
+          out.append!(PieceExpr(made.get(at)))
+          at += 1
+        }
+        PieceText(_) => out.append!(piece)
+      }
+    }
+    Expr(EStr(out), e.pos, e.id)
+  }
+
+  func entries!(e: Expr, entries: Array<MapEntry>) -> Expr {
+    let made = self.seq!(entries.flatMap(entry => [entry.key, entry.value]))
+    let! out: Array<MapEntry> = []
+    for let i in 0..entries.size() { out.append!(MapEntry(made.get(i * 2), made.get(i * 2 + 1))) }
+    Expr(EMap(out), e.pos, e.id)
+  }
+
+  func copy!(e: Expr, value: Expr, inits: Array<FieldInit>) -> ExprKind {
+    let made = self.seq!([value].concat(inits.map(item => item.value)))
+    let! out: Array<FieldInit> = []
+    for let item in inits.enumerate() { out.append!(FieldInit(item.item.name, made.get(item.index + 1))) }
+    match e.kind {
+      ECopy(let ctor, let typeArgs, _, _) => ECopy(ctor, typeArgs, made.get(0), out)
+      let other => other
+    }
+  }
+
+  func arms!(arms: Array<Arm>) -> Array<Arm> {
+    let! out: Array<Arm> = []
+    for let arm in arms {
+      let body = self.nested!(arm.body)
+      out.append!(Arm(...arm, body: body))
+    }
+    out
+  }
+
+  // Helper expression with no counterpart in the source, with the given type.
+  func made!(kind: ExprKind, pos: Pos, type: Type) -> Expr {
+    let id = self.newId!()
+    self.types.set!(id, type)
+    Expr(kind, pos, id)
+  }
+
+  func binary!(e: Expr, op: String, left: Expr, right: Expr) -> Expr {
+    match {
+      when (op == "&&" || op == "||") && awaitsIn(right) > 0 => {
+        // The right side with await is computed only when the left one does not decide the result:
+        // a && b is if a { b } else { false }, a || b is if a { true } else { b } (M111).
+        let bool = builtin("Bool")
+        let rest = Block([SExpr(right)], right.pos)
+        let fixed = Block([SExpr(self.made!(EBool(op == "||"), e.pos, bool))], e.pos)
+        let choice = match op {
+          "&&" => EIf(left, rest, Some(self.made!(EBlock(fixed), e.pos, bool)))
+          _ => EIf(left, fixed, Some(self.made!(EBlock(rest), e.pos, bool)))
+        }
+        self.value!(Expr(choice, e.pos, e.id))
+      }
+      when op == "??" && awaitsIn(right) > 0 => {
+        // a ?? b with await in b: match a { Some(v) => v, None => b }, so that b is computed
+        // only for None (M113).
+        // With an Option on the right the left one itself is the result (M160).
+        let whole = self.types.get(e.id, default: TyError) == self.types.get(left.id, default: TyError)
+        let name = "await:some${self.next}"
+        let found = self.made!(EName(name), e.pos, self.types.get(e.id, default: TyError))
+        let none = Arm([[PVariant(None, "None", [], e.pos)]], None, right, e.pos)
+        match {
+          when whole => {
+            let kept = self.spill!(left)
+            let some = Arm([[PVariant(None, "Some", [PWild], e.pos)]], None, kept, e.pos)
+            self.value!(Expr(EMatch([kept], [some, none]), e.pos, e.id))
+          }
+          _ => {
+            let some = Arm([[PVariant(None, "Some", [PBind(name)], e.pos)]], None, found, e.pos)
+            self.value!(Expr(EMatch([left], [some, none]), e.pos, e.id))
+          }
+        }
+      }
+      when awaitsIn(right) > 0 => {
+        let a = self.spill!(left)
+        let b = self.atom!(right)
+        Expr(EBinary(op, a, b), e.pos, e.id)
+      }
+      _ => Expr(EBinary(op, self.atom!(left), right), e.pos, e.id)
+    }
+  }
+
+  // Expression in which await remains only inside blocks (if, match, block); an await
+  // standing directly is replaced by the name of a helper let.
+  func value!(e: Expr) -> Expr {
+    if awaitsIn(e) == 0 {
+      e
+    } else {
+      match e.kind {
+        EAwait(let inner) => {
+          let arg = self.atom!(inner)
+          self.temp!(Expr(EAwait(arg), e.pos, e.id))
+        }
+        EBlock(let body) => Expr(EBlock(self.block!(body)), e.pos, e.id)
+        EIf(let condition, let body, let otherwise) => {
+          // A condition with a test a == P keeps its shape: its names reach the body (M149).
+          let test = if hasTest(condition) { self.value!(condition) } else { self.atom!(condition) }
+          let yes = self.block!(body)
+          let no = match otherwise {
+            Some(let other) => Some(self.nested!(other))
+            None => None
+          }
+          Expr(EIf(test, yes, no), e.pos, e.id)
+        }
+        EMatch(let subjects, let arms) => {
+          let found = self.seq!(subjects)
+          Expr(EMatch(found, self.arms!(arms)), e.pos, e.id)
+        }
+        EUnary(let op, let inner) => Expr(EUnary(op, self.atom!(inner)), e.pos, e.id)
+        ETest(let inner, let p) => Expr(ETest(self.atom!(inner), p), e.pos, e.id)
+        ETry(let inner) => Expr(ETry(self.atom!(inner)), e.pos, e.id)
+        EReturn(let inner) => Expr(EReturn(self.atom!(inner)), e.pos, e.id)
+        ESpawn(let inner, None) => Expr(ESpawn(self.atom!(inner), None), e.pos, e.id)
+        ESpawn(let inner, Some(let pool)) => {
+          let state = self.atom!(inner)
+          Expr(ESpawn(state, Some(self.atom!(pool))), e.pos, e.id)
+        }
+        EMember(let target, let name, let arrow) => Expr(EMember(self.atom!(target), name, arrow), e.pos, e.id)
+        EBinary(let op, let left, let right) => self.binary!(e, op, left, right)
+        EArray(let items) => Expr(EArray(self.seq!(items)), e.pos, e.id)
+        EMap(let entries) => self.entries!(e, entries)
+        EStr(let pieces) => self.pieces!(e, pieces)
+        ECopy(_, _, let value, let inits) => Expr(self.copy!(e, value, inits), e.pos, e.id)
+        ECall(let callee, let typeArgs, let args) => self.call!(e, callee, typeArgs, args)
+        _ => e
+      }
+    }
+  }
+
+  func forStmt!(loop: ForStmt) -> Stmt {
+    match loop.condition {
+      Some(let condition) when awaitsIn(condition) > 0 => self.awaitedCondition!(loop, condition)
+      _ => self.plainFor!(loop)
+    }
+  }
+
+  // while condition with await (M111): the loop runs while the flag is true, and the condition
+  // is computed at the start of each iteration, after binding the element:
+  //   let! flag = true
+  //   for ... while flag { if condition { body } else { flag = false } }
+  // After a false condition the loop takes one more element (without the body) and stops.
+  func awaitedCondition!(loop: ForStmt, condition: Expr) -> Stmt {
+    let bool = builtin("Bool")
+    let unit = builtin("Unit")
+    let pos = condition.pos
+    let flag = "await:loop${self.next}"
+    self.newId!()
+    self.pre.append!(SLet(LetStmt(flag, None, self.made!(EBool(true), pos, bool), pos, true)))
+    let body = Block(loop.body.stmts.concat([SExpr(self.made!(EUnit, pos, unit))]), loop.body.pos)
+    let stop = Block([SSet(flag, "=", self.made!(EBool(false), pos, bool), pos)], pos)
+    let choice = self.made!(EIf(condition, body, Some(self.made!(EBlock(stop), pos, unit))), pos, unit)
+    self.plainFor!(ForStmt(...loop, condition: Some(self.made!(EName(flag), pos, bool)), body: Block([SExpr(choice)], loop.body.pos)))
+  }
+
+  func plainFor!(loop: ForStmt) -> Stmt {
+    let endAwaits = inRange(loop.range) > 0
+    let source = self.operand!(loop.source, endAwaits)
+    let range = match loop.range {
+      Some(let found) => match found.end {
+        Some(let end) => Some(RangeEnd(found.inclusive, Some(self.atom!(end))))
+        None => Some(found)
+      }
+      None => None
+    }
+    let body = self.block!(loop.body)
+    SFor(ForStmt(...loop, source: source, range: range, body: body))
+  }
+
+  func stmt!(stmt: Stmt) -> Stmt {
+    match stmt {
+      SLet(let decl) => match decl.value.kind {
+        EAwait(let inner) => {
+          let arg = self.atom!(inner)
+          SLet(LetStmt(...decl, value: Expr(EAwait(arg), decl.value.pos, decl.value.id)))
+        }
+        _ => {
+          let made = self.value!(decl.value)
+          SLet(LetStmt(...decl, value: made))
+        }
+      }
+      SSet(let name, let op, let value, let pos) => {
+        let made = match op { "=" => self.value!(value), _ => self.atom!(value) }
+        SSet(name, op, made, pos)
+      }
+      SAssign(let field, let op, let value, let pos) => {
+        let made = match op { "=" => self.value!(value), _ => self.atom!(value) }
+        SAssign(field, op, made, pos)
+      }
+      SExpr(let e) => SExpr(self.value!(e))
+      SFor(let loop) => self.forStmt!(loop)
+      SDefer(let inner, let pos) => SDefer(self.block!(inner), pos)
+    }
+  }
+
+  func block!(body: Block) -> Block {
+    match {
+      when awaitsInBlock(body) == 0 => body
+      _ => {
+        let outer = self.pre
+        let! out: Array<Stmt> = []
+        for let stmt in body.stmts {
+          self.pre = Empty
+          let made = self.stmt!(stmt)
+          for let early in Array.fromList(self.pre) { out.append!(early) }
+          out.append!(made)
+        }
+        self.pre = outer
+        Block(out, body.pos)
+      }
+    }
+  }
+}
+
+pub func hoistAwaits(body: Block, notes: Notes) -> Hoisted {
+  // Numbers start from the count of known types: a task inside a task (async closure) repeats none.
+  let! hoist = Hoist(notes.types, notes.refs, notes.types.size(), Empty)
+  let made = hoist.block!(body)
+  Hoisted(made, Notes(hoist.types, notes.refs, notes.casts, notes.lifts, notes.nevers))
+}

@@ -1,0 +1,43 @@
+// ? requires the same error type; conversion via mapErr
+import std/test.{expect}
+
+enum OrderError {
+  OutOfStock(String)
+  PaymentFailed(String)
+}
+
+func charge(orderId: Int) -> Result<Int, String> {
+  match orderId {
+    3 => Err("bank refused")
+    _ => Ok(orderId * 1000)
+  }
+}
+
+func order(id: Int, inStock: Bool) -> Result<Int, OrderError> {
+  let checked: Result<Unit, OrderError> = if inStock {
+    Ok(())
+  } else {
+    Err(OutOfStock("cable"))
+  }
+  checked?
+  let paid: Result<Int, String> = charge(id)
+  let tx: Int = paid.mapErr<OrderError>(reason => PaymentFailed(reason))?
+  Ok(tx)
+}
+
+func report(r: Result<Int, OrderError>) -> String {
+  match r {
+    Ok(let tx) => "transaction ${tx}"
+    Err(OutOfStock(let item)) => "out of stock: ${item}"
+    Err(PaymentFailed(let reason)) => "payment rejected: ${reason}"
+  }
+}
+
+test "the same error type passes through ?" {
+  expect(report(order(1, true)) == "transaction 1000")
+  expect(report(order(2, false)) == "out of stock: cable")
+}
+
+test "map err converts the error for ?" {
+  expect(report(order(3, true)) == "payment rejected: bank refused")
+}

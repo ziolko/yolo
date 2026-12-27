@@ -1,0 +1,126 @@
+// An object built and taken apart in the same function need not be created (M49):
+// the result must be the same as with a real object.
+import std/test.{expect}
+
+enum Shape {
+  Dot
+  Circle(Int)
+  Label(String, Int)
+  Pair(Shape, Shape)
+}
+
+struct Point {
+  x: Int
+  y: Int
+}
+
+func digit(d: Int) -> String {
+  match Char.fromInt(48 + d) {
+    Some(let c) => String.fromChars([c])
+    None => "?"
+  }
+}
+
+func pick(n: Int, text: String) -> Shape {
+  match { when n % 3 == 0 => Dot, when n % 3 == 1 => Circle(n), _ => Label(text, n) }
+}
+
+func area(n: Int, text: String) -> String {
+  // The value from if goes straight into match: the object does not leave the function.
+  match match { when n % 3 == 0 => Dot, when n % 3 == 1 => Circle(n), _ => Label("${text}${n}", n) } {
+    Dot => "dot"
+    Circle(let r) => "circle ${r * r}"
+    Label(let name, let size) => "label ${name} ${size}"
+    Pair(_, _) => "pair"
+  }
+}
+
+func nested(n: Int) -> Int {
+  match Pair(Circle(n), Label("x", n + 1)) {
+    Pair(Circle(let a), Label(_, let b)) => a + b
+    _ => -1
+  }
+}
+
+// The same variable gets a new value in every loop iteration.
+func total(count: Int) -> Int {
+  let! sum: Int = 0
+  for let i: Int in 0..count {
+    match Char.fromInt(if i % 2 == 0 { 65 + i } else { -1 }) {
+      Some(let c) => { sum += c.toInt() }
+      None => { sum += 1000 }
+    }
+  }
+  sum
+}
+
+// A value that leaves the function whole must remain an object.
+func keep(n: Int) -> Option<Shape> {
+  let made: Option<Shape> = if n > 0 { Some(Circle(n)) } else { None }
+  match made {
+    Some(Circle(let r)) when r > 5 => made
+    Some(_) => Some(Dot)
+    None => None
+  }
+}
+
+func describe(found: Option<Shape>) -> String {
+  match found {
+    Some(Circle(let r)) => "circle ${r}"
+    Some(Dot) => "dot"
+    Some(_) => "other"
+    None => "nothing"
+  }
+}
+
+func checked(text: String) -> Result<Int, String> {
+  let parsed: Result<Int, String> = match text.toInt() {
+    Some(let n) => Ok(n)
+    None => Err("bad number: ${text}")
+  }
+  let n: Int = parsed?
+  Ok(n * 2)
+}
+
+func show(r: Result<Int, String>) -> String {
+  match r {
+    Ok(let n) => "ok ${n}"
+    Err(let why) => why
+  }
+}
+
+test "a char made and matched in place" {
+  expect([digit(0), digit(7), digit(9)].join("") == "079")
+  expect(digit(-100) == "?")
+}
+
+test "a value from match goes straight into match" {
+  let! got: Array<String> = []
+  for let n: Int in 0..4 { got.append!(area(n, "nr")) }
+  expect(got == ["dot", "circle 1", "label nr2 2", "dot"])
+  expect(nested(20) == 41)
+  match pick(5, "tag") {
+    Label(let name, let size) => expect("${name} ${size}" == "tag 5")
+    _ => expect(false)
+  }
+}
+
+test "the same variable gets a new value in every loop iteration" {
+  expect(total(6) == 3201)
+}
+
+test "a value that leaves the function stays whole" {
+  expect(describe(keep(9)) == "circle 9")
+  expect(describe(keep(2)) == "dot")
+  expect(describe(keep(0)) == "nothing")
+}
+
+test "a result taken apart with question mark" {
+  expect(show(checked("21")) == "ok 42")
+  expect(show(checked("x1")) == "bad number: x1")
+}
+
+test "a struct read field by field" {
+  let p = Point(3, 4)
+  expect(p.x * p.x + p.y * p.y == 25)
+}

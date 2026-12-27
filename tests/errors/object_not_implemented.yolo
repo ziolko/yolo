@@ -1,0 +1,15 @@
+trait Shape {
+  func area() -> Int
+}
+
+struct Circle { r: Int }
+struct Other { n: Int }
+
+impl Shape for Circle {
+  func area() -> Int { self.r }
+}
+
+pub func main() -> Unit {
+  let all: Array<Shape> = [Circle(1), Other(2)]
+  print(all.size())
+}

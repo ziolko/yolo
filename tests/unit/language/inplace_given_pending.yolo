@@ -1,0 +1,83 @@
+// A value is not given away while another read of the same variable still holds it
+// (M208): an earlier argument of an enclosing call would see the change.
+import std/test.{expect}
+
+func show(xs: Array<Int>) -> String { xs.map<String>(x => "${x}").join(",") }
+
+struct Holder { items: Array<Int> }
+
+impl Holder {
+  func grow!(x: Int) -> Unit { self.items.append!(x) }
+}
+
+func added(xs: Array<Int>, i: Int) -> Array<Int> {
+  let! out = xs
+  out.append!(i)
+  out
+}
+
+// Changes what it is given in place when it can.
+func grownInside(h: Holder) -> Holder {
+  let! out = h
+  out.grow!(9)
+  out
+}
+
+func both(a: Array<Int>, b: Array<Int>) -> String { "${show(a)} | ${show(b)}" }
+
+func firstOf(a: Array<Int>, b: Array<Int>, said!: Array<String>) -> Array<Int> {
+  said.append!("first ${show(a)}, second ${show(b)}")
+  a
+}
+
+func withHolder(a: Array<Int>, h: Holder) -> String { "${show(a)} | ${show(h.items)}" }
+
+test "the last read is inside a later argument" {
+  let zs = [1]
+  expect(both(zs, added(zs, 2)) == "1 | 1,2")
+}
+
+test "a later argument reads the variable after the call" {
+  let rs = [1]
+  expect(both(added(rs, 2), rs) == "1,2 | 1")
+}
+
+test "the same in the new value of the variable" {
+  let! said: Array<String> = []
+  let! qs = [1]
+  qs = firstOf(added(qs, 5), qs, said!)
+  expect(said == ["first 1,5, second 1"])
+  expect(qs == [1, 5])
+}
+
+test "the same after the variable was overwritten" {
+  let! ws = [1]
+  ws = added(ws, 0)
+  expect(both(ws, added(ws, 3)) == "1,0 | 1,0,3")
+}
+
+test "a let in a block inside a later argument" {
+  let vs = [1]
+  let text = both(vs, {
+    let! b = vs
+    b.append!(4)
+    b
+  })
+  expect(text == "1 | 1,4")
+}
+
+test "a new struct around the value changed in place by the callee" {
+  let us = [1]
+  expect(withHolder(us, grownInside(Holder(us))) == "1 | 1,9")
+}
+
+test "a receiver while an earlier argument holds the same array" {
+  let ps = [1]
+  expect(both(ps, ps.concat([6])) == "1 | 1,6")
+}
+
+test "after an earlier statement has finished the value is given" {
+  let ts = [1]
+  let n = ts.size()
+  expect(added(ts, n) == [1, 1])
+}

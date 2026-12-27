@@ -1,0 +1,166 @@
+// Values do not change: ! gives a name a new value (decision M21).
+import std/test.{expect}
+
+struct Buffer {
+  data: Array<Int> = []
+}
+
+impl Buffer {
+  func push!(x: Int) -> Unit { self.data = self.data.append(x) }
+  func clear!() -> Unit { self = Buffer() }
+  func merge!(other: Buffer) -> Unit { self.data = self.data.concat(other.data) }
+  func size() -> Int { self.data.size() }
+  func toString() -> String { self.data.map(x => "${x}").join(",") }
+  func pushAll!(n: Int) -> Int {
+    for let i: Int in 0..n { self.push!(i) }
+    self.size()
+  }
+  func take!(limit: Int) -> Result<Int, String> {
+    self.push!(limit)
+    let checked: Int = within(self.size(), limit)?
+    self.push!(checked)
+    Ok(checked)
+  }
+}
+
+func within(n: Int, limit: Int) -> Result<Int, String> {
+  if n <= limit { Ok(n) } else { Err("too much") }
+}
+
+func good(r: Result<Int, String>) -> Bool {
+  match r {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+enum Light { Red, Green, Yellow }
+
+impl Light {
+  func next!() -> Unit {
+    self = match self {
+      Red => Green
+      Green => Yellow
+      Yellow => Red
+    }
+  }
+  func name() -> String {
+    match self {
+      Red => "red"
+      Green => "green"
+      Yellow => "yellow"
+    }
+  }
+}
+
+struct Pair {
+  left: Buffer = Buffer()
+  right: Buffer = Buffer()
+  light: Light = Red
+}
+
+impl Pair {
+  func fill!(n: Int) -> Unit {
+    fill(self.left!, n)
+    self.right.push!(n)
+    self.light.next!()
+  }
+}
+
+func fill(buf!: Buffer, n: Int) -> Unit {
+  for let i: Int in 0..n { buf.push!(i) }
+}
+
+func reset(buf!: Buffer) -> Unit { buf = Buffer() }
+
+func bump(n!: Int, by: Int) -> Unit { n += by }
+
+func rename(text!: String, count!: Int) -> Bool {
+  text = "${text}!"
+  count += 1
+  count > 1
+}
+
+func both(a!: Buffer, b!: Buffer) -> Unit {
+  a.push!(1)
+  b.push!(2)
+  b.push!(3)
+}
+
+test "two names share a value and change separately" {
+  // Two names share a value; changing one does not touch the other.
+  let! a = Buffer()
+  a.push!(1)
+  let! b: Buffer = a
+  b.push!(2)
+  let kept: Buffer = b
+  b.push!(3)
+  expect(a.size() == 1)
+  expect(b.size() == 3)
+  expect(kept.size() == 2)
+
+  // The same value as receiver and argument.
+  a.merge!(a)
+  a.merge!(b)
+  expect(a.size() == 5)
+
+  // A closure holds the value from the moment it was created.
+  let seen: () -> Int = () => kept.size()
+  expect(seen() == 2)
+}
+
+test "arguments are evaluated before the receiver is read" {
+  // Plain arguments are evaluated before the receiver is read.
+  let! c = Buffer()
+  c.push!(c.pushAll!(3))
+  expect(c.toString() == "0,1,2,3")
+
+  // self = expression, also in an enum.
+  c.clear!()
+  let! light: Light = Red
+  light.next!()
+  light.next!()
+  expect(c.size() == 0)
+  expect(light.name() == "yellow")
+}
+
+test "fields on a path and ! parameters" {
+  // Fields on a path: changing a field gives a new value of the whole.
+  let! pair = Pair()
+  let before: Pair = pair
+  pair.fill!(2)
+  pair.left.push!(9)
+  pair.fill!(1)
+  expect(pair.left.toString() == "0,1,9,0")
+  expect(pair.right.toString() == "2,1")
+  expect(pair.light.name() == "yellow")
+  expect(before.left.size() == 0)
+
+  // A ! parameter is a name that may be assigned to.
+  let! n: Int = 1
+  bump(n!, 4)
+  bump(by: 10, n: n!)
+  let! text: String = "a"
+  let first: Bool = rename(text!, n!)
+  expect(n == 16)
+  expect(text == "a!")
+  expect(first)
+  let! b = Buffer(data: [1, 2, 3])
+  reset(pair.right!)
+  both(pair.left!, b!)
+  expect(pair.left.size() == 5)
+  expect(pair.right.size() == 0)
+  expect(b.toString() == "1,2,3,2,3")
+}
+
+// Leaving through ? keeps changes made earlier.
+test "leaving through ? keeps earlier changes" {
+  let! d = Buffer()
+  let ok: Result<Int, String> = d.take!(5)
+  let! e = Buffer()
+  let bad: Result<Int, String> = e.take!(0)
+  expect(good(ok))
+  expect(d.toString() == "5,1")
+  expect(!good(bad))
+  expect(e.toString() == "0")
+}

@@ -1,0 +1,12 @@
+// Unit and the value ()
+import std/test.{expect}
+
+func nothing() -> Unit {}
+
+func unit() -> Unit { () }
+
+test "an empty body and () are the same unit value" {
+  let u: Unit = nothing()
+  expect(u == ())
+  expect(unit() == u)
+}

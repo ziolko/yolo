@@ -1,0 +1,12 @@
+// helper module for the modules_* tests; itself imports another module
+import lib/geometry.{Point}
+
+pub struct Label { pub text: String, pub count: Int }
+
+impl Label {
+  pub func render() -> String { "${self.text} x${self.count}" }
+}
+
+pub func shout(s: String) -> String { "${s}!" }
+
+pub func pointLabel(p: Point) -> Label { Label("point", p.x + p.y) }

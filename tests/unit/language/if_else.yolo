@@ -1,0 +1,80 @@
+// if / else is an expression; without else it has type Unit (decision M2)
+import std/test.{expect}
+
+func sign(n: Int) -> String {
+  if n > 0 { "positive" } else { "non-positive" }
+}
+
+func describe(n: Int) -> String {
+  match {
+    when n < 0 => "negative"
+    when n % 2 == 0 => "${n} is even"
+    _ => "${n} is odd"
+  }
+}
+
+func check(log!: Array<String>, name: String, value: Bool) -> Bool {
+  log.append!("checks ${name}")
+  value
+}
+
+test "if else and a match of conditions give values" {
+  expect(sign(5) == "positive")
+  expect(sign(0) == "non-positive")
+  expect(describe(-3) == "negative")
+  expect(describe(4) == "4 is even")
+  expect(describe(7) == "7 is odd")
+  let x = 7
+  let size: String = if x > 5 { "large" } else { "small" }
+  expect(size == "large")
+}
+
+test "if without else runs its body only when the condition holds" {
+  let x = 7
+  let! said: Array<String> = []
+  if x > 5 { said.append!("greater than 5") }
+  if x > 10 { said.append!("never") }
+  expect(said == ["greater than 5"])
+  let! total = Var<Int>(0)
+  for let i: Int in 0..6 {
+    if i % 2 == 0 { total.update!(t => t + i) }
+  }
+  expect(total.get() == 6)
+}
+
+test "conditions are checked in order until one holds" {
+  let! log: Array<String> = []
+  let chosen = match {
+    when check(log!, "a", false) => "a"
+    when check(log!, "b", true) => "b"
+    when check(log!, "c", true) => "c"
+    _ => "d"
+  }
+  expect(chosen == "b")
+  expect(log == ["checks a", "checks b"])
+}
+
+test "if without else has type unit" {
+  let! said: Array<String> = []
+  let u: Unit = if false { said.append!("no") }
+  expect(u == ())
+  expect(said == [])
+}
+
+test "match, lambdas and nested ifs as expressions" {
+  let x = 7
+  expect((match x { 7 => 1, _ => 2 }) + 10 == 11)
+  let f: (Int) -> Int = n => if n > 0 { n } else { -n }
+  expect(f(-4) == 4)
+  let nested: String = if x > 0 {
+    if x > 5 { "a" } else { "b" }
+  } else {
+    "c"
+  }
+  expect(nested == "a")
+  let guarded = match Some(x) {
+    Some(let v) when v > 5 => "guard works"
+    _ => "no"
+  }
+  expect(guarded == "guard works")
+}

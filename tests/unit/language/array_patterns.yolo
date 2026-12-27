@@ -1,0 +1,124 @@
+// Patterns on arrays (M147, M148): [a, b] has exactly two elements, [a, ..rest] at least
+// one; elements after the rest are counted from the end.
+import std/test.{expect}
+func describe(xs: Array<Int>) -> String {
+  match xs {
+    [] => "empty"
+    [let x] => "one: ${x}"
+    [let a, let b] => "two: ${a} ${b}"
+    [let first, ..let rest] => "first ${first}, then ${rest.size()} more"
+  }
+}
+
+func sum(xs: Array<Int>) -> Int {
+  match xs {
+    [] => 0
+    [let x, ..let rest] => x + sum(rest)
+  }
+}
+
+func command(line: String) -> String {
+  match line.split(" ").filter(w => w != "") {
+    [] => "nothing"
+    ["set", let cell, ..let rest] => "set ${cell} to '${rest.join(" ")}'"
+    ["print", let cell] => "print ${cell}"
+    ["undo"] => "undo"
+    ["print", ..] | ["undo", ..] => "bad arguments"
+    [let name, ..] => "unknown ${name}"
+  }
+}
+
+func firstSome(xs: Array<Option<Int>>) -> Int {
+  match xs {
+    [Some(let x), ..] when x > 10 => x * 100
+    [Some(let x), ..] => x
+    [None, Some(let y), ..] => y
+    _ => -1
+  }
+}
+
+func pairs(a: Array<String>, b: Array<String>) -> String {
+  match a, b {
+    [], [] => "both empty"
+    [let x], [let y] => "${x}${y}"
+    [..], _ => "other"
+  }
+}
+
+func nested(grid: Array<Array<Int>>) -> String {
+  match grid {
+    [[let a, let b], [let c, let d]] => "2x2 ${a + b + c + d}"
+    [[let x], ..] => "starts with a single ${x}"
+    _ => "other"
+  }
+}
+
+func ends(xs: Array<String>) -> String {
+  match xs {
+    [] => "none"
+    [let only] => "only ${only}"
+    [let first, ..let middle, let last] => "${first}..${last} with ${middle.size()} between"
+  }
+}
+
+func undoLast(stack: Array<Int>) -> String {
+  match stack {
+    [] => "nothing to undo"
+    [..let rest, let last] => "undo ${last}, ${rest.size()} left"
+  }
+}
+
+func tail2(xs: Array<Int>) -> Int {
+  match xs {
+    [.., 0, let b] => b * 10
+    [.., let a, let b] => a + b
+    _ => -1
+  }
+}
+
+test "exact length and rest" {
+  expect(describe([]) == "empty")
+  expect(describe([7]) == "one: 7")
+  expect(describe([1, 2]) == "two: 1 2")
+  expect(describe([1, 2, 3, 4]) == "first 1, then 3 more")
+  expect(sum([1, 2, 3, 4, 5]) == 15)
+}
+
+test "string elements and alternatives" {
+  expect(command("") == "nothing")
+  expect(command("set A1  = 1 + 2") == "set A1 to '= 1 + 2'")
+  expect(command("print A1") == "print A1")
+  expect(command("print A1 A2") == "bad arguments")
+  expect(command("undo") == "undo")
+  expect(command("undo now") == "bad arguments")
+  expect(command("copy A1 B1") == "unknown copy")
+}
+
+test "nested patterns and guards" {
+  expect(firstSome([Some(20), None]) == 2000)
+  expect(firstSome([Some(3)]) == 3)
+  expect(firstSome([None, Some(4), None]) == 4)
+  expect(firstSome([None]) == -1)
+  expect(nested([[1, 2], [3, 4]]) == "2x2 10")
+  expect(nested([[5], [6, 7]]) == "starts with a single 5")
+  expect(nested([]) == "other")
+}
+
+test "two arrays matched at once" {
+  expect(pairs([], []) == "both empty")
+  expect(pairs(["a"], ["b"]) == "ab")
+  expect(pairs(["a", "c"], []) == "other")
+}
+
+test "elements after the rest count from the end" {
+  expect(ends([]) == "none")
+  expect(ends(["a"]) == "only a")
+  expect(ends(["a", "b"]) == "a..b with 0 between")
+  expect(ends(["a", "b", "c", "d"]) == "a..d with 2 between")
+  expect(undoLast([]) == "nothing to undo")
+  expect(undoLast([4]) == "undo 4, 0 left")
+  expect(undoLast([4, 5, 6]) == "undo 6, 2 left")
+  expect(tail2([1, 2, 0, 7]) == 70)
+  expect(tail2([3, 4]) == 7)
+  expect(tail2([9]) == -1)
+}

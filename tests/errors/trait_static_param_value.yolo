@@ -1,0 +1,15 @@
+trait Default {
+  static func default() -> Self
+}
+struct P { x: Int }
+
+impl Default for P {
+  static func default() -> P { P(0) }
+}
+
+func f<T: Default>() -> Int {
+  let x = T
+  1
+}
+
+pub func main() -> Unit { print(1) }

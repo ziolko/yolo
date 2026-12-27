@@ -1,0 +1,595 @@
+// jit/link: the parts of a program as one piece of machine code and data in memory, and
+// the process handed over to it (M476).
+//
+// Names: a function or global that is internal or private belongs to its part (the
+// parts repeat some, rt_keep in each); the others are of the whole program; a name the
+// program does not define is a C function or variable of this process (found with dlsym).
+//
+// A function whose address is taken (a closure's code, an entry the runtime calls: lang_main,
+// lang_init, the task queue) is reached through its stub (jit/arm64/stub, M478), which turns
+// the generated code's way of failing (x15) into the C++ exception code compiled by LLVM
+// expects; the address of such a function is its stub's.
+import std/jit
+import std/time
+import std/task.{Pool}
+import std/env
+import std/fs
+import jit/ll/ir.{Ty, TVoid, TInt, TDouble, TPtr, TStruct, TArr, Val, VLocal, VInt, VNull, VZero, VSym, VAgg, VText, VAddr, Op, Inst, ICall, Block, Func, Global, Part}
+import jit/ll/layout.{sizeOf, alignOf, aligned, offsetOf, isScalar}
+import jit/arm64/gen.{generate, Code, World, Fix, probes}
+import jit/arm64/enc
+import jit/arm64/stub.{stub, stubWords}
+import jit/opt/inline.{inlinable, mayInline}
+import jit/opt/ssa.{toValues}
+import jit/opt/cfg.{operands, mapOperands}
+import jit/cache.{Pack, Program, Packed, StubAt, Reloc, Target, InCode, InData, Outside, Mark, keyOf, words}
+
+// C functions the program calls directly: they cannot fail.
+// C functions called directly through their _checked wrapper (runtime.cpp, M521): the
+// result in x0, a failure in x1.
+let checkedNames: Array<String> = ["lang_drop", "lang_dealloc", "lang_copy", "lang_copy_refs", "lang_array", "host_copied"]
+
+let safeNames: Array<String> = ["floor", "ceil", "trunc", "round", "exp", "log", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "pow", "atan2", "fmod", "hypot", "memcpy", "memmove", "memset", "lang_same_bytes", "lang_hash_bytes"]
+
+// The functions of the program the runtime calls by name (runtime.cpp, symbol()).
+let entries: Array<String> = ["lang_main", "lang_init", "lang_taskFail", "lang_taskRootDead", "lang_taskDrain", "lang_taskEnqueue", "lang_taskAttach"]
+
+pub struct Linked {
+  names: Array<String>          // what the runtime looks up, and where it is
+  addresses: Array<Int>
+  timing: String
+  pack: Option<Bytes> = None    // to keep for the next time (jit/cache)
+}
+
+// What link needs to use code made before and to keep what it makes.
+pub struct Keeping {
+  old: Option<Pack>
+  id: Bytes
+  maker: Bytes
+}
+
+// The program's name of a symbol of part k. `*:name` is what some part keeps to itself:
+// parts that have a name of their own in common have the same thing under it (its copies),
+// so any will do, and a function's code names no part (jit/cache takes it to other programs).
+func nameIn(locals: Array<Set<String>>, k: Int, name: String) -> String {
+  match name.stripPrefix("*:") {
+    Some(let own) => {
+      for let p in 0..locals.size() { if locals.get(p).contains(own) { return "${p}:${own}" } }
+      return name
+    }
+    None => {}
+  }
+  if locals.get(k).contains(name) { "${k}:${name}" } else { name }
+}
+
+// Some functions of a part, from start to end, and about how much work they are.
+struct Chunk {
+  part: Int
+  start: Int
+  end: Int
+  cost: Int
+}
+
+// About how much work making a function's code is: its instructions.
+func costOf(f: Func) -> Int {
+  let! k = 0
+  for let b in f.blocks { k += b.insts.size() }
+  k
+}
+
+// What may be inlined in a part: the shared functions and its own.
+func bodiesOf(shared: Map<String, Func>, own: Map<String, Func>) -> Map<String, Func> {
+  let! all = shared
+  for let one in own.entries() { all.set!(one.key, one.value) }
+  all
+}
+
+// What a part's code may take as constants: the shared ones and its own.
+func constantsOf(shared: Map<String, Op>, own: Map<String, Op>) -> Map<String, Op> {
+  let! all = shared
+  for let one in own.entries() { all.set!(one.key, one.value) }
+  all
+}
+
+// One part's functions, what may be inlined into them, and the constants they read.
+struct PartJob {
+  funcs: Array<Func>
+  bodies: Map<String, Func>
+  constants: Map<String, Op>
+  marks: Map<String, Mark>      // of the bodies, and what constants say, for the keys (jit/cache)
+  values: Map<String, String>
+}
+
+// Code, its key ("" bytes when none is kept) and whether it was made before.
+struct Done {
+  code: Code
+  key: Bytes
+  again: Bool
+}
+
+// Makes the code of some parts, on a thread of its own.
+struct Generator {}
+
+impl Generator {
+  func run(jobs: Array<PartJob>, external: Set<String>, keeping: Bool, old: Option<Pack>, index: Map<Int, Int>) -> Result<Array<Array<Done>>, String> {
+    let! out: Array<Array<Done>> = []
+    for let job in jobs {
+      let world = World(external, setOf(safeNames), checked: setOf(checkedNames), bodies: job.bodies, constants: job.constants, probes: probes())
+      let! codes: Array<Done> = []
+      for let f in job.funcs {
+        let key = if keeping { keyOf(Mark(f.mark, namesOf(f)), job.marks, job.values, external) } else { Bytes.empty() }
+        let before = match old {
+          Some(let p) => p.find(index, key).map(k => p.codeOf(k, f.name))
+          None => None
+        }
+        codes.append!(match before {
+          Some(let code) => Done(code, key, true)
+          None => Done(generate(f, world)?, key, false)
+        })
+      }
+      out.append!(codes)
+    }
+    Ok(out)
+  }
+}
+
+pub async func link(parts: Array<Part>, threads: Pool, keeping: Option<Keeping> = None) -> Result<Linked, String> {
+  let started = time.now()
+  // The names each part keeps to itself, and every name the program defines.
+  let! locals: Array<Set<String>> = []
+  let! defined: Set<String> = setOf([])
+  for let part in parts.enumerate() {
+    let! own: Set<String> = setOf([])
+    for let f in part.item.funcs { if f.local { own.add!(f.name) } }
+    for let g in part.item.globals { if g.local { own.add!(g.name) } }
+    locals.append!(own)
+    for let f in part.item.funcs { defined.add!(nameIn(locals, part.index, f.name)) }
+    for let g in part.item.globals { defined.add!(nameIn(locals, part.index, g.name)) }
+  }
+  // Data: every global at its alignment (8 at least) in one block.
+  let! dataAt: Map<String, Int> = mapOf([])
+  let! dataSize = 0
+  for let part in parts.enumerate() {
+    for let g in part.item.globals {
+      dataSize = aligned(dataSize, alignOf(g.ty).max(8))
+      dataAt.set!(nameIn(locals, part.index, g.name), dataSize)
+      dataSize += sizeOf(g.ty).max(1)
+    }
+  }
+  let data = jit.memory(aligned(dataSize, 16384).max(16384), false)
+  if data == 0 { return Err("no memory for the program's data") }
+  // What may be inlined: a part's own small functions, and those of other parts, the
+  // names their part keeps to itself made the names the other parts know them by
+  // (`*:name`, M496: a heap's accessor reads a constant each part has a copy of).
+  let! shared: Map<String, Func> = mapOf([])
+  let! own: Array<Map<String, Func>> = []
+  let! sharedMarks: Map<String, Mark> = mapOf([])
+  let! ownMarks: Array<Map<String, Mark>> = []
+  if keeping != None {
+    let! copies: Map<String, Bytes> = mapOf([])
+    for let part in parts { for let f in part.funcs { if f.local {
+      ensure((copies.find(f.name) ?? f.mark) == f.mark, "parts have different functions of their own named ${f.name}")?
+      copies.set!(f.name, f.mark)
+    } } }
+  }
+  for let part in parts.enumerate() {
+    let! mine: Map<String, Func> = mapOf([])
+    let! marks: Map<String, Mark> = mapOf([])
+    for let f in part.item.funcs {
+      if mayInline(f) {
+        let ready = toValues(f)
+        if inlinable(ready) {
+          mine.set!(f.name, ready)
+          let names = namesOf(f)
+          marks.set!(f.name, Mark(f.mark, names))
+          if !f.local {
+            let mine = locals.get(part.index)
+            if names.all(n => !mine.contains(n)) {
+              shared.set!(f.name, ready)
+              sharedMarks.set!(f.name, Mark(f.mark, names))
+            } else {
+              if f.hint == 2 {
+                shared.set!(f.name, qualified(ready, mine))
+                sharedMarks.set!(f.name, Mark(f.mark, names.map(n => if mine.contains(n) { "*:${n}" } else { n })))
+              }
+            }
+          }
+        }
+      }
+    }
+    own.append!(mine)
+    ownMarks.append!(marks)
+  }
+  // Constants of a number type: a part's own, and those all parts may name (an inlined
+  // body of another part names only those).
+  let! sharedConstants: Map<String, Op> = mapOf([])
+  let! ownConstants: Array<Map<String, Op>> = []
+  for let part in parts.enumerate() {
+    let! mine: Map<String, Op> = mapOf([])
+    for let g in part.item.globals {
+      // Not the numbers of types when code is kept: one type more changes most of them, and
+      // the code reading them would be made again. It reads them from the data instead.
+      if g.constant && isScalar(g.ty) && !(keeping != None && g.name.startsWith("tid.")) {
+        mine.set!(g.name, Op(g.ty, g.value))
+        sharedConstants.set!(if g.local { "*:${g.name}" } else { g.name }, Op(g.ty, g.value))
+      }
+    }
+    ownConstants.append!(mine)
+  }
+  // Code: each function of each part.
+  let! codes: Array<Code> = []
+  let! codeOf: Array<Int> = []     // the part of each code
+  let! keys: Array<Bytes> = []
+  let! again = 0
+  let! packed: Array<Packed> = []
+  // C functions: what no part defines (an inlined body may call one its caller's part does not).
+  let! external: Set<String> = setOf([])
+  for let part in parts.enumerate() {
+    for let f in part.item.funcs {
+      for let b in f.blocks {
+        for let inst in b.insts {
+          match inst {
+            ICall(_, _, VSym(let callee), _, _, _) => {
+              if !defined.contains(nameIn(locals, part.index, callee)) { external.add!(callee) }
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+  }
+  // The code made at once, by one worker for each core: the functions in chunks, the
+  // largest chunks first, each to the worker with the least to do so far.
+  let n = env.cores().max(1)
+  let! chunks: Array<Chunk> = []
+  let! total = 0
+  for let part in parts { for let f in part.funcs { total += costOf(f) } }
+  let most = (total / (n * 4)).max(1)
+  for let part in parts.enumerate() {
+    let! start = 0
+    let! cost = 0
+    for let f in part.item.funcs.enumerate() {
+      cost += costOf(f.item)
+      if cost >= most || f.index == part.item.funcs.size() - 1 {
+        chunks.append!(Chunk(part.index, start, f.index + 1, cost))
+        start = f.index + 1
+        cost = 0
+      }
+    }
+  }
+  let! load = Array.filled(n, 0)
+  let! given: Array<Array<Chunk>> = Array.filled(n, [])
+  for let c in chunks.sortedBy(c => 0 - c.cost) {
+    let! w = 0
+    for let k in 0..n { if load.get(k) < load.get(w) { w = k } }
+    load.set!(w, load.get(w) + c.cost)
+    let! mine = given.get(w)
+    given.set!(w, [])
+    mine.append!(c)
+    given.set!(w, mine)
+  }
+  let old = match keeping {
+    Some(let k) => k.old
+    None => None
+  }
+  let index = old.map(p => p.index()) ?? mapOf([])
+  let! jobs: Array<Future<Result<Array<Array<Done>>, String>>> = []
+  // Threads of their own: on the shared ones two workers may take turns on one.
+  for let w in 0..n {
+    if given.get(w).size() > 0 {
+      let mine = given.get(w).map(c => {
+        let constants = constantsOf(sharedConstants, ownConstants.get(c.part))
+        PartJob(parts.get(c.part).funcs.slice(c.start, c.end), bodiesOf(shared, own.get(c.part)), constants,
+          if keeping == None { mapOf([]) } else { marksOf(sharedMarks, ownMarks.get(c.part)) },
+          if keeping == None { mapOf([]) } else { valuesOf(constants) })
+      })
+      let worker = spawn Generator() in threads
+      jobs.append!(worker->run(mine, external, keeping != None, old, index))
+    }
+  }
+  let done = await Future.all(jobs)
+  // Back in the order of the parts and their functions.
+  let! byChunk: Map<Int, Array<Done>> = mapOf([])
+  let! w = 0
+  for let k in 0..n {
+    if given.get(k).size() > 0 {
+      let results = done.get(w)?
+      for let c in given.get(k).enumerate() { byChunk.set!(c.item.part * 1000000 + c.item.start, results.get(c.index)) }
+      w += 1
+    }
+  }
+  for let c in chunks {
+    for let made in byChunk.get(c.part * 1000000 + c.start, default: []) {
+      codes.append!(made.code)
+      keys.append!(made.key)
+      if made.again { again += 1 }
+      codeOf.append!(c.part)
+    }
+  }
+  let generated = time.now()
+  // The functions one after another, then the entry stubs.
+  let! funcAt: Map<String, Int> = mapOf([])
+  let! size = 0
+  for let c in codes.enumerate() {
+    funcAt.set!(nameIn(locals, codeOf.get(c.index), c.item.name), size * 4)
+    size += c.item.words.size()
+  }
+  // Stubs: for each function whose address is taken, in the code or in the data.
+  let! taken: Set<String> = setOf([])
+  for let c in codes.enumerate() {
+    for let fix in c.item.addrs {
+      let target = nameIn(locals, codeOf.get(c.index), fix.name)
+      if funcAt.contains(target) { taken.add!(target) }
+    }
+  }
+  for let part in parts.enumerate() {
+    for let g in part.item.globals {
+      for let name in refsOf(g.value) {
+        let target = nameIn(locals, part.index, name)
+        if funcAt.contains(target) { taken.add!(target) }
+      }
+    }
+  }
+  for let e in entries { if funcAt.contains(e) { taken.add!(e) } }
+  let! stackOf: Map<String, Int> = mapOf([])
+  for let c in codes.enumerate() { stackOf.set!(nameIn(locals, codeOf.get(c.index), c.item.name), c.item.stack) }
+  let! stubAt: Map<String, Int> = mapOf([])
+  let takenList = taken.toArray().sorted()
+  for let name in takenList {
+    stubAt.set!(name, size * 4)
+    size += stubWords(stackOf.get(name, default: 0))
+  }
+  let codeSize = aligned(size * 4, 16384)
+  let code = jit.memory(codeSize, true)
+  if code == 0 { return Err("no memory for the program's code") }
+  let raise = jit.symbol("lang_jit_raise")
+  let! missing: Set<String> = setOf([])
+  let! externals: Map<String, Int> = mapOf([])
+  // The address of a name of part k.
+  let! all: Array<Int> = []
+  for let c in codes.enumerate() {
+    let k = codeOf.get(c.index)
+    let base = (funcAt.find(nameIn(locals, k, c.item.name)) ?? 0) / 4
+    let! ws = c.item.words
+    let! relocs: Array<Reloc> = []
+    for let fix in c.item.calls {
+      let target = nameIn(locals, k, fix.name)
+      match funcAt.find(target) {
+        Some(let at) => ws.set!(fix.at, enc.bl(at / 4 - (base + fix.at)))
+        None => missing.add!(fix.name)
+      }
+    }
+    for let fix in c.item.addrs {
+      let target = nameIn(locals, k, fix.name)
+      let address = match stubAt.find(target) {
+        Some(let at) => {
+          relocs.append!(Reloc(fix.at, InCode(at)))
+          code + at
+        }
+        None => match dataAt.find(target) {
+          Some(let at) => {
+            relocs.append!(Reloc(fix.at, InData(at)))
+            data + at
+          }
+          None => {
+            relocs.append!(Reloc(fix.at, Outside(fix.name)))
+            match externals.find(fix.name) {
+              Some(let a) => a
+              None => {
+                let a = jit.symbol(fix.name)
+                if a == 0 { missing.add!(fix.name) }
+                externals.set!(fix.name, a)
+                a
+              }
+            }
+          }
+        }
+      }
+      let rd = ws.get(fix.at) & 31
+      let filled = enc.movAddr(rd, address)
+      for let i in 0..4 { ws.set!(fix.at + i, filled.get(i)) }
+    }
+    for let w in ws { all.append!(w) }
+    if keeping != None { packed.append!(Packed(keys.get(c.index), base, c.item, relocs)) }
+  }
+  // JIT_MAP=file: where each function starts, "address name" lines, for a sample or a debugger.
+  match env.get("JIT_MAP") {
+    Some(let file) => {
+      let lines = funcAt.entries().map(one => "${hexOf(code + one.value)} ${one.key}").sorted()
+      let written = await fs.write(file, "${lines.join("\n")}\n".utf8())
+    }
+    None => {}
+  }
+  for let name in takenList {
+    let at = code + stubAt.get(name, default: 0)
+    for let w in stub(at, code + funcAt.get(name, default: 0), stackOf.get(name, default: 0), raise) { all.append!(w) }
+  }
+  let! names: Array<String> = []
+  let! addresses: Array<Int> = []
+  let! places: Array<Target> = []
+  for let e in entries {
+    match stubAt.find(e) {
+      Some(let at) => {
+        names.append!(e)
+        addresses.append!(code + at)
+        places.append!(InCode(at))
+      }
+      None => {}
+    }
+  }
+  if missing.size() > 0 { return Err("not found: ${missing.toArray().join(", ")}") }
+  // The data, with the addresses in it.
+  let! bytes = Array.filled(dataSize, 0.toByte())
+  let! dataRelocs: Array<Reloc> = []
+  for let part in parts.enumerate() {
+    let where = Where(locals, part.index, stubAt, dataAt, code, data)
+    for let g in part.item.globals {
+      let at = dataAt.find(nameIn(locals, part.index, g.name)) ?? 0
+      fill(bytes!, dataRelocs!, at, g.ty, g.value, where)
+    }
+  }
+  // What the runtime looks up besides the stubs: the program's tables.
+  for let part in parts.enumerate() {
+    for let g in part.item.globals {
+      if !g.local && g.name.startsWith("lang_") {
+        names.append!(g.name)
+        addresses.append!(data + (dataAt.find(g.name) ?? 0))
+        places.append!(InData(dataAt.find(g.name) ?? 0))
+      }
+    }
+  }
+  let dataBytes = Bytes.fromArray(bytes)
+  let codeBytes = words(all)
+  jit.write(dataBytes, data)
+  jit.write(codeBytes, code)
+  match env.get("JIT_DUMP") {
+    Some(let file) => await dump(file, codes, funcAt, codeOf, locals, all)
+    None => {}
+  }
+  let written = time.now()
+  let pack = keeping.map(k => {
+    let stubs = takenList.map(name => StubAt(stubAt.get(name, default: 0), funcAt.get(name, default: 0), stackOf.get(name, default: 0)))
+    cache.pack(Program(k.id, k.maker, packed, stubs, names, places, dataRelocs, dataBytes, codeBytes))
+  })
+  let kept = if keeping == None { "" } else { " (${again} of ${codes.size()} functions from the cache)" }
+  Ok(Linked(names, addresses, "code ${size * 4 / 1024} KB, data ${dataSize / 1024} KB; generated in ${generated - started} ms${kept}, laid out in ${written - generated} ms, packed in ${time.now() - written} ms", pack: pack))
+}
+
+func marksOf(shared: Map<String, Mark>, own: Map<String, Mark>) -> Map<String, Mark> {
+  let! all = shared
+  for let one in own.entries() { all.set!(one.key, one.value) }
+  all
+}
+
+func valuesOf(constants: Map<String, Op>) -> Map<String, String> {
+  let! out: Map<String, String> = mapOf([])
+  for let one in constants.entries() { out.set!(one.key, valueText(one.value.v)) }
+  out
+}
+
+// A constant as the code reads it, for a key.
+func valueText(v: Val) -> String {
+  match v {
+    VInt(let n) => "${n}"
+    VSym(let name) | VAddr(let name) => "@${name}"
+    _ => "0"
+  }
+}
+
+// Where the names of a part are (a function: its stub).
+struct Where {
+  locals: Array<Set<String>>
+  part: Int
+  funcAt: Map<String, Int>
+  dataAt: Map<String, Int>
+  code: Int
+  data: Int
+}
+
+impl Where {
+  func target(name: String) -> Target {
+    let target = nameIn(self.locals, self.part, name)
+    match self.funcAt.find(target) {
+      Some(let f) => InCode(f)
+      None => match self.dataAt.find(target) {
+        Some(let d) => InData(d)
+        None => Outside(name)
+      }
+    }
+  }
+
+  func address(name: String) -> Int {
+    match self.target(name) {
+      InCode(let f) => self.code + f
+      InData(let d) => self.data + d
+      Outside(let c) => jit.symbol(c)
+    }
+  }
+}
+
+// A constant of a type written at an offset, little-endian; names resolved to addresses.
+func fill(bytes!: Array<Byte>, relocs!: Array<Reloc>, at: Int, ty: Ty, v: Val, where: Where) -> Unit {
+  match v {
+    VZero | VNull => {}
+    VInt(let k) => putNumber(bytes!, at, sizeOf(ty), k)
+    VSym(let name) | VAddr(let name) => {
+      relocs.append!(Reloc(at, where.target(name)))
+      putNumber(bytes!, at, 8, where.address(name))
+    }
+    VText(let text) => {
+      for let i in 0..text.size() { bytes.set!(at + i, text.get(i)) }
+    }
+    VAgg(let items) => {
+      for let item in items.enumerate() {
+        fill(bytes!, relocs!, at + offsetOf(ty, item.index), item.item.ty, item.item.v, where)
+      }
+    }
+    VLocal(_) => {}
+  }
+}
+
+// 16 hex digits.
+func hexOf(n: Int) -> String { Array.generate(16, i => "0123456789abcdef".chars().get((n >> (4 * (15 - i))) & 15).toString()).join("") }
+
+// The names a function refers to.
+// A body of part k for the other parts: the names k keeps to itself as `*:name`.
+func qualified(f: Func, locals: Set<String>) -> Func {
+  Func(...f, blocks: f.blocks.map(b => Block(b.name, b.insts.map(i => mapOperands(i, v => qualifiedName(v, locals))))))
+}
+
+func qualifiedName(v: Val, locals: Set<String>) -> Val {
+  match v {
+    VSym(let n) when locals.contains(n) => VSym("*:${n}")
+    VAddr(let n) when locals.contains(n) => VAddr("*:${n}")
+    _ => v
+  }
+}
+
+func namesOf(f: Func) -> Array<String> {
+  let! out: Array<String> = []
+  for let b in f.blocks {
+    for let inst in b.insts {
+      for let v in operands(inst) { out = out.concat(refsOf(v)) }
+    }
+  }
+  out
+}
+
+// The names in a constant.
+func refsOf(v: Val) -> Array<String> {
+  match v {
+    VSym(let name) | VAddr(let name) => [name]
+    VAgg(let items) => {
+      let! out: Array<String> = []
+      for let item in items { out = out.concat(refsOf(item.v)) }
+      out
+    }
+    _ => []
+  }
+}
+
+func putNumber(bytes!: Array<Byte>, at: Int, size: Int, k: Int) -> Unit {
+  for let i in 0..size { bytes.set!(at + i, ((k >> (8 * i)) & 255).toByte()) }
+}
+
+// JIT_DUMP=file.s: the code as assembler text, a label at each function, for
+// `clang -c file.s && otool -tv file.o` to show it.
+async func dump(file: String, codes: Array<Code>, funcAt: Map<String, Int>, codeOf: Array<Int>, locals: Array<Set<String>>, all: Array<Int>) -> Unit {
+  let! starts: Map<Int, String> = mapOf([])
+  for let c in codes.enumerate() {
+    let name = nameIn(locals, codeOf.get(c.index), c.item.name)
+    starts.set!((funcAt.find(name) ?? 0) / 4, name)
+  }
+  let! lines: Array<String> = [".text"]
+  for let w in all.enumerate() {
+    match starts.find(w.index) {
+      Some(let name) => lines.append!("_${name.replace(":", "_").replace(".", "_")}:")
+      None => {}
+    }
+    lines.append!("  .long ${w.item}")
+  }
+  match await fs.write(file, "${lines.join("\n")}\n".utf8()) {
+    Ok(_) => {}
+    Err(let e) => printError("jit: ${file}: ${e}")
+  }
+}

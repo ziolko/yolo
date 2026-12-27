@@ -1,0 +1,25 @@
+// std/random: bytes, bits and below from the system's random source.
+import std/random
+import std/test.{expect}
+
+test "bytes" {
+  let some = random.bytes(10)
+  expect(some.size() == 10)
+  expect(some.all(one => one >= 0 && one < 256))
+  expect(random.bytes(16) != random.bytes(16))
+  expect(random.bytes(0).size() == 0)
+}
+
+test "bits give 32 bits" {
+  let word = random.bits()
+  expect(word >= 0 && word < 4294967296)
+}
+
+test "below 6 gives every number from 0 to 5" {
+  let! seen: Array<Bool> = [false, false, false, false, false, false]
+  for _ in 0..600 {
+    let one = random.below(6)
+    seen.set!(one, true)
+  }
+  expect(seen.all(one => one))
+}

@@ -1,0 +1,27 @@
+// std/ui/lint (M641): the classes and CSS properties std/ui would skip are found in a view
+// as it is written. compiler/views, which reads them out of a tool's code, is checked by
+// tests/tool/test.js.
+import std/ui.{Ui, el, span}
+import std/ui/item.{Elem, elementOf}
+import std/ui/lint.{skippedIn, skippedClasses, skippedProperties, knownClass, hole}
+import std/test.{expect}
+
+test "classes std/ui has no meaning for are found, the others are not" {
+  expect(skippedIn("div#board.grid.grid-cols-3.gap-2.hover:bg-stone-100.bare") == [])
+  expect(skippedIn("button.flex.backdrop-blur.transition.text-5xl") == ["backdrop-blur", "transition"])
+  expect(skippedIn("div.md:flex.space-y-2.h-screen") == ["md:flex"])
+  expect(skippedClasses("px-2 ring-2 bg-white") == ["ring-2"])
+  expect(knownClass("grid-cols-[200px_1fr]") && !knownClass("grid-cols-x"))
+}
+
+test "a name with a hole in it is not judged" {
+  let h = String.fromChars([hole])
+  expect(skippedIn("div.flex.bg-${h}-100 text-${h} w-4 zzz") == ["zzz"])
+  expect(skippedProperties("width: ${h}px; ${h}: 3; transform: rotate(${h}deg); colour: red; box-sizing: border-box; --mine: 1") == ["transform", "colour"])
+}
+
+test "a blank in a spec ends a class as a dot does" {
+  let e = elementOf("button#go.flex.px-2 text-sky-700 font-bold", [])
+  expect(e.tag == "button" && e.id == "go" && e.classes == ["flex", "px-2", "text-sky-700", "font-bold"])
+  expect(elementOf("div big", []).classes == ["big"] && elementOf("div big", []).tag == "div")
+}

@@ -1,0 +1,55 @@
+// M437: Array.find, String.byteSize, == on Map and Set (entries in key order), join of
+// one part, == of long strings (memcmp) and String.cachedHash.
+import std/hash.{HashMap}
+import std/test.{expect}
+
+struct Box {
+  name: String
+  tags: Set<String>
+}
+
+test "array find" {
+  let xs = [3, 8, 11, 14]
+  expect(xs.find(x => x > 9) == Some(11))
+  expect(xs.find(x => x > 99) == None)
+}
+
+test "string byte size" {
+  expect("zażółć".byteSize() == 10)
+  expect("".byteSize() == 0)
+}
+
+// The same entries, built in other orders.
+test "equality of maps and sets" {
+  let a = mapOf([Entry("x", 1), Entry("y", 2), Entry("z", 3)])
+  let b = mapOf([Entry("z", 3), Entry("x", 1), Entry("y", 2)])
+  let c = mapOf([Entry("z", 3), Entry("x", 1), Entry("y", 5)])
+  expect(a == b)
+  expect(!(a == c))
+  expect(a != c)
+  expect(setOf([1, 2, 3]) == setOf([3, 2, 1]))
+  expect(!(setOf([1]) == setOf([2])))
+  expect(Box("b", setOf(["p", "q"])) == Box("b", setOf(["q", "p"])))
+}
+
+test "join of one part and equality of long strings" {
+  let one = ["only"].join(",")
+  let long1 = ["abc"].join("").repeat(1000)
+  let long2 = "abc".repeat(1000)
+  expect(one == "only")
+  expect(long1 == long2)
+  expect(!(long1 == "${long2}x"))
+  expect("" == "")
+  expect(!("ab" == "ac"))
+}
+
+// The same each time, equal for equal strings.
+test "cached hash" {
+  let long1 = ["abc"].join("").repeat(1000)
+  let long2 = "abc".repeat(1000)
+  let h1 = long1.cachedHash()
+  expect(h1 == long1.cachedHash())
+  expect(h1 == long2.cachedHash())
+  expect(!("a".cachedHash() == "b".cachedHash()))
+  expect("lit".cachedHash() == "lit".cachedHash())
+}

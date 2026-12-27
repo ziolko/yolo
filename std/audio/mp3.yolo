@@ -1,0 +1,1189 @@
+// MP3 (MPEG-1, MPEG-2 and MPEG-2.5 Layer III): the stream's description and tags, then
+// its frames one at a time. A port of minimp3 (https://github.com/lieff/minimp3, public
+// domain under CC0), its plain (not SIMD) paths; the tables are in std/audio/mp3tables.
+//
+//   let stream = mp3.readStream(data)?          // up to the first frame
+//   let! decoder = mp3.Decoder()
+//   let! at = stream.audioStart
+//   while at < data.size() {
+//     let block = decoder.decode!(data, at)?
+//     ... block.samples (16 bits) ...
+//     at = block.end
+//   }
+//
+// - A frame's audio may start in the frames before it (the bit reservoir), so the
+//   decoder keeps what it needs between frames: after a jump, reset! it and decode from
+//   a frame findFrame found. The first frames after that may give no samples.
+// - The numbers are Floats (64 bits) where minimp3 has 32: a sample can differ from
+//   minimp3's by one.
+// - Layers I and II and free-format streams are Unsupported.
+import std/audio/base.{DecodeError, Block, Tag, truncated, corrupt, unsupported}
+import std/charset.{decode, Utf8, Windows1252, Utf16Le, Utf16Be}
+import std/math
+import std/audio/mp3tables.{scfLong, scfShort, scfMixed, scfPartitions, scfcDecode, scfMod, preamp, expFrac, pow43, huffTabs, huffTab32, huffTab33, huffIndex, linbits, pan, antialias, twid9, twid3, mdctWindow, dctSec, synthWindow}
+
+pub struct Info {
+  pub rate: Int                     // frames a second
+  pub channels: Int
+  pub frameSamples: Int             // frames in an MP3 frame: 1152, or 576 for MPEG-2 and 2.5
+  pub bitrate: Int                  // of the first frame, in kbit/s
+  pub frames: Int                   // in the stream from the Xing or VBRI header; 0 when unknown
+  pub bytes: Int                    // of the audio from that header; 0 when unknown
+  pub delay: Int                    // encoder delay and padding from a LAME header, in frames
+  pub padding: Int
+}
+
+pub struct Stream {
+  pub info: Info
+  pub tags: Array<Tag>
+  pub toc: Array<Int>               // Xing: where each hundredth of the time is, in 256ths of the bytes
+  pub first: Int                    // where the first frame is in the data: the Xing one, if any
+  pub audioStart: Int               // where the first audio frame is
+}
+
+// --- the frame header ---
+
+// The three bytes after the 0xFF that starts a header.
+struct Header {
+  b1: Int
+  b2: Int
+  b3: Int
+}
+
+let halfRates: Array<Int> = [
+  0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80,
+  0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80,
+  0, 16, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96, 112, 128,
+  0, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160,
+  0, 16, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192,
+  0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224
+]
+
+let rates: Array<Int> = [44100, 48000, 32000]
+
+func byteAt(data: Bytes, at: Int) -> Int { data.get(at).toInt() }
+
+// Whether a valid header starts at `at` (four bytes must be there).
+func validAt(data: Bytes, at: Int) -> Bool {
+  if at + 4 > data.size() || byteAt(data, at) != 0xFF { return false }
+  let b1 = byteAt(data, at + 1)
+  let b2 = byteAt(data, at + 2)
+  ((b1 & 0xF0) == 0xF0 || (b1 & 0xFE) == 0xE2) && ((b1 >> 1) & 3) != 0 && (b2 >> 4) != 15 && ((b2 >> 2) & 3) != 3
+}
+
+func headerAt(data: Bytes, at: Int) -> Header { Header(byteAt(data, at + 1), byteAt(data, at + 2), byteAt(data, at + 3)) }
+
+impl Header {
+  func layer() -> Int { (self.b1 >> 1) & 3 }              // 1 is Layer III
+  func mpeg1() -> Bool { (self.b1 & 8) != 0 }
+  func notMpeg25() -> Bool { (self.b1 & 0x10) != 0 }
+  func crc() -> Bool { (self.b1 & 1) == 0 }
+  func mono() -> Bool { (self.b3 & 0xC0) == 0xC0 }
+  func msStereo() -> Bool { (self.b3 & 0xE0) == 0x60 }
+  func iStereo() -> Bool { (self.b3 & 0x10) != 0 }
+  func msBit() -> Bool { (self.b3 & 0x20) != 0 }
+  func freeFormat() -> Bool { (self.b2 & 0xF0) == 0 }
+  func channels() -> Int { if self.mono() { 1 } else { 2 } }
+
+  // The sample rate's place among all nine: 0-2 MPEG-2.5, 3-5 MPEG-2, 6-8 MPEG-1.
+  func rateIndex() -> Int { ((self.b2 >> 2) & 3) + (((self.b1 >> 3) & 1) + ((self.b1 >> 4) & 1)) * 3 }
+
+  func bitrate() -> Int {
+    let row = (if self.mpeg1() { 3 } else { 0 }) + self.layer() - 1
+    2 * halfRates.get(row * 15 + (self.b2 >> 4))
+  }
+
+  func rate() -> Int {
+    let base = rates.get((self.b2 >> 2) & 3)
+    (base >> (if self.mpeg1() { 0 } else { 1 })) >> (if self.notMpeg25() { 0 } else { 1 })
+  }
+
+  func samples() -> Int {
+    match {
+      when self.layer() == 3 => 384
+      when (self.b1 & 14) == 2 => 576
+      _ => 1152
+    }
+  }
+
+  // The frame's length with its padding; 0 for a free-format frame.
+  func size() -> Int {
+    let bytes = self.samples() * self.bitrate() * 125 / self.rate()
+    let padded = (self.b2 & 2) != 0
+    match {
+      when self.layer() == 3 => (bytes - bytes % 4) + if padded { 4 } else { 0 }
+      when bytes == 0 => 0
+      _ => bytes + if padded { 1 } else { 0 }
+    }
+  }
+
+  // Whether a header elsewhere is of the same stream.
+  func sameAs(other: Header) -> Bool {
+    ((self.b1 ^ other.b1) & 0xFE) == 0 && ((self.b2 ^ other.b2) & 0x0C) == 0 && self.freeFormat() == other.freeFormat()
+  }
+}
+
+// Whether the frame at `at` is followed by frames of the same stream: up to ten of them,
+// or the end of the data (or zeros, or an ID3v1 tag) after at least one.
+func followed(data: Bytes, at: Int) -> Bool {
+  let first = headerAt(data, at)
+  let! place = at
+  for let count in 0..10 {
+    let size = headerAt(data, place).size()
+    if size == 0 { return false }
+    place += size
+    if place + 4 > data.size() { return count > 0 }
+    let rest = data.size() - place
+    let zeros = byteAt(data, place) == 0 && byteAt(data, place + 1) == 0 && byteAt(data, place + 2) == 0 && byteAt(data, place + 3) == 0
+    let tag = rest == 128 && byteAt(data, place) == 0x54 && byteAt(data, place + 1) == 0x41 && byteAt(data, place + 2) == 0x47
+    if zeros || tag { return count > 0 }
+    if !validAt(data, place) || !first.sameAs(headerAt(data, place)) { return false }
+  }
+  true
+}
+
+// Where the next frame starts at or after `from`: a valid header followed by more of
+// the same stream. None when there is none in the data (more data may have one).
+pub func findFrame(data: Bytes, from: Int) -> Option<Int> {
+  for let at in from..data.size() - 4 {
+    if validAt(data, at) {
+      let size = headerAt(data, at).size()
+      if size > 0 && at + size <= data.size() && followed(data, at) { return Some(at) }
+    }
+  }
+  None
+}
+
+// --- the stream's start: ID3v2 tags and the Xing, Info or VBRI header ---
+
+func readInt(data: Bytes, at: Int, count: Int) -> Int {
+  let! value = 0
+  for let i in 0..count { value = (value << 8) | byteAt(data, at + i) }
+  value
+}
+
+func syncsafe(data: Bytes, at: Int) -> Int {
+  let! value = 0
+  for let i in 0..4 { value = (value << 7) | (byteAt(data, at + i) & 0x7F) }
+  value
+}
+
+let tagNames: Array<Tag> = [
+  Tag("TIT2", "TITLE"), Tag("TPE1", "ARTIST"), Tag("TALB", "ALBUM"), Tag("TRCK", "TRACKNUMBER"),
+  Tag("TYER", "DATE"), Tag("TDRC", "DATE"), Tag("TCON", "GENRE"), Tag("TPE2", "ALBUMARTIST")
+]
+
+// A text frame's value: an encoding byte, then the text, maybe ending in zeros.
+func textOf(bytes: Bytes) -> String {
+  if bytes.size() == 0 { return "" }
+  let body = bytes.slice(1, bytes.size())
+  let text = match byteAt(bytes, 0) {
+    0 => decode(body, Windows1252)
+    1 => decode(body, if body.size() >= 2 && byteAt(body, 0) == 0xFE { Utf16Be } else { Utf16Le })
+    2 => decode(body, Utf16Be)
+    _ => decode(body, Utf8)
+  }
+  text.split("\u{0}").get(0)
+}
+
+// The text frames of an ID3v2 tag (versions 3 and 4) as tags.
+func id3Tags(data: Bytes, size: Int) -> Array<Tag> {
+  let version = byteAt(data, 3)
+  let! tags: Array<Tag> = []
+  if version < 3 || (byteAt(data, 5) & 0x80) != 0 { return tags }        // older, or unsynchronised
+  let! at = 10
+  if (byteAt(data, 5) & 0x40) != 0 { at += if version == 4 { syncsafe(data, 10) } else { 4 + readInt(data, 10, 4) } }
+  while at + 10 <= 10 + size && byteAt(data, at) != 0 {
+    let id = String.fromUtf8(data.slice(at, at + 4)) ?? ""
+    let length = if version == 4 { syncsafe(data, at + 4) } else { readInt(data, at + 4, 4) }
+    let body = at + 10
+    if body + length > 10 + size { return tags }
+    match tagNames.find(t => t.name == id) {
+      Some(let known) => tags.append!(Tag(known.value, textOf(data.slice(body, body + length))))
+      None => {}
+    }
+    at = body + length
+  }
+  tags
+}
+
+// Where the Xing or Info header of a frame would be: after its side information.
+func xingAt(h: Header, at: Int) -> Int {
+  let side = if h.mpeg1() { if h.mono() { 17 } else { 32 } } else { if h.mono() { 9 } else { 17 } }
+  at + 4 + side
+}
+
+func isXing(data: Bytes, at: Int) -> Bool { isText(data, at, "Xing") || isText(data, at, "Info") }
+
+func isText(data: Bytes, at: Int, text: String) -> Bool {
+  let bytes = text.utf8()
+  at + bytes.size() <= data.size() && data.slice(at, at + bytes.size()) == bytes
+}
+
+// The ID3v2 tag at the start, if any, and the first frame. A frame with a Xing, Info or
+// VBRI header carries no sound: audioStart is the frame after it.
+pub func readStream(data: Bytes) -> Result<Stream, DecodeError> {
+  let! start = 0
+  let! tags: Array<Tag> = []
+  if data.size() >= 10 && isText(data, 0, "ID3") {
+    let size = syncsafe(data, 6)
+    let footer = if (byteAt(data, 5) & 0x10) != 0 { 10 } else { 0 }
+    start = 10 + size + footer
+    if start > data.size() { return Err(truncated("mp3: the ID3 tag goes on past the data")) }
+    tags = id3Tags(data, size)
+  }
+  let first = match findFrame(data, start) {
+    Some(let at) => at
+    None => return Err(if data.size() - start < 65536 { truncated("mp3: no frame yet") } else { corrupt("mp3: no MPEG audio frames") })
+  }
+  let h = headerAt(data, first)
+  if h.layer() != 1 { return Err(unsupported("mp3: only Layer III is supported")) }
+  let info = Info(rate: h.rate(), channels: h.channels(), frameSamples: h.samples(), bitrate: h.bitrate(), frames: 0, bytes: 0, delay: 0, padding: 0)
+  // Where the header is: after the side information, the CRC counted by some encoders
+  // and not by others.
+  let plain = xingAt(h, first)
+  let x = if h.crc() && !isXing(data, plain) { plain + 2 } else { plain }
+  if isXing(data, x) { return Ok(xingStream(data, x, Stream(info, tags, [], first, first + h.size()))) }
+  let v = first + 4 + 32
+  if isText(data, v, "VBRI") && v + 18 <= data.size() {
+    let described = Info(...info, frames: readInt(data, v + 14, 4) * h.samples(), bytes: readInt(data, v + 10, 4))
+    return Ok(Stream(described, tags, [], first, first + h.size()))
+  }
+  Ok(Stream(info, tags, [], first, first))
+}
+
+// What a Xing or Info header at x says, and the LAME header after it: the stream's
+// frames and bytes, a table of contents, the encoder's delay and padding.
+func xingStream(data: Bytes, x: Int, stream: Stream) -> Stream {
+  let flags = readInt(data, x + 4, 4)
+  let! place = x + 8
+  let! frames = 0
+  let! bytes = 0
+  let! toc: Array<Int> = []
+  if (flags & 1) != 0 {
+    frames = readInt(data, place, 4) * stream.info.frameSamples
+    place += 4
+  }
+  if (flags & 2) != 0 {
+    bytes = readInt(data, place, 4)
+    place += 4
+  }
+  if (flags & 4) != 0 {
+    let from = place
+    toc = Array.generate(100, i => byteAt(data, from + i))
+    place += 100
+  }
+  if (flags & 8) != 0 { place += 4 }
+  let lame = (isText(data, place, "LAME") || isText(data, place, "Lavc") || isText(data, place, "Lavf")) && place + 24 <= data.size()
+  let both = if lame { readInt(data, place + 21, 3) } else { 0 }
+  Stream(...stream, info: Info(...stream.info, frames: frames, bytes: bytes, delay: both >> 12, padding: both & 0xFFF), toc: toc)
+}
+
+// Where in the data a time is, by the Xing table of contents: `part` from 0 to 1 of
+// the duration. None without a table.
+pub func tocPlace(stream: Stream, part: Float) -> Option<Int> {
+  if stream.toc.size() != 100 || stream.info.bytes == 0 { return None }
+  let p = math.max(0.0, math.min(99.999, part * 100.0))
+  let i = p.toInt()
+  let low = stream.toc.get(i).toFloat()
+  let high = if i < 99 { stream.toc.get(i + 1).toFloat() } else { 256.0 }
+  let share = (low + (high - low) * (p - i.toFloat())) / 256.0
+  Some(stream.first + (share * stream.info.bytes.toFloat()).toInt())
+}
+
+// --- reading bits ---
+
+// The bits of the frame's main data, the first one the highest bit of a byte. Reading
+// past the end gives zeros.
+struct Bits {
+  data: Bytes
+  pos: Int = 0                  // in bits
+  limit: Int                    // in bits
+}
+
+impl Bits {
+  func moveTo!(pos: Int) -> Unit { self.pos = pos }
+
+  func get!(count: Int) -> Int {
+    let start = self.pos
+    self.pos += count
+    if self.pos > self.limit { return 0 }
+    peekAt(self.data, self.limit, start, count)
+  }
+}
+
+// count bits (1 to 32) at a bit position; bytes from limit bits on read as zeros.
+func peekAt(data: Bytes, limit: Int, pos: Int, count: Int) -> Int {
+  let end = limit >> 3
+  let first = pos >> 3
+  let! word = 0
+  for let k in 0..5 {
+    let i = first + k
+    word = (word << 8) | if i < end { byteAt(data, i) } else { 0 }
+  }
+  ((word >> (8 - (pos & 7))) & 0xFFFFFFFF) >> (32 - count)
+}
+
+// --- side information ---
+
+// How one granule of one channel is coded.
+struct Granule {
+  part23: Int                   // bits of scale factors and Huffman data
+  bigValues: Int
+  globalGain: Int
+  scalefacCompress: Int
+  blockType: Int
+  mixed: Bool
+  nLong: Int                    // scale factor bands of long blocks
+  nShort: Int                   // and of short ones (three windows each)
+  sfb: Array<Int>               // the band widths, ending in 0
+  tables: Array<Int>            // Huffman table of each region
+  regions: Array<Int>           // bands in each region
+  subblockGain: Array<Int>
+  preflag: Bool
+  scalefacScale: Int
+  count1Table: Int
+  scfsi: Int
+}
+
+let longRows: Array<Array<Int>> = Array.generate(8, r => scfLong.slice(r * 23, r * 23 + 23))
+let shortRows: Array<Array<Int>> = Array.generate(8, r => scfShort.slice(r * 40, r * 40 + 40))
+let mixedRows: Array<Array<Int>> = Array.generate(8, r => scfMixed.slice(r * 40, r * 40 + 40))
+
+func tablesOf(bits: Int) -> Array<Int> { [bits >> 10, (bits >> 5) & 31, bits & 31] }
+
+// One granule's side information, but for its scfsi bits.
+func granuleOf(r!: Bits, h: Header, row: Int) -> Result<Granule, DecodeError> {
+  let part23 = r.get!(12)
+  let bigValues = r.get!(9)
+  ensure(bigValues <= 288, corrupt("mp3: too many big values"))?
+  let globalGain = r.get!(8)
+  let compress = r.get!(if h.mpeg1() { 4 } else { 9 })
+  let plain = Granule(part23: part23, bigValues: bigValues, globalGain: globalGain, scalefacCompress: compress,
+    blockType: 0, mixed: false, nLong: 22, nShort: 0, sfb: longRows.get(row), tables: [], regions: [],
+    subblockGain: [0, 0, 0], preflag: false, scalefacScale: 0, count1Table: 0, scfsi: 0)
+  let coded = if r.get!(1) != 0 { windowed(r!, h, row, plain)? } else { regionsOf(r!, plain) }
+  let preflag = if h.mpeg1() { r.get!(1) != 0 } else { compress >= 500 }
+  let scale = r.get!(1)
+  let count1 = r.get!(1)
+  Ok(Granule(...coded, preflag: preflag, scalefacScale: scale, count1Table: count1))
+}
+
+// A granule of long blocks: three Huffman tables, and the bands of the first two regions.
+func regionsOf(r!: Bits, g: Granule) -> Granule {
+  let tables = r.get!(15)
+  let first = r.get!(4)
+  let second = r.get!(3)
+  Granule(...g, tables: tablesOf(tables), regions: [first, second, 255])
+}
+
+// A granule that switches windows: start, short, mixed or stop blocks.
+func windowed(r!: Bits, h: Header, row: Int, g: Granule) -> Result<Granule, DecodeError> {
+  let blockType = r.get!(2)
+  ensure(blockType != 0, corrupt("mp3: a window switch without a block type"))?
+  let mixed = r.get!(1) != 0
+  let tables = r.get!(10) << 5
+  let g0 = r.get!(3)
+  let g1 = r.get!(3)
+  let g2 = r.get!(3)
+  let switched = Granule(...g, blockType: blockType, mixed: mixed, tables: tablesOf(tables), regions: [7, 255, 255], subblockGain: [g0, g1, g2])
+  match {
+    when blockType != 2 => Ok(switched)
+    when mixed => Ok(Granule(...switched, sfb: mixedRows.get(row), nLong: if h.mpeg1() { 8 } else { 6 }, nShort: 30))
+    _ => Ok(Granule(...switched, regions: [8, 255, 255], sfb: shortRows.get(row), nLong: 0, nShort: 39))
+  }
+}
+
+struct SideInfo {
+  mainDataBegin: Int
+  granules: Array<Granule>      // granule by granule, channel by channel
+}
+
+func sideInfo(r!: Bits, h: Header) -> Result<SideInfo, DecodeError> {
+  let channels = h.channels()
+  let! count = channels
+  let! scfsi = 0
+  let! begin = 0
+  let! row = h.rateIndex()
+  if row != 0 { row -= 1 }
+  if h.mpeg1() {
+    count *= 2
+    begin = r.get!(9)
+    scfsi = r.get!(7 + count)
+  } else {
+    begin = r.get!(8 + count) >> count
+  }
+  let! granules: Array<Granule> = []
+  let! sum = 0
+  for _ in 0..count {
+    if h.mono() { scfsi = scfsi << 4 }
+    let gr = granuleOf(r!, h, row)?
+    if gr.blockType == 2 { scfsi = scfsi & 0x0F0F }
+    sum += gr.part23
+    granules.append!(Granule(...gr, scfsi: (scfsi >> 12) & 15))
+    scfsi = scfsi << 4
+  }
+  if sum + r.pos > r.limit + begin * 8 { return Err(corrupt("mp3: the granules are longer than the data")) }
+  Ok(SideInfo(begin, granules))
+}
+
+// --- scale factors ---
+
+func ldexpQ2(y: Float, exp: Int) -> Float {
+  let! v = y
+  let! left = exp
+  let! more = true
+  while more {
+    let e = left.min(120)
+    v = v * expFrac.get(e & 3) * ((1 << 30) >> (e >> 2)).toFloat()
+    left -= e
+    more = left > 0
+  }
+  v
+}
+
+// The scale factor of every band of a granule, as the factor its values are multiplied
+// by. istPos keeps the raw factors: the intensity stereo positions of the right channel,
+// and what a later granule with scfsi reuses.
+func scaleFactors(r!: Bits, h: Header, gr: Granule, istPos!: Array<Int>, istBase: Int, ch: Int) -> Array<Float> {
+  let partitionRow = (if gr.nShort != 0 { 1 } else { 0 }) + (if gr.nLong == 0 { 1 } else { 0 })
+  let! counts = partitionRow * 28
+  let! sizes = [0, 0, 0, 0]
+  let! scfsi = gr.scfsi
+  if h.mpeg1() {
+    let part = scfcDecode.get(gr.scalefacCompress)
+    sizes = [part >> 2, part >> 2, part & 3, part & 3]
+  } else {
+    let ist = if h.iStereo() && ch != 0 { 1 } else { 0 }
+    let! sfc = gr.scalefacCompress >> ist
+    let! k = ist * 12
+    while sfc >= 0 {
+      let! modprod = 1
+      for let n in 0..4 {
+        let i = 3 - n
+        sizes.set!(i, sfc / modprod % scfMod.get(k + i))
+        modprod *= scfMod.get(k + i)
+      }
+      sfc -= modprod
+      k += 4
+    }
+    counts += k
+    scfsi = -16
+  }
+  let! iscf = Array.filled(40, 0)
+  let! at = 0
+  let! i = 0
+  while i < 4 && scfPartitions.get(counts + i) != 0 {
+    let cnt = scfPartitions.get(counts + i)
+    match {
+      when (scfsi & 8) != 0 => { for let k in 0..cnt { iscf.set!(at + k, istPos.get(istBase + at + k)) } }
+      when sizes.get(i) == 0 => { for let k in 0..cnt { istPos.set!(istBase + at + k, 0) } }
+      _ => {
+        let bits = sizes.get(i)
+        let maxScf = if scfsi < 0 { (1 << bits) - 1 } else { -1 }
+        for let k in 0..cnt {
+          let s = r.get!(bits)
+          istPos.set!(istBase + at + k, if s == maxScf { 255 } else { s })
+          iscf.set!(at + k, s)
+        }
+      }
+    }
+    at += cnt
+    scfsi *= 2
+    i += 1
+  }
+  let shift = gr.scalefacScale + 1
+  if gr.nShort != 0 {
+    let sh = 3 - shift
+    for let n in 0..gr.nShort / 3 {
+      let i = gr.nLong + 3 * n
+      for let w in 0..3 { iscf.set!(i + w, iscf.get(i + w) + (gr.subblockGain.get(w) << sh)) }
+    }
+  } else {
+    if gr.preflag {
+      for let i in 0..10 { iscf.set!(11 + i, iscf.get(11 + i) + preamp.get(i)) }
+    }
+  }
+  let gainExp = gr.globalGain - 4 - 210 - if h.msStereo() { 2 } else { 0 }
+  let gain = ldexpQ2(2048.0, 44 - gainExp)
+  Array.generate(40, i => if i < gr.nLong + gr.nShort { ldexpQ2(gain, iscf.get(i) << shift) } else { 0.0 })
+}
+
+// --- Huffman data ---
+
+func pow43Of(n: Int) -> Float {
+  if n < 129 { return pow43.get(16 + n) }
+  let! x = n
+  let! mult = 256.0
+  if x < 1024 {
+    mult = 16.0
+    x = x << 3
+  }
+  let sign = (2 * x) & 64
+  let frac = ((x & 63) - sign).toFloat() / ((x - (x & 63)) + sign).toFloat()
+  pow43.get(16 + ((x + sign) >> 6)) * (1.0 + frac * ((4.0 / 3.0) + frac * (2.0 / 9.0))) * mult
+}
+
+// The Huffman codes of a granule: the bits of the main data from pos up to limit (the
+// granule's end); bytes from `end` bits on read as zeros.
+struct Codes {
+  data: Bytes
+  end: Int
+  pos: Int
+  limit: Int
+}
+
+impl Codes {
+  func peek(count: Int) -> Int { peekAt(self.data, self.end, self.pos, count) }
+
+  func over() -> Bool { self.pos > self.limit }
+
+  // The code of a pair of big values from the table at book: the two magnitudes (0-15,
+  // the low and next four bits) with its length in the bits from 8 on.
+  func pair!(book: Int) -> Int {
+    let! w = 5
+    let! leaf = huffTabs.get(book + self.peek(w))
+    while leaf < 0 {
+      self.pos += w
+      w = leaf & 7
+      leaf = huffTabs.get(book + self.peek(w) - (leaf >> 3))
+    }
+    self.pos += leaf >> 8
+    leaf
+  }
+
+  // A value of a pair: its magnitude, the linbits that make 15 larger, and its sign.
+  func value!(magnitude: Int, lin: Int, one: Float) -> Float {
+    if lin != 0 && magnitude == 15 {
+      let big = 15 + self.peek(lin)
+      self.pos += lin + 1
+      return one * pow43Of(big) * if peekAt(self.data, self.end, self.pos - 1, 1) != 0 { -1.0 } else { 1.0 }
+    }
+    let value = pow43.get(16 + magnitude - 16 * self.peek(1)) * one
+    if magnitude != 0 { self.pos += 1 }
+    value
+  }
+
+  // The code of four count1 values, each -1, 0 or 1: which are not 0 in bits 4-7.
+  func quad!(book: Array<Int>) -> Int {
+    let! leaf = book.get(self.peek(4))
+    if (leaf & 8) == 0 { leaf = book.get((leaf >> 3) + peekAt(self.data, self.end, self.pos + 4, leaf & 3)) }
+    self.pos += leaf & 7
+    leaf
+  }
+
+  // Two of the four count1 values, from: their signs.
+  func signs!(out!: Array<Float>, dst: Int, leaf: Int, from: Int, one: Float) -> Unit {
+    for let s in from..from + 2 {
+      if (leaf & (128 >> s)) != 0 {
+        out.set!(dst + s, if self.peek(1) != 0 { 0.0 - one } else { one })
+        self.pos += 1
+      }
+    }
+  }
+}
+
+// Where the values are in the scale factor bands: the band, how many pairs are left in
+// it, the factor its values are multiplied by.
+struct Bands {
+  sfb: Array<Int>
+  scf: Array<Float>
+  band: Int = 0
+  one: Float = 0.0
+}
+
+impl Bands {
+  // The next band: its pairs (0 at the end of the bands).
+  func next!() -> Int {
+    let pairs = self.sfb.get(self.band) / 2
+    self.one = self.scf.get(self.band.min(39))
+    self.band = (self.band + 1).min(self.sfb.size() - 1)
+    pairs
+  }
+}
+
+// The granule's 576 values into out from base; the bit reader ends at limit.
+func huffman(out!: Array<Float>, base: Int, r!: Bits, gr: Granule, scf: Array<Float>, limit: Int) -> Unit {
+  let last = base + 576
+  let! c = Codes(r.data, r.limit, r.pos, limit)
+  let! bands = Bands(gr.sfb, scf)
+  let! region = 0
+  let! left = gr.bigValues
+  let! dst = base
+  while left > 0 && !c.over() && region < 3 {
+    let tab = gr.tables.get(region)
+    let! bandsLeft = gr.regions.get(region)
+    region += 1
+    let book = huffIndex.get(tab)
+    let lin = linbits.get(tab)
+    let! more = true
+    while more {
+      let np = bands.next!()
+      let! pairs = left.min(np)
+      while !c.over() && dst + 2 <= last && pairs != 0 {
+        let leaf = c.pair!(book)
+        out.set!(dst, c.value!(leaf & 15, lin, bands.one))
+        out.set!(dst + 1, c.value!((leaf >> 4) & 15, lin, bands.one))
+        dst += 2
+        pairs -= 1
+      }
+      left -= np
+      bandsLeft -= 1
+      more = left > 0 && bandsLeft >= 0
+    }
+  }
+  // The count1 part: four values of -1, 0 or 1 a code.
+  let book1 = if gr.count1Table != 0 { huffTab33 } else { huffTab32 }
+  let! np = 1 - left
+  let! going = true
+  while going && dst + 4 <= last {
+    let leaf = c.quad!(book1)
+    going = !c.over()
+    for let half in 0..2 {
+      np -= 1
+      if going && np == 0 {
+        np = bands.next!()
+        going = np != 0
+      }
+      if going { c.signs!(out!, dst, leaf, 2 * half, bands.one) }
+    }
+    dst += 4
+  }
+  r.moveTo!(limit)
+}
+
+// --- stereo ---
+
+func midSide(g!: Array<Float>, from: Int, count: Int) -> Unit {
+  for let i in from..from + count {
+    let a = g.get(i)
+    let b = g.get(i + 576)
+    g.set!(i, a + b)
+    g.set!(i + 576, a - b)
+  }
+}
+
+func intensityBand(g!: Array<Float>, from: Int, count: Int, kl: Float, kr: Float) -> Unit {
+  for let i in from..from + count {
+    g.set!(i + 576, g.get(i) * kr)
+    g.set!(i, g.get(i) * kl)
+  }
+}
+
+func intensity(g!: Array<Float>, istPos!: Array<Int>, h: Header, gr: Granule, right: Granule) -> Unit {
+  let sfb = gr.sfb
+  let bands = gr.nLong + gr.nShort
+  let! top = [-1, -1, -1]
+  let! at = 576
+  for let i in 0..bands {
+    let width = sfb.get(i)
+    let! k = 0
+    let! found = false
+    while k < width && !found {
+      found = g.get(at + k) != 0.0 || g.get(at + k + 1) != 0.0
+      k += 2
+    }
+    if found { top.set!(i % 3, i) }
+    at += width
+  }
+  if gr.nLong != 0 {
+    let most = top.get(0).max(top.get(1)).max(top.get(2))
+    top = [most, most, most]
+  }
+  let blocks = if gr.nShort != 0 { 3 } else { 1 }
+  for let i in 0..blocks {
+    let itop = bands - blocks + i
+    let prev = itop - blocks
+    istPos.set!(39 + itop, if top.get(i) >= prev { if h.mpeg1() { 3 } else { 0 } } else { istPos.get(39 + prev) })
+  }
+  let mpeg2Shift = right.scalefacCompress & 1
+  let maxPos = if h.mpeg1() { 7 } else { 64 }
+  let s = if h.msBit() { 1.41421356 } else { 1.0 }
+  let! from = 0
+  let! i = 0
+  while sfb.get(i) != 0 {
+    let width = sfb.get(i)
+    let ipos = istPos.get(39 + i)
+    match {
+      when i > top.get(i % 3) && ipos < maxPos => {
+        let! kl = 1.0
+        let! kr = 1.0
+        if h.mpeg1() {
+          kl = pan.get(2 * ipos)
+          kr = pan.get(2 * ipos + 1)
+        } else {
+          kr = ldexpQ2(1.0, ((ipos + 1) >> 1) << mpeg2Shift)
+          if (ipos & 1) != 0 {
+            kl = kr
+            kr = 1.0
+          }
+        }
+        intensityBand(g!, from, width, kl * s, kr * s)
+      }
+      when h.msBit() => midSide(g!, from, width)
+      _ => {}
+    }
+    from += width
+    i += 1
+  }
+}
+
+// --- from frequencies to time ---
+
+func reorder(g!: Array<Float>, base: Int, sfb: Array<Int>, first: Int) -> Unit {
+  let! out: Array<Float> = []
+  let! src = base
+  let! k = first
+  while sfb.get(k) != 0 {
+    let len = sfb.get(k)
+    for let i in 0..len {
+      out.append!(g.get(src + i))
+      out.append!(g.get(src + i + len))
+      out.append!(g.get(src + i + 2 * len))
+    }
+    src += 3 * len
+    k += 3
+  }
+  for let i in 0..out.size() { g.set!(base + i, out.get(i)) }
+}
+
+func alias(g!: Array<Float>, base: Int, bands: Int) -> Unit {
+  for let b in 0..bands {
+    let at = base + 18 * b
+    for let i in 0..8 {
+      let u = g.get(at + 18 + i)
+      let d = g.get(at + 17 - i)
+      g.set!(at + 18 + i, u * antialias.get(i) - d * antialias.get(8 + i))
+      g.set!(at + 17 - i, u * antialias.get(8 + i) + d * antialias.get(i))
+    }
+  }
+}
+
+func dct3x9(y!: Array<Float>) -> Unit {
+  let! s0 = y.get(0)
+  let! s2 = y.get(2)
+  let! s4 = y.get(4)
+  let! s6 = y.get(6)
+  let! s8 = y.get(8)
+  let! t0 = s0 + s6 * 0.5
+  s0 = s0 - s6
+  let! t4 = (s4 + s2) * 0.93969262
+  let! t2 = (s8 + s2) * 0.76604444
+  s6 = (s4 - s8) * 0.17364818
+  s4 = s4 + s8 - s2
+  s2 = s0 - s4 * 0.5
+  y.set!(4, s4 + s0)
+  s8 = t0 - t2 + s6
+  s0 = t0 - t4 + t2
+  s4 = t0 + t4 - s6
+  let! s1 = y.get(1)
+  let! s3 = y.get(3)
+  let! s5 = y.get(5)
+  let! s7 = y.get(7)
+  s3 = s3 * 0.86602540
+  t0 = (s5 + s1) * 0.98480775
+  t4 = (s5 - s7) * 0.34202014
+  t2 = (s1 + s7) * 0.64278761
+  s1 = (s1 - s5 - s7) * 0.86602540
+  s5 = t0 - s3 - t2
+  s7 = t4 - s3 - t0
+  s3 = t4 + s3 - t2
+  y.set!(0, s4 - s7)
+  y.set!(1, s2 + s1)
+  y.set!(2, s0 - s3)
+  y.set!(3, s8 + s5)
+  y.set!(5, s8 - s5)
+  y.set!(6, s0 + s3)
+  y.set!(7, s2 - s1)
+  y.set!(8, s4 + s7)
+}
+
+func imdct36(g!: Array<Float>, base: Int, overlap!: Array<Float>, obase: Int, window: Int, bands: Int) -> Unit {
+  let! co = Array.filled(9, 0.0)
+  let! si = Array.filled(9, 0.0)
+  for let j in 0..bands {
+    let at = base + 18 * j
+    let ov = obase + 9 * j
+    co.set!(0, 0.0 - g.get(at))
+    si.set!(0, g.get(at + 17))
+    for let i in 0..4 {
+      si.set!(8 - 2 * i, g.get(at + 4 * i + 1) - g.get(at + 4 * i + 2))
+      co.set!(1 + 2 * i, g.get(at + 4 * i + 1) + g.get(at + 4 * i + 2))
+      si.set!(7 - 2 * i, g.get(at + 4 * i + 4) - g.get(at + 4 * i + 3))
+      co.set!(2 + 2 * i, 0.0 - (g.get(at + 4 * i + 3) + g.get(at + 4 * i + 4)))
+    }
+    dct3x9(co!)
+    dct3x9(si!)
+    for let i in 0..4 { si.set!(1 + 2 * i, 0.0 - si.get(1 + 2 * i)) }
+    for let i in 0..9 {
+      let ovl = overlap.get(ov + i)
+      let sum = co.get(i) * twid9.get(9 + i) + si.get(i) * twid9.get(i)
+      overlap.set!(ov + i, co.get(i) * twid9.get(i) - si.get(i) * twid9.get(9 + i))
+      g.set!(at + i, ovl * mdctWindow.get(window + i) - sum * mdctWindow.get(window + 9 + i))
+      g.set!(at + 17 - i, ovl * mdctWindow.get(window + 9 + i) + sum * mdctWindow.get(window + i))
+    }
+  }
+}
+
+// One short window: six samples out and three to overlap, from x[from + 3k].
+func imdct12(x: Array<Float>, from: Int, ovl: Array<Float>) -> Array<Float> {
+  let co = idct3(0.0 - x.get(from), x.get(from + 6) + x.get(from + 3), x.get(from + 12) + x.get(from + 9))
+  let s = idct3(x.get(from + 15), x.get(from + 12) - x.get(from + 9), x.get(from + 6) - x.get(from + 3))
+  let si = [s.get(0), 0.0 - s.get(1), s.get(2)]
+  let! out = Array.filled(9, 0.0)
+  for let i in 0..3 {
+    let sum = co.get(i) * twid3.get(3 + i) + si.get(i) * twid3.get(i)
+    out.set!(6 + i, co.get(i) * twid3.get(i) - si.get(i) * twid3.get(3 + i))
+    out.set!(i, ovl.get(i) * twid3.get(2 - i) - sum * twid3.get(5 - i))
+    out.set!(5 - i, ovl.get(i) * twid3.get(5 - i) + sum * twid3.get(2 - i))
+  }
+  out
+}
+
+func idct3(x0: Float, x1: Float, x2: Float) -> Array<Float> {
+  let m1 = x1 * 0.86602540
+  let a1 = x0 - x2 * 0.5
+  [a1 + m1, x0 + x2, a1 - m1]
+}
+
+func imdctShort(g!: Array<Float>, base: Int, overlap!: Array<Float>, obase: Int, bands: Int) -> Unit {
+  for let b in 0..bands {
+    let at = base + 18 * b
+    let ov = obase + 9 * b
+    let tmp = g.slice(at, at + 18)
+    for let i in 0..6 { g.set!(at + i, overlap.get(ov + i)) }
+    let one = imdct12(tmp, 0, overlap.slice(ov + 6, ov + 9))
+    for let i in 0..6 { g.set!(at + 6 + i, one.get(i)) }
+    let two = imdct12(tmp, 1, one.slice(6, 9))
+    for let i in 0..6 { g.set!(at + 12 + i, two.get(i)) }
+    let three = imdct12(tmp, 2, two.slice(6, 9))
+    for let i in 0..6 { overlap.set!(ov + i, three.get(i)) }
+    for let i in 0..3 { overlap.set!(ov + 6 + i, three.get(6 + i)) }
+  }
+}
+
+func changeSign(g!: Array<Float>, base: Int) -> Unit {
+  for let b in 0..16 {
+    let at = base + 18 + 36 * b
+    let! i = 1
+    while i < 18 {
+      g.set!(at + i, 0.0 - g.get(at + i))
+      i += 2
+    }
+  }
+}
+
+func imdctGranule(g!: Array<Float>, base: Int, overlap!: Array<Float>, obase: Int, blockType: Int, longBands: Int) -> Unit {
+  if longBands != 0 { imdct36(g!, base, overlap!, obase, 0, longBands) }
+  let rest = 32 - longBands
+  let at = base + 18 * longBands
+  let ov = obase + 9 * longBands
+  if blockType == 2 {
+    imdctShort(g!, at, overlap!, ov, rest)
+  } else {
+    imdct36(g!, at, overlap!, ov, if blockType == 3 { 18 } else { 0 }, rest)
+  }
+}
+
+// --- the filter bank ---
+
+func dct2(g!: Array<Float>, base: Int) -> Unit {
+  let! t = Array.filled(32, 0.0)
+  for let k in 0..18 {
+    for let i in 0..8 { dctSplit(t!, g, base + k, i) }
+    for let q in 0..4 { dct8(t!, 8 * q) }
+    dctStore(g!, base + k, t)
+  }
+}
+
+// The first step of the 32-point DCT of the column at y: four rows of eight.
+func dctSplit(t!: Array<Float>, g: Array<Float>, y: Int, i: Int) -> Unit {
+  let x0 = g.get(y + i * 18)
+  let x1 = g.get(y + (15 - i) * 18)
+  let x2 = g.get(y + (16 + i) * 18)
+  let x3 = g.get(y + (31 - i) * 18)
+  let t0 = x0 + x3
+  let t1 = x1 + x2
+  let t2 = (x1 - x2) * dctSec.get(3 * i)
+  let t3 = (x0 - x3) * dctSec.get(3 * i + 1)
+  t.set!(i, t0 + t1)
+  t.set!(8 + i, (t0 - t1) * dctSec.get(3 * i + 2))
+  t.set!(16 + i, t3 + t2)
+  t.set!(24 + i, (t3 - t2) * dctSec.get(3 * i + 2))
+}
+
+// An 8-point DCT of t from x, in place.
+func dct8(t!: Array<Float>, x: Int) -> Unit {
+  let! x0 = t.get(x)
+  let! x1 = t.get(x + 1)
+  let! x2 = t.get(x + 2)
+  let! x3 = t.get(x + 3)
+  let! x4 = t.get(x + 4)
+  let! x5 = t.get(x + 5)
+  let! x6 = t.get(x + 6)
+  let! x7 = t.get(x + 7)
+  let! xt = x0 - x7
+  x0 = x0 + x7
+  x7 = x1 - x6
+  x1 = x1 + x6
+  x6 = x2 - x5
+  x2 = x2 + x5
+  x5 = x3 - x4
+  x3 = x3 + x4
+  x4 = x0 - x3
+  x0 = x0 + x3
+  x3 = x1 - x2
+  x1 = x1 + x2
+  t.set!(x, x0 + x1)
+  t.set!(x + 4, (x0 - x1) * 0.70710677)
+  x5 = x5 + x6
+  x6 = (x6 + x7) * 0.70710677
+  x7 = x7 + xt
+  x3 = (x3 + x4) * 0.70710677
+  x5 = x5 - x7 * 0.198912367                // rotate by pi/8
+  x7 = x7 + x5 * 0.382683432
+  x5 = x5 - x7 * 0.198912367
+  x0 = xt - x6
+  xt = xt + x6
+  t.set!(x + 1, (xt + x7) * 0.50979561)
+  t.set!(x + 2, (x4 + x3) * 0.54119611)
+  t.set!(x + 3, (x0 - x5) * 0.60134488)
+  t.set!(x + 5, (x0 + x5) * 0.89997619)
+  t.set!(x + 6, (x4 - x3) * 1.30656302)
+  t.set!(x + 7, (xt - x7) * 2.56291556)
+}
+
+// The DCT's last step: the 32 values back into the column at y.
+func dctStore(g!: Array<Float>, y: Int, t: Array<Float>) -> Unit {
+  let! at = y
+  for let i in 0..7 {
+    g.set!(at, t.get(i))
+    g.set!(at + 18, t.get(16 + i) + t.get(24 + i) + t.get(24 + i + 1))
+    g.set!(at + 36, t.get(8 + i) + t.get(8 + i + 1))
+    g.set!(at + 54, t.get(16 + i + 1) + t.get(24 + i) + t.get(24 + i + 1))
+    at += 72
+  }
+  g.set!(at, t.get(7))
+  g.set!(at + 18, t.get(23) + t.get(31))
+  g.set!(at + 36, t.get(15))
+  g.set!(at + 54, t.get(31))
+}
+
+func scalePcm(sample: Float) -> Int {
+  if sample >= 32766.5 { return 32767 }
+  if sample <= -32767.5 { return -32768 }
+  let s = (sample + 0.5).toInt()
+  if s < 0 { s - 1 } else { s }
+}
+
+// The synthesis filter works on `z`: the 15 rows of 64 the last granule left, then the rows
+// of this one. Samples go to pcm. One channel is worked out alone (M592): the left one's
+// values are at even places, the right one's at odd ones.
+
+// Two samples 16 apart, of the state from zi.
+func pair(z: Array<Float>, pcm!: Array<Int>, at: Int, zi: Int, channels: Int) -> Unit {
+  let a = (z.get(zi + 14 * 64) - z.get(zi)) * 29.0
+    + (z.get(zi + 64) + z.get(zi + 13 * 64)) * 213.0
+    + (z.get(zi + 12 * 64) - z.get(zi + 2 * 64)) * 459.0
+    + (z.get(zi + 3 * 64) + z.get(zi + 11 * 64)) * 2037.0
+    + (z.get(zi + 10 * 64) - z.get(zi + 4 * 64)) * 5153.0
+    + (z.get(zi + 5 * 64) + z.get(zi + 9 * 64)) * 6574.0
+    + (z.get(zi + 8 * 64) - z.get(zi + 6 * 64)) * 37489.0
+    + z.get(zi + 7 * 64) * 75038.0
+  pcm.set!(at, scalePcm(a))
+  let y = zi + 2
+  let b = z.get(y + 14 * 64) * 104.0
+    + z.get(y + 12 * 64) * 1567.0
+    + z.get(y + 10 * 64) * 9727.0
+    + z.get(y + 8 * 64) * 64019.0
+    + z.get(y + 6 * 64) * -9975.0
+    + z.get(y + 4 * 64) * -45.0
+    + z.get(y + 2 * 64) * 146.0
+    + z.get(y) * -5.0
+  pcm.set!(at + 16 * channels, scalePcm(b))
+}
+
+// What is worked out now: two of the 18 rows of subband values, from band on, of a channel.
+struct Rows {
+  band: Int
+  channel: Int
+  channels: Int
+}
+
+// 64 samples of one channel, into pcm, whose granule starts at `start`.
+func synth(z!: Array<Float>, g: Array<Float>, rows: Rows, pcm!: Array<Int>, start: Int) -> Unit {
+  let channels = rows.channels
+  let x = 576 * rows.channel + rows.band
+  let dst = start + 32 * channels * rows.band + rows.channel
+  let l = rows.band * 64 + rows.channel
+  let top = l + 15 * 64
+  z.set!(top + 60, g.get(x + 18 * 16))
+  z.set!(top + 62, g.get(x))
+  z.set!(top + 124, g.get(x + 1 + 18 * 16))
+  z.set!(top + 126, g.get(x + 1))
+  pair(z, pcm!, dst, l + 60, channels)
+  pair(z, pcm!, dst + 32 * channels, l + 124, channels)
+  let! i = 14
+  while i >= 0 {
+    let at = top + 4 * i
+    z.set!(at, g.get(x + 18 * (31 - i)))
+    z.set!(at + 2, g.get(x + 1 + 18 * (31 - i)))
+    z.set!(at + 64, g.get(x + 1 + 18 * (1 + i)))
+    z.set!(at - 62, g.get(x + 18 * (1 + i)))
+    window(z, at, (14 - i) * 16, pcm!, dst + (15 - i) * channels, channels * (2 + 2 * i))
+    window(z, at + 2, (14 - i) * 16, pcm!, dst + (47 - i) * channels, channels * (2 + 2 * i))
+    i -= 1
+  }
+}
+
+// The window over the state at vz: two samples, at `at` and `apart` after it.
+func window(z: Array<Float>, vz: Int, w: Int, pcm!: Array<Int>, at: Int, apart: Int) -> Unit {
+  let! a = 0.0
+  let! b = 0.0
+  let! k = 0
+  while k < 8 {
+    let w0 = synthWindow.get(w + 2 * k)
+    let w1 = synthWindow.get(w + 2 * k + 1)
+    let near = z.get(vz - k * 64)
+    let far = z.get(vz - (15 - k) * 64)
+    let w2 = synthWindow.get(w + 2 * k + 2)
+    let w3 = synthWindow.get(w + 2 * k + 3)
+    let near1 = z.get(vz - (k + 1) * 64)
+    let far1 = z.get(vz - (14 - k) * 64)
+    a = a + (near * w0 - far * w1) + (far1 * w3 - near1 * w2)
+    b = b + (near * w1 + far * w0) + (near1 * w3 + far1 * w2)
+    k += 2
+  }
+  pcm.set!(at, scalePcm(a))
+  pcm.set!(at + apart, scalePcm(b))
+}
+
+// --- frames ---
+
+// A granule's 576 values of each channel, after the stereo processing.
+func values(m!: Bits, h: Header, grs: Array<Granule>, istPos!: Array<Int>) -> Array<Float> {
+  let! g = Array.filled(1152, 0.0)
+  for let ch in 0..grs.size() {
+    let gr = grs.get(ch)
+    let limit = m.pos + gr.part23
+    let scf = scaleFactors(m!, h, gr, istPos!, 39 * ch, ch)
+    huffman(g!, 576 * ch, m!, gr, scf, limit)
+  }
+  match {
+    when h.iStereo() && grs.size() == 2 => intensity(g!, istPos!, h, grs.get(0), grs.get(1))
+    when h.msStereo() => midSide(g!, 0, 576)
+    _ => {}
+  }
+  g
+}
+
+// What carries over from frame to frame.
+pub struct Decoder {
+  pub position: Int = 0             // frames given out since the start or the last reset!
+  pub last: Option<Header> = None
+  pub reservoir: Bytes = Bytes.empty()
+  pub overlap: Array<Float> = Array.filled(576, 0.0)       // of the long windows, 288 a channel
+  pub qmf: Array<Float> = Array.filled(33 * 64, 0.0)       // of the filter bank: 15 rows of 64, and room for 18
+}
+
+impl Decoder {
+  // Forgets the frames before: for a jump to the frame at `position`.
+  pub func reset!(position: Int) -> Unit {
+    self.position = position
+    self.last = None
+    self.reservoir = Bytes.empty()
+    self.overlap = Array.filled(576, 0.0)
+    self.qmf = Array.filled(33 * 64, 0.0)
+  }
+
+  // From frequencies to time: each channel's 32 subbands of 18 values, the long windows
+  // overlapping those of the granule before.
+  func toTime!(g!: Array<Float>, h: Header, grs: Array<Granule>) -> Unit {
+    for let ch in 0..grs.size() {
+      let gr = grs.get(ch)
+      let longBands = (if gr.mixed { 2 } else { 0 }) << (if h.rateIndex() == 2 { 1 } else { 0 })
+      let! aliasBands = 31
+      if gr.nShort != 0 {
+        aliasBands = longBands - 1
+        reorder(g!, 576 * ch + longBands * 18, gr.sfb, gr.nLong)
+      }
+      alias(g!, 576 * ch, aliasBands)
+      imdctGranule(g!, 576 * ch, self.overlap!, 288 * ch, gr.blockType, longBands)
+      changeSign(g!, 576 * ch)
+    }
+  }
+
+  // The subbands to samples, into pcm from at: 576 of each channel.
+  func filter!(g!: Array<Float>, pcm!: Array<Int>, at: Int, channels: Int) -> Unit {
+    for let ch in 0..channels {
+      dct2(g!, 576 * ch)
+      let! band = 0
+      while band < 18 {
+        synth(self.qmf!, g, Rows(band, ch, channels), pcm!, at)
+        band += 2
+      }
+    }
+    // The last 15 rows are the state of the next granule.
+    Array.pasteWithin(self.qmf!, 0, 18 * 64, 33 * 64)
+  }
+
+  // The frame at `at`. A frame whose audio starts in frames this decoder did not see
+  // gives a block of no frames.
+  pub func decode!(data: Bytes, at: Int) -> Result<Block, DecodeError> {
+    if at + 4 > data.size() { return Err(truncated("mp3: the data ends in a frame header")) }
+    if !validAt(data, at) { return Err(corrupt("mp3: no frame header at ${at}")) }
+    let h = headerAt(data, at)
+    if h.layer() != 1 { return Err(unsupported("mp3: only Layer III is supported")) }
+    let size = h.size()
+    if size == 0 { return Err(unsupported("mp3: free-format streams are not supported")) }
+    if at + size > data.size() { return Err(truncated("mp3: the data ends in a frame")) }
+    match self.last {
+      Some(let before) => { if !before.sameAs(h) { self.reset!(self.position) } }
+      None => {}
+    }
+    self.last = Some(h)
+    let frame = data.slice(at + 4, at + size)
+    let! r = Bits(data: frame, limit: frame.size() * 8)
+    if h.crc() { r.get!(16) }
+    let side = match sideInfo(r!, h) {
+      Ok(let s) => s
+      Err(let e) => {
+        self.reset!(self.position)
+        return Err(e)
+      }
+    }
+    if r.pos > r.limit {
+      self.reset!(self.position)
+      return Err(corrupt("mp3: the side information is longer than the frame"))
+    }
+    let begin = side.mainDataBegin
+    let held = self.reservoir.size()
+    let have = held.min(begin)
+    let main = Bytes.concat([self.reservoir.slice(held - have, held), frame.slice(r.pos / 8, frame.size())])
+    let! m = Bits(data: main, limit: main.size() * 8)
+    let channels = h.channels()
+    let granules = if h.mpeg1() { 2 } else { 1 }
+    let whole = held >= begin
+    let frames = if whole { 576 * granules } else { 0 }
+    let! pcm = Array.filled(frames * channels, 0)
+    if whole {
+      let! istPos = Array.filled(78, 0)
+      for let gi in 0..granules {
+        let grs = side.granules.slice(gi * channels, gi * channels + channels)
+        let! g = values(m!, h, grs, istPos!)
+        self.toTime!(g!, h, grs)
+        self.filter!(g!, pcm!, 576 * channels * gi, channels)
+      }
+    }
+    let! from = (m.pos + 7) / 8
+    let! remains = main.size() - from
+    if remains > 511 {
+      from += remains - 511
+      remains = 511
+    }
+    self.reservoir = if remains > 0 { main.slice(from, from + remains) } else { Bytes.empty() }
+    let first = self.position
+    self.position += frames
+    Ok(Block(first, frames, channels, pcm, at + size))
+  }
+}

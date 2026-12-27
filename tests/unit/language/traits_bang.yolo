@@ -1,0 +1,47 @@
+// the same trait for types with and without state; a method with ! in the trait signature
+import std/test.{expect}
+
+trait Sink {
+  func put!(x: Int) -> Unit
+}
+
+struct Total { sum: Int = 0 }
+
+impl Total {
+  func get() -> Int { self.sum }
+}
+
+impl Sink for Total {
+  func put!(x: Int) -> Unit { self.sum += x }
+}
+
+struct Log { lines: Array<String> = [] }
+
+impl Log {
+  func text() -> String { self.lines.join(" ") }
+}
+
+impl Sink for Log {
+  func put!(x: Int) -> Unit { self.lines = self.lines.append("put ${x}") }
+}
+
+struct Discard {}
+
+impl Sink for Discard {
+  func put!(x: Int) -> Unit {}
+}
+
+func feed<S: Sink>(sink!: S, n: Int) -> Unit {
+  for let i: Int in 1..=n { sink.put!(i) }
+}
+
+test "a generic function changes each kind of sink" {
+  let! total = Total()
+  let! log = Log()
+  feed(total!, 4)
+  feed(log!, 2)
+  let! none = Discard()
+  feed(none!, 3)
+  expect(total.get() == 10)
+  expect(log.text() == "put 1 put 2")
+}

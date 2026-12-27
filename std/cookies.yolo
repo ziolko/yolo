@@ -1,0 +1,265 @@
+// Cookies (RFC 6265): what servers ask a client to remember and send back. A Jar
+// keeps them for a program's requests: store! what the Set-Cookie headers of an
+// answer say, and ask header for the Cookie header of the next request.
+//
+//   let! jar = cookies.newJar()
+//   for let line in response.headerAll("set-cookie") { jar.store!(response.url, line, time.now()) }
+//   let cookie = jar.header("https://example.com/account", time.now())   // Some("id=7; theme=dark")
+import std/uri
+import std/http
+import std/http/message.{Request, Response, Header, HttpError, TooManyRedirects}
+
+pub struct Cookie {
+  pub name: String
+  pub value: String
+  pub domain: String                // the host that set it, or the Domain it named, in small letters
+  pub hostOnly: Bool                // no Domain was named: only that very host gets it back
+  pub path: String
+  pub expires: Option<Int>          // milliseconds since the start of 1970; None: until the program ends
+  pub secure: Bool                  // only over https
+  pub httpOnly: Bool                // not for the scripts of a page
+}
+
+pub struct Jar {
+  pub cookies: Array<Cookie>
+}
+
+pub func newJar() -> Jar { Jar([]) }
+
+// The cookie one Set-Cookie header asks for when it comes from the address; None
+// when it has no name=value, or names a domain the address is not in.
+pub func parse(address: String, line: String, now: Int) -> Option<Cookie> {
+  let from = uri.parse(address)?
+  let host = from.host?.lower()
+  let parts = line.split(";")
+  let pair = parts.get(0).splitOnce("=")?
+  let! cookie = Cookie(pair.before.trim(), pair.after.trim(), host, true, directory(from.path), None, false, false)
+  let! maxAge: Option<Int> = None
+  let! fits = true
+  for let part in parts.slice(1, parts.size()) {
+    let split = part.splitOnce("=")
+    let value = split.map(found => found.after.trim()) ?? ""
+    match (split.map(found => found.before) ?? part).trim().lower() {
+      "domain" => {
+        let named = (match value.splitOnce(".") {
+          Some(Split("", let rest)) => rest
+          _ => value
+        }).lower()
+        if named != "" {
+          fits = fits && within(host, named)
+          cookie = Cookie(...cookie, domain: named, hostOnly: false)
+        }
+      }
+      "path" => if value.startsWith("/") { cookie = Cookie(...cookie, path: value) }
+      "max-age" => if value.toInt() == Some(let seconds) { maxAge = Some(seconds) }
+      "expires" => if date(value) == Some(let at) { cookie = Cookie(...cookie, expires: Some(at)) }
+      "secure" => { cookie = Cookie(...cookie, secure: true) }
+      "httponly" => { cookie = Cookie(...cookie, httpOnly: true) }
+      _ => {}
+    }
+  }
+  // Max-Age says more than Expires.
+  if maxAge == Some(let seconds) { cookie = Cookie(...cookie, expires: Some(if seconds <= 0 { 0 } else { now + seconds * 1000 })) }
+  if fits && cookie.name != "" { Some(cookie) } else { None }
+}
+
+// Whether the host is the domain or a part of it: "app.example.com" is within "example.com".
+func within(host: String, domain: String) -> Bool { host == domain || host.endsWith(".${domain}") }
+
+// The path cookies of a page get by default: the page's, up to its last slash.
+func directory(path: String) -> String {
+  let parts = path.split("/")
+  if path.startsWith("/") && parts.size() > 2 { parts.slice(0, parts.size() - 1).join("/") } else { "/" }
+}
+
+// Whether a request for `path` gets a cookie of `owner`.
+func under(path: String, owner: String) -> Bool {
+  let asked = if path == "" { "/" } else { path }
+  asked == owner || asked.startsWith(if owner.endsWith("/") { owner } else { "${owner}/" })
+}
+
+let months: Array<String> = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+// The moment a date of an Expires attribute names ("Wed, 21 Oct 2026 07:28:00 GMT",
+// also with dashes or a two-digit year), in milliseconds since the start of 1970.
+pub func date(text: String) -> Option<Int> {
+  let! day: Option<Int> = None
+  let! month: Option<Int> = None
+  let! year: Option<Int> = None
+  let! clock: Option<Int> = None
+  for let word in text.replace(",", " ").replace("-", " ").split(" ").filter(word => word != "") {
+    let times = word.split(":")
+    match {
+      when times.size() == 3 => {
+        let hours = times.get(0).toInt()?
+        let minutes = times.get(1).toInt()?
+        let seconds = times.get(2).toInt()?
+        clock = Some(hours * 3600 + minutes * 60 + seconds)
+      }
+      when months.indexWhere(name => word.lower().startsWith(name)) == Some(let found) => { month = Some(found + 1) }
+      when word.toInt() == Some(let number) => match {
+        when day == None && number >= 1 && number <= 31 => { day = Some(number) }
+        when year == None => { year = Some(match { when number < 70 => number + 2000, when number < 100 => number + 1900, _ => number }) }
+        _ => {}
+      }
+      _ => {}
+    }
+  }
+  Some((days(year?, month?, day?) * 86400 + clock?) * 1000)
+}
+
+// Days from the start of 1970 to a day of the calendar.
+func days(year: Int, month: Int, day: Int) -> Int {
+  let y = if month <= 2 { year - 1 } else { year }
+  let era = (if y >= 0 { y } else { y - 399 }) / 400
+  let ofEra = y - era * 400
+  let ofYear = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+  era * 146097 + ofEra * 365 + ofEra / 4 - ofEra / 100 + ofYear - 719468
+}
+
+impl Jar {
+  // Takes what one Set-Cookie header of an answer from the address says: a new
+  // cookie, another value for one that is there, or the end of one (a time that
+  // has passed). Headers that ask for nothing valid are passed over.
+  pub func store!(address: String, line: String, now: Int) -> Unit {
+    if parse(address, line, now) == Some(let cookie) { self.put!(cookie, now) }
+  }
+
+  // Keeps the cookie in place of the one with its name, domain and path.
+  pub func put!(cookie: Cookie, now: Int) -> Unit {
+    let others = self.cookies.filter(one => one.name != cookie.name || one.domain != cookie.domain || one.path != cookie.path)
+    self.cookies = match cookie.expires {
+      Some(let at) when at <= now => others
+      _ => others.append(cookie)
+    }
+  }
+
+  // The cookies a request to the address gets, those of the longest paths first.
+  // `scripts`: only those the scripts of a page may see (not HttpOnly).
+  pub func matching(address: String, now: Int, scripts: Bool = false) -> Array<Cookie> {
+    match uri.parse(address) {
+      Some(let to) when to.host == Some(let named) => {
+        let host = named.lower()
+        let safe = (to.scheme ?? "").lower() == "https"
+        self.cookies.filter(one => (if one.hostOnly { host == one.domain } else { within(host, one.domain) })
+          && under(to.path, one.path) && (safe || !one.secure) && !(scripts && one.httpOnly)
+          && (one.expires.map(at => at > now) ?? true)).sortedBy(one => 0 - one.path.utf8().size())
+      }
+      _ => []
+    }
+  }
+
+  // The value of the Cookie header for a request to the address: "a=1; b=2".
+  // None when no cookie goes there.
+  pub func header(address: String, now: Int, scripts: Bool = false) -> Option<String> {
+    let found = self.matching(address, now, scripts: scripts)
+    match found.size() {
+      0 => None
+      _ => Some(found.map(one => "${one.name}=${one.value}").join("; "))
+    }
+  }
+}
+
+// The jar's lasting cookies as text, for a file: the format of Netscape's cookies.txt,
+// which curl and wget read and write too. One cookie a line, seven fields between
+// tabs: domain (with a dot in front when other hosts of it get the cookie), TRUE or
+// FALSE for the same, path, TRUE or FALSE for https only, the end in seconds since
+// 1970, name, value; "#HttpOnly_" in front for a cookie scripts do not see. Cookies
+// without an end (they last until the program closes) and those that ended are left out.
+pub func write(jar: Jar, now: Int) -> String {
+  let! lines = ["# Netscape HTTP Cookie File"]
+  for let one in jar.cookies {
+    if one.expires == Some(let at) && at > now {
+      let wide = if one.hostOnly { "FALSE" } else { "TRUE" }
+      let domain = "${if one.httpOnly { "#HttpOnly_" } else { "" }}${if one.hostOnly { "" } else { "." }}${one.domain}"
+      lines.append!([domain, wide, one.path, if one.secure { "TRUE" } else { "FALSE" }, "${at / 1000}", one.name, one.value].join("\t"))
+    }
+  }
+  "${lines.join("\n")}\n"
+}
+
+// The jar a text of write (or a cookies.txt of another program) holds. Lines that
+// are not cookies, and cookies that ended, are passed over.
+pub func read(text: String, now: Int) -> Jar {
+  let! jar = newJar()
+  for let line in text.lines() {
+    let hidden = line.startsWith("#HttpOnly_")
+    let fields = (if hidden { line.replace("#HttpOnly_", "") } else { line }).split("\t")
+    if fields.size() == 7 && (hidden || !line.startsWith("#")) && fields.get(4).toInt() == Some(let seconds) {
+      let wide = fields.get(1) == "TRUE"
+      let domain = match fields.get(0).splitOnce(".") {
+        Some(Split("", let rest)) => rest
+        _ => fields.get(0)
+      }
+      jar.put!(Cookie(fields.get(5), fields.get(6), domain.lower(), !wide, fields.get(2), Some(seconds * 1000), fields.get(3) == "TRUE", hidden), now)
+    }
+  }
+  jar
+}
+
+// What send gives: the answer, and the jar with the cookies of every answer on the way.
+pub struct Sent {
+  pub answer: Result<Response, HttpError>
+  pub jar: Jar
+  pub set: Array<Cookie> = []       // every cookie an answer on the way asked for, ended ones too: put! them into another jar to bring it up to date
+}
+
+// Sends the request like http.send, with the jar's cookies for each address asked
+// on the way (redirects are followed here, one request at a time) and keeping what
+// each answer sets. A Cookie header of the request itself is replaced when the jar
+// has cookies for the address. `now`: the clock, in milliseconds. The
+// request's cancel signal goes along redirects.
+pub async func send(given: Jar, request: Request, now: Int, timeout: Int = 30000) -> Sent {
+  let! jar = given
+  let! current = request
+  let! outcome: Option<Result<Response, HttpError>> = None
+  let! hops = 0
+  let! set: Array<Cookie> = []
+  while outcome == None {
+    let plain = current.headers.filter(header => header.name.lower() != "cookie")
+    let asked = match jar.header(current.url, now) {
+      Some(let value) => Request(...current, headers: plain.append(Header("Cookie", value)))
+      None => current
+    }
+    match await http.send(asked, timeout: timeout, maxRedirects: 0) {
+      Err(let error) => { outcome = Some(Err(error)) }
+      Ok(let response) => {
+        for let line in response.headerAll("set-cookie") {
+          if parse(current.url, line, now) == Some(let cookie) {
+            jar.put!(cookie, now)
+            set.append!(cookie)
+          }
+        }
+        match onward(current, response) {
+          Some(let next) when hops < 10 => {
+            hops += 1
+            current = next
+          }
+          Some(_) => { outcome = Some(Err(HttpError(TooManyRedirects, current.url, "more than 10 redirects"))) }
+          None => { outcome = Some(Ok(response)) }
+        }
+      }
+    }
+  }
+  Sent(...Sent(outcome ?? Err(HttpError(TooManyRedirects, request.url, "no answer")), jar), set: set)
+}
+
+// The request a redirect leads to: after 301, 302 and 303 a GET without the body
+// (HEAD stays HEAD), after 307 and 308 the same request again. None when the answer
+// is not a redirect or names no address.
+func onward(request: Request, response: Response) -> Option<Request> {
+  let again = response.status == 307 || response.status == 308
+  let plain = response.status == 301 || response.status == 302 || response.status == 303
+  match {
+    when again || plain => {
+      let to = uri.parse(response.header("location")?.trim())?
+      let address = uri.parse(request.url)?.resolve(to).toString()
+      if again || request.method == "HEAD" {
+        Some(Request(...request, url: address))
+      } else {
+        Some(Request(...Request("GET", address, request.headers.filter(header => !["content-type", "content-length"].contains(header.name.lower())), Bytes.empty()), cancel: request.cancel))
+      }
+    }
+    _ => None
+  }
+}

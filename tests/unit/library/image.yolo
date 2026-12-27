@@ -1,0 +1,442 @@
+// std/image: PNG, JPEG and GIF files as pixels. The pictures are 19 x 13 pixels, made with
+// libjpeg's cjpeg and ImageMagick; what they decode to was compared with djpeg's result,
+// and every frame of the GIF files with ImageMagick's (-coalesce).
+import std/image.{Image, Png, Jpeg, Gif, Webp, UnknownFormat, Invalid, Unsupported, TooLarge}
+import std/math
+import std/test.{expect}
+
+func bytesOf(hex: String) -> Bytes {
+  let digits = "0123456789abcdef".chars()
+  let! out: Array<Byte> = []
+  let! high: Option<Int> = None
+  for let c in hex.chars() {
+    match digits.indexWhere(digit => digit == c), high {
+      Some(let low), Some(let first) => {
+        out.append!((first * 16 + low).toByte())
+        high = None
+      }
+      Some(let first), None => { high = Some(first) }
+      None, _ => {}
+    }
+  }
+  Bytes.fromArray(out)
+}
+
+func hex(pixel: Int) -> String {
+  let digits = "0123456789abcdef".chars()
+  let! out: Array<Char> = []
+  for let i in 0..8 { out.append!(digits.get((pixel >> (28 - i * 4)) & 15)) }
+  String.fromChars(out)
+}
+
+// A number that changes when any pixel does.
+func sum(picture: Image) -> Int {
+  let! total = 0
+  for let pixel in picture.pixels.enumerate() { total = (total * 31 + pixel.item + pixel.index) % 1000000007 }
+  total
+}
+
+// The format, the size and what a picture decodes to, in one line.
+func show(data: Bytes) -> String {
+  let format = match image.formatOf(data) {
+    Some(Png) => "png"
+    Some(Jpeg) => "jpeg"
+    Some(Gif) => "gif"
+    Some(Webp) => "webp"
+    None => "unknown"
+  }
+  let size = match image.sizeOf(data) {
+    Ok(let found) => "${found.width}x${found.height}"
+    Err(let e) => "(${e.toString()})"
+  }
+  match image.decode(data) {
+    Ok(let picture) => "${format} ${size}, decoded ${picture.width}x${picture.height} ${hex(picture.at(3, 3) ?? 0)} ${hex(picture.at(picture.width - 1, picture.height - 1) ?? 0)} opaque ${picture.isOpaque()} sum ${sum(picture)}"
+    Err(let e) => "${format} ${size}, error: ${e.toString()}"
+  }
+}
+
+let base: String = `
+  ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20
+  242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c21323232323232323232323232
+  3232323232323232323232323232323232323232323232323232323232323232323232323232ffc0001108000d001303012200021101031101ffc400
+  1f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221
+  31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a53545556
+  5758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6
+  c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405
+  060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015
+  6272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a828384
+  85868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9ea
+  f2f3f4f5f6f7f8f9faffda000c03010002110311003f00d5b89da49375bdcc4236ea8cd8ae6f5b86e6e897858a95edd8d515b895590f98dcfbd6bda5
+  cb5d232c8325060115ecc727c3a973456a8e1783c6e553f65cdcd1f53cfe59de3959248db7838383c515d74fa7c2f33310324e7a515e92cb6a5be23a
+  7db3fe4fc4ffd9
+`
+
+let prog: String = `
+  ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20
+  242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c21323232323232323232323232
+  3232323232323232323232323232323232323232323232323232323232323232323232323232ffc2001108000d001303012200021101031101ffc400
+  1800000301010000000000000000000000000004050306ffc4001501010100000000000000000000000000000304ffda000c03010002100310000001
+  6a6e0e581cf95ca53fffc400191000020301000000000000000000000000010200031112ffda000801010001050263a6e0cd09c3d18add4358dfffc4
+  001b11000104030000000000000000000000000001031112041361ffda0008010301013f01d2f62ad6650bf0ffc4001b110002010500000000000000
+  00000000000001110203041451ffda0008010201013f015876e651ad574fffc4001b10000201050000000000000000000000000021010210112231ff
+  da0008010100063f02d6a8c08707476fffc4001810010101010100000000000000000000000100112141ffda0008010100013f215d343c5bbaf32541
+  36013a98a789adbfffda000c03010002000300000010e83fffc400181100020300000000000000000000000000000111a1f1ffda0008010301013f10
+  76f04b67ffc40017110003010000000000000000000000000000011121ffda0008010201013f10420d4280ffc4001a10010101000301000000000000
+  0000000001110021314161ffda0008010100013f10883ec9334b178f1d3a8b18f1927b3ee322a609990156f5bfffd9
+`
+
+let gray: String = `
+  ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20
+  242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b08000d001301011100ffc4001f0000010501010101010100000000
+  000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a108
+  2342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475
+  767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2
+  e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffdd00040003ffda0008010100003f00d5b89da49375bdcc4236ea8cd8ae6f5b86e6e897858a95edd8d7
+  112cef1cac9246dbc1c1c1e2bfffd0c25b895590f98dcfbd6bda5cb5d232c83250601159b3e9f0bcccc40c939e95ffd9
+`
+
+let exif: String = `
+  ffd8ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffe000104a46494600010100000100010000ffdb0043
+  00080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d3832
+  3c2e333432ffdb0043010909090c0b0c180d0d1832211c21323232323232323232323232323232323232323232323232323232323232323232323232
+  3232323232323232323232323232ffc0001108000d001303012200021101031101ffc4001f0000010501010101010100000000000000000102030405
+  060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f024
+  33627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a83848586
+  8788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1
+  f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400
+  010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a3536373839
+  3a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aa
+  b2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00d5
+  b89da49375bdcc4236ea8cd8ae6f5b86e6e897858a95edd8d515b895590f98dcfbd6bda5cb5d232c8325060115ecc727c3a973456a8e1783c6e553f6
+  5cdcd1f53cfe59de3959248db7838383c515d74fa7c2f33310324e7a515e92cb6a5be23a7db3fe4fc4ffd9
+`
+
+let inter: String = `
+  89504e470d0a1a0a0000000d49484452000000130000000d08030000010b559583000002e5504c544565d96373c65176ce5285ce56adc650d0ae47d7
+  924cce8d57ca8c62c77c61b57159a77245a562409e4a418354567354615e406649416c3d377d3df4814ed66c59be565cbb5365bd558cb74faea04bb2
+  9451af9563b09160a1835590664e8b4a458c38457e3a5663446d503a793e357233327d20fc9b27f09439d18136bc5f29b35b30b36759ae6673a95f7e
+  a86584a269838c52786646664a4969314b692b52583761463d75403d733839771ff6b313ebad17dd9c0ec38713b37218ad6b25a96737b7724cb9706a
+  a76e6c8b705e78615d5e596244625c2e64462965372b6a3d2c7042347431f1c61adec71ad1bd17c3b009ac9b22a38035a47528a27643a089639a905f
+  879e587b995265855a598458447d432d6e33246141205d4f245c35d2c634cfd060cce35fc4e352bdd35cb5cd6bb3c05fb3ac50a1a04d8e9f50889b59
+  829b54759e5b6c9c666594574c7d473f623c244a43154d30a8c434a9ca55b0dd56b1eb69baf060b4e265b0de6ab1dc53a8c13399a939939a4b8a9d58
+  85ac5a7db26171ad6566975c587c413d66331e4f5c82b5578cba4493c82899d8209be62596ec2b96e9359be54396d23ea3c336a9af33a7b0409eb44a
+  8cc04e81c1596da6575d944243902d29748d5db1726fad4d7fae3088b9208cd1258ee0308de63091e63a99d74ca6d549a2cf3ba4c23ca3be3994d03d
+  8fd84484c14a75a84556a32f428ca036c78e49b77053a84d60a2336dac2779b42a7ec62788d52997d93da9dd4ca6e34698df3e94de3191df3a8dde4a
+  83d9467ec54065bf3258b6a715e09e2dd48c35bd723eb1524eae355fac2c6db02572c02478d33882e54e8fee4d8be94492e4389cdf4293dc5c7cd95b
+  6cdf505fe03958deb90fd3b21ccba925c4a325c38737b76c42bc565cbd456bb1306fbb306bd54f6deb5977f0568dec539edb5296d76083df7069ee68
+  61f84959f8c112c6c11ab4c526b0b921b4a42aad9229ab7a39bb6a52bc5561b5455abb5e50d56859e7676ce2668ada6889e0697af27369f27069f365
+  5cf920e38151000000f774524e5380808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080
+  808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080
+  808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080
+  808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080
+  808080808080808080808080808080808080808080ddd8ca7f0000011c4944415418d3011101eefe000008100098a0a800040c009ca4004c5054585c
+  00e4e8ecf0f40002060a0e12004e52565a5e009a9ea2a6aa00e6eaeef2f60026282a2c2e303234363800727476787a7c7e80828400bec0c2c4c6c8ca
+  ccced00001030507090b0d0f110027292b2d2f31333537004d4f51535557595b5d00737577797b7d7f818300999b9d9fa1a3a5a7a900bfc1c3c5c7c9
+  cbcdcf00e5e7e9ebedeff1f3f500131415161718191a1b1c1d1e1f20212223242500393a3b3c3d3e3f404142434445464748494a4b005f6061626364
+  65666768696a6b6c6d6e6f70710085868788898a8b8c8d8e8f909192939495969700abacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbd00d1d2d3d4d5d6
+  d7d8d9dadbdcdddedfe0e1e2e3695376aee85e0f2e0000000049454e44ae426082
+`
+
+let pal: String = `
+  89504e470d0a1a0a0000000d49484452000000130000000d08030000007c52a51500000018504c54454db565ac9f569e5d4c4f3a6637a9bd5264be54
+  9cd8a62abf17e46dd6000000524944415418d35dcc010ec0200843d16e82deffc6a3051ddb8f9af84800802bbbd988a00e0e9919b6a7c83602cd4add
+  5f9b2c06ceba11ad10f92b9cd2d8e2329eb8b2b538b3592b886142ff59a97fad69bc0f75ea03c82d7db2d30000000049454e44ae426082
+`
+
+// A gradient of 16 colours.
+let gifPlain: String = `
+  47494638396113000d00f30000ff0000ea0015d5002bbf0040aa005595006a6a00955500aa4000bf2b00d51500ea0000ff8000800000000000000000
+  0021f90400000000002c0000000013000d0000043e10c8492b0d38ebad85ff60080e64699e26a1ae6ccb16702ccf3263df788e1b7cefffbe8370482c
+  1211c8a472a94c389fd0285441ad5aafd68576cbed7223003b
+`
+
+// Interlaced, see-through around two shapes.
+let gifClear: String = `
+  47494638396113000d00f200000000002bae7922b8715f77a74d8a9700000000000000000021f90401000000002c0000000013000d0040032608badc
+  2e30c641eb583243c7fbd35207428175798c89aeca18896e49352e619e407db34ab524003b
+`
+
+// Three frames of 200 ms, each emptied before the next; plays without end.
+let gifMoving: String = `
+  47494638396113000d00f00000000000ff000021ff0b4e45545343415045322e30030100000021f90409140000002c0000000013000d000002178c0f
+  a9ab870c813311ce50d9cd6bf30f86e24896e659000021f90409140000002c0000000013000d008000000000ff000217848fa9cbed1ca20c0f4c596f
+  cc9a5f3f815845962653000021f90409140000002c0000000013000d00800000000000ff0214848fa9cbed0fa39cd4858b23ce705fed819b8815003b
+`
+
+// A white picture, then two small ones drawn over it at their places; plays three times.
+let gifOver: String = `
+  47494638396113000d00f00000ffffff00000021ff0b4e45545343415045322e30030102000021f90404050000002c0000000013000d0000020d848f
+  a9cbed0fa39cb4da8b332d0021f90404050000002c020002000400040080ff00000000000204848f09050021f904041e0000002c0a00060004000400
+  800000ff0000000204848f0905003b
+`
+
+// WebP, lossless: a swirl of red and blue.
+let webpPlain: String = `
+  52494646ba000000574542505650384cad0000002f12000300b93244f43f7651f0c2f73f0c0cda3692642ccb9fe5bd1052046ddb26ddcf9fea08fc0d
+  82b66de30ec1f9837d62028e0f7eb46e4461ec9d58918629486c1799648680543e0a84b1c04a720e5f46f9a6222143ce24c31293cc04a87c1e024266
+  52c212836d4b918a8060b34a60c8c835cccba3028c814585e4128699fc808a616495220d1320b973180129ca02453ee09830724c8cc04716a448314c
+  cc6124204597a8204334a0820000
+`
+
+// The same, more see-through towards the bottom.
+let webpThrough: String = `
+  52494646d4000000574542505650384cc70000002f12000310b93244f43f7651f0c2f73f0c0cda3692642ccb9fe5bd1052046ddb26ddcf9fea08fc0d
+  82b66de30ec1f9837d040249fea82f3101c707fc687d23148679b715d1601490b09515909198410051f22101c1b080359038079f0cc9674a4490419c
+  9118ac8549cc0840c9c7830082989124586f60db52881201046c56a06110432ec378f150021806589342e42418ccc81720c560883549211a8c0024ee
+  3818024421590185f8000e2318729830027c883548210a8311e660480029e4122990610d90020100
+`
+
+// WebP, lossy.
+let webpLossy: String = `
+  52494646600000005745425056503820540000005003009d012a13000d003eb5489e49a72422a1300800e016896c009d204e72301035ec00feed9a9f
+  bb997ef4cd8383d0dbc665ffe650c755189ff8e09dfdd1b8abe05977412584c384d2d06460920e3369492000
+`
+
+// Lossy with its transparency beside it.
+let webpLossyClear: String = `
+  52494646ba00000057454250565038580a000000100000001200000c0000414c50483e0000000167201048e1121d111133060c69db96f2e77954f80a
+  29a490420a29a490420a29a4751c22fa9f3fcbc7fc323d8c37c3457fd21db43bcd46bda826a5a0005650382056000000b003009d012a13000d003eb5
+  489e49a72422a1300800e016896c009d3284702682e5980f6a3000feed184fa227c6324095b3120381ed0f3387abbffc702fdb020c9525d90c14eb13
+  f66be9bf08722d0707b130032000
+`
+
+// A white picture, then a lossy and a lossless part drawn over it; plays twice.
+let webpMoving: String = `
+  52494646fe00000057454250565038580a000000120000001200000c0000414e494d06000000ffffffff0200414e4d462a0000000000000000001200
+  000c0000640000025650384c110000002f1200030007d0fffef7bfff8188e87f0000414e4d4646000000010000010000050000050000fa0000005650
+  38202e0000009401009d012a0600060000003825a00274ba00039800feeed3dff16d23a153abffb687ffad0fff5a1ff640000000414e4d4652000000
+  0100000100000d0000080000280000005650384c390000002f0d00021017201048f25719720d814092cbfe8c0b04925cf6677cfe03fe152868234939
+  86f7f77ed8ccebfc9c8688fe475780efbe56c3a80000
+`
+
+// Two see-through frames, the first cleared when it goes; plays without end.
+let webpClearing: String = `
+  524946465801000057454250565038580a000000120000001200000c0000414e494d06000000ffffffff0000414e4d46900000000000000100000900
+  0008000078000003414c5048320000000127a0a66d0336554c7d0b604644c0a7c0a09124c5d1c9294021f02f802aa2ff91fa8fe4a354cc85fb8185bb
+  62e6a3a4fe23565038203e000000b001009d012a0a00090002403825b00274304001d80000fef78bffcfbfbe2fffcd24effda80efafb7dfbbbffeda1
+  fffe961f71bf7ffe43ff06c90a266800414e4d469400000004000001000009000008000078000002414c5048320000000127a0a66d03361538fd7aaf
+  880872190c1a49521c9d9c021402ff02a822fa1fa9ff483e4ac55cb81f58b82b663e4aea3f025650382042000000b001009d012a0a00090002403825
+  b00274304001d80000fee5dcfffb571ffed4abfffb57dfffdaea8051632e79fffedd9fffe9cfeb1bf5ffe03fe76ad7e312800000
+`
+
+// A picture that moves read one frame at a time, `count` times: past its last
+// frame it starts again.
+func reel(data: Bytes, count: Int) -> String {
+  match image.film(data) {
+    Ok(let found) => {
+      let! film = found
+      let! each: Array<String> = []
+      for _ in 0..count {
+        each.append!(match film.next!() {
+          Ok(let frame) => "${frame.delay} ms ${sum(frame.image)}"
+          Err(let e) => e.toString()
+        })
+      }
+      "${film.width}x${film.height}, plays ${film.loops}, ${film.count} frames, one at a time: ${each.join(", ")}"
+    }
+    Err(let e) => "error: ${e.toString()}"
+  }
+}
+
+// Every frame of a picture that moves: how long it stays and a number for its pixels.
+func frames(data: Bytes) -> String {
+  match image.decodeFrames(data) {
+    Ok(let found) => {
+      let each = found.frames.map(frame => "${frame.delay} ms ${sum(frame.image)}").join(", ")
+      "${found.width}x${found.height}, plays ${found.loops}, ${found.frames.size()} frames: ${each}"
+    }
+    Err(let e) => "error: ${e.toString()}"
+  }
+}
+
+test "jpeg" {
+  expect(show(bytesOf(base)) == "jpeg 19x13, decoded 19x13 17bd71ff 665bf5ff opaque true sum 469131972")
+  expect(show(bytesOf(prog)) == "jpeg 19x13, decoded 19x13 17bd71ff 665bf5ff opaque true sum 469131972")
+  // grey with restarts
+  expect(show(bytesOf(gray)) == "jpeg 19x13, decoded 19x13 838383ff 707070ff opaque true sum 699112033")
+  // turned by EXIF
+  expect(show(bytesOf(exif)) == "jpeg 13x19, decoded 13x19 525cbdff 43387dff opaque true sum 957866399")
+  // Baseline and progressive files of the same picture hold the same numbers.
+  expect(image.decode(bytesOf(base)).map(picture => sum(picture)) == image.decode(bytesOf(prog)).map(picture => sum(picture)))
+}
+
+test "png" {
+  expect(show(bytesOf(inter)) == "png 19x13, decoded 19x13 0ec38780 655cf980 opaque false sum 774778505")
+  expect(show(bytesOf(pal)) == "png 19x13, decoded 19x13 4db565ff 5264beff opaque true sum 271533376")
+}
+
+test "gif" {
+  expect(show(bytesOf(gifPlain)) == "gif 19x13, decoded 19x13 bf0040ff 0000ffff opaque true sum 138146072")
+  expect(show(bytesOf(gifClear)) == "gif 19x13, decoded 19x13 22b871ff 00000000 opaque false sum 904953046")
+  expect(show(bytesOf(gifMoving)) == "gif 19x13, decoded 19x13 ff0000ff 00000000 opaque false sum 997213259")
+}
+
+test "frames of a gif" {
+  expect(frames(bytesOf(gifMoving)) == "19x13, plays 0, 3 frames: 200 ms 997213259, 200 ms 58008813, 200 ms 394806519")
+  expect(frames(bytesOf(gifOver)) == "19x13, plays 3, 3 frames: 50 ms 660219773, 50 ms 962189638, 300 ms 715246724")
+  expect(frames(bytesOf(gifClear)) == "19x13, plays 1, 1 frames: 0 ms 904953046")
+  expect(frames(bytesOf(pal)) == "19x13, plays 1, 1 frames: 0 ms 271533376")
+}
+
+test "webp" {
+  expect(show(bytesOf(webpPlain)) == "webp 19x13, decoded 19x13 bd2253ff 2222eeff opaque true sum 767032009")
+  expect(show(bytesOf(webpThrough)) == "webp 19x13, decoded 19x13 bd2253bf 2222ee00 opaque false sum 981344157")
+  expect(show(bytesOf(webpLossy)) == "webp 19x13, decoded 19x13 be2249ff 291fe9ff opaque true sum 81355201")
+  expect(show(bytesOf(webpLossyClear)) == "webp 19x13, decoded 19x13 c2234dbf 00000000 opaque false sum 998174256")
+  expect(show(bytesOf(webpMoving)) == "webp 19x13, decoded 19x13 ffffffff ffffffff opaque true sum 660219773")
+}
+
+test "frames of a webp" {
+  expect(frames(bytesOf(webpMoving)) == "19x13, plays 2, 3 frames: 100 ms 660219773, 250 ms 607747994, 40 ms 222113318")
+  expect(frames(bytesOf(webpClearing)) == "19x13, plays 0, 2 frames: 120 ms 303032203, 120 ms 393047722")
+  expect(frames(bytesOf(webpLossy)) == "19x13, plays 1, 1 frames: 0 ms 81355201")
+}
+
+test "a film starts again past its last frame" {
+  expect(reel(bytesOf(webpMoving), 5) == "19x13, plays 2, 3 frames, one at a time: 100 ms 660219773, 250 ms 607747994, 40 ms 222113318, 100 ms 660219773, 250 ms 607747994")
+  expect(reel(bytesOf(gifMoving), 4) == "19x13, plays 0, 3 frames, one at a time: 200 ms 997213259, 200 ms 58008813, 200 ms 394806519, 200 ms 997213259")
+  expect(reel(bytesOf(pal), 2) == "19x13, plays 1, 1 frames, one at a time: 0 ms 271533376, 0 ms 271533376")
+}
+
+test "a webp cut short or too large" {
+  let turning = bytesOf(webpMoving)
+  expect(reel(turning.slice(0, turning.size() - 30), 3) == "19x13, plays 2, 3 frames, one at a time: 100 ms 660219773, 250 ms 607747994, WebP: the picture data is damaged or ends too early")
+  expect(show(bytesOf(webpPlain).slice(0, 90)) == "webp 19x13, error: WebP: the picture data is damaged or ends too early")
+  expect(show(bytesOf(webpPlain).slice(0, 14)) == "webp (WebP: the picture ends too early), error: WebP: the picture ends too early")
+  match image.film(turning, maxPixels: 100) {
+    Err(TooLarge(let size)) => expect("${size.width}x${size.height}" == "19x13")
+    _ => expect(false)
+  }
+  expect(image.decodeFrames(turning, maxPixels: 600)?.frames.size() == 2)
+}
+
+test "a gif cut short or too large" {
+  let moving = bytesOf(gifMoving)
+  expect(frames(moving.slice(0, moving.size() - 30)) == "19x13, plays 0, 2 frames: 200 ms 997213259, 200 ms 58008813")
+  expect(show(moving.slice(0, 40)) == "gif 19x13, error: the picture ends too early")
+  expect(show(moving.slice(0, 8)) == "gif (the picture ends too early), error: the picture ends too early")
+  match image.decode(moving, maxPixels: 100) {
+    Err(TooLarge(let size)) => expect("${size.width}x${size.height}" == "19x13")
+    _ => expect(false)
+  }
+  expect(image.decodeFrames(moving, maxPixels: 600)?.frames.size() == 2)
+}
+
+// Writing and reading back.
+test "encode resize and read pixels" {
+  let picture = image.decode(bytesOf(inter))?
+  let again = image.decodePng(image.encodePng(picture))
+  expect(again.map(other => other.pixels == picture.pixels && other.width == picture.width) == Ok(true))
+  let small = picture.resized(5, 4)
+  expect(small.width == 5)
+  expect(small.height == 4)
+  expect(small.pixels.size() == 20)
+  expect(hex(small.at(0, 0) ?? 0) == "4cda7180")
+  let large = picture.resized(38, 26)
+  expect(large.at(7, 7) == picture.at(3, 3))
+  expect(large.at(6, 6) == picture.at(3, 3))
+  expect(picture.at(19, 0) == None)
+  expect(picture.at(0, -1) == None)
+}
+
+test "resize averages and handles empty pictures" {
+  let flat = Image(2, 2, [0xFF0000FF, 0x00FF00FF, 0x0000FFFF, 0x00000000])
+  expect(hex(flat.resized(1, 1).at(0, 0) ?? 0) == "555555bf")
+  expect(Image(0, 0, []).resized(2, 2).pixels.size() == 4)
+  expect(flat.resized(0, 5).pixels.size() == 0)
+}
+
+test "bad input" {
+  expect(show("hello".utf8()) == "unknown (not a PNG, JPEG, GIF or WebP picture), error: not a PNG, JPEG, GIF or WebP picture")
+  expect(show(Bytes.empty()) == "unknown (not a PNG, JPEG, GIF or WebP picture), error: not a PNG, JPEG, GIF or WebP picture")
+  let whole = bytesOf(base)
+  expect(show(whole.slice(0, whole.size() - 40)) == "jpeg 19x13, decoded 19x13 22b871ff 5f77a7ff opaque true sum 230360881")
+  expect(show(whole.slice(0, 30)) == "jpeg (JPEG: a segment is cut short), error: JPEG: a segment is cut short")
+  let png = bytesOf(pal)
+  expect(show(png.slice(0, png.size() - 20)) == "png 19x13, error: PNG: truncated chunk")
+  match image.decode(whole, maxPixels: 100) {
+    Err(TooLarge(let size)) => expect("${size.width}x${size.height}" == "19x13")
+    _ => expect(false)
+  }
+  match image.decode(png, maxPixels: 100) {
+    Err(TooLarge(let size)) => expect("${size.width}x${size.height}" == "19x13")
+    _ => expect(false)
+  }
+}
+
+// Pixels of every kind, the same ones each time.
+func patches(width: Int, height: Int, seed: Int) -> Image {
+  let! at = seed
+  let! pixels: Array<Int> = []
+  for let i in 0..width * height {
+    at = (at * 1103515245 + 12345) & 0x7FFFFFFF
+    let alpha = match i % 4 { 0 => 255, 1 => 0, _ => (at >> 4) & 255 }
+    pixels.append!(((at >> 7) & 0xFFFFFF) << 8 | alpha)
+  }
+  Image(width, height, pixels)
+}
+
+// How far apart two pictures' colours are at most, seen on black: a clear pixel has none.
+func apart(a: Image, b: Image) -> Int {
+  let! most = if a.pixels.size() == b.pixels.size() { 0 } else { 999 }
+  for let one in a.pixels.enumerate() {
+    let p = one.item
+    let q = b.pixels.get(one.index)
+    for let shift in [24, 16, 8] { most = most.max(((p >> shift & 255) * (p & 255) - (q >> shift & 255) * (q & 255)).abs() / 255) }
+    most = most.max(((p & 255) - (q & 255)).abs())
+  }
+  most
+}
+
+func through(m: Array<Float>, p: Int, row: Int) -> Int {
+  let v = (p >> 24 & 255).toFloat() * m.get(row) + (p >> 16 & 255).toFloat() * m.get(row + 1) + (p >> 8 & 255).toFloat() * m.get(row + 2) + m.get(row + 3)
+  math.floor(math.max(0.0, math.min(255.0, v)) + 0.5).toInt()
+}
+
+func reds(picture: Image) -> Array<Int> { picture.pixels.map(p => p >> 24 & 255) }
+
+test "a picture through a matrix is what a loop gives" {
+  let picture = patches(37, 11, 5)
+  let m = [0.4, 0.8, -0.2, 10.0, 0.35, 0.7, 0.15, 0.0, -1.0, 0.5, 1.5, -30.5]
+  let wanted = Image(37, 11, picture.pixels.map(p => through(m, p, 0) << 24 | through(m, p, 4) << 16 | through(m, p, 8) << 8 | p & 255))
+  expect(apart(picture.recolored(m), wanted) <= 1)
+}
+
+test "brightness, contrast and saturation" {
+  let picture = patches(8, 8, 3)
+  let before = picture.pixels.map(p => p)
+  for let same in [picture.brightened(1.0), picture.contrasted(1.0), picture.saturated(1.0)] { expect(same.pixels == picture.pixels) }
+  let two = Image(2, 1, [0x6496C8FF, 0xFF000080])
+  expect(two.brightened(1.5).pixels.map(hex) == ["96e1ffff", "ff000080"])
+  expect(two.brightened(0.0).pixels.map(hex) == ["000000ff", "00000080"])
+  expect(two.contrasted(0.0).pixels.map(hex) == ["808080ff", "80808080"])
+  expect(two.saturated(0.0).pixels.map(hex) == ["8f8f8fff", "36363680"])
+  // The picture itself stays, and no number gives black.
+  expect(picture.pixels == before)
+  expect(two.brightened(0.0 / 0.0).pixels.map(hex) == ["000000ff", "00000080"])
+  expect(Image(0, 0, []).brightened(2.0).pixels.size() == 0)
+}
+
+test "a picture over another" {
+  let under = Image(3, 2, Array.filled(6, 0x000000FF))
+  let white = Image(2, 2, Array.filled(4, 0xFFFFFFFF))
+  expect(reds(under.with(white)) == [255, 255, 0, 255, 255, 0])
+  expect(reds(under.with(white, x: 2, y: 1)) == [0, 0, 0, 0, 0, 255])
+  expect(reds(under.with(white, x: -1, y: -1)) == [255, 0, 0, 0, 0, 0])
+  expect(reds(under.with(white, opacity: 0.5)) == [128, 128, 0, 128, 128, 0])
+  for let far in [3, -2, 1000000000000, -1000000000000] {
+    expect(under.with(white, x: far).pixels == under.pixels)
+    expect(under.with(white, y: far).pixels == under.pixels)
+  }
+  expect(under.with(Image(0, 0, [])).pixels == under.pixels)
+  // Over nothing it is itself, and see-through ones add up.
+  let some = patches(9, 7, 8)
+  expect(apart(Image(9, 7, Array.filled(63, 0)).with(some), some) == 0)
+  expect(Image(1, 1, [0xFF000080]).with(Image(1, 1, [0x0000FF80])).pixels.map(hex) == ["5500aac0"])
+}
+
+test "a GIF's size is read without room for its picture" {
+  let data = Bytes.fromArray([71, 73, 70, 56, 57, 97, 255, 255, 255, 255, 0, 0, 0].map(n => n.toByte()))
+  expect(image.sizeOf(data).map(s => s.width * s.height).ok() == Some(65535 * 65535))
+  expect(image.decode(data) == Err(_))
+}

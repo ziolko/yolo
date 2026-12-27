@@ -1,0 +1,98 @@
+// Methods with ! in the name change the value they are called on (decision M18).
+import std/test.{expect}
+
+struct Counter {
+  count: Int = 0
+  step: Int
+}
+
+impl Counter {
+  func bump!() -> Unit {
+    self.count += self.step
+  }
+
+  func bumpTwice!() -> Int {
+    self.bump!()
+    self.bump!()
+    self.count
+  }
+
+  func value() -> Int { self.count }
+}
+
+struct Pair {
+  left: Counter
+  right: Counter
+}
+
+impl Pair {
+  func bumpLeft!() -> Unit {
+    self.left.bump!()
+  }
+
+  func total() -> Int { self.left.value() + self.right.value() }
+}
+
+trait Tick {
+  func tick!() -> Unit
+  func ticks() -> Int
+}
+
+struct Clock {
+  n: Int
+}
+
+impl Tick for Clock {
+  func tick!() -> Unit {
+    self.n += 1
+  }
+
+  func ticks() -> Int { self.n }
+}
+
+// A ! parameter: the function changes the caller's value.
+func bumpBy(counter!: Counter, times: Int) -> Unit {
+  for _: Int in 0..times {
+    counter.bump!()
+  }
+}
+
+func relay(counter!: Counter) -> Unit {
+  bumpBy(counter!, 2)
+}
+
+func tickTwice<T: Tick>(clock!: T) -> Int {
+  clock.tick!()
+  clock.tick!()
+  clock.ticks()
+}
+
+test "a method with ! changes its receiver" {
+  let! c = Counter(step: 2)
+  c.bump!()
+  expect(c.value() == 2)
+  expect(c.bumpTwice!() == 6)
+  bumpBy(c!, 3)
+  expect(c.value() == 12)
+  relay(c!)
+  expect(c.value() == 16)
+  // A closure after the last change: allowed.
+  let seen: Array<Int> = [1, 2].map(x => x + c.value())
+  expect(seen == [17, 18])
+  // Negating a call and comparison are not confused with a name with !.
+  let done: Bool = !(c.value() != 16)
+  expect(done)
+}
+
+test "a method with ! on a field" {
+  let! p = Pair(Counter(step: 1), Counter(step: 10))
+  p.bumpLeft!()
+  p.bumpLeft!()
+  expect(p.total() == 2)
+}
+
+test "a method with ! through a trait" {
+  let! clock = Clock(5)
+  expect(tickTwice(clock!) == 7)
+  expect(clock.ticks() == 7)
+}

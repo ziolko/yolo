@@ -1,0 +1,126 @@
+// Values that cross threads are shared, not copied (M246): many actors on several threads
+// read the same value at once, change their own versions (which must not show in the
+// shared one), send results back and pass shared values on again.
+
+struct Entry {
+  name: String
+  tags: Array<String>
+  next: Option<Entry>
+}
+
+struct Table {
+  rows: Array<Entry>
+  title: String
+}
+
+struct Counter {
+  n: Int = 0
+}
+
+impl Counter {
+  func bump!() -> Int {
+    self.n += 1
+    self.n
+  }
+}
+
+struct Worker {
+  id: Int
+  seen: Array<Table> = []
+}
+
+impl Worker {
+  // Reads the table and gives back its own version with one more row.
+  func grow(table: Table) -> Table {
+    let! rows = table.rows
+    rows.append!(Entry(name: "w${self.id}", tags: ["added"], next: None))
+    Table(rows: rows, title: "${table.title}+${self.id}")
+  }
+
+  // Keeps the table, and changes the kept one later.
+  func keep!(table: Table) -> Int {
+    self.seen.append!(table)
+    self.seen.size()
+  }
+
+  func changeKept!() -> Int {
+    let! total = 0
+    for let i in 0..self.seen.size() {
+      let t = self.seen.get(i)
+      let! rows = t.rows
+      rows.set!(0, Entry(name: "changed", tags: [], next: None))
+      self.seen.set!(i, Table(...t, rows: rows))
+      total += rows.size()
+    }
+    total
+  }
+
+  func sum(table: Table) -> Int {
+    let! n = 0
+    for let row in table.rows {
+      n += row.name.utf8().size() + row.tags.size()
+      match row.next {
+        Some(let other) => { n += other.name.utf8().size() }
+        None => {}
+      }
+    }
+    n
+  }
+
+  // A value with an actor in it: goes the copying way.
+  func count(counter: Actor<Counter>, table: Table) -> Future<Int> {
+    counter->bump!()
+  }
+}
+
+func tableOf(size: Int) -> Table {
+  let! rows: Array<Entry> = []
+  for let i in 0..size {
+    let inner = Entry(name: "inner${i}", tags: ["x", "y"], next: None)
+    rows.append!(Entry(name: "row${i}", tags: ["t${i % 7}", "u"], next: if i % 3 == 0 { Some(inner) } else { None }))
+  }
+  Table(rows: rows, title: "table")
+}
+
+pub async func main() -> Unit {
+  let table = tableOf(2000)
+  let! workers: Array<Actor<Worker>> = []
+  for let i in 0..8 {
+    let w: Actor<Worker> = spawn Worker(id: i)
+    workers.append!(w)
+  }
+  let before = workers.get(0)->sum(table)
+  let expected = await before
+  for let round in 0..20 {
+    // Everyone reads the same table at once.
+    let! sums: Array<Future<Int>> = []
+    for let w in workers { sums.append!(w->sum(table)) }
+    for let f in sums { if await f != expected { print("round ${round}: wrong sum") } }
+    // Everyone makes a version of their own from it.
+    let! grown: Array<Future<Table>> = []
+    for let w in workers { grown.append!(w->grow(table)) }
+    let! versions: Array<Table> = []
+    for let f in grown { versions.append!(await f) }
+    for let i in 0..versions.size() {
+      let v = versions.get(i)
+      if v.rows.size() != 2001 || v.title != "table+${i}" { print("round ${round}: wrong version ${i}") }
+    }
+    // A version goes on to another actor, which keeps it and changes it later.
+    let! held = 0
+    for let i in 0..workers.size() {
+      held = await workers.get(i)->keep!(versions.get((i + 1) % versions.size()))
+    }
+    if held != round + 1 { print("round ${round}: kept ${held}") }
+  }
+  let! kept = 0
+  for let w in workers { kept += await w->changeKept!() }
+  let counter: Actor<Counter> = spawn Counter()
+  let! bumps: Array<Future<Int>> = []
+  for let w in workers { bumps.append!(w->count(counter, table)) }
+  let! last = 0
+  for let f in bumps { last = last.max(await f) }
+  // The shared table never changed.
+  print("rows ${table.rows.size()}, title ${table.title}, first ${table.rows.get(0).name}")
+  print("sum the same: ${(await workers.get(3)->sum(table)) == expected}")
+  print("kept ${kept}, counter ${last}")
+}

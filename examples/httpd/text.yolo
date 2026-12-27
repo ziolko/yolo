@@ -1,0 +1,103 @@
+// String operations the server needs that the library does not have.
+
+pub struct Halves {
+  left: String
+  right: String
+  found: Bool
+}
+
+// Splits a string at the first occurrence of the separator.
+pub func splitOnce(text: String, separator: Char) -> Halves {
+  let chars = text.chars()
+  match chars.indexWhere(c => c == separator) {
+    Some(let at) => Halves(String.fromChars(chars.slice(0, at)), String.fromChars(chars.slice(at + 1, chars.size())), true)
+    None => Halves(text, "", false)
+  }
+}
+
+func hexValue(code: Int) -> Int {
+  match {
+    when code >= 48 && code <= 57 => code - 48
+    when code >= 97 && code <= 102 => code - 87
+    when code >= 65 && code <= 70 => code - 55
+    _ => -1
+  }
+}
+
+// Turns %XX into bytes and + into a space; the result must be valid UTF-8.
+pub func percentDecode(text: String) -> Option<String> {
+  let source = text.utf8()
+  let! out: Array<Byte> = []
+  let! at = 0
+  let! ok = true
+  while ok && at < source.size() {
+    let b = source.get(at).toInt()
+    match b {
+      37 => {
+        let high = if at + 2 < source.size() { hexValue(source.get(at + 1).toInt()) } else { -1 }
+        let low = if at + 2 < source.size() { hexValue(source.get(at + 2).toInt()) } else { -1 }
+        ok = high >= 0 && low >= 0
+        if ok { out.append!((high * 16 + low).toByte()) }
+        at += 3
+      }
+      _ => {
+        out.append!((match b { 43 => 32, _ => b }).toByte())
+        at += 1
+      }
+    }
+  }
+  if ok { utf8Decode(Bytes.fromArray(out)) } else { None }
+}
+
+// A value that can be inserted into JSON text.
+pub trait JsonValue {
+  func json() -> String
+}
+
+impl JsonValue for String {
+  func json() -> String { jsonString(self) }
+}
+
+impl JsonValue for Int {
+  func json() -> String { self.toString() }
+}
+
+impl JsonValue for Bool {
+  func json() -> String { self.toString() }
+}
+
+// Literal tag: json`{"name":${name},"size":${size}}` gives JSON text in which
+// the inserted values are written as JSON (strings in quotes, with escape
+// characters).
+pub func json(parts: Array<String>, values: Array<JsonValue>) -> String {
+  let! out: Array<String> = []
+  for let i in 0..parts.size() {
+    out.append!(parts.get(i))
+    match values.at(i) {
+      Some(let value) => out.append!(value.json())
+      None => {}
+    }
+  }
+  out.join("")
+}
+
+// A string as a JSON value.
+func jsonString(text: String) -> String {
+  let! out = ['"']
+  for let c in text.chars() {
+    match {
+      when c == '"' || c == '\\' => {
+        out.append!('\\')
+        out.append!(c)
+      }
+      when c == '\n' => {
+        out.append!('\\')
+        out.append!('n')
+      }
+      when c.toInt() >= 32 => out.append!(c)
+      _ => {}
+    }
+  }
+  out.append!('"')
+  String.fromChars(out)
+}

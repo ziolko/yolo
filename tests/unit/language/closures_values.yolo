@@ -1,0 +1,57 @@
+// a closure captures values only (decision M6)
+import std/test.{expect}
+
+struct Scale { factor: Int }
+
+impl Scale {
+  // self of a plain struct is a value, so a closure can use it
+  func apply(xs: Array<Int>) -> Array<Int> { xs.map(x => x * self.factor) }
+}
+
+struct Scaler { factor: Int }
+
+impl Scaler {
+  func scale(xs: Array<Int>) -> Array<Int> {
+    let f: Int = self.factor        // copy of the field value
+    xs.map(x => x * f)
+  }
+
+  func grow!(xs: Array<Int>) -> Unit {
+    for let x: Int in xs { self.factor += x }   // a loop body is not a closure
+  }
+}
+
+struct Button {
+  handler: (Int) -> Int
+}
+
+impl Button {
+  func click(n: Int) -> Int { self.handler(n) }
+}
+
+func adder(n: Int) -> (Int) -> Int { x => x + n }
+
+test "a closure uses self of a plain struct" {
+  expect(Scale(10).apply([1, 2, 3]) == [10, 20, 30])
+}
+
+test "a closure uses a copy of a field" {
+  let xs: Array<Int> = [1, 2, 3]
+  let! s = Scaler(2)
+  expect(s.scale(xs) == [2, 4, 6])
+  s.grow!(xs)
+  expect(s.scale(xs) == [8, 16, 24])
+}
+
+test "a loop body changes a var" {
+  let! big = Var<Int>(0)
+  for let x: Int in [1, 2, 3] { big.update!(n => n + x) }
+  expect(big.get() == 6)
+}
+
+test "closures stored in a field and an array" {
+  let button = Button(adder(100))
+  expect(button.click(5) == 105)
+  let fs: Array<(Int) -> Int> = [adder(1), adder(2)]
+  expect(fs.map(f => f(10)) == [11, 12])
+}

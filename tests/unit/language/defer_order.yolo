@@ -1,0 +1,44 @@
+// defer: on leaving the enclosing block, in reverse order
+import std/test.{expect}
+
+func work(log!: Array<String>) -> Int {
+  defer { log.append!("defer 1") }
+  defer { log.append!("defer 2") }
+  log.append!("body")
+  7
+}
+
+func inner(log!: Array<String>) -> Unit {
+  log.append!("before block")
+  let x: Int = {
+    defer { log.append!("block defer") }
+    log.append!("in block")
+    5
+  }
+  log.append!("after block ${x}")
+}
+
+func rounds(log!: Array<String>) -> Unit {
+  for let i: Int in 0..2 {
+    defer { log.append!("end of iteration ${i}") }
+    log.append!("iteration ${i}")
+  }
+}
+
+test "defers run in reverse order when the function ends" {
+  let! log: Array<String> = []
+  expect(work(log!) == 7)
+  expect(log == ["body", "defer 2", "defer 1"])
+}
+
+test "a defer in a block runs when the block ends" {
+  let! log: Array<String> = []
+  inner(log!)
+  expect(log == ["before block", "in block", "block defer", "after block 5"])
+}
+
+test "a defer in a loop runs at the end of each iteration" {
+  let! log: Array<String> = []
+  rounds(log!)
+  expect(log == ["iteration 0", "end of iteration 0", "iteration 1", "end of iteration 1"])
+}

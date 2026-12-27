@@ -1,0 +1,37 @@
+// Where YOLO finds what it comes with (M584): in YOLO.app, or in the language's repository when
+// it was built there (build/workshop/YOLO).
+import std/env
+import std/fs
+import std/path
+import workshop/git
+
+pub struct Place {
+  jit: String                   // the program that checks and runs a tool
+  scene: String                 // the one that draws a tool's scenes
+  guides: String                // the folder with spec/GUIDE.md and std
+  icon: String
+  version: String               // the day of the last change to the language; "" when unknown
+}
+
+pub async func placeOf(program: String) -> Place {
+  let dir = path.parent(program)
+  match dir.stripSuffix("/Contents/MacOS") {
+    Some(let app) => {
+      let inside = path.join(app, "Contents/Resources")
+      let version = (await fs.read(path.join(inside, "version.txt"))).ok().map(b => String.fromUtf8(b)).flat() ?? ""
+      Place(path.join(dir, "jit"), path.join(dir, "scene"), inside, path.join(inside, "icon.png"), version.trim())
+    }
+    None => {
+      let repo = path.parent(path.parent(dir))
+      Place(path.join(repo, "build/jit/jit"), env.get("YOLO_SCENE") ?? path.join(repo, "build/gpu/scene"), repo, path.join(repo, "workshop/icon.png"), await git.versionOf(repo))
+    }
+  }
+}
+
+// Where the tools are: ~/YOLO, or ~/Tools for who has them there from before (YOLO's own files
+// in it tell; any other folder of that name is not YOLO's).
+pub async func homeOf(user: String) -> String {
+  let old = path.join(user, "Tools")
+  let known = (await fs.kind(path.join(old, ".private"))).ok() != None || (await fs.kind(path.join(old, "workshop.json"))).ok() != None
+  if known { old } else { path.join(user, "YOLO") }
+}

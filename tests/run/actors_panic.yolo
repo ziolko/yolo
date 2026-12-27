@@ -1,0 +1,129 @@
+// A failure (panic) stops the message and fails its actor (M323); recover() gives Err (M325).
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+struct Counter { n: Int = 0 }
+
+impl Counter {
+  func inc!() -> Int {
+    self.n += 1
+    self.n
+  }
+
+  func get() -> Int { self.n }
+
+  func boom!(x: Int) -> Int {
+    self.n += 100
+    if x > 0 { panic("boom ${x}") }
+    self.n
+  }
+
+  func divide(by: Int) -> Int { 10 / by }
+
+  func third(i: Int) -> Int { [1, 2, 3].get(i) }
+
+  // State from the last await stays, later changes are lost.
+  async func half!(other: Actor<Counter>) -> Int {
+    self.n += 10
+    let got: Int = await other->inc!()
+    self.n += 1000
+    let never: Int = await other->boom!(1)
+    self.n + got + never
+  }
+}
+
+// A failure passes through a plain await.
+async func chain(c: Actor<Counter>) -> Int {
+  let n: Int = await c->boom!(2)
+  print("never reached")
+  n
+}
+
+// An actor waiting without recover fails with the one it waited for.
+struct Waiter { seen: Int = 0 }
+
+impl Waiter {
+  async func wait!(c: Actor<Counter>) -> Int {
+    self.seen += 1
+    let n: Int = await c->boom!(5)
+    n
+  }
+  async func careful!(c: Actor<Counter>) -> Int {
+    self.seen += 1
+    let n: Result<Int, String> = await c->boom!(6).recover()
+    self.seen + n.getOr(40)
+  }
+  func get() -> Int { self.seen }
+}
+
+pub async func main() -> Unit {
+  // A failure (panic) fails the message and its actor for good (M323).
+  let c = spawn Counter()
+  print(await c->inc!())
+  let a: Result<Int, String> = await c->boom!(1).recover()
+  print(isFailure(a))
+  let after: Result<Int, String> = await c->get().recover()
+  print(isFailure(after))
+  let later: Result<Int, String> = await c->inc!().recover()
+  print(isFailure(later))
+
+  // A failure of a method without ! fails the actor too.
+  let d = spawn Counter()
+  let zero: Result<Int, String> = await d->divide(0).recover()
+  print(isFailure(zero))
+  let dead: Result<Int, String> = await d->get().recover()
+  print(isFailure(dead))
+  let e = spawn Counter()
+  let far: Result<Int, String> = await e->third(7).recover()
+  print(isFailure(far))
+  let chained: Result<Int, String> = await chain(spawn Counter()).recover()
+  print(isFailure(chained))
+
+  // An async method fails at the await where the failure reaches it; its actor fails.
+  let h = spawn Counter()
+  let other = spawn Counter()
+  let halved: Result<Int, String> = await h->half!(other).recover()
+  print(isFailure(halved))
+  let gone: Result<Int, String> = await h->get().recover()
+  print(isFailure(gone))
+  let otherGone: Result<Int, String> = await other->get().recover()
+  print(isFailure(otherGone))
+
+  // Without recover the waiting actor fails as well; with it, it goes on.
+  let w = spawn Waiter()
+  let waited: Result<Int, String> = await w->wait!(spawn Counter()).recover()
+  print(isFailure(waited))
+  let wGone: Result<Int, String> = await w->get().recover()
+  print(isFailure(wGone))
+  let k = spawn Waiter()
+  print(await k->careful!(spawn Counter()))
+  print(await k->get())
+
+  // A failure nobody waits for still fails the actor.
+  let quiet = spawn Counter()
+  let ignored: Future<Int> = quiet->boom!(3)
+  let next: Result<Int, String> = await quiet->inc!().recover()
+  print(isFailure(next))
+
+  // recover on a finished future and many waiters.
+  let n = spawn Counter()
+  print(await n->inc!())
+  let f: Future<Int> = n->get()
+  let first: Int = await f
+  let again: Result<Int, String> = await f.recover()
+  print(again.getOr(0) + first)
+  let bad: Future<Int> = n->boom!(4)
+  let one: Result<Int, String> = await bad.recover()
+  let two: Result<Int, String> = await bad.recover()
+  print(isFailure(one) && isFailure(two))
+
+  // A failure of the main task ends the program.
+  let end = spawn Counter()
+  let last: Int = await end->boom!(9)
+  print("end ${last}")
+}

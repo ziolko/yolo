@@ -1,0 +1,5 @@
+struct Box { items: List }
+
+pub func main() -> Unit {
+  print(1)
+}

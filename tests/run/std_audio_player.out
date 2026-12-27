@@ -1,0 +1,9 @@
+playing 0/2 'First' duration 4 moving true
+paused holds true
+playing after the jump at 3
+playing 1/2 '' duration 4
+stopped 1
+failed: tests/fixtures/audio/missing.flac: No such file or directory
+mp3: playing 'A Title' by 'Somebody' duration 4 moving true
+mp3: playing 1/2 after the jump at 2 duration 4
+mp3: stopped 1

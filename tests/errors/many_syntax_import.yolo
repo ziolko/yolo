@@ -1,0 +1,11 @@
+import 5
+import std/fs.{read
+import std/io
+
+}
+
+func f( -> Int { 1 }
+
+pub func main() -> Unit {
+  print(1)
+}

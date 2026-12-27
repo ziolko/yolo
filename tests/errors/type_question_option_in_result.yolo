@@ -1,0 +1,6 @@
+func f(o: Option<Int>) -> Result<Int, String> {
+  let v: Int = o?
+  Ok(v)
+}
+
+pub func main() -> Unit {}

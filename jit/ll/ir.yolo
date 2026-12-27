@@ -1,0 +1,84 @@
+// jit/ll/ir: the part of LLVM IR that the compiler's emit writes (compiler/emit.yolo),
+// as jit/ll/parse reads it (M476). Not LLVM IR in general: only the forms emit uses.
+
+pub enum Ty {
+  TVoid
+  TInt(Int)                     // i1, i8, i32, i64
+  TDouble
+  TPtr
+  TStruct(Array<Ty>, Bool)      // fields, packed (<{ }>)
+  TArr(Int, Ty)
+}
+
+// An operand: a value of the function by its number, or a constant.
+pub enum Val {
+  VLocal(Int)
+  VInt(Int)                     // also true and false, and a double's bits
+  VNull
+  VZero                         // zeroinitializer, undef, poison
+  VSym(String)                  // the address of a function or a global
+  VAgg(Array<Op>)               // a constant struct or array
+  VText(Bytes)                  // c"..."
+  VAddr(String)                 // ptrtoint (ptr @name to i64)
+}
+
+pub struct Op {
+  pub ty: Ty
+  pub v: Val
+}
+
+pub enum Inst {
+  IBin(Int, String, Ty, Val, Val)          // result, add/sub/.../fadd..., type, operands
+  ICmp(Int, String, Ty, Val, Val)          // icmp: result, predicate, type
+  FCmp(Int, String, Val, Val)
+  ICast(Int, String, Ty, Val, Ty)          // zext, trunc, sitofp, ...: from type, value, to type
+  IFneg(Int, Val)
+  ILoad(Int, Ty, Val)
+  IStore(Op, Val)
+  IAlloca(Int, Ty)
+  IGep(Int, Ty, Val, Op)                   // element type, base, index
+  ICall(Int, Ty, Val, Array<Op>, Int, Int) // result (-1: none), result type, callee, arguments; invoke: normal and unwind blocks (-1: a call)
+  IPhi(Int, Ty, Array<Val>, Array<Int>)    // values and the blocks they come from
+  ISelect(Int, Ty, Val, Val, Val)
+  IExtract(Int, Ty, Val, Array<Int>)       // aggregate type
+  IInsert(Int, Ty, Val, Op, Array<Int>)
+  IAtomicAdd(Int, Ty, Val, Val)            // atomicrmw add: result, type, address, value
+  ILanding(Int)
+  IBr(Int)
+  ICondBr(Val, Int, Int)
+  ISwitch(Val, Ty, Int, Array<Int>, Int)   // value, type, its lowest case, the block of each case from that one on, the block otherwise (jit/opt/switch, not read)
+  IRet(Op)                                 // TVoid for ret void
+  IResume
+  IUnreachable
+}
+
+pub struct Block {
+  pub name: String
+  pub insts: Array<Inst>
+}
+
+pub struct Func {
+  pub name: String
+  pub result: Ty
+  pub params: Array<Ty>
+  pub blocks: Array<Block>
+  pub values: Int                   // how many values (parameters first)
+  pub types: Array<Ty>              // the type of each value
+  pub local: Bool                   // internal or private: the name is of this part only
+  pub hint: Int = 0                 // 2: alwaysinline, 1: noinline (attribute groups #1, #3), 0: neither
+  pub mark: Bytes = Bytes.empty()   // the hash of its text, for jit/cache; empty when none is kept
+}
+
+pub struct Global {
+  pub name: String
+  pub ty: Ty
+  pub value: Val                    // VZero for zeroinitializer
+  pub local: Bool
+  pub constant: Bool = false        // `constant`: its value never changes
+}
+
+// A part of the program (one LLVM module of emit's output).
+pub struct Part {
+  pub funcs: Array<Func>
+  pub globals: Array<Global>
+}

@@ -1,0 +1,62 @@
+// self: the whole value or the object the method was called on
+import std/test.{expect}
+
+struct Vec2 { x: Int, y: Int }
+
+func dot(a: Vec2, b: Vec2) -> Int { a.x * b.x + a.y * b.y }
+
+impl Vec2 {
+  func normSquared() -> Int { dot(self, self) }
+  func plus(other: Vec2) -> Vec2 { Vec2(self.x + other.x, self.y + other.y) }
+  func doubled() -> Vec2 { self.plus(self) }
+  func flipped() -> Vec2 { Vec2(...self, x: self.y, y: self.x) }
+  func same(other: Vec2) -> Bool { self == other }
+}
+
+enum Nat { Zero, Succ(Nat) }
+
+impl Nat {
+  func toInt() -> Int {
+    match self {
+      Zero => 0
+      Succ(let n) => 1 + n.toInt()
+    }
+  }
+  func next() -> Nat { Succ(self) }
+}
+
+struct Tally { hits: Int }
+
+func bump(t!: Tally) -> Unit { t.hit!() }
+
+impl Tally {
+  init(startAt: Int) { self.hits = startAt * 10 }
+
+  func hit!() -> Unit { self.hits += 1 }
+  func hitTwice!() -> Unit {
+    bump(self!)
+    self.hit!()
+  }
+  func get() -> Int { self.hits }
+}
+
+test "self as a whole struct value" {
+  let v = Vec2(3, 4)
+  expect(v.normSquared() == 25)
+  let d: Vec2 = v.doubled()
+  expect(d.x == 6 && d.y == 8)
+  let f: Vec2 = v.flipped()
+  expect(f.x == 4 && f.y == 3)
+  expect(v.same(Vec2(3, 4)))
+}
+
+test "self in an enum method" {
+  let two: Nat = Zero.next().next()
+  expect(two.toInt() == 2)
+}
+
+test "self passed on as a changeable argument" {
+  let! t = Tally(startAt: 1)
+  t.hitTwice!()
+  expect(t.get() == 12)
+}

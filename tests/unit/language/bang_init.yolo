@@ -1,0 +1,42 @@
+// init, methods calling each other by bare name, lending an object to a function
+import std/test.{expect}
+
+struct Buffer {
+  data: Array<Int> = []
+  pushes: Int = 0
+}
+
+impl Buffer {
+  init(from: Array<Int>) { self.data = from }
+
+  func push!(x: Int) -> Unit {
+    self.data = self.data.append(x)
+    self.pushes += 1
+  }
+
+  func pushTwice!(x: Int) -> Unit {
+    self.push!(x)
+    self.push!(x)
+  }
+
+  func size() -> Int { self.data.size() }
+  func total() -> Int {
+    let! sum: Int = 0
+    for let x: Int in self.data { sum += x }
+    sum
+  }
+  func pushCount() -> Int { self.pushes }
+}
+
+func fill(buf!: Buffer, n: Int) -> Unit {
+  for let i: Int in 0..n { buf.push!(i) }
+}
+
+test "init, methods calling each other and a lent object" {
+  let! buf = Buffer(from: [10, 20])
+  fill(buf!, 3)
+  buf.pushTwice!(7)
+  expect(buf.size() == 7)
+  expect(buf.total() == 47)
+  expect(buf.pushCount() == 5)
+}

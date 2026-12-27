@@ -1,0 +1,36 @@
+// A field's default value that is a global: changing the field leaves the global
+// as it was, for the next value made.
+import std/test.{expect}
+
+let table: Array<Int> = [1, 2, 3]
+
+struct Inner {
+  items: Array<Int>
+}
+
+let inner: Inner = Inner([4, 5])
+
+struct Holder {
+  name: String
+  items: Array<Int> = table
+  held: Inner = inner
+}
+
+impl Holder {
+  func change!() -> Unit {
+    self.items.set!(0, 99)
+    self.held.items.set!(1, 77)
+  }
+}
+
+test "changing a defaulted field leaves the global as it was" {
+  let! one = Holder("one")
+  one.change!()
+  expect(one.items == [99, 2, 3])
+  expect(one.held.items == [4, 77])
+  let two = Holder("two")
+  expect(two.items == [1, 2, 3])
+  expect(two.held.items == [4, 5])
+  expect(table == [1, 2, 3])
+  expect(inner.items == [4, 5])
+}

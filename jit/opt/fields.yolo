@@ -1,0 +1,188 @@
+// jit/opt/fields: an aggregate loaded only to read some of its fields is those fields
+// loaded (M489), as LLVM's SROA does.
+//
+// emit reads a field of a struct in an array or behind a pointer as a load of the whole
+// struct and an extractvalue: `self.codes.get(n).later` loads all 152 bytes of a Code to
+// read one flag, and code makes a copy of them in the frame. When every use of such a
+// load is an extract, each extract becomes a load of what it reads, made where the
+// aggregate was loaded (memory may change between there and the extract), and the
+// aggregate is not loaded at all. An extract of an aggregate inside it is again an
+// aggregate load, split in the next round.
+//
+// A small aggregate (8 leaves at most) read whole as well, by a call or a phi, is its
+// leaves loaded where it was, and each use reads an aggregate of them (`VAgg`, M484):
+// its extracts are then those values, and a call writes them where the call wants them.
+import jit/ll/ir.{Ty, TInt, TPtr, TStruct, TArr, Val, VLocal, VInt, VAgg, Op, Inst, ILoad, IGep, IExtract, Block, Func}
+import jit/ll/layout.{placeOf, offsetOf, isScalar}
+import jit/opt/cfg.{defined, operands, localsOf, mapOperands}
+
+pub func fieldLoads(f: Func) -> Func {
+  let! now = f
+  for _ in 0..4 {
+    let next = splitOnce(now)
+    if !next.changed { return now }
+    now = next.f
+  }
+  now
+}
+
+struct Split {
+  f: Func
+  changed: Bool
+}
+
+func isAggregate(t: Ty) -> Bool {
+  match t {
+    TStruct(_, _) | TArr(_, _) => true
+    _ => false
+  }
+}
+
+// An extract that reads a split load: its value, and what of the aggregate it reads.
+struct Read {
+  value: Int
+  ty: Ty
+  path: Array<Int>
+}
+
+func splitOnce(f: Func) -> Split {
+  // The aggregate loads, and whether something other than an extract reads them.
+  let! loaded = Array.filled(f.values, false)
+  for let b in f.blocks {
+    for let inst in b.insts {
+      match inst {
+        ILoad(let d, let ty, _) when isAggregate(ty) => loaded.set!(d, true)
+        _ => {}
+      }
+    }
+  }
+  let! other = Array.filled(f.values, false)
+  let! reads: Array<Array<Read>> = Array.filled(f.values, [])
+  let! any = false
+  for let b in f.blocks {
+    for let inst in b.insts {
+      match inst {
+        IExtract(let d, _, VLocal(let n), let path) when loaded.get(n) => {
+          let! list = reads.get(n)
+          reads.set!(n, [])
+          list.append!(Read(d, f.types.get(d), path))
+          reads.set!(n, list)
+          any = true
+        }
+        _ => {
+          for let v in operands(inst) {
+            let! used: Array<Int> = []
+            localsOf(v, used!)
+            for let n in used { other.set!(n, true) }
+          }
+        }
+      }
+    }
+  }
+  let! small = Array.filled(f.values, false)
+  for let b in f.blocks {
+    for let inst in b.insts {
+      match inst {
+        ILoad(let d, let ty, _) when loaded.get(d) && other.get(d) && leaves(ty) <= 8 => {
+          small.set!(d, true)
+          any = true
+        }
+        _ => {}
+      }
+    }
+  }
+  if !any { return Split(f, false) }
+  let! values = f.values
+  let! types = f.types
+  let! blocks: Array<Block> = []
+  let! changed = false
+  let! whole: Map<Int, Val> = mapOf([])
+  for let b in f.blocks {
+    let! insts: Array<Inst> = []
+    for let inst in b.insts {
+      match inst {
+        ILoad(let d, let ty, let p) when small.get(d) => {
+          changed = true
+          let! made = Made(insts, values, types)
+          whole.set!(d, made.fields!(ty, p, 0))
+          insts = made.insts
+          values = made.values
+          types = made.types
+        }
+        ILoad(let d, let ty, let p) when loaded.get(d) && !other.get(d) && reads.get(d).size() > 0 => {
+          changed = true
+          for let r in reads.get(d) {
+            let place = placeOf(ty, r.path)
+            if place.offset == 0 {
+              insts.append!(ILoad(r.value, r.ty, p))
+            } else {
+              insts.append!(IGep(values, TInt(8), p, Op(TInt(64), VInt(place.offset))))
+              insts.append!(ILoad(r.value, r.ty, VLocal(values)))
+              types.append!(TPtr)
+              values += 1
+            }
+          }
+        }
+        IExtract(_, _, VLocal(let n), _) when loaded.get(n) && !other.get(n) => {}
+        _ => insts.append!(inst)
+      }
+    }
+    blocks.append!(Block(b.name, insts))
+  }
+  if whole.size() > 0 {
+    blocks = blocks.map(b => Block(b.name, b.insts.map(i => mapOperands(i, v => match v {
+      VLocal(let n) => whole.find(n) ?? v
+      _ => v
+    }))))
+  }
+  Split(Func(...f, blocks: blocks, values: values, types: types), changed)
+}
+
+// How many numbers and addresses an aggregate holds.
+func leaves(t: Ty) -> Int {
+  match t {
+    TStruct(let fields, _) => fields.map(x => leaves(x)).sum()
+    TArr(let n, let item) => n * leaves(item)
+    _ => 1
+  }
+}
+
+// Loads of an aggregate's leaves, as they are made.
+struct Made {
+  insts: Array<Inst>
+  values: Int
+  types: Array<Ty>
+}
+
+impl Made {
+  // The aggregate of type ty at p + off, as an aggregate of its leaves loaded.
+  func fields!(ty: Ty, p: Val, off: Int) -> Val {
+    if isScalar(ty) {
+      let at = if off == 0 { p } else {
+        self.insts.append!(IGep(self.values, TInt(8), p, Op(TInt(64), VInt(off))))
+        self.types.append!(TPtr)
+        self.values += 1
+        VLocal(self.values - 1)
+      }
+      self.insts.append!(ILoad(self.values, ty, at))
+      self.types.append!(ty)
+      self.values += 1
+      return VLocal(self.values - 1)
+    }
+    let count = match ty {
+      TStruct(let fields, _) => fields.size()
+      TArr(let n, _) => n
+      _ => 0
+    }
+    let! items: Array<Op> = []
+    for let i in 0..count {
+      let item = match ty {
+        TStruct(let fields, _) => fields.get(i)
+        TArr(_, let t) => t
+        _ => ty
+      }
+      items.append!(Op(item, self.fields!(item, p, off + offsetOf(ty, i))))
+    }
+    VAgg(items)
+  }
+}

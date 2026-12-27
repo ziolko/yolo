@@ -1,0 +1,42 @@
+// Shared entry point for programs: format detection, reading and writing by name.
+import std/image.{Image, Png, Jpeg}
+import imgconv/ppm.{isPpm, decodePpm, encodePpm}
+import imgconv/qoi.{isQoi, decodeQoi, encodeQoi}
+import imgconv/bmp.{isBmp, decodeBmp, encodeBmp}
+
+// Format name from the first bytes of the file, or "" for an unknown one.
+pub func formatOf(input: Bytes) -> String {
+  match {
+    when image.formatOf(input) == Some(Png) => "png"
+    when image.formatOf(input) == Some(Jpeg) => "jpeg"
+    when isPpm(input) => "ppm"
+    when isQoi(input) => "qoi"
+    when isBmp(input) => "bmp"
+    _ => ""
+  }
+}
+
+pub func decode(input: Bytes) -> Result<Image, String> {
+  match formatOf(input) {
+    "png" | "jpeg" => image.decode(input).mapErr(e => e.toString())
+    "ppm" => decodePpm(input)
+    "qoi" => decodeQoi(input)
+    "bmp" => decodeBmp(input)
+    _ => Err("unknown file format")
+  }
+}
+
+pub func encode(picture: Image, format: String) -> Result<Bytes, String> {
+  match format {
+    "png" => Ok(image.encodePng(picture))
+    "ppm" => Ok(encodePpm(picture))
+    "qoi" => Ok(encodeQoi(picture))
+    "bmp" => Ok(encodeBmp(picture))
+    _ => Err("unknown output format: ${format}")
+  }
+}
+
+pub func convert(input: Bytes, format: String) -> Result<Bytes, String> {
+  let picture = decode(input)?
+  encode(picture, format)
+}

@@ -1,0 +1,102 @@
+// ? wraps an error in a variant of the function's error enum (M78): when the error types differ
+// and the enum has exactly one variant whose only field is of that type.
+import std/test.{expect}
+
+enum ParseError {
+  Empty
+  Bad(String)
+}
+
+struct Limit { max: Int, got: Int }
+
+enum LoadError {
+  Parse(ParseError)
+  TooBig(Limit)
+  Text(String)
+  Missing
+}
+
+// A generic enum: a variant with a field of the parameter type.
+enum Stage<E> {
+  First(E)
+  Second(Int)
+}
+
+func parse(text: String) -> Result<Int, ParseError> {
+  match text { "" => Err(Empty), _ => text.toInt().okOr(Bad(text)) }
+}
+
+func limit(n: Int) -> Result<Int, Limit> {
+  if n > 100 { Err(Limit(100, n)) } else { Ok(n) }
+}
+
+func named(n: Int) -> Result<Int, String> {
+  match n { 13 => Err("unlucky"), _ => Ok(n) }
+}
+
+func load(text: String) -> Result<Int, LoadError> {
+  let n = parse(text)?
+  let m = limit(n)?
+  match m { 0 => Err(Missing), _ => Ok(named(m)? * 2) }
+}
+
+// The same error type: no wrapping, as always.
+func twice(text: String) -> Result<Int, LoadError> { Ok(load(text)? + load(text)?) }
+
+func staged(text: String) -> Result<Int, Stage<ParseError>> {
+  let n = parse(text)?
+  if n < 0 { Err(Second(n)) } else { Ok(n) }
+}
+
+// In a closure, the closure's result type counts.
+func each(texts: Array<String>) -> Array<String> {
+  let one: (String) -> Result<Int, LoadError> = text => Ok(parse(text)? + 1)
+  texts.map(text => describe(one(text)))
+}
+
+async func later(text: String) -> Result<Int, LoadError> {
+  let n = parse(text)?
+  Ok(limit(n * 10)?)
+}
+
+func describe(r: Result<Int, LoadError>) -> String {
+  match r {
+    Ok(let n) => "ok ${n}"
+    Err(Parse(Empty)) => "empty"
+    Err(Parse(Bad(let what))) => "bad syntax: ${what}"
+    Err(TooBig(let l)) => "too large: ${l.got} > ${l.max}"
+    Err(Text(let text)) => "text: ${text}"
+    Err(Missing) => "missing"
+  }
+}
+
+test "each error type goes into its own variant" {
+  expect(load("21") == Ok(42))
+  expect(load("") == Err(Parse(Empty)))
+  expect(load("x1") == Err(Parse(Bad("x1"))))
+  expect(load("500") == Err(TooBig(Limit(100, 500))))
+  expect(load("13") == Err(Text("unlucky")))
+  expect(load("0") == Err(Missing))
+  expect(describe(load("500")) == "too large: 500 > 100")
+}
+
+test "the same error type is not wrapped" {
+  expect(twice("4") == Ok(16))
+  expect(twice("abc") == Err(Parse(Bad("abc"))))
+}
+
+test "a variant of a generic enum wraps the error" {
+  expect(staged("q") == Err(First(Bad("q"))))
+  expect(staged("-3") == Err(Second(-3)))
+  expect(staged("8") == Ok(8))
+}
+
+test "in a closure the closure's result type counts" {
+  expect(each(["1", "", "z"]) == ["ok 2", "empty", "bad syntax: z"])
+}
+
+test "in an async function" {
+  expect((await later("5")) == Ok(50))
+  expect((await later("50")) == Err(TooBig(Limit(100, 500))))
+  expect((await later("")) == Err(Parse(Empty)))
+}

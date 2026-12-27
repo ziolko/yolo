@@ -1,0 +1,14 @@
+// helper module for the modules_* tests; the private helper does not clash with other modules
+import lib/units
+
+pub struct Leg { pub km: Int }
+
+func helper() -> String { "route" }
+
+pub func tag() -> String { helper() }
+
+pub func total(legs: Array<Leg>) -> Int {
+  let! meters: Int = 0
+  for let leg: Leg in legs { meters += units.toMeters(leg.km) }
+  meters
+}

@@ -1,0 +1,612 @@
+// jit/opt/simplify: what emit writes for LLVM to clean up, cleaned up here (M479).
+//
+// emit's IR is made to be simple to write: a condition is an i1 widened to i32 and
+// compared with 0, a loop counter is multiplied by 1, blocks end in jumps to blocks that
+// only jump on. Values: an operation of constants is its result, x + 0 is x, an i1 widened
+// and compared with 0 is the i1 (or its opposite), a phi of one value is that value, and
+// what nothing reads is dropped. Blocks: a branch on a constant goes one way, a block that
+// only jumps is passed by, a block with one predecessor that jumps to it joins it, and
+// blocks are laid out in reverse postorder, those never reached left out.
+import jit/ll/ir.{Ty, TVoid, TInt, TDouble, TPtr, TStruct, TArr, Val, VLocal, VInt, VNull, VZero, VSym, VAgg, Op, Inst, IBin, ICmp, FCmp, ICast, IFneg, ILoad, IStore, IGep, ICall, IPhi, ISelect, IExtract, IInsert, IBr, ICondBr, IRet, IUnreachable, IAlloca, Block, Func}
+import jit/opt/select.{ifConvert}
+import jit/opt/common.{common}
+import jit/opt/cfg.{Defs, noDefs, successors, predecessors, defined, operands, reads, mapOperands, pure, reversePostorder}
+
+pub func simplify(f: Func) -> Func {
+  // Repeated operations once, before the rounds: the rounds make few new ones.
+  let! now = common(f)
+  for _ in 0..4 {
+    let before = shape(now)
+    now = layout(merge(thread(layout(ifConvert(layout(values(now)))))))
+    if shape(now) == before { return again(now) }
+  }
+  again(now)
+}
+
+// Repeated operations the rounds made (an inlined test of a value's tag, made the same
+// way in each of a match's guards, M491), once more.
+func again(f: Func) -> Func {
+  let once = common(f)
+  if shape(once) == shape(f) { f } else { values(once) }
+}
+
+// A cheap fingerprint: instructions and blocks.
+func shape(f: Func) -> Int {
+  let! n = f.blocks.size() * 1000003
+  for let b in f.blocks { n += b.insts.size() }
+  n
+}
+
+// --- values ---
+
+func values(f: Func) -> Func {
+  let! now = f
+  for _ in 0..8 {
+    let next = valuesOnce(now)
+    if !next.changed { return unread(next.f) }
+    now = next.f
+  }
+  unread(now)
+}
+
+// Pure operations nothing needs dropped, also those only read by each other (a loop
+// counter nothing looks at: its phi and its increment read each other).
+func unread(f: Func) -> Func {
+  let! defs = noDefs(f.values)
+  let! needed = Array.filled(f.values, false)
+  let! work: Array<Int> = []
+  for let b in f.blocks {
+    for let inst in b.insts {
+      let d = defined(inst)
+      if d >= 0 { defs.set!(d, inst) }
+      if d < 0 || !pure(inst) {
+        for let v in reads(inst) { work.append!(v) }
+        if d >= 0 { needed.set!(d, true) }
+      }
+    }
+  }
+  while work.size() > 0 {
+    let v = work.last() ?? 0
+    work.dropLast!()
+    if !needed.get(v) {
+      needed.set!(v, true)
+      match defs.find(v) {
+        Some(let inst) => {
+          for let r in reads(inst) { if !needed.get(r) { work.append!(r) } }
+        }
+        None => {}
+      }
+    }
+  }
+  let! dropped = false
+  let! blocks: Array<Block> = []
+  for let b in f.blocks {
+    let kept = b.insts.filter(inst => {
+      let d = defined(inst)
+      d < 0 || needed.get(d) || d < f.params.size()
+    })
+    if kept.size() != b.insts.size() { dropped = true }
+    blocks.append!(Block(b.name, kept))
+  }
+  if !dropped { return f }
+  Func(...f, blocks: blocks)
+}
+
+struct Pass {
+  f: Func
+  changed: Bool
+}
+
+// The fields of an aggregate type, if few.
+func fieldsOf(ty: Ty) -> Option<Array<Ty>> {
+  match ty {
+    TStruct(let fs, _) when fs.size() <= 16 => Some(fs)
+    TArr(let n, let t) when n <= 16 => Some(Array.filled(n, t))
+    _ => None
+  }
+}
+
+// agg with item put at path, when agg is zeros or made of its fields.
+func inserted(ty: Ty, agg: Val, item: Op, path: Array<Int>) -> Option<Val> {
+  if path.size() == 0 { return Some(item.v) }
+  let fields = fieldsOf(ty)?
+  let items = match agg {
+    VZero => fields.map(t => Op(t, VZero))
+    VAgg(let given) when given.size() == fields.size() => given
+    _ => return None
+  }
+  let k = path.get(0)
+  if k < 0 || k >= items.size() { return None }
+  let inner = inserted(fields.get(k), items.get(k).v, item, path.slice(1, path.size()))?
+  let! out = items
+  out.set!(k, Op(fields.get(k), inner))
+  Some(VAgg(out))
+}
+
+// The field at path of an aggregate made of its fields.
+func extracted(agg: Val, path: Array<Int>) -> Option<Val> {
+  if path.size() == 0 { return Some(agg) }
+  match agg {
+    VAgg(let items) => {
+      let k = path.get(0)
+      if k < 0 || k >= items.size() { return None }
+      extracted(items.get(k).v, path.slice(1, path.size()))
+    }
+    _ => None
+  }
+}
+
+func resolve(replaced: Map<Int, Val>, v: Val) -> Val {
+  let! now = v
+  let! steps = 0
+  while steps < 100000 {
+    match now {
+      VLocal(let n) => match replaced.find(n) {
+        Some(let next) => {
+          now = next
+          steps += 1
+        }
+        None => return now
+      }
+      // An aggregate of values (folded inserts): each of them, as replaced too.
+      VAgg(let items) => return VAgg(items.map(i => Op(i.ty, resolve(replaced, i.v))))
+      _ => return now
+    }
+  }
+  now
+}
+
+func inverse(pred: String) -> String {
+  match pred {
+    "eq" => "ne"
+    "ne" => "eq"
+    "slt" => "sge"
+    "sge" => "slt"
+    "sle" => "sgt"
+    "sgt" => "sle"
+    "ult" => "uge"
+    "uge" => "ult"
+    "ule" => "ugt"
+    _ => "ule"
+  }
+}
+
+func inverseF(pred: String) -> String {
+  match pred {
+    "oeq" => "une"
+    "une" => "oeq"
+    "ogt" => "ule"
+    "ule" => "ogt"
+    "oge" => "ult"
+    "ult" => "oge"
+    "olt" => "uge"
+    "uge" => "olt"
+    "ole" => "ugt"
+    "ugt" => "ole"
+    "ord" => "uno"
+    _ => "ord"
+  }
+}
+
+func isAbs(defs: Defs, c: Int, neg: Int, x: Val) -> Bool {
+  let negated = match defs.find(neg) {
+    Some(IFneg(_, let y)) => y == x
+    _ => false
+  }
+  let below = match defs.find(c) {
+    Some(FCmp(_, "olt", let y, VInt(0))) => y == x
+    Some(FCmp(_, "ogt", VInt(0), let y)) => y == x
+    _ => false
+  }
+  negated && below
+}
+
+// The bits of 1 / x when x is a power of two whose reciprocal is a normal double; 0 if not.
+func reciprocalOf(bits: Int) -> Int {
+  if bits & 0xFFFFFFFFFFFFF != 0 { return 0 }
+  let e = (bits >> 52) & 0x7FF
+  if e < 1 || e > 2045 { return 0 }
+  (bits & (1 << 63)) | ((2046 - e) << 52)
+}
+
+// The value of a comparison of two constants of a type: 1 or 0.
+func comparedConstants(pred: String, ty: Ty, x: Int, y: Int) -> Option<Int> {
+  let bits = match ty {
+    TInt(let n) when n < 64 => n
+    _ => 64
+  }
+  // As signed numbers of the type's width.
+  let sx = if bits < 64 && (x >> (bits - 1)) & 1 == 1 { x - (1 << bits) } else { x }
+  let sy = if bits < 64 && (y >> (bits - 1)) & 1 == 1 { y - (1 << bits) } else { y }
+  // Unsigned: as signed with the top bit flipped.
+  let ux = if bits < 64 { x } else { x ^ (1 << 63) }
+  let uy = if bits < 64 { y } else { y ^ (1 << 63) }
+  let holds = match pred {
+    "eq" => Some(x == y)
+    "ne" => Some(x != y)
+    "slt" => Some(sx < sy)
+    "sle" => Some(sx <= sy)
+    "sgt" => Some(sx > sy)
+    "sge" => Some(sx >= sy)
+    "ult" => Some(ux < uy)
+    "ule" => Some(ux <= uy)
+    "ugt" => Some(ux > uy)
+    "uge" => Some(ux >= uy)
+    _ => None
+  }
+  holds.map(h => if h { 1 } else { 0 })
+}
+
+func wide(ty: Ty) -> Bool { ty == TInt(64) || ty == TPtr }
+
+// A 64-bit operation of two constants.
+func folded(op: String, a: Int, b: Int) -> Option<Int> {
+  match op {
+    "add" => Some(a + b)
+    "sub" => Some(a - b)
+    "mul" => Some(a * b)
+    "and" => Some(a & b)
+    "or" => Some(a | b)
+    "xor" => Some(a ^ b)
+    "shl" when b >= 0 && b < 64 => Some(a << b)
+    _ => None
+  }
+}
+
+// The width of a narrower integer type (i1 is left to the comparisons).
+func bitsOf(ty: Ty) -> Option<Int> {
+  match ty {
+    TInt(let n) when n == 8 || n == 16 || n == 32 => Some(n)
+    _ => None
+  }
+}
+
+// A value of n bits as LLVM writes it: sign-extended.
+func wrapped(k: Int, n: Int) -> Int {
+  let low = k & ((1 << n) - 1)
+  if low >= (1 << (n - 1)) { low - (1 << n) } else { low }
+}
+
+// An n-bit operation of two constants (both sign-extended, as LLVM writes them).
+func foldedNarrow(op: String, a: Int, b: Int, n: Int) -> Option<Int> {
+  let mask = (1 << n) - 1
+  match op {
+    "lshr" when b >= 0 && b < n => Some(wrapped((a & mask) >> b, n))
+    "ashr" when b >= 0 && b < n => Some(wrapped(a >> b, n))
+    "shl" when b >= 0 && b < n => Some(wrapped(a << b, n))
+    "add" | "sub" | "mul" | "and" | "or" | "xor" => folded(op, a, b).map(k => wrapped(k, n))
+    _ => None
+  }
+}
+
+func valuesOnce(f: Func) -> Pass {
+  let! defs = noDefs(f.values)
+  let! uses: Array<Int> = Array.filled(f.values, 0)
+  for let b in f.blocks {
+    for let inst in b.insts {
+      let d = defined(inst)
+      if d >= 0 { defs.set!(d, inst) }
+      for let v in reads(inst) { uses.set!(v, uses.get(v) + 1) }
+    }
+  }
+  let! replaced: Map<Int, Val> = mapOf([])
+  let! rewritten: Map<Int, Inst> = mapOf([])
+  // New i1 operations, each put just before the instruction rewritten to read it.
+  let! fresh: Array<Inst> = []
+  for let b in f.blocks {
+    for let inst in b.insts {
+      match inst {
+        // x / 2^k is x * 2^-k, exactly, and far quicker.
+        IBin(let d, "fdiv", TDouble, let a, VInt(let bits)) when reciprocalOf(bits) != 0 => rewritten.set!(d, IBin(d, "fmul", TDouble, a, VInt(reciprocalOf(bits))))
+        // Conditions widened and then combined: combined, then widened (the comparison
+        // with 0 after it then reads the i1).
+        IBin(let d, let op, let ty, VLocal(let a), VLocal(let c)) when (op == "and" || op == "or" || op == "xor") && ty != TInt(1) => match defs.find(a), defs.find(c) {
+          Some(ICast(_, "zext", TInt(1), let x, _)), Some(ICast(_, "zext", TInt(1), let y, _)) => {
+            let t = fresh.size() + f.values
+            fresh.append!(IBin(t, op, TInt(1), x, y))
+            rewritten.set!(d, ICast(d, "zext", TInt(1), VLocal(t), ty))
+          }
+          _, _ => {}
+        }
+        IBin(let d, let op, let ty, let a, let c) => match a, c {
+          VInt(let x), VInt(let y) when wide(ty) => match folded(op, x, y) {
+            Some(let k) => replaced.set!(d, VInt(k))
+            None => {}
+          }
+          VInt(let x), VInt(let y) => match bitsOf(ty) {
+            Some(let n) => match foldedNarrow(op, x, y, n) {
+              Some(let k) => replaced.set!(d, VInt(k))
+              None => {}
+            }
+            None => {}
+          }
+          _, VInt(0) when op == "add" || op == "sub" || op == "or" || op == "xor" || op == "shl" || op == "lshr" || op == "ashr" => replaced.set!(d, a)
+          VInt(0), _ when op == "add" || op == "or" || op == "xor" => replaced.set!(d, c)
+          _, VInt(1) when op == "mul" || op == "sdiv" || op == "udiv" => replaced.set!(d, a)
+          VInt(1), _ when op == "mul" => replaced.set!(d, c)
+          _, _ => {}
+        }
+        // An aggregate made field by field: the fields themselves (no copies in memory).
+        IInsert(let d, let ty, let agg, let item, let path) => match inserted(ty, resolve(replaced, agg), item, path) {
+          Some(let v) => replaced.set!(d, v)
+          None => {}
+        }
+        IExtract(let d, _, let agg, let path) => match extracted(resolve(replaced, agg), path) {
+          Some(let v) => replaced.set!(d, v)
+          None => {}
+        }
+        // Two constants compared (numbers are kept with zeros above their bits).
+        ICmp(let d, let pred, let ty, VInt(let x), VInt(let y)) => match comparedConstants(pred, ty, x, y) {
+          Some(let k) => replaced.set!(d, VInt(k))
+          None => {}
+        }
+        ICmp(let d, let pred, let ty, VNull, VNull) => match comparedConstants(pred, ty, 0, 0) {
+          Some(let k) => replaced.set!(d, VInt(k))
+          None => {}
+        }
+        // An i1 widened and compared with 0.
+        ICmp(let d, let pred, _, VLocal(let t), VInt(0)) when pred == "ne" || pred == "eq" => match defs.find(t) {
+          Some(ICast(_, "zext", TInt(1), let c, _)) => {
+            if pred == "ne" {
+              replaced.set!(d, c)
+            } else {
+              match c {
+                VLocal(let k) => match defs.find(k) {
+                  Some(ICmp(_, let p, let ty, let x, let y)) => rewritten.set!(d, ICmp(d, inverse(p), ty, x, y))
+                  Some(FCmp(_, let p, let x, let y)) => rewritten.set!(d, FCmp(d, inverseF(p), x, y))
+                  _ => rewritten.set!(d, IBin(d, "xor", TInt(1), c, VInt(1)))
+                }
+                _ => rewritten.set!(d, IBin(d, "xor", TInt(1), c, VInt(1)))
+              }
+            }
+          }
+          _ => {}
+        }
+        // A hint to LLVM's block layout: the value itself.
+        ICall(let d, _, VSym("llvm.expect.i1"), let args, -1, _) when d >= 0 => replaced.set!(d, args.get(0).v)
+        ICast(let d, "zext", _, VInt(let k), let to) when to == TInt(64) || to == TInt(32) => replaced.set!(d, VInt(k))
+        ICast(let d, "sext", TInt(32), VInt(let k), TInt(64)) => replaced.set!(d, VInt(if k >= 2147483648 { k - 4294967296 } else { k }))
+        IGep(let d, _, let base, Op(_, VInt(0))) => replaced.set!(d, base)
+        ICast(let d, let kind, let from, let v, let to) when from == to && (kind == "zext" || kind == "trunc" || kind == "sext" || kind == "bitcast") => replaced.set!(d, v)
+        // |x|: x below 0 negated.
+        ISelect(let d, TDouble, VLocal(let c), VLocal(let neg), let x) when isAbs(defs, c, neg, x) => rewritten.set!(d, ICall(d, TDouble, VSym("llvm.fabs.f64"), [Op(TDouble, x)], 0 - 1, 0 - 1))
+        ISelect(let d, _, let c, let a, let x) => match c {
+          VInt(0) => replaced.set!(d, x)
+          VInt(_) => replaced.set!(d, a)
+          _ when a == x => replaced.set!(d, a)
+          _ => {}
+        }
+        IPhi(let d, _, let vals, _) => {
+          let! same: Option<Val> = None
+          let! one = true
+          for let v in vals {
+            if v != VLocal(d) {
+              match same {
+                None => { same = Some(v) }
+                Some(let s) => if s != v { one = false }
+              }
+            }
+          }
+          if one { replaced.set!(d, same ?? VZero) }
+        }
+        _ => {}
+      }
+    }
+  }
+  // Rewritten, replaced, and what nothing reads dropped.
+  let! blocks: Array<Block> = []
+  let! changed = replaced.size() > 0 || rewritten.size() > 0
+  for let b in f.blocks {
+    let! out: Array<Inst> = []
+    for let inst in b.insts {
+      let d = defined(inst)
+      let one = if d >= 0 { rewritten.get(d, default: inst) } else { inst }
+      match one {
+        ICast(_, "zext", TInt(1), VLocal(let t), _) when t >= f.values => out.append!(mapOperands(fresh.get(t - f.values), v => resolve(replaced, v)))
+        _ => {}
+      }
+      let dead = d >= 0 && (replaced.contains(d) || uses.get(d) == 0 && pure(one))
+      if dead { changed = true } else { out.append!(if replaced.size() > 0 { mapOperands(one, v => resolve(replaced, v)) } else { one }) }
+    }
+    blocks.append!(Block(b.name, out))
+  }
+  if fresh.size() == 0 { return Pass(Func(...f, blocks: blocks), changed) }
+  Pass(Func(...f, blocks: blocks, values: f.values + fresh.size(), types: f.types.concat(fresh.map(i => TInt(1)))), true)
+}
+
+// --- blocks ---
+
+// Blocks in reverse postorder; those not reached dropped (and their phi inputs).
+func layout(f: Func) -> Func {
+  let order = reversePostorder(f)
+  if order.size() == f.blocks.size() && order.enumerate().all(e => e.item == e.index) { return f }
+  let! at = Array.filled(f.blocks.size(), -1)
+  for let one in order.enumerate() { at.set!(one.item, one.index) }
+  let! blocks: Array<Block> = []
+  for let old in order { blocks.append!(Block(f.blocks.get(old).name, f.blocks.get(old).insts.map(inst => renumberedBlocks(inst, at)))) }
+  Func(...f, blocks: blocks)
+}
+
+func renumberedBlocks(inst: Inst, at: Array<Int>) -> Inst {
+  match inst {
+    IBr(let to) => IBr(at.get(to))
+    ICondBr(let c, let yes, let no) => ICondBr(c, at.get(yes), at.get(no))
+    ICall(let d, let t, let callee, let args, let n, let u) => ICall(d, t, callee, args, if n >= 0 { at.get(n) } else { n }, if u >= 0 { at.get(u) } else { u })
+    IPhi(let d, let t, let vals, let froms) => {
+      let keep = froms.map(x => at.get(x) >= 0)
+      IPhi(d, t, vals.enumerate().filter(e => keep.get(e.index)).map(e => e.item), froms.filter(x => at.get(x) >= 0).map(x => at.get(x)))
+    }
+    _ => inst
+  }
+}
+
+func hasPhis(b: Block) -> Bool {
+  b.insts.any(i => match i {
+    IPhi(_, _, _, _) => true
+    _ => false
+  })
+}
+
+// A branch on a constant goes one way; a jump to a block that only jumps (and has no
+// phis) goes where that block goes, when the target's phis need nothing new for it.
+func thread(f: Func) -> Func {
+  let n = f.blocks.size()
+  // Where a block that only jumps leads.
+  let! hop = Array.filled(n, -1)
+  for let b in f.blocks.enumerate() {
+    if b.index > 0 && b.item.insts.size() == 1 {
+      match b.item.insts.get(0) {
+        IBr(let to) when to != b.index => hop.set!(b.index, to)
+        _ => {}
+      }
+    }
+  }
+  let! blocks: Array<Block> = []
+  let! phiFixes: Array<PhiFix> = []
+  for let b in f.blocks.enumerate() {
+    let insts = b.item.insts
+    let! out: Array<Inst> = insts.slice(0, insts.size() - 1)
+    let last = insts.last() ?? IUnreachable
+    let term = match last {
+      ICondBr(VInt(let k), let yes, let no) => {
+        let gone = if k != 0 { no } else { yes }
+        let kept = if k != 0 { yes } else { no }
+        if gone != kept { phiFixes.append!(PhiFix(gone, b.index, -1)) }
+        IBr(kept)
+      }
+      _ => last
+    }
+    let final = match term {
+      IBr(let to) => IBr(jumpTo(f, hop, b.index, to, true, phiFixes!))
+      ICondBr(let c, let yes, let no) => ICondBr(c, jumpTo(f, hop, b.index, yes, false, phiFixes!), jumpTo(f, hop, b.index, no, false, phiFixes!))
+      _ => term
+    }
+    out.append!(final)
+    blocks.append!(Block(b.item.name, out))
+  }
+  // Phi inputs: an edge gone, or moved from the hop to the block that jumped through it.
+  let! fixed: Array<Block> = []
+  for let b in blocks.enumerate() {
+    let mine = phiFixes.filter(x => x.target == b.index)
+    if mine.size() == 0 { fixed.append!(b.item) } else {
+      fixed.append!(Block(b.item.name, b.item.insts.map(inst => match inst {
+        IPhi(let d, let t, let vals, let froms) => {
+          let! vs = vals
+          let! fs = froms
+          for let x in mine {
+            let wanted = if x.to >= 0 { x.to } else { x.from }
+            match fs.indexWhere(e => e == wanted) {
+              Some(let k) when x.to >= 0 => {
+                // from now reaches the target directly, with the value the hop passed on.
+                vs = vs.append(vs.get(k))
+                fs = fs.append(x.from)
+              }
+              Some(let k) => {
+                vs = vs.enumerate().filter(e => e.index != k).map(e => e.item)
+                fs = fs.enumerate().filter(e => e.index != k).map(e => e.item)
+              }
+              None => {}
+            }
+          }
+          IPhi(d, t, vs, fs)
+        }
+        _ => inst
+      })))
+    }
+  }
+  Func(...f, blocks: fixed)
+}
+
+// A change to the phis of target: from now comes there directly instead of through the
+// hop to (to >= 0), or the edge from `from` is gone (to = -1).
+struct PhiFix {
+  target: Int
+  from: Int
+  to: Int
+}
+
+// Where a jump from block `from` to `to` may go instead.
+// phis: whether the block it leads to may have phis (a branch is threaded only past
+// blocks into ones without, so that its two ways never meet in one phi).
+func jumpTo(f: Func, hop: Array<Int>, from: Int, to: Int, phis: Bool, fixes!: Array<PhiFix>) -> Int {
+  let next = hop.get(to)
+  if next < 0 || next == from { return to }
+  let target = f.blocks.get(next)
+  if hasPhis(target) {
+    if !phis { return to }
+    // The target must not have from as a predecessor already (its phi would need two inputs).
+    let already = target.insts.any(i => match i {
+      IPhi(_, _, _, let froms) => froms.contains(from)
+      _ => false
+    })
+    if already { return to }
+    fixes.append!(PhiFix(next, from, to))
+  }
+  next
+}
+
+// A block that jumps to a block with no other predecessor takes that block's instructions.
+func merge(f: Func) -> Func {
+  let preds = predecessors(f)
+  let n = f.blocks.size()
+  let! into = Array.filled(n, -1)      // block -> the block it joined
+  let! blocks = f.blocks
+  for let b in 0..n {
+    // Follow b's chain while its last jump goes to a block only it reaches.
+    if into.get(b) < 0 {
+      let! going = true
+      while going {
+        going = false
+        let insts = blocks.get(b).insts
+        match insts.last() {
+          Some(IBr(let to)) when to != b && to != 0 && preds.get(to).size() == 1 && into.get(to) < 0 && !hasPhis(blocks.get(to)) && unwindsAgree(blocks, b, to) => {
+            blocks.set!(b, Block(blocks.get(b).name, insts.slice(0, insts.size() - 1).concat(blocks.get(to).insts)))
+            blocks.set!(to, Block(blocks.get(to).name, [IUnreachable]))
+            into.set!(to, b)
+            going = true
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+  // The phis of the blocks after a joined one name the block it joined.
+  let! out: Array<Block> = []
+  for let b in blocks {
+    out.append!(Block(b.name, b.insts.map(inst => match inst {
+      IPhi(let d, let t, let vals, let froms) => IPhi(d, t, vals, froms.map(x => rootOf(into, x)))
+      _ => inst
+    })))
+  }
+  Func(...f, blocks: out)
+}
+
+// Whether block `to` may join block b: an unwind block both may fail into must take the
+// same values from both (it will have one entry, from b).
+func unwindsAgree(blocks: Array<Block>, b: Int, to: Int) -> Bool {
+  let mine = successors(blocks.get(b))
+  for let u in successors(blocks.get(to)) {
+    if mine.contains(u) {
+      for let inst in blocks.get(u).insts {
+        match inst {
+          IPhi(_, _, let vals, let froms) => {
+            let x = froms.indexWhere(k => k == b)
+            let y = froms.indexWhere(k => k == to)
+            match x, y {
+              Some(let i), Some(let j) => if vals.get(i) != vals.get(j) { return false }
+              _, _ => {}
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+  true
+}
+
+func rootOf(into: Array<Int>, b: Int) -> Int {
+  let! now = b
+  while into.get(now) >= 0 { now = into.get(now) }
+  now
+}

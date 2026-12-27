@@ -1,0 +1,82 @@
+// Floating-point mathematics: the functions of the C library (as Go's math, Rust's f64
+// methods and JavaScript's Math). Results follow IEEE 754 and C: outside a function's
+// domain the result is NaN (ln(-1.0), asin(2.0)), and an overflow gives an infinity.
+
+pub let pi: Float = 3.141592653589793
+pub let e: Float = 2.718281828459045
+pub let infinity: Float = Float.fromBits(0x7FF0000000000000)
+pub let nan: Float = Float.fromBits(0x7FF8000000000000)
+
+pub func isNan(x: Float) -> Bool { x != x }
+
+pub func isFinite(x: Float) -> Bool { x == x && x != infinity && x != -infinity }
+
+pub func abs(x: Float) -> Float { if x < 0.0 { -x } else { x } }
+
+pub func min(a: Float, b: Float) -> Float { if b < a { b } else { a } }
+
+pub func max(a: Float, b: Float) -> Float { if b > a { b } else { a } }
+
+// x moved into low..=high.
+pub func clamp(x: Float, low: Float, high: Float) -> Float { max(low, min(high, x)) }
+
+// From a to b by t: a at 0.0, b at 1.0, between them in between and beyond them beyond.
+pub func mix(a: Float, b: Float, t: Float) -> Float { a + (b - a) * t }
+
+// Rounding to an integer value, still a Float: down, up, toward zero, and to the nearest
+// with halves away from zero (round(2.5) is 3.0, round(-2.5) is -3.0, as in C and Rust).
+pub func floor(x: Float) -> Float { hostMath(0, x) }
+
+pub func ceil(x: Float) -> Float { hostMath(1, x) }
+
+pub func trunc(x: Float) -> Float { hostMath(2, x) }
+
+pub func round(x: Float) -> Float { hostMath(3, x) }
+
+// The square root, correctly rounded (IEEE 754); NaN below zero, -0.0 for -0.0.
+pub func sqrt(x: Float) -> Float { hostMath(20, x) }
+
+pub func exp(x: Float) -> Float { hostMath(4, x) }
+
+// Natural logarithm.
+pub func ln(x: Float) -> Float { hostMath(5, x) }
+
+pub func log10(x: Float) -> Float { hostMath(6, x) }
+
+pub func log2(x: Float) -> Float { hostMath(7, x) }
+
+pub func pow(x: Float, y: Float) -> Float { hostMath2(0, x, y) }
+
+// Remainder of x / y with the sign of x (C fmod): rem(-7.0, 2.0) is -1.0.
+pub func rem(x: Float, y: Float) -> Float { hostMath2(2, x, y) }
+
+// Length of the vector (x, y) without overflow in between.
+pub func hypot(x: Float, y: Float) -> Float { hostMath2(3, x, y) }
+
+// Trigonometry in radians.
+pub func sin(x: Float) -> Float { hostMath(8, x) }
+
+pub func cos(x: Float) -> Float { hostMath(9, x) }
+
+pub func tan(x: Float) -> Float { hostMath(10, x) }
+
+pub func asin(x: Float) -> Float { hostMath(11, x) }
+
+pub func acos(x: Float) -> Float { hostMath(12, x) }
+
+pub func atan(x: Float) -> Float { hostMath(13, x) }
+
+// Angle of the point (x, y): atan2(y, x), from -pi to pi.
+pub func atan2(y: Float, x: Float) -> Float { hostMath2(1, y, x) }
+
+pub func sinh(x: Float) -> Float { hostMath(14, x) }
+
+pub func cosh(x: Float) -> Float { hostMath(15, x) }
+
+pub func tanh(x: Float) -> Float { hostMath(16, x) }
+
+pub func asinh(x: Float) -> Float { hostMath(17, x) }
+
+pub func acosh(x: Float) -> Float { hostMath(18, x) }
+
+pub func atanh(x: Float) -> Float { hostMath(19, x) }

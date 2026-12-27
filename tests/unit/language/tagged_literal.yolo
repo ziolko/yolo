@@ -1,0 +1,79 @@
+// Tagged literals (M80): tag"a ${x} b" means tag(["a ", " b"], [x]).
+import std/test.{expect}
+
+trait HtmlPart { func html() -> String }
+
+struct Html { text: String }
+
+impl HtmlPart for String {
+  func html() -> String { self.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+}
+impl HtmlPart for Int {
+  func html() -> String { self.toString() }
+}
+impl HtmlPart for Html {
+  func html() -> String { self.text }
+}
+
+func html(parts: Array<String>, values: Array<HtmlPart>) -> Html {
+  let! out: Array<String> = []
+  for let i in 0..parts.size() {
+    out.append!(parts.get(i))
+    match values.at(i) {
+      Some(let v) => out.append!(v.html())
+      None => {}
+    }
+  }
+  Html(out.join(""))
+}
+
+// A tag with values of a plain type and a result that is not a string.
+func sum(parts: Array<String>, values: Array<Int>) -> Int {
+  let! total = 0
+  for let v in values { total += v }
+  total * 100 + parts.size()
+}
+
+// A generic tag.
+func count<T>(parts: Array<String>, values: Array<T>) -> String { "${parts.size()}/${values.size()}" }
+
+// A tag sees the parts exactly as they were written.
+func parts(parts: Array<String>, values: Array<Int>) -> String { parts.map(p => "[${p}]").join("") }
+
+test "a tag with values of a trait" {
+  let name = "<b>Ala</b> & Ola"
+  let n = 3
+  let inner = html"<i>${n}</i>"
+  expect(html"<p>Hi, ${name}! You have ${n + 1} messages. ${inner}</p>".text == "<p>Hi, &lt;b&gt;Ala&lt;/b&gt; &amp; Ola! You have 4 messages. <i>3</i></p>")
+  expect(html"no values".text == "no values")
+  expect(html"${name}".text == "&lt;b&gt;Ala&lt;/b&gt; &amp; Ola")
+}
+
+test "a tag with a plain type and a generic tag" {
+  let n = 3
+  expect(sum"${1} + ${2} + ${n * 2}" == 904)
+  expect(count"a ${1} b ${2} c" == "3/2")
+  expect(count"${"x"}${"y"}" == "3/2")
+}
+
+test "a tag sees the parts as written" {
+  expect(parts"${1}middle\t\"${2}" == "[][middle\t\"][]")
+  expect(parts"" == "[]")
+}
+
+test "a multiline tagged literal" {
+  let name = "<b>Ala</b> & Ola"
+  let page = html`
+    <ul>
+      <li>${name}</li>
+    </ul>
+    `
+  expect(page.text == "<ul>\n  <li>&lt;b&gt;Ala&lt;/b&gt; &amp; Ola</li>\n</ul>")
+}
+
+test "replace" {
+  expect("a&b<c".replace("&", " and ").replace("<", " less than ") == "a and b less than c")
+  expect("aaa".replace("a", "aa") == "aaaaaa")
+  expect("abc".replace("", "x") == "abc")
+  expect("abc".replace("zz", "x") == "abc")
+}

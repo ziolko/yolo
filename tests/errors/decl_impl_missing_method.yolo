@@ -1,0 +1,8 @@
+struct Point { x: Int }
+
+impl Ord for Point {
+}
+
+pub func main() -> Unit {
+  print(1)
+}

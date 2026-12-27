@@ -1,0 +1,42 @@
+// jit/arm64/stub: how code compiled by LLVM (the runtime, a program compiled ahead) calls a
+// function made here (M478). Such a caller expects a failure as a C++ exception, not as
+// x15: the stub calls the function and, when it failed, jumps to lang_jit_raise once the
+// stub's own frame is gone, so the exception comes as if from the caller's own call.
+// A pointer to a function made here (a closure's code, an entry the runtime calls, a
+// table slot) is the address of its stub. Code made here that calls through such a
+// pointer skips the stub (M521): the stub's first word jumps over the function's address,
+// kept in the next two, which the caller loads and calls directly, reading the failure
+// from x15 itself.
+//
+//   b +3; (the function's address, 8 bytes)
+//   stp x29, x30, [sp, #-16]!; mov x29, sp
+//   (arguments on the stack: sub sp; copied from above the frame to sp)
+//   bl function; mov sp, x29; ldp x29, x30, [sp], #16
+//   cbnz x15, raise; ret
+//   raise: movAddr x16, lang_jit_raise; br x16
+import jit/arm64/enc
+import jit/ll/layout.{aligned}
+
+// The stub's size in words, for a function with `stack` bytes of arguments on the stack.
+pub func stubWords(stack: Int) -> Int { if stack > 0 { 16 + stack / 8 * 2 } else { 15 } }
+
+// Where in a stub the function's address lies, in bytes from its start.
+pub let stubTarget = 4
+
+// The stub at address `at` for the function at `target`; raise: lang_jit_raise.
+pub func stub(at: Int, target: Int, stack: Int, raise: Int) -> Array<Int> {
+  let! out = [enc.b(3), target & 0xffffffff, (target >> 32) & 0xffffffff, enc.stpPre(enc.fp, enc.lr, enc.sp, -16), enc.addImm(true, enc.fp, enc.sp, 0, false)]
+  if stack > 0 {
+    out.append!(enc.subImm(true, enc.sp, enc.sp, aligned(stack, 16), false))
+    for let k in 0..(stack / 8) {
+      out.append!(enc.ldr(8, 9, enc.fp, 16 + 8 * k))
+      out.append!(enc.str(8, 9, enc.sp, 8 * k))
+    }
+  }
+  out.append!(enc.bl((target - (at + 4 * out.size())) / 4))
+  out.append!(enc.addImm(true, enc.sp, enc.fp, 0, false))
+  out.append!(enc.ldpPost(enc.fp, enc.lr, enc.sp, 16))
+  out.append!(enc.cbnz(true, 15, 2))
+  out.append!(enc.ret)
+  out.concat(enc.movAddr(16, raise)).append(enc.br(16))
+}

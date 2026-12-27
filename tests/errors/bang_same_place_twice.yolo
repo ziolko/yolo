@@ -1,0 +1,21 @@
+struct Counter {
+  count: Int
+}
+
+impl Counter {
+  func bump!() -> Unit {
+    self.count += 1
+  }
+
+  func value() -> Int { self.count }
+}
+
+func both(a!: Counter, b!: Counter) -> Unit {
+  a.bump!()
+  b.bump!()
+}
+
+pub func main() -> Unit {
+  let! c = Counter(0)
+  both(c!, c!)
+}

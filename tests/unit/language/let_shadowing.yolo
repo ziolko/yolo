@@ -1,0 +1,11 @@
+// shadowing creates a new binding, the old one does not change
+import std/test.{expect}
+
+test "shadowing leaves a captured binding as it was" {
+  let x = 1
+  let x: Int = x + 1
+  let f: () -> Int = () => x
+  let x: Int = x * 10
+  expect(x == 20)
+  expect(f() == 2)
+}

@@ -1,0 +1,19 @@
+14
+254
+open 8000 1
+written 2000
+paused keeps it: true
+played it all: true true
+never ran dry: true
+written 3000
+flushed: true true
+closed: 0 0
+written after close 0
+flushed at once: 0
+ended by the flush: true
+written 1000
+only what came after: 1000 0
+two written 1600 3200
+the other plays on: true true
+closing one leaves the other: true 0
+at most 64

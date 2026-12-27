@@ -1,0 +1,472 @@
+// JSON (RFC 8259): value, reading from text (parse) and writing to text (toString).
+//
+// - Object fields keep their written order. If a name repeats, field gives the last one.
+// - A number without a fraction and exponent that fits in Int is JInt; any other is
+//   JFloat (a very large integer then loses precision).
+// - Nesting of lists and objects deeper than maxDepth is an error, so that outside
+//   text cannot overflow the stack.
+// - A Float that JSON cannot represent (infinity, not-a-number) is written as null.
+//
+// encode and decode (M614) write any value as JSON and read JSON as a value of a type, with
+// nothing declared for it:
+//
+//   struct Forecast { pub place: String, pub degrees: Float, pub wind: Float = 0.0, pub days: Array<Day> = [] }
+//
+//   let text = json.encode(forecast)                  // {"place":"Oslo","degrees":-3.5,...}
+//   let back: Option<Forecast> = json.decode(text)
+//
+// - A struct is an object with its fields by name; Array and Set are lists; a Map with
+//   texts for keys is an object, any other a list of [key, value]; an Option is its value,
+//   or null; an enum's variant is its name ("Idle"), or {"Moving": [what it holds]};
+//   Result likewise ({"Ok": [value]}); a Char is a text, Bytes are {"base64": "..."}.
+// - Reading is all or nothing. A field that the text does not have (or has as null) takes
+//   its default. A field the type does not have is passed over. None when a field without
+//   a default is not there, or anything that is there does not fit its type: a text for a
+//   number, an unknown variant, one item of a list.
+// - decodeWithDefaults(text, value) reads what it can over that value instead, field by field,
+//   and always gives a value.
+// - So text written by an earlier version of a program is read by a later one with fields
+//   added (given defaults) and taken away, and a web API's answer is read into a struct
+//   with the fields the program cares about.
+// - Only a struct whose fields are all pub is written and read (M615). One with a private
+//   field is nothing as a whole, like something alive: its fields are its module's to
+//   keep in step, so a value of it is not made from text.
+// - What is alive in the program is not written: a function, a Future, an Actor, a
+//   folder, a connection, a stage and what it made. Nor is a value that cannot do without
+//   such a thing (a struct with one for a field without a default, a list of them). A
+//   field that holds it is left out of its object (alone, such a value is null). Read
+//   back, that field has its default: give it one (an Option with None), and make the
+//   thing again.
+
+import std/scan.{Scanner}
+import std/base64
+
+// Deepest allowed nesting of lists and objects.
+pub let maxDepth: Int = 128
+
+// The place where the text stopped being valid JSON (counted from 1, in characters).
+pub struct JsonError {
+  pub line: Int
+  pub column: Int
+}
+
+impl ToString for JsonError {
+  func toString() -> String { "invalid JSON at line ${self.line}, column ${self.column}" }
+}
+
+pub struct Member {
+  pub name: String
+  pub value: Json
+}
+
+pub enum Json {
+  JNull
+  JBool(Bool)
+  JInt(Int)                     // number written without a fraction and exponent
+  JFloat(Float)
+  JText(String)
+  JList(Array<Json>)
+  JObject(Array<Member>)        // fields in written order
+}
+
+impl Json {
+  // Object field with this name; JNull if there is no such field or the value is not an object.
+  pub func field(name: String) -> Json {
+    match self {
+      JObject(let members) => match members.lastIndexWhere(one => one.name == name) {
+        Some(let at) => members.get(at).value
+        None => JNull
+      }
+      _ => JNull
+    }
+  }
+
+  pub func text() -> Option<String> {
+    match self {
+      JText(let value) => Some(value)
+      _ => None
+    }
+  }
+
+  pub func int() -> Option<Int> {
+    match self {
+      JInt(let value) => Some(value)
+      _ => None
+    }
+  }
+
+  // The number as Float, also when it was written as an integer.
+  pub func float() -> Option<Float> {
+    match self {
+      JFloat(let value) => Some(value)
+      JInt(let value) => Some(value.toFloat())
+      _ => None
+    }
+  }
+
+  pub func bool() -> Option<Bool> {
+    match self {
+      JBool(let value) => Some(value)
+      _ => None
+    }
+  }
+
+  // Array elements; an empty array if the value is not an array.
+  pub func items() -> Array<Json> {
+    match self {
+      JList(let values) => values
+      _ => []
+    }
+  }
+}
+
+impl ToString for Json {
+  // JSON text without whitespace.
+  func toString() -> String {
+    match self {
+      JNull => "null"
+      JBool(let value) => value.toString()
+      JInt(let value) => value.toString()
+      JFloat(let value) => floatText(value)
+      JText(let value) => quoted(value)
+      JList(let values) => "[${values.map(one => one.toString()).join(",")}]"
+      JObject(let members) => "{${members.map(one => "${quoted(one.name)}:${one.value.toString()}").join(",")}}"
+    }
+  }
+}
+
+// Float as a JSON number; null if it is not a finite number.
+func floatText(value: Float) -> String {
+  if value - value == 0.0 { value.toString() } else { "null" }
+}
+
+let hexDigits: Array<Char> = "0123456789abcdef".chars()
+
+// Control character as \u00XX.
+func escaped(code: Int) -> Array<Char> {
+  ['\\', 'u', '0', '0', hexDigits.get(code / 16), hexDigits.get(code % 16)]
+}
+
+// String in quotes, with escapes.
+func quoted(text: String) -> String {
+  let! out = ['"']
+  for let c in text.chars() {
+    match c {
+      '"' | '\\' => { out = out.concat(['\\', c]) }
+      '\n' => { out = out.concat(['\\', 'n']) }
+      '\r' => { out = out.concat(['\\', 'r']) }
+      '\t' => { out = out.concat(['\\', 't']) }
+      _ when c < ' ' => { out = out.concat(escaped(c.toInt())) }
+      _ => out.append!(c)
+    }
+  }
+  out.append!('"')
+  String.fromChars(out)
+}
+
+// The value of a hex digit; None for another character.
+func hexValue(c: Char) -> Option<Int> {
+  match {
+    when c >= '0' && c <= '9' => Some(c.toInt() - '0'.toInt())
+    when c >= 'a' && c <= 'f' => Some(c.toInt() - 'a'.toInt() + 10)
+    when c >= 'A' && c <= 'F' => Some(c.toInt() - 'A'.toInt() + 10)
+    _ => None
+  }
+}
+
+// The character an escape stands for, from the character after the backslash.
+func escapeOf(c: Char) -> Option<Char> {
+  match c {
+    '"' | '\\' | '/' => Some(c)
+    'b' => Some('\u{8}')
+    'f' => Some('\u{c}')
+    'n' => Some('\n')
+    'r' => Some('\r')
+    't' => Some('\t')
+    _ => None
+  }
+}
+
+func isDigit(c: Char) -> Bool { c >= '0' && c <= '9' }
+
+func isSpace(c: Char) -> Bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+// Number from text whose form is already checked. exact: without a fraction and exponent.
+func numberOf(text: String, exact: Bool) -> Json {
+  let whole: Option<Int> = if exact { text.toInt() } else { None }
+  match whole, text.toFloat() {
+    Some(let n), _ => JInt(n)
+    None, Some(let x) => JFloat(x)
+    None, None => JNull
+  }
+}
+
+// Reading: ok turns off at the first error and then the result does not count.
+struct Reader {
+  scan: Scanner
+  ok: Bool = true
+  failedAt: Int = 0             // position of the first error
+  depth: Int = 0                // how many lists and objects are open now
+}
+
+impl Reader {
+  func blank!() -> Unit {
+    self.scan.eatWhile!(isSpace)
+  }
+
+  // The first error is remembered together with its position.
+  func fail!() -> Unit { self.failAt!(self.scan.pos()) }
+
+  func failAt!(at: Int) -> Unit {
+    if self.ok { self.failedAt = at }
+    self.ok = false
+  }
+
+  func bad!() -> Json {
+    self.fail!()
+    JNull
+  }
+
+  // Entering a list or object.
+  func enter!() -> Unit {
+    self.depth += 1
+    if self.depth > maxDepth { self.fail!() }
+  }
+
+  func value!() -> Json {
+    self.blank!()
+    match self.scan.peek() {
+      Some('{') => self.object!()
+      Some('[') => self.list!()
+      Some('"') => JText(self.string!())
+      Some('t') => self.word!("true", JBool(true))
+      Some('f') => self.word!("false", JBool(false))
+      Some('n') => self.word!("null", JNull)
+      _ => self.number!()
+    }
+  }
+
+  func word!(word: String, value: Json) -> Json {
+    if self.scan.eatText!(word) { value } else { self.bad!() }
+  }
+
+  // Number: -? (0 | digits without a leading zero) (. digits)? ([eE] [+-]? digits)?
+  func number!() -> Json {
+    let start = self.scan.pos()
+    self.scan.eatChar!('-')
+    let whole = self.scan.eatWhile!(isDigit)
+    if whole == "" || (whole.startsWith("0") && whole != "0") { self.fail!() }
+    let! exact = true
+    if self.scan.eatChar!('.') {
+      exact = false
+      if self.scan.eatWhile!(isDigit) == "" { self.fail!() }
+    }
+    if self.scan.eatChar!('e') || self.scan.eatChar!('E') {
+      exact = false
+      if !self.scan.eatChar!('+') { self.scan.eatChar!('-') }
+      if self.scan.eatWhile!(isDigit) == "" { self.fail!() }
+    }
+    numberOf(self.scan.from(start), exact)
+  }
+
+  // Four hex digits.
+  func hex4!() -> Int {
+    let! code = 0
+    for _ in 0..4 {
+      let digit = match self.scan.peek() {
+        Some(let c) => hexValue(c)
+        None => None
+      }
+      match digit {
+        Some(let d) => { code = code * 16 + d }
+        None => self.fail!()
+      }
+      self.scan.eat!()
+    }
+    code
+  }
+
+  // Character written after \u; a character outside the basic plane is a pair of such escapes.
+  func unicode!() -> Array<Char> {
+    let first = self.hex4!()
+    let! code = first
+    if first >= 0xD800 && first < 0xDC00 && self.scan.sees('\\') {
+      self.scan.jump!(self.scan.pos() + 2)
+      code = 0x10000 + (first - 0xD800) * 1024 + (self.hex4!() - 0xDC00)
+    }
+    match Char.fromInt(code) {
+      Some(let c) => [c]
+      None => {
+        self.fail!()
+        []
+      }
+    }
+  }
+
+  // Character after a backslash.
+  func escape!() -> Array<Char> {
+    let start = self.scan.pos()
+    let found = match self.scan.eat!() {
+      Some('u') => Some(self.unicode!())
+      Some(let one) => escapeOf(one).map(e => [e])
+      None => None
+    }
+    match found {
+      Some(let chars) => chars
+      None => {
+        self.failAt!(start)
+        []
+      }
+    }
+  }
+
+  // String; the opening quote is next.
+  func string!() -> String {
+    let! out: Array<Char> = []
+    self.scan.eat!()
+    let! open = true
+    while open && self.ok {
+      let start = self.scan.pos()
+      match self.scan.eat!() {
+        Some('"') => { open = false }
+        Some('\\') => {
+          let found = self.escape!()
+          out = out.concat(found)
+        }
+        Some(let one) when one >= ' ' => out.append!(one)
+        _ => self.failAt!(start)
+      }
+    }
+    String.fromChars(out)
+  }
+
+  // After an element: a comma (another follows) or the closing character.
+  func more!(close: Char) -> Bool {
+    self.blank!()
+    let comma = self.scan.eatChar!(',')
+    if !comma && !self.scan.eatChar!(close) { self.failAt!(self.scan.pos() + 1) }
+    comma
+  }
+
+  // Whether the list or object is empty; if so, the closing character is already read.
+  func empty!(close: Char) -> Bool {
+    self.scan.eat!()
+    self.blank!()
+    self.scan.eatChar!(close)
+  }
+
+  func list!() -> Json {
+    let! items: Array<Json> = []
+    self.enter!()
+    let! open = !self.empty!(']')
+    while open && self.ok {
+      let item = self.value!()
+      items.append!(item)
+      open = self.more!(']')
+    }
+    self.depth -= 1
+    JList(items)
+  }
+
+  func object!() -> Json {
+    let! members: Array<Member> = []
+    self.enter!()
+    let! open = !self.empty!('}')
+    while open && self.ok {
+      self.blank!()
+      if !self.scan.sees('"') { self.fail!() }
+      let name = self.string!()
+      self.blank!()
+      if !self.scan.eatChar!(':') { self.fail!() }
+      let value = self.value!()
+      members.append!(Member(name, value))
+      open = self.more!('}')
+    }
+    self.depth -= 1
+    JObject(members)
+  }
+}
+
+// Line and column of position at in the text.
+func placeOf(chars: Array<Char>, at: Int) -> JsonError {
+  let! line = 1
+  let! column = 1
+  for let k in 0..at {
+    if chars.at(k) == Some('\n') {
+      line += 1
+      column = 1
+    } else {
+      column += 1
+    }
+  }
+  JsonError(line, column)
+}
+
+// Value written in the text. Only whitespace may stand outside the value.
+pub func parse(text: String) -> Result<Json, JsonError> {
+  let! reader = Reader(scan: Scanner.of(text))
+  let value = reader.value!()
+  reader.blank!()
+  if !reader.scan.done() { reader.fail!() }
+  if reader.ok { Ok(value) } else { Err(placeOf(text.chars(), reader.failedAt)) }
+}
+
+// The value as JSON text (see the top of the file).
+pub func encode<T>(value: T) -> String { jsonOf(__kept(value)).toString() }
+
+// The text as a value of the type asked for; None when it is not JSON or does not fit
+// the type.
+pub func decode<T>(text: String) -> Option<T> {
+  let json = parse(text).ok()?
+  let found: Option<T> = __keptFrom(dataOf(json))
+  found
+}
+
+// The text read over a value to start from: what can be read is taken, the rest stays.
+// Every field of the text that fits its type is taken; one that is not there, is of
+// another type, or holds a list or a variant that cannot be read whole, stays as defaults
+// has it. There is always a value: defaults itself when the text is not JSON.
+// (A function of its own and not a parameter of decode: with a value to start from there
+// is always a value, so the result is no Option.)
+pub func decodeWithDefaults<T>(text: String, defaults: T) -> T {
+  match parse(text) {
+    Ok(let json) => __keptOver(dataOf(json), defaults)
+    Err(_) => defaults
+  }
+}
+
+func jsonOf(data: __Kept) -> Json {
+  match data {
+    __KInt(let n) => JInt(n)
+    __KFloat(let x) => JFloat(x)
+    __KBool(let b) => JBool(b)
+    __KText(let s) => JText(s)
+    __KBytes(let b) => JObject([Member("base64", JText(base64.encode(b)))])
+    __KList(let items) => JList(items.map(i => jsonOf(i)))
+    // A field with something alive is left out; an Option that is None is null.
+    __KFields(let fields) => JObject(fields.filter(f => !alive(f.value)).map(f => Member(f.name, jsonOf(f.value))))
+    __KCase(let name, let items) => if items.size() == 0 { JText(name) } else { JObject([Member(name, JList(items.map(i => jsonOf(i))))]) }
+    __KNull => JNull
+    __KNot => JNull
+  }
+}
+
+func alive(data: __Kept) -> Bool {
+  match data {
+    __KNot => true
+    _ => false
+  }
+}
+
+func dataOf(json: Json) -> __Kept {
+  match json {
+    JNull => __KNull
+    JBool(let b) => __KBool(b)
+    JInt(let n) => __KInt(n)
+    JFloat(let x) => __KFloat(x)
+    JText(let s) => __KText(s)
+    JList(let items) => __KList(items.map(i => dataOf(i)))
+    JObject([Member("base64", JText(let coded))]) => base64.decode(coded).map(b => __KBytes(b)) ?? __KFields([__keptField("base64", __KText(coded))])
+    JObject(let members) => __KFields(members.map(m => __keptField(m.name, dataOf(m.value))))
+  }
+}

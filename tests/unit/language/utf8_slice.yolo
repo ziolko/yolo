@@ -1,0 +1,34 @@
+// String.utf8 / utf8Decode and Array.slice
+import std/test.{expect}
+
+func invalid(bytes: Array<Int>) -> Bool {
+  utf8Decode(Bytes.fromArray(bytes.map(n => n.toByte()))) == None
+}
+
+test "utf8 encodes and decodes back" {
+  let b: Bytes = "aż€😀".utf8()
+  expect(b.size() == 10)
+  expect(b.get(1).toInt() == 197)
+  expect(b.get(2).toInt() == 188)
+  expect(b.get(3).toInt() == 226)
+  expect(b.get(6).toInt() == 240)
+  expect(utf8Decode(b) == Some("aż€😀"))
+  expect(utf8Decode("".utf8()) != None)
+}
+
+test "invalid utf8 is refused" {
+  expect(invalid([0xFF]))
+  expect(invalid([0xC5]))
+  expect(invalid([0xC0, 0x80]))
+  expect(invalid([0xED, 0xA0, 0x80]))
+  expect(invalid([0xE2, 0x41, 0xAC]))
+  expect(invalid([0x80]))
+  expect(!invalid([0x61, 0xC5, 0xBC]))
+}
+
+test "array slice" {
+  let xs: Array<Int> = [1, 2, 3, 4, 5]
+  expect(xs.slice(1, 3) == [2, 3])
+  expect(xs.slice(2, 2).size() == 0)
+  expect(xs.slice(0, 5) == xs)
+}

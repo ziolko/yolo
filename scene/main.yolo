@@ -1,0 +1,60 @@
+// The 3D helper (M607): a program YOLO starts beside a tool that shows a scene. It draws what
+// the tool asks for and hands the frames to YOLO's window; the tool itself has no graphics
+// card, and a scene that hangs or breaks takes down only this.
+//
+//   scene [WINDOW]     the tool's connection is standard input and output; WINDOW is the name
+//                      the window waits for frames under, none for frames that are only read
+//
+// It opens the graphics card, then closes itself in as tightly as a tool, and only then
+// listens to the tool.
+import std/env
+import std/net/stream.{Connection}
+import std/scene/device
+import std/scene/wire.{intAt, answer, ints}
+import scene/server.{Server}
+import scene/shader.{shader}
+
+pub async func main() -> Unit {
+  let tool = Connection.adopt(0)
+  let opened = await start(env.args().at(0) ?? "")
+  let! server = Server()
+  // The first question is hello, whether there is 3D at all.
+  let! open = await hear(tool) != None && await tool.write(answer(opened.map(software => ints([if software { 1 } else { 0 }])))) && opened.ok() != None
+  while open {
+    match await hear(tool) {
+      Some(let asked) => { open = await tool.write(answer(await server.asked!(asked.kind, asked.body))) }
+      None => { open = false }
+    }
+  }
+}
+
+async func start(window: String) -> Result<Bool, String> {
+  let software = (await device.open(window, shader))?
+  (await device.closeIn())?
+  Ok(software)
+}
+
+struct Asked {
+  kind: Int
+  body: Bytes
+}
+
+// The tool's next question; None: it has gone, or sends what is none.
+async func hear(tool: Connection) -> Option<Asked> {
+  let head = (await exactly(tool, 8))?
+  let size = intAt(head, 0) - 4
+  if size < 0 || size > wire.most { return None }
+  Some(Asked(intAt(head, 4), (await exactly(tool, size))?))
+}
+
+async func exactly(from: Connection, count: Int) -> Option<Bytes> {
+  let! parts: Array<Bytes> = []
+  let! left = count
+  while left > 0 {
+    let got = await from.read(left.min(1048576))
+    if got.size() == 0 { return None }
+    parts.append!(got)
+    left -= got.size()
+  }
+  Some(Bytes.concat(parts))
+}

@@ -1,0 +1,15 @@
+// The same directory as lib/part: all of it is seen.
+import lib/part.{Thing, Kind, Plain, Odd, quiet, hidden}
+
+pub func fromSide() -> Int {
+  let made = Thing(2, label: "s")
+  let copy = Thing(...made, count: 5)
+  let kind: Kind = Odd(1)
+  let extra = match kind {
+    Plain => 0
+    Odd(let n) => n
+  }
+  match copy {
+    Thing(let count, _) => count + made.doubled() + quiet() + hidden + extra + Thing.of(1).count
+  }
+}

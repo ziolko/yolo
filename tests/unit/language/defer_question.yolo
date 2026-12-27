@@ -1,0 +1,41 @@
+// defer works from the place where it stands; leaving through ? runs it too
+import std/test.{expect}
+
+func step(name: String, ok: Bool, log!: Array<String>) -> Result<Unit, String> {
+  log.append!("step ${name}")
+  if ok {
+    Ok(())
+  } else {
+    Err("error in ${name}")
+  }
+}
+
+func run(failAt: Int, log!: Array<String>) -> Result<String, String> {
+  step("a", failAt != 1, log!)?
+  defer { log.append!("cleanup a") }
+  step("b", failAt != 2, log!)?
+  defer { log.append!("cleanup b") }
+  step("c", failAt != 3, log!)?
+  Ok("done")
+}
+
+test "all steps pass and both defers run" {
+  let! log: Array<String> = []
+  expect(run(0, log!) == Ok("done"))
+  expect(log == ["step a", "step b", "step c", "cleanup b", "cleanup a"])
+}
+
+test "a defer that was not reached does not run" {
+  let! log: Array<String> = []
+  expect(run(1, log!) == Err("error in a"))
+  expect(log == ["step a"])
+  let! second: Array<String> = []
+  expect(run(2, second!) == Err("error in b"))
+  expect(second == ["step a", "step b", "cleanup a"])
+}
+
+test "leaving through ? runs the defers" {
+  let! log: Array<String> = []
+  expect(run(3, log!) == Err("error in c"))
+  expect(log == ["step a", "step b", "step c", "cleanup b", "cleanup a"])
+}

@@ -1,0 +1,142 @@
+// A conversation with the agent in one session: what was said, the tool calls, the
+// plan and the permission requests, as the agent's session/update notifications
+// build them.
+
+import std/json.{Json, JNull}
+import std/acp.{Update, AgentText, AgentThought, UserText, ToolStarted, ToolChanged, PlanShown, ModeChanged, Commands, TitleChanged, Usage, Other, ToolCall, Step, Mode, Permission, Command}
+
+pub enum Said {
+  You(String)
+  Agent(String)                     // Markdown, growing as chunks come
+  Thought(String)
+  Tool(ToolCall)
+  Plan(Array<Step>)
+  Ask(Json, Permission, String)     // the request's id, what it asks, the choice made ("" while it waits)
+  Notice(String)                    // the app's own, such as an error
+}
+
+pub struct Chat {
+  pub session: String
+  pub workstream: String
+  pub said: Array<Said>
+  pub busy: Bool                        // a prompt is being answered
+  pub mode: String
+  pub modes: Array<Mode>
+  title: String
+  pub used: Int                         // tokens in the context
+  pub size: Int                         // tokens that fit
+  pub briefed: Bool                     // the app's guidance went with a prompt
+  commands: Array<Command>
+}
+
+pub func chatOf(session: String, workstream: String) -> Chat {
+  Chat(session, workstream, [], false, "", [], "", 0, 0, false, [])
+}
+
+impl Chat {
+  // What an update changes.
+  pub func heard!(update: Update) -> Unit {
+    match update {
+      AgentText(let text) => self.grow!(text, false)
+      AgentThought(let text) => self.grow!(text, true)
+      UserText(let text) => self.youGrow!(text)
+      ToolStarted(let call) => self.tool!(call)
+      ToolChanged(let call) => self.tool!(call)
+      PlanShown(let steps) => self.plan!(steps)
+      ModeChanged(let mode) => { self.mode = mode }
+      Commands(let commands) => { self.commands = commands }
+      TitleChanged(let title) => { self.title = title }
+      Usage(let used, let size) => {
+        self.used = used
+        self.size = size
+      }
+      Other(_) => {}
+    }
+  }
+
+  // A chunk of the answer or of a thought: added to the last one of its kind when it
+  // is the last thing said.
+  func grow!(text: String, thought: Bool) -> Unit {
+    let last = self.said.size() - 1
+    match self.said.last() {
+      Some(Agent(let before)) when !thought => self.said.set!(last, Agent("${before}${text}"))
+      Some(Thought(let before)) when thought => self.said.set!(last, Thought("${before}${text}"))
+      _ => self.said.append!(if thought { Thought(text) } else { Agent(text) })
+    }
+  }
+
+  // A chunk of a past prompt, replayed when a session is loaded.
+  func youGrow!(text: String) -> Unit {
+    let last = self.said.size() - 1
+    match self.said.last() {
+      Some(You(let before)) => self.said.set!(last, You("${before}${text}"))
+      _ => self.said.append!(You(text))
+    }
+  }
+
+  // A tool call started, or what changed in one.
+  func tool!(call: ToolCall) -> Unit {
+    for let i in 0..self.said.size() {
+      match self.said.get(i) {
+        Tool(let known) when known.id == call.id => {
+          self.said.set!(i, Tool(known.with(call)))
+          return
+        }
+        _ => {}
+      }
+    }
+    self.said.append!(Tool(call))
+  }
+
+  // The plan: one place in the conversation, the newest version of it.
+  func plan!(steps: Array<Step>) -> Unit {
+    let kept = self.said.filter(s => match s {
+      Plan(_) => false
+      _ => true
+    })
+    self.said = kept.append(Plan(steps))
+  }
+
+  // A permission request waits for the person.
+  pub func asked!(id: Json, permission: Permission) -> Unit {
+    self.said.append!(Ask(id, permission, ""))
+  }
+
+  // The person chose for the waiting request with this id.
+  pub func chose!(id: Json, choice: String) -> Unit {
+    for let i in 0..self.said.size() {
+      match self.said.get(i) {
+        Ask(let asked, let permission, "") when asked == id => self.said.set!(i, Ask(asked, permission, choice))
+        _ => {}
+      }
+    }
+  }
+
+  // Permission requests still waiting: a cancelled turn leaves none.
+  pub func unanswered() -> Array<Json> {
+    self.said.filterMap(s => match s {
+      Ask(let id, _, "") => Some(id)
+      _ => None
+    })
+  }
+
+  pub func opened!(session: String, mode: String, modes: Array<Mode>) -> Unit {
+    self.session = session
+    self.mode = mode
+    self.modes = modes
+  }
+
+  // A prompt went to the agent (with the app's briefing, the first time).
+  pub func started!() -> Unit {
+    self.briefed = true
+    self.busy = true
+  }
+
+  pub func finished!() -> Unit { self.busy = false }
+
+  pub func switched!(mode: String) -> Unit { self.mode = mode }
+
+  pub func say!(text: String) -> Unit { self.said.append!(You(text)) }
+
+  pub func note!(text: String) -> Unit { self.said.append!(Notice(text)) }
+}

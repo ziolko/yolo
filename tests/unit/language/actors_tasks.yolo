@@ -1,0 +1,347 @@
+// Actors, step 2: await suspends the task; async methods; actor state goes back to
+// its cell before await and is read again after it.
+import std/test.{expect}
+
+struct Notes {
+  lines: Array<String> = []
+}
+
+impl Notes {
+  func add!(line: String) -> Unit { self.lines.append!(line) }
+  func all() -> Array<String> { self.lines }
+}
+struct Ledger {
+  entries: Array<Int> = []
+}
+
+impl Ledger {
+  func record!(amount: Int) -> Bool {
+    self.entries.append!(amount)
+    amount < 50
+  }
+  func total() -> Int {
+    let! sum: Int = 0
+    for let x: Int in self.entries { sum += x }
+    sum
+  }
+}
+
+struct Account {
+  balance: Int
+  held: Int = 0
+  log: Array<String> = []
+}
+
+impl Account {
+  func reserve!(amount: Int) -> Bool {
+    match {
+      when self.balance - self.held >= amount => {
+        self.held += amount
+        true
+      }
+      _ => false
+    }
+  }
+
+  func settle!(amount: Int, ok: Bool) -> Unit {
+    self.held -= amount
+    if ok { self.balance -= amount }
+  }
+
+  func note!(text: String) -> Unit { self.log.append!(text) }
+  func free() -> Int { self.balance - self.held }
+  func notes() -> String { self.log.join(",") }
+
+  async func withdraw!(amount: Int, ledger: Actor<Ledger>) -> Bool {
+    match {
+      when self.reserve!(amount) => {
+        self.note!("start ${amount}")
+        let ok: Bool = await ledger->record!(amount)
+        self.note!("end ${amount}")
+        self.settle!(amount, ok)
+        ok
+      }
+      _ => false
+    }
+  }
+
+  // Without !: after await it sees state changed by other messages.
+  async func freeAfter(ledger: Actor<Ledger>) -> Int {
+    let before: Int = self.free()
+    let total: Int = await ledger->total()
+    before * 1000 + self.free() + total * 0
+  }
+
+  async func checked!(amount: Int, ledger: Actor<Ledger>) -> Result<Int, String> {
+    self.note!("chk ${amount}")
+    let left: Int = positive(await ledger->total() - amount)?
+    self.note!("ok ${left}")
+    Ok(left)
+  }
+}
+
+func positive(n: Int) -> Result<Int, String> {
+  if n >= 0 { Ok(n) } else { Err("short ${0 - n}") }
+}
+
+struct Counter {
+  count: Int = 0
+}
+
+impl Counter {
+  func inc!() -> Int {
+    self.count += 1
+    self.count
+  }
+  func add!(n: Int) -> Unit { self.count += n }
+  func get() -> Int { self.count }
+
+  // A message to itself during a method: both changes stay.
+  async func both!(me: Actor<Counter>) -> Int {
+    self.count += 10
+    let seen: Int = await me->inc!()
+    self.count += 100
+    seen
+  }
+}
+
+func trace(log!: List<String>, text: String) -> Int {
+  log.append!(text)
+  1
+}
+
+async func double(c: Actor<Counter>) -> Int {
+  let n: Int = await c->get()
+  n * 2
+}
+
+async func fib(n: Int) -> Int {
+  if n < 2 {
+    n
+  } else {
+    await fib(n - 1) + await fib(n - 2)
+  }
+}
+
+async func describe(c: Actor<Counter>, limit: Int) -> String {
+  match await c->get() > limit, limit {
+    true, 0 => "positive"
+    true, _ => "over ${limit}: ${await c->get()}"
+    false, _ => {
+      let! tries: Int = 0
+      for let i: Int in 0..3 {
+        if await c->inc!() > limit { tries += 10 } else { tries += 1 }
+      }
+      "after ${tries}"
+    }
+  }
+}
+
+async func waitFor(f: Future<Int>, c: Actor<Counter>) -> Int {
+  let got: Int = await f
+  got + await c->get()
+}
+
+async func slow(c: Actor<Counter>) -> Int {
+  let a: Int = await c->inc!()
+  let b: Int = await c->inc!()
+  a * 10 + b
+}
+
+async func cleanup(c: Actor<Counter>) -> Result<Int, String> {
+  defer { c->add!(1000) }
+  let n: Int = await c->get()
+  let ok: Int = positive(5 - n)?
+  Ok(ok)
+}
+
+// An async method on a plain value and on self.
+struct Tally {
+  sum: Int = 0
+  calls: Int = 0
+}
+
+impl Tally {
+  func bump!() -> Unit { self.calls += 1 }
+  func count() -> Int { self.calls }
+
+  async func peek(c: Actor<Counter>) -> Int {
+    self.sum + await c->get()
+  }
+
+  async func take!(c: Actor<Counter>) -> Int {
+    let n: Int = await c->inc!()
+    self.sum += n
+    n
+  }
+
+  // Own async methods called directly on self: same state, no queue.
+  async func takeTwice!(c: Actor<Counter>) -> Int {
+    let a: Int = await self.take!(c)
+    self.calls += 10
+    let b: Int = await self.take!(c)
+    a * 100 + b + await self.peek(c) * 0
+  }
+}
+
+struct Board {
+  tally: Tally = Tally()
+}
+
+impl Board {
+  async func fill!(c: Actor<Counter>) -> Int {
+    let n: Int = await self.tally.take!(c)
+    n + self.tally.sum
+  }
+}
+
+// await in defer: cleanup waits for the actor, and the caller gets the result after it.
+async func guarded(c: Actor<Counter>, notes: Actor<Notes>, limit: Int) -> Result<Int, String> {
+  defer {
+    let after: Int = await c->inc!()
+    await notes->add!("cleanup ${after}")
+  }
+  let n: Int = positive(limit - await c->inc!())?
+  await c->add!(n)
+  Ok(n)
+}
+
+// async func in a trait.
+trait Source {
+  async func next!(step: Actor<Counter>) -> Int
+  func name() -> String
+}
+
+struct Doubler {
+  last: Int = 0
+}
+
+impl Source for Doubler {
+  async func next!(step: Actor<Counter>) -> Int {
+    self.last = await step->inc!() * 2
+    self.last
+  }
+  func name() -> String { "doubler ${self.last}" }
+}
+
+async func drain<S: Source>(source: Actor<S>, step: Actor<Counter>) -> String {
+  let a: Int = await source->next!(step)
+  let b: Int = await source->next!(step)
+  "${a} ${b} ${await source->name()}"
+}
+
+// Example from the spec: two withdrawals interleave at await.
+test "two withdrawals interleave at await" {
+  let acc = spawn Account(balance: 100)
+  let ledger = spawn Ledger()
+  let first: Future<Bool> = acc->withdraw!(30, ledger)
+  let second: Future<Bool> = acc->withdraw!(60, ledger)
+  let third: Future<Bool> = acc->withdraw!(30, ledger)
+  expect(await first)
+  expect(!await second)
+  expect(!await third)
+  expect(await acc->free() == 70)
+  expect(await acc->notes() == "start 30,start 60,end 30,end 60")
+  expect(await acc->freeAfter(ledger) == 70070)
+  let ok: Result<Int, String> = await acc->checked!(40, ledger)
+  let bad: Result<Int, String> = await acc->checked!(500, ledger)
+  expect(ok == Ok(50))
+  expect(bad == Err("short 410"))
+  expect(await acc->notes() == "start 30,start 60,end 30,end 60,chk 40,ok 50,chk 500")
+}
+
+// Actor state: write before await, read after it.
+test "actor state is written before await and read after it" {
+  let c = spawn Counter()
+  let seen: Int = await c->both!(c)
+  expect(seen == 11)
+  expect(await c->get() == 111)
+
+  // Evaluation order in an expression with await.
+  let! log: List<String> = Empty
+  let sum: Int = trace(log!, "a") + await double(c) + trace(log!, "b") * await c->inc!()
+  expect(sum == 335)
+  expect(Array.fromList(log).join("") == "ab")
+  expect(await c->get() == 112)
+}
+
+// await in if, match, loop and recursion.
+test "await in if, match, loop and recursion" {
+  expect(await fib(10) == 55)
+  let low = spawn Counter()
+  expect(await describe(low, 0) == "after 30")
+  expect(await describe(low, 2) == "over 2: 3")
+  expect(await describe(spawn Counter(count: 112), 5) == "over 5: 112")
+  expect(await low->get() == 3)
+
+  // A future passed on: tasks finish in a different order than they started.
+  let pending: Future<Int> = slow(low)
+  let waited: Future<Int> = waitFor(pending, low)
+  expect(await waited == 50)
+  expect(await pending == 45)
+}
+
+// defer and ? in a task.
+test "defer and ? in a task" {
+  let fresh = spawn Counter()
+  let one: Result<Int, String> = await cleanup(fresh)
+  let two: Result<Int, String> = await cleanup(fresh)
+  expect(one == Ok(5))
+  expect(two == Err("short 995"))
+  expect(await fresh->get() == 2000)
+}
+
+// await in defer: the caller gets the result after the cleanup has run.
+test "await in defer and Future.all from the library" {
+  let g = spawn Counter()
+  let notes = spawn Notes()
+  let fine: Result<Int, String> = await guarded(g, notes, 5)
+  expect(await notes->all() == ["cleanup 6"])
+  let late: Result<Int, String> = await guarded(g, notes, 3)
+  expect(await notes->all() == ["cleanup 6", "cleanup 8"])
+  expect(fine == Ok(4))
+  expect(late == Err("short 4"))
+  expect(await g->get() == 8)
+  let many: Array<Int> = await Future.all([slow(g), double(g), fib(6)])
+  expect(many == [100, 18, 8])
+}
+
+test "async func in a trait" {
+  expect(await drain(spawn Doubler(), spawn Counter()) == "2 4 doubler 4")
+}
+
+// An async method without spawn: on a let! name, on a field and through an actor.
+test "async methods on a let name, a field and an actor" {
+  let src = spawn Counter()
+  let! tally = Tally()
+  let kept: Tally = tally
+  let t1: Int = await tally.take!(src)
+  let t2: Int = await tally.takeTwice!(src)
+  let seenSum: Future<Int> = tally.peek(src)
+  expect(t1 == 1)
+  expect(t2 == 203)
+  expect(tally.sum == 6)
+  expect(tally.calls == 10)
+  expect(kept.sum == 0)
+  expect(await seenSum == 9)
+  let! board = Board()
+  expect(await board.fill!(src) == 8)
+  expect(board.tally.sum == 4)
+  let shared = spawn Tally()
+  let both: Array<Int> = await Future.all([shared->takeTwice!(src), shared->takeTwice!(src)])
+  shared->bump!()
+  expect(both == [507, 608])
+  expect(await shared->count() == 21)
+  expect(await shared->peek(src) == 34)
+}
+
+// Collecting results in a loop.
+test "results collected in a loop" {
+  let! parts: Array<Int> = []
+  for let i: Int in 1..=3 {
+    let actor = spawn Counter()
+    actor->add!(i)
+    parts.append!(await double(actor))
+  }
+  expect(parts == [2, 4, 6])
+}

@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let x: Eq = 1
+  print(1)
+}

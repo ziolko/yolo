@@ -1,0 +1,9 @@
+// A guard in a match is written `when` (M197): `if` would read like an if statement
+func size(n: Option<Int>) -> String {
+  match n {
+    Some(let k) if k > 9 => "large"
+    _ => "small"
+  }
+}
+
+pub func main() -> Unit { print(size(None)) }

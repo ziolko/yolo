@@ -1,0 +1,52 @@
+// A module constant is computed after every constant that the functions its value
+// calls read, however far the call is and wherever the constants stand in the file.
+import std/test.{expect}
+
+let table: Map<String, Int> = build()
+let total: Int = sum(doubled)
+let doubled: Array<Int> = numbers.map(n => n * factor)
+let greeting: String = greet()
+
+func build() -> Map<String, Int> {
+  let! all: Map<String, Int> = mapOf([])
+  for let item in data.split(" ") {
+    if item.splitOnce("=") == Some(Split(let name, let value)) { all.set!(name, parse(value)) }
+  }
+  all
+}
+
+// Reads a constant two calls away from table, and through a closure.
+func parse(text: String) -> Int { text.chars().map(c => digits.indexWhere(d => d == c) ?? 0).sum() }
+
+func sum(xs: Array<Int>) -> Int { xs.sum() + base }
+
+trait Named { func name() -> String }
+struct World {}
+impl Named for World { func name() -> String { planet } }
+
+func greet() -> String {
+  let who: Named = World()
+  "hello, ${who.name()}"
+}
+
+let data: String = "one=1 two=2 twelve=12"
+let digits: Array<Char> = "0123456789".chars()
+let numbers: Array<Int> = [1, 2, 3]
+let factor: Int = two()
+let base: Int = 100
+let planet: String = "earth".upper()
+
+func two() -> Int { base / 50 }
+
+test "a constant read through calls and a closure" {
+  expect(table.entries().map(e => "${e.key}=${e.value}") == ["one=1", "twelve=3", "two=2"])
+}
+
+test "constants that read constants further down" {
+  expect(doubled == [2, 4, 6])
+  expect(total == 112)
+}
+
+test "a constant read through a trait method" {
+  expect(greeting == "hello, EARTH")
+}

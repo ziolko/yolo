@@ -1,0 +1,10 @@
+func same<T: Eq>(a: T, b: T) -> Bool { a == b }
+
+struct Holder { f: (Int) -> Int }
+
+pub func main() -> Unit {
+  let f: (Int) -> Int = n => n
+  print(same(f, f))
+  print(same(Holder(f), Holder(f)))
+  print(same([1: f], [1: f]))
+}

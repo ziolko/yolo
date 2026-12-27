@@ -1,0 +1,194 @@
+// jit/opt/cfg: the blocks of a function as a graph, and what each instruction defines and
+// reads (M479), for the passes of jit/opt.
+import jit/ll/ir.{Ty, TVoid, Val, VLocal, VAgg, Op, Inst, IBin, ICmp, FCmp, ICast, IFneg, ILoad, IStore, IAlloca, IGep, ICall, IPhi, ISelect, IExtract, IInsert, IAtomicAdd, ILanding, IBr, ICondBr, ISwitch, IRet, IResume, IUnreachable, Block, Func}
+
+// The blocks a block goes to: those of its last instruction, and the unwind block of a
+// call in the middle of it (a call inlined from an invoke's callee, jit/opt/inline).
+pub func successors(b: Block) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let inst in b.insts {
+    match inst {
+      ICall(_, _, _, _, let normal, let unwind) when normal < 0 && unwind >= 0 => if !out.contains(unwind) { out.append!(unwind) }
+      ICall(_, _, _, _, let normal, let unwind) when normal >= 0 => {
+        out.append!(normal)
+        if unwind >= 0 && unwind != normal { out.append!(unwind) }
+      }
+      IBr(let to) => out.append!(to)
+      ICondBr(_, let yes, let no) => {
+        out.append!(yes)
+        if no != yes { out.append!(no) }
+      }
+      ISwitch(_, _, _, let cases, let otherwise) => {
+        for let to in cases.concat([otherwise]) { if !out.contains(to) { out.append!(to) } }
+      }
+      _ => {}
+    }
+  }
+  out
+}
+
+// Each block's predecessors, each once.
+pub func predecessors(f: Func) -> Array<Array<Int>> {
+  let! out: Array<Array<Int>> = Array.filled(f.blocks.size(), [])
+  for let b in f.blocks.enumerate() {
+    for let s in successors(b.item) {
+      let now = out.get(s)
+      if !now.contains(b.index) { out.set!(s, now.append(b.index)) }
+    }
+  }
+  out
+}
+
+// The value an instruction defines; -1 for none.
+pub func defined(inst: Inst) -> Int {
+  match inst {
+    IBin(let d, _, _, _, _) | ICmp(let d, _, _, _, _) | FCmp(let d, _, _, _) | ICast(let d, _, _, _, _) | IFneg(let d, _) => d
+    ILoad(let d, _, _) | IAlloca(let d, _) | IGep(let d, _, _, _) | ICall(let d, _, _, _, _, _) | IPhi(let d, _, _, _) => d
+    ISelect(let d, _, _, _, _) | IExtract(let d, _, _, _) | IInsert(let d, _, _, _, _) | IAtomicAdd(let d, _, _, _) | ILanding(let d) => d
+    _ => -1
+  }
+}
+
+// The instruction defining value d instead.
+pub func withDefined(inst: Inst, d: Int) -> Inst {
+  match inst {
+    IBin(_, let op, let ty, let a, let b) => IBin(d, op, ty, a, b)
+    ICmp(_, let p, let ty, let a, let b) => ICmp(d, p, ty, a, b)
+    FCmp(_, let p, let a, let b) => FCmp(d, p, a, b)
+    ICast(_, let k, let from, let v, let to) => ICast(d, k, from, v, to)
+    IFneg(_, let v) => IFneg(d, v)
+    ILoad(_, let ty, let p) => ILoad(d, ty, p)
+    IAlloca(_, let ty) => IAlloca(d, ty)
+    IGep(_, let ty, let base, let index) => IGep(d, ty, base, index)
+    ICall(_, let ty, let callee, let args, let n, let u) => ICall(d, ty, callee, args, n, u)
+    IPhi(_, let ty, let vals, let froms) => IPhi(d, ty, vals, froms)
+    ISelect(_, let ty, let c, let a, let b) => ISelect(d, ty, c, a, b)
+    IExtract(_, let ty, let agg, let path) => IExtract(d, ty, agg, path)
+    IInsert(_, let ty, let agg, let item, let path) => IInsert(d, ty, agg, item, path)
+    IAtomicAdd(_, let ty, let p, let v) => IAtomicAdd(d, ty, p, v)
+    ILanding(_) => ILanding(d)
+    _ => inst
+  }
+}
+
+// The values an operand reads.
+pub func localsOf(v: Val, out!: Array<Int>) -> Unit {
+  match v {
+    VLocal(let n) => out.append!(n)
+    VAgg(let items) => { for let item in items { localsOf(item.v, out!) } }
+    _ => {}
+  }
+}
+
+// The values an instruction reads.
+pub func reads(inst: Inst) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let v in operands(inst) { localsOf(v, out!) }
+  out
+}
+
+// The operands of an instruction.
+pub func operands(inst: Inst) -> Array<Val> {
+  match inst {
+    IBin(_, _, _, let a, let b) | ICmp(_, _, _, let a, let b) | FCmp(_, _, let a, let b) | IAtomicAdd(_, _, let a, let b) => [a, b]
+    ICast(_, _, _, let v, _) | IFneg(_, let v) | ILoad(_, _, let v) | IExtract(_, _, let v, _) => [v]
+    IStore(let v, let p) => [v.v, p]
+    IGep(_, _, let base, let index) => [base, index.v]
+    ICall(_, _, let callee, let args, _, _) => [callee].concat(args.map(a => a.v))
+    IPhi(_, _, let vals, _) => vals
+    ISelect(_, _, let c, let a, let b) => [c, a, b]
+    IInsert(_, _, let agg, let item, _) => [agg, item.v]
+    ICondBr(let c, _, _) => [c]
+    ISwitch(let v, _, _, _, _) => [v]
+    IRet(let v) => [v.v]
+    _ => []
+  }
+}
+
+// An operand through f; an aggregate made of values, each of them (M484: simplify makes
+// such aggregates of inserts).
+pub func deep(v: Val, f: (Val) -> Val) -> Val {
+  match v {
+    VAgg(let items) => VAgg(items.map(i => Op(i.ty, deep(i.v, f))))
+    _ => f(v)
+  }
+}
+
+// The instruction with each operand passed through f.
+pub func mapOperands(inst: Inst, f: (Val) -> Val) -> Inst {
+  match inst {
+    IBin(let d, let op, let ty, let a, let b) => IBin(d, op, ty, deep(a, f), deep(b, f))
+    ICmp(let d, let p, let ty, let a, let b) => ICmp(d, p, ty, deep(a, f), deep(b, f))
+    FCmp(let d, let p, let a, let b) => FCmp(d, p, deep(a, f), deep(b, f))
+    ICast(let d, let k, let from, let v, let to) => ICast(d, k, from, deep(v, f), to)
+    IFneg(let d, let v) => IFneg(d, deep(v, f))
+    ILoad(let d, let ty, let p) => ILoad(d, ty, deep(p, f))
+    IStore(let v, let p) => IStore(Op(v.ty, deep(v.v, f)), deep(p, f))
+    IGep(let d, let ty, let base, let index) => IGep(d, ty, deep(base, f), Op(index.ty, deep(index.v, f)))
+    ICall(let d, let ty, let callee, let args, let n, let u) => ICall(d, ty, deep(callee, f), args.map(a => Op(a.ty, deep(a.v, f))), n, u)
+    IPhi(let d, let ty, let vals, let froms) => IPhi(d, ty, vals.map(v => deep(v, f)), froms)
+    ISelect(let d, let ty, let c, let a, let b) => ISelect(d, ty, deep(c, f), deep(a, f), deep(b, f))
+    IExtract(let d, let ty, let agg, let path) => IExtract(d, ty, deep(agg, f), path)
+    IInsert(let d, let ty, let agg, let item, let path) => IInsert(d, ty, deep(agg, f), Op(item.ty, deep(item.v, f)), path)
+    IAtomicAdd(let d, let ty, let p, let v) => IAtomicAdd(d, ty, deep(p, f), deep(v, f))
+    ICondBr(let c, let yes, let no) => ICondBr(deep(c, f), yes, no)
+    ISwitch(let v, let ty, let low, let cases, let otherwise) => ISwitch(deep(v, f), ty, low, cases, otherwise)
+    IRet(let v) => IRet(Op(v.ty, deep(v.v, f)))
+    _ => inst
+  }
+}
+
+// Whether an instruction may be dropped when nothing reads its value.
+pub func pure(inst: Inst) -> Bool {
+  match inst {
+    IBin(_, let op, _, _, _) => !(op == "sdiv" || op == "udiv" || op == "srem" || op == "urem")
+    ICmp(_, _, _, _, _) | FCmp(_, _, _, _) | ICast(_, _, _, _, _) | IFneg(_, _) | ILoad(_, _, _) | IGep(_, _, _, _) => true
+    IPhi(_, _, _, _) | ISelect(_, _, _, _, _) | IExtract(_, _, _, _) | IInsert(_, _, _, _, _) | IAlloca(_, _) => true
+    _ => false
+  }
+}
+
+// Blocks in reverse postorder from the entry; those not reached are left out.
+pub func reversePostorder(f: Func) -> Array<Int> {
+  let n = f.blocks.size()
+  let succs = f.blocks.map(b => successors(b))
+  let! seen = Array.filled(n, false)
+  let! post: Array<Int> = []
+  // An explicit stack of (block, next successor to visit).
+  let! stack: Array<Int> = [0]
+  let! next: Array<Int> = [0]
+  seen.set!(0, true)
+  while stack.size() > 0 {
+    let top = stack.size() - 1
+    let b = stack.get(top)
+    let k = next.get(top)
+    let mine = succs.get(b)
+    if k < mine.size() {
+      next.set!(top, k + 1)
+      let s = mine.get(k)
+      if !seen.get(s) {
+        seen.set!(s, true)
+        stack.append!(s)
+        next.append!(0)
+      }
+    } else {
+      post.append!(b)
+      stack.dropLast!()
+      next.dropLast!()
+    }
+  }
+  post.reversed()
+}
+
+// The instruction that defines each value, by value number.
+pub struct Defs {
+  at: Array<Option<Inst>>
+}
+
+impl Defs {
+  pub func find(n: Int) -> Option<Inst> { if n < 0 || n >= self.at.size() { None } else { self.at.get(n) } }
+
+  pub func set!(n: Int, inst: Inst) -> Unit { if n >= 0 && n < self.at.size() { self.at.set!(n, Some(inst)) } }
+}
+
+pub func noDefs(values: Int) -> Defs { Defs(Array.filled(values, None)) }

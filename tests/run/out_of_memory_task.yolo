@@ -1,0 +1,32 @@
+// Running out of memory for a large block is a task failure, not the end of the program (M85).
+// The test heap is 64 MB (the .heap file). Bytes are one block; an Array is a tree of
+// small leaves (M138), and running out of memory for small blocks still ends the program.
+struct Worker { done: Int }
+
+impl Worker {
+  // Doubles the bytes up to 2^(3 + doublings).
+  func build!(doublings: Int) -> Int {
+    let! xs = Bytes.fromArray([1.toByte(), 2.toByte(), 3.toByte(), 4.toByte(), 5.toByte(), 6.toByte(), 7.toByte(), 8.toByte()])
+    for _ in 0..doublings { xs = Bytes.concat([xs, xs]) }
+    self.done += 1
+    xs.size()
+  }
+  func count() -> Int { self.done }
+}
+
+pub async func main() -> Unit {
+  let worker = spawn Worker(0)
+  let! failed = 0
+  let! total = 0
+  for let round in 0..20 {
+    // 128 MB does not fit: a failure of this task and its actor only (M323).
+    let greedy = spawn Worker(0)
+    match await greedy->build!(24).recover() {
+      Err(_) => { failed += 1 }
+      Ok(let n) => { total += n }
+    }
+    // Right after that 8 MB fits without trouble: the memory came back after the failure.
+    total += await worker->build!(20)
+  }
+  print("failed: ${failed}, succeeded: ${await worker->count()}, total ${total}")
+}

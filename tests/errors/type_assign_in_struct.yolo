@@ -1,0 +1,9 @@
+struct Point { x: Int }
+
+impl Point {
+  func move() -> Unit { self.x = 1 }
+}
+
+pub func main() -> Unit {
+  print(1)
+}

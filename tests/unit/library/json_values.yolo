@@ -1,0 +1,207 @@
+// std/json encode and decode (M614): any value as JSON and back, with nothing declared.
+import std/json.{Json, JNull, JObject, JList, JInt, JText, Member}
+import std/test.{expect}
+import std/net/stream.{Connection}
+import std/space.{Vec3}
+import std/keys.{Stroke}
+
+struct Point { pub x: Float, pub y: Float = 2.0 }
+
+enum Tone { Low, High(Int, String) }
+
+struct Old {
+  pub at: Point
+  pub score: Int = 0
+  pub gone: String = "x"
+  pub data: Bytes = Bytes.empty()
+  pub tone: Tone = Low
+  pub marks: Map<String, Int> = mapOf([])
+}
+
+// The same later: a field gone, some added, one of another type.
+struct New {
+  pub at: Point
+  pub score: Float = 0.5
+  pub added: Array<Int> = [1]
+  pub data: Bytes = Bytes.empty()
+  pub tone: Tone = Low
+  pub marks: Map<String, Int> = mapOf([])
+  pub later: Option<String> = None
+}
+
+struct Wrap<T> { pub inside: T, pub count: Int = 0 }
+
+struct Holding {
+  pub name: String = ""
+  pub act: (Int) -> Int = n => n + 1
+  pub waiting: Option<Future<Int>> = None
+}
+
+struct Needs { pub act: (Int) -> Int }
+
+// What stands for something open in the process (std marks it): never written.
+struct Open { pub line: Option<Connection> = None, pub lines: Array<Connection> = [], pub n: Int = 0 }
+
+struct Must { pub line: Connection, pub n: Int = 0 }
+
+struct WithMust { pub must: Option<Must> = None, pub n: Int = 0 }
+
+// A struct with a private field is its module's own: not written, not read.
+struct Shut { pub name: String = "", count: Int = 0 }
+
+struct HoldsShut { pub shut: Shut = Shut(), pub n: Int = 0 }
+
+// The standard library's own types.
+struct Seen { pub at: Vec3 = Vec3(0.0, 0.0, 0.0), pub key: Option<Stroke> = None }
+
+// What a program wants of a web API's answer.
+struct Day { pub high: Float, pub low: Float = 0.0, pub note: Option<String> = None }
+
+struct Forecast { pub place: String, pub days: Array<Day> = [], pub units: Map<String, String> = mapOf([]) }
+
+func old() -> Old { Old(Point(1.5, y: -3.25), score: 7, gone: "g", data: Bytes.fromArray([1.toByte(), 255.toByte()]), tone: High(4, "t"), marks: mapOf([]).set("a", 1)) }
+
+test "a value as ordinary JSON" {
+  expect(json.encode(Point(1.5)) == "{\"x\":1.5,\"y\":2.0}")
+  expect(json.encode([Low, High(4, "t")]) == "[\"Low\",{\"High\":[4,\"t\"]}]")
+  expect(json.encode(Wrap(Some(3), count: 1)) == "{\"inside\":3,\"count\":1}")
+  let none: Wrap<Option<Int>> = Wrap(None)
+  expect(json.encode(none) == "{\"inside\":null,\"count\":0}")
+  expect(json.encode(mapOf([]).set("a", 1).set("b", 2)) == "{\"a\":1,\"b\":2}")
+  expect(json.encode(mapOf([]).set(1, "a")) == "[[1,\"a\"]]")
+  expect(json.encode(setOf(["b", "a"])) == "[\"a\",\"b\"]")
+  expect(json.encode(Bytes.fromArray([1.toByte(), 255.toByte()])) == "{\"base64\":\"Af8=\"}")
+  expect(json.encode('c') == "\"c\"")
+}
+
+test "what was written comes back the same" {
+  let back: Option<Old> = json.decode(json.encode(old()))
+  expect(back == Some(old()))
+  let numbers: Option<Array<Int>> = json.decode(json.encode([1, -2, 9007199254740993]))
+  expect(numbers == Some([1, -2, 9007199254740993]))
+  let floats: Option<Array<Float>> = json.decode(json.encode([0.1, 0.1 + 0.2, 1.0 / 3.0, 1.0e-320, 1.7976931348623157e308, 5.0]))
+  expect(floats == Some([0.1, 0.1 + 0.2, 1.0 / 3.0, 1.0e-320, 1.7976931348623157e308, 5.0]))
+  let sets: Option<Set<String>> = json.decode(json.encode(setOf(["b", "a"])))
+  expect(sets == Some(setOf(["a", "b"])))
+  let results: Option<Array<Result<Int, String>>> = json.decode(json.encode([Ok(1), Err("no")]))
+  expect(results == Some([Ok(1), Err("no")]))
+  let keyed: Option<Map<Int, Point>> = json.decode(json.encode(mapOf([]).set(3, Point(1.0))))
+  expect(keyed == Some(mapOf([]).set(3, Point(1.0))))
+  let wrapped: Option<Wrap<Array<Point>>> = json.decode(json.encode(Wrap([Point(1.0), Point(2.0)], count: 2)))
+  expect(wrapped == Some(Wrap([Point(1.0), Point(2.0)], count: 2)))
+  let seen = Seen(at: Vec3(1.0, 2.5, -3.0), key: Some(Stroke("s", "KeyS", shift: true)))
+  let again: Option<Seen> = json.decode(json.encode(seen))
+  expect(again == Some(seen))
+}
+
+test "a later version of the type: fields added and taken away" {
+  let written = json.encode(Old(Point(1.0), gone: "g", tone: High(2, "x")))
+  // score was written as a whole number, which a Float takes.
+  let now: Option<New> = json.decode(written)
+  expect(now == Some(New(Point(1.0), score: 0.0, tone: High(2, "x"))))
+  let short: Option<Point> = json.decode("{\"x\":4}")
+  expect(short == Some(Point(4.0)))
+}
+
+test "all or nothing: what does not fit leaves None" {
+  // A field of another type, also one with a default.
+  let back: Option<Old> = json.decode(json.encode(New(Point(1.0), score: 2.5)))
+  expect(back == None)
+  // A field without a default that is not there.
+  let none: Option<Point> = json.decode("{\"y\":1.0}")
+  expect(none == None)
+  // One item of a list.
+  let list: Option<Array<Int>> = json.decode("[1,\"two\",3]")
+  expect(list == None)
+  // An unknown variant, and one that holds something else now.
+  let gone: Option<Tone> = json.decode("\"Gone\"")
+  expect(gone == None)
+  let other: Option<Tone> = json.decode("{\"High\":[5]}")
+  expect(other == None)
+  // Deep inside.
+  let deep: Option<Wrap<Array<Point>>> = json.decode("{\"inside\":[{\"x\":1.0},{\"x\":\"wide\"}]}")
+  expect(deep == None)
+  // Not JSON, or not the type's shape.
+  let nonsense: Option<Int> = json.decode("nonsense")
+  expect(nonsense == None)
+  let empty: Option<Point> = json.decode("")
+  expect(empty == None)
+  let wrong: Option<Point> = json.decode("[1.0, 2.0]")
+  expect(wrong == None)
+}
+
+test "a web API's answer into the fields a program cares about" {
+  let body = "{\"place\":\"Oslo\",\"generated\":\"2026-12-24T10:00\",\"days\":[{\"high\":-1.5,\"low\":-7,\"icon\":\"snow\"},{\"high\":2,\"note\":null}],\"units\":{\"high\":\"C\"}}"
+  let got: Option<Forecast> = json.decode(body)
+  expect(got == Some(Forecast("Oslo", days: [Day(-1.5, low: -7.0), Day(2.0)], units: mapOf([]).set("high", "C"))))
+}
+
+test "what is alive is not written and comes back as the default" {
+  let held = Holding(name: "n", act: n => n * 2, waiting: None)
+  let written = json.encode(held)
+  expect(!written.contains("act"))
+  let back: Option<Holding> = json.decode(written)
+  expect(back.map(h => h.name) == Some("n"))
+  expect(back.map(h => h.act(5)) == Some(6))
+  // A type that cannot do without something alive is null as a whole, and so is a list of it.
+  expect(json.encode(Needs(n => n)) == "null")
+  expect(json.encode([Needs(n => n)]) == "null")
+  let alone: Option<Needs> = json.decode("{}")
+  expect(alone.map(n => n.act(1)) == None)
+}
+
+test "what stands for something open in the process is never written" {
+  let written = json.encode(Open(line: Some(Connection.adopt(7)), lines: [Connection.adopt(8)], n: 6))
+  expect(written == "{\"n\":6}")
+  let back: Option<Open> = json.decode(written)
+  expect(back == Some(Open(n: 6)))
+  // A struct that needs one, held in an Option: the Option comes back empty.
+  let with = json.encode(WithMust(must: Some(Must(Connection.adopt(7), n: 1)), n: 2))
+  expect(with == "{\"n\":2}")
+  let again: Option<WithMust> = json.decode(with)
+  expect(again.map(w => w.n) == Some(2))
+  // A number is not taken for a connection.
+  let forged: Option<Must> = json.decode("{\"line\":{\"handle\":3},\"n\":1}")
+  expect(forged.map(m => m.n) == None)
+}
+
+test "over a value: what can be read is taken, the rest stays" {
+  let written = json.encode(Old(Point(1.0, y: 3.0), score: 7, gone: "g", tone: High(2, "x"), marks: mapOf([]).set("a", 1)))
+  // score is a Float now, which takes the whole number; added was never written.
+  let now = json.decodeWithDefaults(written, New(Point(9.0), added: [5], later: Some("s")))
+  expect(now == New(Point(1.0, y: 3.0), score: 7.0, added: [5], tone: High(2, "x"), marks: mapOf([]).set("a", 1), later: Some("s")))
+  // The other way: score was written with a fraction and stays as it is given.
+  let back = json.decodeWithDefaults(json.encode(New(Point(1.0), score: 2.5)), Old(Point(0.0), score: 4))
+  expect(back.score == 4)
+  expect(back.at == Point(1.0))
+  // An Option: null makes None, a field that is not there leaves the value.
+  expect(json.decodeWithDefaults("{\"later\":null}", New(Point(0.0), later: Some("s"))).later == None)
+  expect(json.decodeWithDefaults("{}", New(Point(0.0), later: Some("s"))).later == Some("s"))
+  // A list and a variant are whole or as given.
+  expect(json.decodeWithDefaults("[1,\"two\"]", [9]) == [9])
+  expect(json.decodeWithDefaults("\"Gone\"", High(2, "kept")) == High(2, "kept"))
+  // What is alive stays as given.
+  let held = json.decodeWithDefaults(json.encode(Open(line: Some(Connection.adopt(7)), n: 6)), Open(line: Some(Connection.adopt(1))))
+  expect(held == Open(line: Some(Connection.adopt(1)), n: 6))
+  let must = json.decodeWithDefaults("{\"line\":{\"handle\":3},\"n\":5}", Must(Connection.adopt(1)))
+  expect(must == Must(Connection.adopt(1), n: 5))
+  let fn = json.decodeWithDefaults(json.encode(Holding(name: "n")), Holding(act: n => n * 3))
+  expect(fn.name == "n" && fn.act(2) == 6)
+  // Not JSON: the value itself.
+  expect(json.decodeWithDefaults("nonsense", 5) == 5)
+}
+
+test "a struct with a private field is not written and not read" {
+  expect(json.encode(Shut(name: "n", count: 3)) == "null")
+  let back: Option<Shut> = json.decode("{\"name\":\"n\",\"count\":3}")
+  expect(back == None)
+  expect(json.decodeWithDefaults("{\"name\":\"n\"}", Shut(name: "kept", count: 2)) == Shut(name: "kept", count: 2))
+  // In another struct its field is left out, and has its default when read.
+  let written = json.encode(HoldsShut(shut: Shut(name: "n", count: 3), n: 4))
+  expect(written == "{\"n\":4}")
+  let held: Option<HoldsShut> = json.decode(written)
+  expect(held == Some(HoldsShut(n: 4)))
+  // Text that names it does not make one.
+  let forged: Option<HoldsShut> = json.decode("{\"shut\":{\"name\":\"x\",\"count\":9},\"n\":4}")
+  expect(forged == None)
+}

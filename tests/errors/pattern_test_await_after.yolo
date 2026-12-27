@@ -1,0 +1,7 @@
+// await on the right of && after a test would be computed before the test
+async func next() -> Option<Int> { None }
+
+pub async func main() -> Unit {
+  let x = Some(1)
+  if x == Some(let v) && (await next()) == Some(v) { print(v) }
+}

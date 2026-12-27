@@ -1,0 +1,49 @@
+// std/keys: where keys are, and which are down (M608).
+import std/keys.{Held, Stroke, KeyDown, KeyUp, MovedBy, MouseFreed, placeOf, nameOf}
+import std/test.{expect}
+
+test "a key's place by its USB number" {
+  expect(placeOf(4) == Some("KeyA"))
+  expect(placeOf(26) == Some("KeyW"))
+  expect(placeOf(29) == Some("KeyZ"))
+  expect(placeOf(30) == Some("Digit1"))
+  expect(placeOf(39) == Some("Digit0"))
+  expect(placeOf(40) == Some("Enter"))
+  expect(placeOf(41) == Some("Escape"))
+  expect(placeOf(44) == Some("Space"))
+  expect(placeOf(57) == Some("CapsLock"))
+  expect(placeOf(58) == Some("F1"))
+  expect(placeOf(69) == Some("F12"))
+  expect(placeOf(79) == Some("ArrowRight"))
+  expect(placeOf(80) == Some("ArrowLeft"))
+  expect(placeOf(81) == Some("ArrowDown"))
+  expect(placeOf(82) == Some("ArrowUp"))
+  expect(placeOf(88) == Some("NumpadEnter"))
+  expect(placeOf(89) == Some("Numpad1"))
+  expect(placeOf(98) == Some("Numpad0"))
+  expect(placeOf(224) == Some("ControlLeft"))
+  expect(placeOf(225) == Some("ShiftLeft"))
+  expect(placeOf(231) == Some("MetaRight"))
+  expect(placeOf(0) == None)
+  expect(placeOf(3) == None)
+  expect(placeOf(232) == None)
+  expect(placeOf(150) == None)
+}
+
+test "keys that say nothing are named" {
+  expect(nameOf("ShiftLeft") == "Shift")
+  expect(nameOf("MetaRight") == "Command")
+  expect(nameOf("CapsLock") == "CapsLock")
+}
+
+test "which keys are down" {
+  let! held = Held()
+  held.took!(KeyDown(Stroke("w", "KeyW")))
+  held.took!(KeyDown(Stroke("Shift", "ShiftLeft")))
+  held.took!(MovedBy(3.0, 4.0))
+  held.took!(MouseFreed)
+  expect(held.has("KeyW") && held.has("ShiftLeft") && !held.has("KeyA"))
+  // By its place: Shift changed what it says meanwhile.
+  held.took!(KeyUp(Stroke("W", "KeyW")))
+  expect(!held.has("KeyW") && held.has("ShiftLeft"))
+}

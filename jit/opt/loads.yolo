@@ -1,0 +1,93 @@
+// jit/opt/loads: a load of what was loaded before, with nothing in between that may have
+// written memory, is the value loaded before (M492), as LLVM's GVN finds it.
+//
+// emit reads a field each time the code names it: `self.layout.get(i)` and then
+// `self.layout.get(j)` load the array's address and its length twice, and a bounds check
+// is a block of its own. Here a load from an address already loaded from (the same value
+// or symbol, the same type) is the earlier value, until a store, a call or an atomic
+// add, which may write anything. A block with one predecessor starts with what that
+// predecessor had loaded at its end (the way on after a bounds check, an arm of a
+// match); a block where ways meet starts with nothing.
+import jit/ll/ir.{Ty, TVoid, TInt, TDouble, TPtr, TStruct, TArr, Val, VLocal, VSym, Inst, ILoad, IStore, ICall, IAtomicAdd, Block, Func}
+import jit/opt/cfg.{predecessors, reversePostorder, mapOperands}
+
+// Calls that write no memory the program reads.
+let pureCalls: Set<String> = setOf(["llvm.expect.i1", "llvm.sqrt.f64", "llvm.fabs.f64", "llvm.frameaddress.p0", "llvm.fptosi.sat.i64.f64", "floor", "ceil", "trunc", "round", "exp", "log", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "pow", "atan2", "fmod", "hypot"])
+
+pub func sharedLoads(f: Func) -> Func {
+  let preds = predecessors(f)
+  let n = f.blocks.size()
+  let! atEnd: Array<Map<String, Val>> = Array.filled(n, mapOf([]))
+  let! done = Array.filled(n, false)
+  let! replaced: Map<Int, Val> = mapOf([])
+  let! dropped: Set<Int> = setOf([])
+  for let b in reversePostorder(f) {
+    let mine = preds.get(b)
+    let! known: Map<String, Val> = if mine.size() == 1 && done.get(mine.get(0)) && mine.get(0) != b { atEnd.get(mine.get(0)) } else { mapOf([]) }
+    for let inst in f.blocks.get(b).insts {
+      match inst {
+        ILoad(let d, let ty, let p) => match keyOf(ty, p) {
+          Some(let key) => match known.find(key) {
+            Some(let v) => {
+              replaced.set!(d, v)
+              dropped.add!(d)
+            }
+            None => known.set!(key, VLocal(d))
+          }
+          None => {}
+        }
+        IStore(_, _) | IAtomicAdd(_, _, _, _) => { known = mapOf([]) }
+        ICall(_, _, VSym(let name), _, _, _) when pureCalls.contains(name) => {}
+        ICall(_, _, _, _, _, _) => { known = mapOf([]) }
+        _ => {}
+      }
+    }
+    atEnd.set!(b, known)
+    done.set!(b, true)
+  }
+  if dropped.size() == 0 { return f }
+  let blocks = f.blocks.map(b => Block(b.name, b.insts.filter(i => match i {
+    ILoad(let d, _, _) => !dropped.contains(d)
+    _ => true
+  }).map(i => mapOperands(i, v => resolved(replaced, v)))))
+  Func(...f, blocks: blocks)
+}
+
+// What identifies a load: its type and its address, when the address is a value or a
+// symbol (the address of a global).
+func keyOf(ty: Ty, p: Val) -> Option<String> {
+  match p {
+    VLocal(let n) => Some("${n}:${tyKey(ty)}")
+    VSym(let name) => Some("@${name}:${tyKey(ty)}")
+    _ => None
+  }
+}
+
+func tyKey(t: Ty) -> String {
+  match t {
+    TVoid => "v"
+    TInt(let bits) => "i${bits}"
+    TDouble => "d"
+    TPtr => "p"
+    TStruct(let fields, let packed) => "${if packed { "<" } else { "" }}{${fields.map(x => tyKey(x)).join(",")}}"
+    TArr(let n, let item) => "[${n}x${tyKey(item)}]"
+  }
+}
+
+func resolved(replaced: Map<Int, Val>, v: Val) -> Val {
+  let! now = v
+  let! steps = 0
+  while steps < 100 {
+    match now {
+      VLocal(let n) => match replaced.find(n) {
+        Some(let next) => {
+          now = next
+          steps += 1
+        }
+        None => return now
+      }
+      _ => return now
+    }
+  }
+  now
+}

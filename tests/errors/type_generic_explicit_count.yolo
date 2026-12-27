@@ -1,0 +1,5 @@
+func first<T>(a: T) -> T { a }
+
+pub func main() -> Unit {
+  print(first<Int, Int>(1))
+}

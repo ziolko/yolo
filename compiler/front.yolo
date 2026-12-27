@@ -1,0 +1,154 @@
+// Front end of the compiler: checking a program without generating code.
+// Used by the compiler commands (compiler/main.yolo) and the language server (lsp/).
+import std/fs
+import compiler/diagnostic.{Diagnostic}
+import compiler/resolve.{resolveAll, importsOf, Program}
+import compiler/types.{collectAll, builtin, Decls, Type, TyCon}
+import compiler/check.{checkAll, Notes}
+import compiler/form.{checkForm}
+import compiler/flow.{checkFlow}
+import compiler/fastrule.{checkFast}
+import compiler/kept.{derived}
+
+// Program after type checking: trees, names and notes (the type of every expression) per module.
+pub struct Typed {
+  pub program: Program
+  pub notes: Map<String, Notes>
+}
+
+// Program with types, without reporting errors: as much as could be determined. For tools
+// that answer questions about code also when there is an error nearby.
+pub func loose(sources: Map<String, String>, entry: String) -> Typed {
+  let program = resolveAll(derived(sources), entry).program
+  Typed(program, checkAll(program, collectAll(program).decls).notes)
+}
+
+// Result of the front end: all errors found and the program with types (as much as could be
+// determined; complete when diags is empty).
+pub struct Analysis {
+  pub typed: Typed
+  pub diags: Array<Diagnostic>
+}
+
+// Errors of a later phase without those that stand exactly at the place of an error
+// of an earlier one: that is the same mistake described a second time.
+func added(earlier: Array<Diagnostic>, later: Array<Diagnostic>) -> Array<Diagnostic> {
+  earlier.concat(later.filter(d => !earlier.any(e => e.file == d.file && e.line == d.line && e.column == d.column)))
+}
+
+// Order for a human: files in the order of their first error, within a file by
+// line; errors on the same line stay in the order they were found.
+func ordered(diags: Array<Diagnostic>) -> Array<Diagnostic> {
+  let! files: Array<String> = []
+  for let d in diags {
+    if !files.contains(d.file) { files.append!(d.file) }
+  }
+  files.flatMap(file => {
+    diags.filter(d => d.file == file).sortedBy(d => d.line)
+  })
+}
+
+// The whole front end. Phases do not stop at the first one that found an error (M103):
+// when the modules could be loaded, errors of names, declarations, types and form come out
+// in one pass. An unknown name has the error type in type checking, which reports nothing
+// more. On a loading or syntax error only those are reported
+// (missing declarations would cause an avalanche of name errors), and on a declaration error
+// type errors are not reported. Flow is checked when names and types are fine.
+// Types are always computed (M106): they serve tools also in a program with errors.
+pub func analyze(sources: Map<String, String>, entry: String) -> Analysis {
+  // Kept types get their methods (compiler/kept); a tool's sources come with them already.
+  let found = resolveAll(derived(sources), entry)
+  let program = found.program
+  let collected = collectAll(program)
+  let checked = checkAll(program, collected.decls)
+  let typed = Typed(program, checked.notes)
+  match {
+    when found.loaded => {
+      let types = match collected.diags.size() { 0 => checked.diags.concat(mainResult(program, collected.decls, entry)), _ => collected.diags }
+      let named = added(found.diags, types)
+      let flow = match named.size() { 0 => problems(checkFlow(program, checked.notes)).concat(checkFast(program, collected.decls, checked.notes)), _ => [] }
+      Analysis(typed, ordered(added(added(named, flow), checkForm(program))))
+    }
+    _ => Analysis(typed, ordered(found.diags))
+  }
+}
+
+// main returns Unit, Result<Unit, String> (Err: a message and exit code 1) or
+// Result<Unit, Int> (Err: that exit code) (M262). Any other result would be dropped
+// without a word; an Int would look like an exit code and not be one.
+func mainResult(program: Program, decls: Decls, entry: String) -> Array<Diagnostic> {
+  let allowed = [builtin("Unit"), unitResult(builtin("String")), unitResult(builtin("Int"))]
+  let! found: Array<Diagnostic> = []
+  for let source in program.sources.filter(one => one.path == entry) {
+    match decls.funcs.find("${entry}:main") {
+      Some(let sig) when !allowed.contains(sig.result) => {
+        found.append!(Diagnostic("E0366", "main returns Unit, Result<Unit, String> or Result<Unit, Int>", source.file, sig.pos.line, sig.pos.column))
+      }
+      _ => {}
+    }
+  }
+  found
+}
+
+func unitResult(error: Type) -> Type { TyCon("std/prelude:Result", [builtin("Unit"), error]) }
+
+func problems(result: Result<Unit, Array<Diagnostic>>) -> Array<Diagnostic> {
+  match result {
+    Ok(_) => []
+    Err(let diags) => diags
+  }
+}
+
+pub func check(sources: Map<String, String>, entry: String) -> Result<Program, Array<Diagnostic>> {
+  let found = analyze(sources, entry)
+  // Warnings (W codes) do not reject the program.
+  let errors = found.diags.filter(d => !d.code.startsWith("W"))
+  match errors.size() { 0 => Ok(found.typed.program), _ => Err(errors) }
+}
+
+// Module file: std/... modules lie in the library directory, the rest in the source directory.
+pub func fileOf(root: String, std: String, path: String) -> String {
+  let parts = path.split("/")
+  if parts.size() > 1 && parts.get(0) == "std" {
+    "${std}/${parts.slice(1, parts.size()).join("/")}.yolo"
+  } else {
+    "${root}/${path}.yolo"
+  }
+}
+
+async func fromDisk(file: String) -> Option<String> {
+  match await fs.read(file) {
+    Ok(let data) => utf8Decode(data)
+    Err(_) => None
+  }
+}
+
+// Sources of the entry module, the prelude and everything they import. A module whose
+// file cannot be read is absent from the result: resolve reports the error at the import.
+// open: file texts that take precedence over the disk (file -> text);
+// this is how an editor shows errors in text that is not saved yet.
+pub async func gather(root: String, std: String, entry: String, open: Map<String, String>) -> Map<String, String> {
+  let! sources: Map<String, String> = mapOf([])
+  let! seen: Set<String> = setOf([])
+  let! waiting = ["std/prelude", entry]
+  while waiting.size() > 0 {
+    let path = waiting.get(waiting.size() - 1)
+    waiting = waiting.slice(0, waiting.size() - 1)
+    if !seen.contains(path) {
+      seen.add!(path)
+      let file = fileOf(root, std, path)
+      let text = match open.find(file) {
+        Some(let shown) => Some(shown)
+        None => await fromDisk(file)
+      }
+      match text {
+        Some(let source) => {
+          sources.set!(path, source)
+          for let next in importsOf(source, "${path}.yolo") { waiting.append!(next) }
+        }
+        None => {}
+      }
+    }
+  }
+  sources
+}

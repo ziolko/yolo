@@ -1,0 +1,18 @@
+// Floats returned by a closure (called through a pointer) and kept in registers (M483: the
+// JIT stored such a result in the value's slot while the value lived in a d register).
+struct Node {
+  w: Float
+  name: String
+}
+
+pub func main() -> Unit {
+  let nodes = [Node(1.5, "a"), Node(2.25, "b"), Node(4.0, "c"), Node(8.5, "d")]
+  let scale = 2.0
+  let ws = nodes.map(n => n.w * scale)
+  let! total = 0.0
+  for let w in ws {
+    print("${w}")
+    total += w
+  }
+  print("${total} of ${ws.size()}")
+}

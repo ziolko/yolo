@@ -1,0 +1,7 @@
+func f() -> Unit {
+  self.n = 1
+}
+
+pub func main() -> Unit {
+  f()
+}

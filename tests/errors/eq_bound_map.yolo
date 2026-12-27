@@ -1,0 +1,7 @@
+func same<T: Eq>(a: T, b: T) -> Bool { a == b }
+
+pub func main() -> Unit {
+  let f: (Int) -> Int = n => n
+  let a = ["x": f]
+  print(same(a, a))
+}

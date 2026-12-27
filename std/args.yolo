@@ -1,0 +1,542 @@
+// Command-line arguments (M117): command description, parsing by GNU conventions,
+// help and error messages.
+//
+// Every option and argument is declared as a value (a handle), and the result is read
+// through that handle: the result type follows from the handle, and a typo in a name is
+// a compile error, not a runtime error.
+//
+//   let verbose = args.flag("verbose", short: Some('v'), help: "more messages")
+//   let count = args.option("count", short: Some('n'), help: "how many lines").parse(text => text.toInt())
+//   let pattern = args.positional("pattern", help: "what to search for")
+//   let files = args.rest("files", help: "where to search")
+//   let cli = args.command("search", [verbose, count, pattern, files], help: "Searches for a pattern in files.")
+//   let options = cli.parseOrExit(env.args())
+//   if options.flag(verbose) { ... }
+//   let limit = options.get(count) ?? 10
+//
+// Command-line syntax:
+// - `--name`, `--name=value`, `--name value`; `-v`, `-n 5`, `-n5`, `-abc`
+//   (several short flags at once); `--` ends options, and a lone `-` is an argument.
+// - Options may stand between arguments. Names have no abbreviations (`--verb` does not
+//   mean `--verbose`).
+// - The value after an option that requires one is always taken, also `-5`. A standalone
+//   `-5` is an unknown option; a negative number as an argument goes after `--`.
+// - An option given several times: get gives the last value, all gives all of them, count
+//   counts a flag (`-vvv`).
+// - `-h` and `--help` show help, `--version` shows the version if the command has one.
+// - Subcommands (`git commit -m`): command options go before the subcommand name,
+//   subcommand options after it. A command with subcommands requires one of them.
+import std/process
+
+// Kind of command item.
+pub enum ArgKind {
+  FlagArg
+  OptionArg
+  PositionalArg
+  RestArg
+}
+
+// Description of a command item, shared by all kinds.
+pub struct ArgSpec {
+  pub kind: ArgKind
+  pub name: String
+  pub short: Option<Char>
+  pub value: String                 // value name in help (`--count <N>`)
+  pub help: String
+}
+
+// Command item: flag, option, argument or rest of the arguments.
+pub trait Arg {
+  func spec() -> ArgSpec
+  // Whether the text converts to a value of the item.
+  func accepts(text: String) -> Bool
+}
+
+// Flag without a value: `--verbose`, `-v`.
+pub struct Flag {
+  pub info: ArgSpec
+}
+
+impl Arg for Flag {
+  func spec() -> ArgSpec { self.info }
+  func accepts(text: String) -> Bool { true }
+}
+
+// Option with a value of type T: `--count 5`, `-n5`.
+pub struct Opt<T> {
+  pub info: ArgSpec
+  pub convert: (String) -> Option<T>
+}
+
+impl<T> Opt<T> {
+  // The same option with its value converted by f; None from f is a bad value.
+  //   args.option("count").parse(text => text.toInt())      // Opt<Int>
+  pub func parse<U>(f: (String) -> Option<U>) -> Opt<U> { Opt<U>(self.info, f) }
+}
+
+impl<T> Arg for Opt<T> {
+  func spec() -> ArgSpec { self.info }
+  func accepts(text: String) -> Bool { self.convert(text) != None }
+}
+
+// Argument required at its position: `<pattern>`.
+pub struct Positional<T> {
+  pub info: ArgSpec
+  pub convert: (String) -> Option<T>
+}
+
+impl<T> Positional<T> {
+  pub func parse<U>(f: (String) -> Option<U>) -> Positional<U> { Positional<U>(self.info, f) }
+}
+
+impl<T> Arg for Positional<T> {
+  func spec() -> ArgSpec { self.info }
+  func accepts(text: String) -> Bool { self.convert(text) != None }
+}
+
+// All remaining arguments, possibly none: `[files...]`.
+pub struct Rest<T> {
+  pub info: ArgSpec
+  pub convert: (String) -> Option<T>
+}
+
+impl<T> Rest<T> {
+  pub func parse<U>(f: (String) -> Option<U>) -> Rest<U> { Rest<U>(self.info, f) }
+}
+
+impl<T> Arg for Rest<T> {
+  func spec() -> ArgSpec { self.info }
+  func accepts(text: String) -> Bool { self.convert(text) != None }
+}
+
+pub func flag(name: String, short: Option<Char> = None, help: String = "") -> Flag {
+  Flag(ArgSpec(FlagArg, name, short, "", help))
+}
+
+// value: value name in help; empty means the option name in upper case.
+pub func option(name: String, short: Option<Char> = None, value: String = "", help: String = "") -> Opt<String> {
+  Opt<String>(ArgSpec(OptionArg, name, short, match value { "" => name.upper(), _ => value }, help), Some)
+}
+
+pub func positional(name: String, help: String = "") -> Positional<String> {
+  Positional<String>(ArgSpec(PositionalArg, name, None, name, help), Some)
+}
+
+pub func rest(name: String, help: String = "") -> Rest<String> {
+  Rest<String>(ArgSpec(RestArg, name, None, name, help), Some)
+}
+
+// Command: name, description, items and subcommands.
+pub struct Command {
+  pub name: String
+  pub help: String
+  pub items: Array<Arg>
+  pub commands: Array<Command>
+  pub version: String               // empty: the command has no --version
+}
+
+// An error in the command description is a program bug, so it panics: two items
+// with the same name or letter, a name taken by help or version, an argument
+// after the rest of the arguments, arguments next to subcommands.
+pub func command(name: String, items: Array<Arg>, help: String = "", commands: Array<Command> = [], version: String = "") -> Command {
+  let! names: Set<String> = setOf(["help"])
+  let! shorts: Set<Char> = setOf(['h'])
+  if version != "" { names = names.add("version") }
+  let! restSeen = false
+  for let item in items {
+    let spec = item.spec()
+    if names.contains(spec.name) { panic("args: ${name}: name ${spec.name} used twice or reserved") }
+    names = names.add(spec.name)
+    match spec.short {
+      Some(let c) => {
+        if shorts.contains(c) { panic("args: ${name}: letter -${c} used twice or reserved") }
+        shorts = shorts.add(c)
+      }
+      None => {}
+    }
+    match spec.kind {
+      PositionalArg | RestArg => {
+        if restSeen { panic("args: ${name}: ${spec.name} comes after the rest of the arguments") }
+        if commands.size() > 0 { panic("args: ${name}: a command with subcommands has no arguments (${spec.name})") }
+      }
+      _ => {}
+    }
+    match spec.kind {
+      RestArg => { restSeen = true }
+      _ => {}
+    }
+  }
+  Command(name, help, items, commands, version)
+}
+
+// Parse result: options to run with or text to print.
+pub enum Parsed {
+  Ready(Options)
+  Help(String)
+  Version(String)
+}
+
+// Bad command line: error description and the command (with subcommands) it concerns.
+pub struct ArgsError {
+  pub message: String
+  pub path: String                  // e.g. "git commit"
+}
+
+impl ToString for ArgsError {
+  func toString() -> String { "${self.path}: ${self.message}" }
+}
+
+// Options and arguments the command was run with.
+pub struct Options {
+  pub path: String
+  pub declared: Set<String>
+  pub flags: Map<String, Int>
+  pub values: Map<String, Array<String>>
+  pub chosen: Array<Options>        // subcommand: zero or one
+}
+
+impl Options {
+  // Command name together with its parents, e.g. "git commit".
+  pub func name() -> String { self.path }
+
+  pub func flag(f: Flag) -> Bool { self.count(f) > 0 }
+
+  // How many times the flag was given (`-vvv` is 3).
+  pub func count(f: Flag) -> Int {
+    self.known(f.info)
+    self.flags.get(f.info.name, default: 0)
+  }
+
+  // Last value of the option; None if it was not given.
+  pub func get<T>(o: Opt<T>) -> Option<T> {
+    let all = self.all(o)
+    all.at(all.size() - 1)
+  }
+
+  // All values of the option, in the order given.
+  pub func all<T>(o: Opt<T>) -> Array<T> { self.converted(o.info, o.convert) }
+
+  pub func value<T>(p: Positional<T>) -> T {
+    match self.converted(p.info, p.convert).at(0) {
+      Some(let found) => found
+      None => panic("args: missing value ${p.info.name}")
+    }
+  }
+
+  pub func rest<T>(r: Rest<T>) -> Array<T> { self.converted(r.info, r.convert) }
+
+  // The chosen subcommand; None if the command has no subcommands.
+  //   match options.command() {
+  //     Some(sub) => match sub.name() { "git add" => ..., _ => ... }
+  //     None => ...
+  //   }
+  pub func command() -> Option<Options> { self.chosen.at(0) }
+
+  pub func converted<T>(spec: ArgSpec, convert: (String) -> Option<T>) -> Array<T> {
+    self.known(spec)
+    let! out: Array<T> = []
+    for let text in self.values.get(spec.name, default: []) {
+      match convert(text) {
+        Some(let found) => out.append!(found)
+        None => {}
+      }
+    }
+    out
+  }
+
+  pub func known(spec: ArgSpec) -> Unit {
+    if !self.declared.contains(spec.name) { panic("args: ${spec.name} does not belong to command ${self.path}") }
+  }
+}
+
+impl Command {
+  // Parses the program arguments (without its name, like env.args()).
+  pub func parse(argv: Array<String>) -> Result<Parsed, ArgsError> { self.parseAt(argv, self.name) }
+
+  // Like parse, but prints help and version and exits with code 0, and on error
+  // writes a message to standard error and exits with code 2.
+  pub func parseOrExit(argv: Array<String>) -> Options {
+    match self.parse(argv) {
+      Ok(Ready(let options)) => options
+      Ok(Help(let text)) => {
+        print(text)
+        process.exit(0)
+        panic("args: exit")
+      }
+      Ok(Version(let text)) => {
+        print(text)
+        process.exit(0)
+        panic("args: exit")
+      }
+      Err(let error) => {
+        printError("error: ${error.message}")
+        printError("help: ${error.path} --help")
+        process.exit(2)
+        panic("args: exit")
+      }
+    }
+  }
+
+  // Help text of the command; path is the name together with parent commands.
+  pub func helpText(path: String) -> String {
+    let! lines: Array<String> = []
+    if self.help != "" {
+      lines.append!(self.help)
+      lines.append!("")
+    }
+    let! usage = "usage: ${path}"
+    if self.items.any(item => isOption(item.spec())) { usage = "${usage} [options]" }
+    for let item in self.items {
+      let spec = item.spec()
+      match spec.kind {
+        PositionalArg => { usage = "${usage} <${spec.name}>" }
+        RestArg => { usage = "${usage} [${spec.name}...]" }
+        _ => {}
+      }
+    }
+    if self.commands.size() > 0 { usage = "${usage} <command>" }
+    lines.append!(usage)
+    let arguments = self.items.filter(item => !isOption(item.spec())).map(item => Row(shown(item.spec()), item.spec().help))
+    let! options = self.items.filter(item => isOption(item.spec())).map(item => Row(shown(item.spec()), item.spec().help))
+    options.append!(Row("-h, --help", "show this help"))
+    if self.version != "" { options.append!(Row("    --version", "show version")) }
+    let commands = self.commands.map(sub => Row(sub.name, sub.help.split("\n").at(0) ?? ""))
+    let! width = 0
+    for let row in arguments.concat(options).concat(commands) {
+      if row.left.chars().size() > width { width = row.left.chars().size() }
+    }
+    lines = section(lines, "arguments:", arguments, width)
+    lines = section(lines, "options:", options, width)
+    lines = section(lines, "commands:", commands, width)
+    lines.join("\n")
+  }
+
+  pub func parseAt(argv: Array<String>, path: String) -> Result<Parsed, ArgsError> {
+    let! scan = Scan(argv: argv, path: path)
+    while scan.done == None && scan.next < argv.size() {
+      let token = scan.step!()
+      match {
+        when scan.onlyArgs || token == "-" || !token.startsWith("-") => self.word(token, scan!)
+        when token == "--" => scan.endOptions!()
+        when token.stripPrefix("--") == Some(let long) => self.long(long, scan!)
+        _ => self.shorts(token.chars().slice(1, token.chars().size()), scan!)
+      }
+    }
+    match scan.done {
+      Some(let found) => found
+      None => self.finish(scan)
+    }
+  }
+
+  // An argument or, in a command with subcommands, a subcommand name: it parses the rest.
+  pub func word(token: String, scan!: Scan) -> Unit {
+    if scan.onlyArgs || self.commands.size() == 0 {
+      scan.keep!(token)
+    } else {
+      match self.commands.indexWhere(sub => sub.name == token) {
+        Some(let at) => {
+          let sub = self.commands.get(at)
+          let inner = sub.parseAt(scan.argv.slice(scan.next, scan.argv.size()), "${scan.path} ${sub.name}")
+          scan.stop!(match inner {
+            Ok(Ready(let chosen)) => Ok(Ready(Options(scan.path, self.declared(), scan.flags, scan.values, [chosen])))
+            let other => other
+          })
+        }
+        None => scan.fail!("unknown command ${token}")
+      }
+    }
+  }
+
+  // --name, --name=value, --name value.
+  pub func long(body: String, scan!: Scan) -> Unit {
+    let parts = body.split("=")
+    let name = parts.get(0)
+    let attached: Option<String> = if parts.size() > 1 { Some(parts.slice(1, parts.size()).join("=")) } else { None }
+    match self.longSpec(name), attached {
+      Some(let spec), Some(let text) => match spec.kind {
+        FlagArg => scan.fail!("--${name} does not take a value")
+        _ => scan.add!(spec.name, text)
+      }
+      Some(let spec), None => match spec.kind {
+        FlagArg => scan.raise!(spec.name)
+        _ => scan.take!(spec.name, "--${name}")
+      }
+      None, _ => match name {
+        "help" => scan.stop!(Ok(Help(self.helpText(scan.path))))
+        "version" when self.version != "" => scan.stop!(Ok(Version("${scan.path} ${self.version}")))
+        _ => scan.fail!("unknown option --${name}")
+      }
+    }
+  }
+
+  // -v, -abc, -n5, -n 5.
+  pub func shorts(letters: Array<Char>, scan!: Scan) -> Unit {
+    let! j = 0
+    while scan.done == None && j < letters.size() {
+      let c = letters.get(j)
+      j += 1
+      match self.shortSpec(c) {
+        Some(let spec) => match spec.kind {
+          FlagArg => scan.raise!(spec.name)
+          _ => {
+            let glued = String.fromChars(letters.slice(j, letters.size()))
+            j = letters.size()
+            if glued != "" { scan.add!(spec.name, glued) } else { scan.take!(spec.name, "-${c}") }
+          }
+        }
+        None => match c {
+          'h' => scan.stop!(Ok(Help(self.helpText(scan.path))))
+          _ => scan.fail!("unknown option -${c}")
+        }
+      }
+    }
+  }
+
+  // Arguments in order: required ones at their positions, the rest to Rest; then
+  // a check that the values convert.
+  pub func finish(scan: Scan) -> Result<Parsed, ArgsError> {
+    let! values = scan.values
+    let! problem: Option<String> = None
+    let! at = 0
+    if self.commands.size() > 0 { problem = Some("missing command (${self.commands.map(sub => sub.name).join(", ")})") }
+    for let item in self.items {
+      let spec = item.spec()
+      match spec.kind, scan.loose.at(at) {
+        PositionalArg, Some(let text) => {
+          values.set!(spec.name, [text])
+          at += 1
+        }
+        PositionalArg, None => if problem == None { problem = Some("missing argument <${spec.name}>") }
+        RestArg, _ => {
+          values.set!(spec.name, scan.loose.slice(at, scan.loose.size()))
+          at = scan.loose.size()
+        }
+        _, _ => {}
+      }
+    }
+    match scan.loose.at(at) {
+      Some(let extra) => if problem == None { problem = Some("unexpected argument ${extra}") }
+      None => {}
+    }
+    for let item in self.items {
+      let spec = item.spec()
+      for let text in values.get(spec.name, default: []) {
+        if problem == None && !item.accepts(text) { problem = Some("${shownName(spec)}: bad value \"${text}\"") }
+      }
+    }
+    match problem {
+      Some(let message) => Err(ArgsError(message, scan.path))
+      None => Ok(Ready(Options(scan.path, self.declared(), scan.flags, values, [])))
+    }
+  }
+
+  pub func declared() -> Set<String> { setOf(self.items.map(item => item.spec().name)) }
+
+  pub func longSpec(name: String) -> Option<ArgSpec> {
+    match self.items.indexWhere(item => isOption(item.spec()) && item.spec().name == name) {
+      Some(let at) => Some(self.items.get(at).spec())
+      None => None
+    }
+  }
+
+  pub func shortSpec(c: Char) -> Option<ArgSpec> {
+    match self.items.indexWhere(item => item.spec().short == Some(c)) {
+      Some(let at) => Some(self.items.get(at).spec())
+      None => None
+    }
+  }
+}
+
+// Parse state of one command. done: the result that ends parsing (error,
+// help, version or the subcommand's result).
+struct Scan {
+  argv: Array<String>
+  path: String
+  next: Int = 0
+  flags: Map<String, Int> = mapOf([])
+  values: Map<String, Array<String>> = mapOf([])
+  loose: Array<String> = []
+  onlyArgs: Bool = false
+  done: Option<Result<Parsed, ArgsError>> = None
+}
+
+impl Scan {
+  // Next argument.
+  func step!() -> String {
+    self.next += 1
+    self.argv.get(self.next - 1)
+  }
+
+  func endOptions!() -> Unit { self.onlyArgs = true }
+
+  func keep!(token: String) -> Unit { self.loose.append!(token) }
+
+  func stop!(result: Result<Parsed, ArgsError>) -> Unit { self.done = Some(result) }
+
+  func fail!(message: String) -> Unit { self.stop!(Err(ArgsError(message, self.path))) }
+
+  func raise!(name: String) -> Unit { self.flags.set!(name, self.flags.get(name, default: 0) + 1) }
+
+  func add!(name: String, text: String) -> Unit { self.values.set!(name, self.values.get(name, default: []).append(text)) }
+
+  // Option value from the next argument, whatever it is.
+  func take!(name: String, shown: String) -> Unit {
+    match self.argv.at(self.next) {
+      Some(let text) => {
+        self.next += 1
+        self.add!(name, text)
+      }
+      None => self.fail!("${shown} requires a value")
+    }
+  }
+}
+
+struct Row {
+  left: String
+  right: String
+}
+
+func isOption(spec: ArgSpec) -> Bool {
+  match spec.kind {
+    FlagArg | OptionArg => true
+    _ => false
+  }
+}
+
+// Item as shown in help: `-n, --count <N>`, `<pattern>`.
+func shown(spec: ArgSpec) -> String {
+  let prefix = match spec.short {
+    Some(let c) => "-${c}, "
+    None => "    "
+  }
+  match spec.kind {
+    FlagArg => "${prefix}--${spec.name}"
+    OptionArg => "${prefix}--${spec.name} <${spec.value}>"
+    PositionalArg => "<${spec.name}>"
+    RestArg => "[${spec.name}...]"
+  }
+}
+
+// Item in an error message: `--count`, `<pattern>`.
+func shownName(spec: ArgSpec) -> String {
+  match spec.kind {
+    FlagArg | OptionArg => "--${spec.name}"
+    PositionalArg => "<${spec.name}>"
+    RestArg => "[${spec.name}...]"
+  }
+}
+
+func section(lines: Array<String>, title: String, rows: Array<Row>, width: Int) -> Array<String> {
+  match rows.size() {
+    0 => lines
+    _ => {
+      let! out = lines.append("").append(title)
+      for let row in rows {
+        let! left = row.left
+        while left.chars().size() < width { left = "${left} " }
+        out.append!(match row.right { "" => "  ${row.left}", _ => "  ${left}  ${row.right}" })
+      }
+      out
+    }
+  }
+}

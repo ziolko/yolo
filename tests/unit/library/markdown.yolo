@@ -1,0 +1,41 @@
+// std/markdown (M468): blocks and inline pieces of chat-style Markdown.
+import std/markdown.{parse, inlines, plainText, Heading, Paragraph, CodeBlock, Quote, BulletList, NumberedList, Rule, Table, Plain, Strong, Emphasis, Strike, CodeSpan, Link, LineBreak}
+import std/test.{expect}
+
+test "headings, paragraphs and a rule" {
+  let blocks = parse("# Title\n\nFirst line\nsame paragraph.\n\n---\n## Two ##")
+  expect(blocks == [Heading(1, [Plain("Title")]), Paragraph([Plain("First line same paragraph.")]), Rule, Heading(2, [Plain("Two")])])
+}
+
+test "inline marks" {
+  expect(inlines("a **b** *c* `d` ~~e~~") == [Plain("a "), Strong([Plain("b")]), Plain(" "), Emphasis([Plain("c")]), Plain(" "), CodeSpan("d"), Plain(" "), Strike([Plain("e")])])
+  expect(inlines("snake_case_name and _it_") == [Plain("snake_case_name and "), Emphasis([Plain("it")])])
+  expect(inlines("see [the docs](https://x.org) or <https://y.org>") == [Plain("see "), Link([Plain("the docs")], "https://x.org"), Plain(" or "), Link([Plain("https://y.org")], "https://y.org")])
+  expect(inlines("2 * 3 * 4") == [Plain("2 * 3 * 4")])
+  expect(inlines("\\*not\\*") == [Plain("*not*")])
+  expect(inlines("`a ** b`") == [CodeSpan("a ** b")])
+}
+
+test "code blocks" {
+  expect(parse("```rust\nfn main() {}\n\n  x\n```\nafter") == [CodeBlock("rust", "fn main() {}\n\n  x"), Paragraph([Plain("after")])])
+  expect(parse("text\n\n    indented\n    code") == [Paragraph([Plain("text")]), CodeBlock("", "indented\ncode")])
+}
+
+test "lists, nested and numbered" {
+  let blocks = parse("- one\n- two\n  - inner\n- three\n\n3. a\n4. b")
+  expect(blocks == [
+    BulletList([[Paragraph([Plain("one")])], [Paragraph([Plain("two")]), BulletList([[Paragraph([Plain("inner")])]])], [Paragraph([Plain("three")])]]),
+    NumberedList(3, [[Paragraph([Plain("a")])], [Paragraph([Plain("b")])]])
+  ])
+}
+
+test "quotes and tables" {
+  expect(parse("> quoted **text**\n> more") == [Quote([Paragraph([Plain("quoted "), Strong([Plain("text")]), Plain(" more")])])])
+  let table = parse("| a | b |\n|---|---|\n| 1 | `2` |")
+  expect(table == [Table([[Plain("a")], [Plain("b")]], [[[Plain("1")], [CodeSpan("2")]]])])
+}
+
+test "hard breaks and plain text" {
+  expect(inlines("a\u{2028}b") == [Plain("a"), LineBreak, Plain("b")])
+  expect(plainText(inlines("**a** [b](c) `d`")) == "a b d")
+}

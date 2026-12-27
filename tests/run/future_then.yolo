@@ -1,0 +1,75 @@
+// Future.then (M105, M114): a new future with the result transformed by a function, without
+// waiting at the call site. The function can be plain or wait; the result is always
+// one future.
+import std/task.{first}
+import std/time.{sleep}
+
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+struct Store {
+  items: Array<String> = []
+}
+
+impl Store {
+  func add!(item: String) -> Int {
+    self.items.append!(item)
+    self.items.size()
+  }
+  func last() -> Option<String> { self.items.at(self.items.size() - 1) }
+  func boom() -> Int { panic("failure in actor") }
+}
+
+enum Event {
+  Count(Int)
+  Name(Option<String>)
+  Late
+}
+
+async func after(ms: Int) -> Unit { await sleep(ms) }
+
+pub async func main() -> Unit {
+  let store = spawn Store()
+  // The result type can differ from the future's type.
+  let size: Future<String> = store->add!("a").then(n => "size ${n}")
+  print(await size)
+  // then calls compose.
+  let doubled = store->add!("b").then(n => n * 10).then(n => n + 1)
+  print(await doubled)
+  // A future that already has a result also accepts then; the original stays available to await.
+  let done = store->add!("c")
+  let n = await done
+  print(await done.then(k => k + n))
+  print(await done)
+  // Futures of different types as one type for first; an enum variant as a function.
+  let count: Future<Event> = store->add!("d").then(Count)
+  let late: Future<Event> = after(200).then(unit => Late)
+  match await first([late, count]) {
+    Count(let k) => print("first: count ${k}")
+    Name(_) => print("first: name")
+    Late => print("first: time")
+  }
+  let name: Future<Event> = store->last().then(found => Name(found))
+  match await name {
+    Name(Some(let text)) => print("name ${text}")
+    _ => print("?")
+  }
+  // A failure of the source or the function passes to the new future. A failed message
+  // fails its actor (M323), so the failing source has one of its own.
+  let doomed = spawn Store()
+  let broken = doomed->boom().then(k => k + 1)
+  print(isFailure(await broken.recover()))
+  let thrown = store->add!("e").then(k => k / (k - k))
+  print(isFailure(await thrown.recover()))
+  print(await store->add!("f"))
+  // A function returning a future: the result is flattened, Future<Int>.
+  let chained: Future<Int> = store->add!("g").then(k => store->add!("h${k}"))
+  print(await chained)
+  let waited: Future<String> = store->add!("i").then(async k => "after ${await store->add!("j")}, ${k}")
+  print(await waited)
+}

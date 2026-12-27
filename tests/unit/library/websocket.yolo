@@ -1,0 +1,167 @@
+// std/websocket: a client against a small server in the same program that answers
+// the handshake, echoes messages (one in two parts, to put together), pings, and
+// closes when told "bye".
+import std/net.{listen}
+import std/net/stream.{Connection, Handler}
+import std/sha.{digest, Sha1}
+import std/test.{expect}
+import std/websocket.{open, Event, Socket, Text, Binary, Received, Closed, Unreachable, Refused, BadAddress}
+
+struct Server { buffer: Bytes = Bytes.empty() }
+
+func base64(data: Bytes) -> String {
+  let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".chars()
+  let! out: Array<Char> = []
+  let! i = 0
+  while i < data.size() {
+    let left = data.size() - i
+    let n = (data.get(i).toInt() << 16) | ((if left > 1 { data.get(i + 1).toInt() } else { 0 }) << 8) | (if left > 2 { data.get(i + 2).toInt() } else { 0 })
+    out.append!(letters.get((n >> 18) & 63))
+    out.append!(letters.get((n >> 12) & 63))
+    out.append!(if left > 1 { letters.get((n >> 6) & 63) } else { '=' })
+    out.append!(if left > 2 { letters.get(n & 63) } else { '=' })
+    i += 3
+  }
+  String.fromChars(out)
+}
+
+// A frame from the server: not masked.
+func frame(opcode: Int, final: Bool, payload: Bytes) -> Bytes {
+  let head = [(if final { 128 } else { 0 }) | opcode]
+  let length = if payload.size() < 126 { [payload.size()] } else { [126, payload.size() >> 8, payload.size() & 255] }
+  Bytes.concat([Bytes.fromArray(head.concat(length).map(b => b.toByte())), payload])
+}
+
+// One frame from the client: its opcode and unmasked payload, and the bytes it used.
+struct Got {
+  opcode: Int
+  payload: Bytes
+  used: Int
+}
+
+func clientFrame(data: Bytes) -> Option<Got> {
+  match {
+    when data.size() < 2 => None
+    _ => {
+      let short = data.get(1).toInt() & 127
+      let start = if short == 126 { 4 } else { 2 }
+      let length = if short == 126 { data.get(2).toInt() * 256 + data.get(3).toInt() } else { short }
+      match {
+        when data.size() < start + 4 + length => None
+        _ => {
+          let mask = data.slice(start, start + 4)
+          let! plain: Array<Byte> = []
+          for let i in 0..length { plain.append!((data.get(start + 4 + i).toInt() ^ mask.get(i & 3).toInt()).toByte()) }
+          Some(Got(data.get(0).toInt() & 15, Bytes.fromArray(plain), start + 4 + length))
+        }
+      }
+    }
+  }
+}
+
+impl Server {
+  async func next!(connection: Connection) -> Option<Got> {
+    let! got: Option<Got> = clientFrame(self.buffer)
+    let! open = true
+    while got == None && open {
+      let more = await connection.read(65536)
+      open = more.size() > 0
+      self.buffer = Bytes.concat([self.buffer, more])
+      got = clientFrame(self.buffer)
+    }
+    match got {
+      Some(let one) => { self.buffer = self.buffer.slice(one.used, self.buffer.size()) }
+      None => {}
+    }
+    got
+  }
+}
+
+impl Handler for Server {
+  async func handle!(connection: Connection) -> Unit {
+    let request = utf8Decode(await connection.read(65536)) ?? ""
+    let key = request.split("\r\n").filter(line => line.lower().startsWith("sec-websocket-key:")).map(line => (line.splitOnce(":").map(split => split.after) ?? "").trim()).at(0) ?? ""
+    let asked = request.contains("Sec-WebSocket-Protocol: chat, superchat")
+    let accept = base64(digest(Sha1, "${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".utf8()))
+    let protocol = if asked { "Sec-WebSocket-Protocol: superchat\r\n" } else { "" }
+    let sent = await connection.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${protocol}\r\n".utf8())
+    let! open = true
+    while open {
+      match await self.next!(connection) {
+        None => { open = false }
+        Some(let got) when got.opcode == 8 => {
+          let echoed = await connection.write(frame(8, true, got.payload))
+          open = false
+        }
+        Some(let got) when got.opcode == 1 && (utf8Decode(got.payload) ?? "") == "bye" => {
+          let closing = await connection.write(frame(8, true, Bytes.concat([Bytes.fromArray([3, 232].map(b => b.toByte())), "done".utf8()])))
+        }
+        Some(let got) when got.opcode == 1 && (utf8Decode(got.payload) ?? "") == "parts" => {
+          // A ping between the parts of a message.
+          let a = await connection.write(frame(1, false, "zażółć ".utf8()))
+          let b = await connection.write(frame(9, true, "p".utf8()))
+          let c = await connection.write(frame(0, true, "gęślą".utf8()))
+        }
+        Some(let got) when got.opcode == 10 => { let said = await connection.write(frame(1, true, "pong ${utf8Decode(got.payload) ?? ""}".utf8())) }
+        Some(let got) => { let echo = await connection.write(frame(got.opcode, true, got.payload)) }
+      }
+    }
+    connection.close()
+  }
+}
+
+func address(port: Int) -> String { "ws://127.0.0.1:${port}/chat?room=1" }
+
+test "messages pings and a close from the server" {
+  let server = listen("127.0.0.1", 0, () => spawn Server())?
+  let! socket: Socket = (await open(address(server.port()), ["chat", "superchat"], [Entry("Origin", "http://example.com")]))?
+  expect(socket.protocol == "superchat")
+  let a = await socket.send(Text("héllo"))
+  expect(await socket.next!() == Received(Text("héllo")))
+  // A message past 125 bytes takes a longer length.
+  let! bytes: Array<Byte> = []
+  for let i in 0..300 { bytes.append!((i & 255).toByte()) }
+  let long = await socket.send(Binary(Bytes.fromArray(bytes)))
+  expect(await socket.next!() == Received(Binary(Bytes.fromArray(bytes))))
+  // A message in two parts with a ping between them.
+  let p = await socket.send(Text("parts"))
+  expect(await socket.next!() == Received(Text("zażółć gęślą")))
+  expect(await socket.next!() == Received(Text("pong p")))
+  let bye = await socket.send(Text("bye"))
+  expect(await socket.next!() == Closed(1000, "done", true))
+  expect(!(await socket.send(Text("after"))))
+  expect(await socket.next!() == Closed(1006, "", false))
+  server.close()
+}
+
+test "the client closes" {
+  let server = listen("127.0.0.1", 0, () => spawn Server())?
+  let! socket: Socket = (await open(address(server.port()), [], []))?
+  expect(socket.protocol == "")
+  await socket.close(4000, "enough")
+  expect(await socket.next!() == Closed(4000, "enough", true))
+  server.close()
+}
+
+test "bad addresses" {
+  let server = listen("127.0.0.1", 0, () => spawn Server())?
+  match await open("ftp://127.0.0.1/", [], []) {
+    Err(let problem) => expect(problem.kind == BadAddress)
+    Ok(_) => expect(false)
+  }
+  match await open("ws://127.0.0.1:${server.port()}/#top", [], []) {
+    Err(let problem) => expect(problem.kind == BadAddress)
+    Ok(_) => expect(false)
+  }
+  server.close()
+}
+
+test "a closed server is unreachable" {
+  let server = listen("127.0.0.1", 0, () => spawn Server())?
+  let port = server.port()
+  server.close()
+  match await open(address(port), [], []) {
+    Err(let problem) => expect(problem.kind == Unreachable)
+    Ok(_) => expect(false)
+  }
+}

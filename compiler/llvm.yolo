@@ -1,0 +1,375 @@
+// LLVM IR output that does not depend on the function under construction: types, constants, operation names,
+// declarations of runtime functions and reference counting inserted into program code.
+import compiler/ir.{Node, Const64, Const32, ConstF, ValType, I32, I64, F64, Ref, Flat, Addr, TypeDef, TStruct, TPacked, TFunc, TProc, TMulti, Binary, Eq32, Ne32, Lt32, LtU32, Gt32, Le32, Ge32, GeU32, Eq64, Ne64, Lt64, LtU64, Gt64, GtU64, Le64, Ge64, GeU64, EqF, LtF, GtF, LeF, GeF, Add32, Sub32, Mul32, And32, Or32, Shl32, ShrU32, Add64, Sub64, Mul64, Div64, Rem64, And64, Or64, Xor64, Shl64, Shr64, ShrU64, AddF, SubF, MulF, DivF, RemF, CallF2, SameRef}
+import compiler/layout.{anyRef}
+
+// LLVM type of a value. A value in place is a struct written directly (without a name),
+// so the function text does not depend on the type number.
+pub func ty(types: Array<TypeDef>, t: ValType) -> String {
+  match t {
+    I64 => "i64"
+    F64 => "double"
+    Flat(let index) => match types.get(index) {
+      TStruct(_, let fields) => "{ ${fields.map(f => ty(types, f)).join(", ")} }"
+      TPacked(_, _) => "i64"
+      _ => "i32"
+    }
+    Ref(_) | Addr(_) => "ptr"
+    _ => "i32"
+  }
+}
+
+// Zero of the given type as LLVM text.
+// The text of a number constant (M338).
+pub func valueText(n: Node) -> String {
+  match n {
+    Const64(let v) | Const32(let v) => "${v}"
+    ConstF(let bits) => doubleBits(bits)
+    _ => panic("llvm: not a number constant")
+  }
+}
+
+pub func zeroText(t: ValType) -> String {
+  match t {
+    F64 => "0.0"
+    Flat(_) => "zeroinitializer"
+    Ref(_) | Addr(_) => "null"
+    _ => "0"
+  }
+}
+
+// The stack of each program thread takes 512 MB at an address divisible by 512 MB,
+// and at its very start lies the thread state: heads of the free block lists, one
+// per size (every 8 bytes up to 512, then powers of two), each the address of the first block. The program finds
+// it by zeroing the low bits of the frame address; that is cheaper than a thread variable on every
+// allocation. %list is the list of blocks of the given size.
+pub let stackSpan: Int = 536870912
+// Below this distance from the start of the area the stack ends (thread state and reserve
+// for reporting a failure).
+pub let stackFloor: Int = 1052672
+// From this offset in the thread state lie the thread-local global variables, 8 bytes each.
+pub let threadGlobalsAt: Int = 1024
+
+pub func listLines(block: Int) -> Array<String> {
+  [
+    "  %fa = call ptr @llvm.frameaddress.p0(i32 0)",
+    "  %fi = ptrtoint ptr %fa to i64",
+    "  %ti = and i64 %fi, ${0 - stackSpan}",
+    "  %tb = inttoptr i64 %ti to ptr",
+    "  %list = getelementptr ptr, ptr %tb, i64 ${listOf(block)}"
+  ]
+}
+
+// Number of the free block list of this size.
+pub func listOf(block: Int) -> Int {
+  let! log = 0
+  for let k in 0..32 {
+    if block > (1 << k) { log = k + 1 }
+  }
+  if block > 512 { log + 65 } else { block / 8 }
+}
+
+pub struct Sig {
+  params: Array<ValType>
+  results: Array<ValType>
+}
+
+pub func sigOf(def: TypeDef) -> Sig {
+  match def {
+    TFunc(let params, let result) => Sig(params, [result])
+    TProc(let params) => Sig(params, [])
+    TMulti(let params, let results) => Sig(params, results)
+    _ => Sig([], [])
+  }
+}
+
+pub func retType(types: Array<TypeDef>, results: Array<ValType>) -> String {
+  match results.size() {
+    0 => "void"
+    1 => ty(types, results.get(0))
+    _ => "{ ${results.map(t => ty(types, t)).join(", ")} }"
+  }
+}
+
+pub let hexDigits: Array<String> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+// A double constant in LLVM notation: 16 hexadecimal digits of the IEEE 754 bits.
+pub func doubleBits(bits: Int) -> String {
+  let! out = ["0x"]
+  for let k in 0..16 { out.append!(hexDigits.get((bits >> (60 - 4 * k)) & 15)) }
+  out.join("")
+}
+
+// Bytes as an LLVM string: each byte written in hexadecimal.
+pub func dataText(data: Bytes) -> String {
+  let! out: Array<String> = []
+  for let b in data {
+    let n = b.toInt()
+    out.append!("\\${hexDigits.get(n >> 4)}${hexDigits.get(n & 15)}")
+  }
+  out.join("")
+}
+
+// Kind of numbers an operation works on.
+pub func sideOf(op: Binary) -> ValType {
+  match op {
+    Eq32 | Ne32 | Lt32 | LtU32 | Gt32 | Le32 | Ge32 | GeU32 | Add32 | Sub32 | Mul32 | And32 | Or32 | Shl32 | ShrU32 => I32
+    SameRef => anyRef
+    EqF | LtF | GtF | LeF | GeF | AddF | SubF | MulF | DivF | RemF | CallF2(_) => F64
+    _ => I64
+  }
+}
+
+// Comparison in LLVM; empty string when the operation is not a comparison.
+pub func testOf(op: Binary) -> String {
+  match op {
+    Eq32 | Eq64 | SameRef => "icmp eq"
+    Ne32 | Ne64 => "icmp ne"
+    Lt32 | Lt64 => "icmp slt"
+    LtU32 | LtU64 => "icmp ult"
+    Gt32 | Gt64 => "icmp sgt"
+    GtU64 => "icmp ugt"
+    Le32 | Le64 => "icmp sle"
+    Ge32 | Ge64 => "icmp sge"
+    GeU32 | GeU64 => "icmp uge"
+    EqF => "fcmp oeq"
+    LtF => "fcmp olt"
+    GtF => "fcmp ogt"
+    LeF => "fcmp ole"
+    GeF => "fcmp oge"
+    _ => ""
+  }
+}
+
+// Operation in LLVM for those that are not comparisons.
+pub func calcOf(op: Binary) -> String {
+  match op {
+    Add32 | Add64 => "add"
+    Sub32 | Sub64 => "sub"
+    Mul32 | Mul64 => "mul"
+    Div64 => "sdiv"
+    Rem64 => "srem"
+    And32 | And64 => "and"
+    Or32 | Or64 => "or"
+    Xor64 => "xor"
+    Shl32 | Shl64 => "shl"
+    Shr64 => "ashr"
+    ShrU32 | ShrU64 => "lshr"
+    AddF => "fadd"
+    SubF => "fsub"
+    MulF => "fmul"
+    DivF => "fdiv"
+    RemF => "frem"
+    _ => panic("output: a comparison is not an operation")
+  }
+}
+
+// Count up and down: inserted in place of every call (M246). Three kinds of count:
+// - bit 30 (exactly 2^30): immortal, not counted (constants, module values);
+// - bit 29 (2^29 + holders): shared by threads, changed atomically; the release goes to
+//   lang_drop, which takes one off and frees on the last;
+// - otherwise the holders, changed only by the thread the object belongs to. A receiver
+//   of a message may read it (M65), hence "atomic unordered": the same machine code,
+//   and a concurrent read gives the old or the new value.
+// Each test is one tbnz on ARM64, and subs gives the zero test: counted objects run
+// the same six instructions as before, immortal ones one fewer (M245, variant 11).
+// The plain variants (rt_keep_plain, ...) are for references of a type that never holds an
+// object shared by threads (Common.plain): without the bit 29 test. The checking build tests
+// it anyway and stops the program when it is set: the type analysis was wrong.
+pub func counters(check: Bool) -> String {
+  let full = [
+    "define internal void @rt_keep(ptr %x) alwaysinline {",
+    "  %none = icmp eq ptr %x, null",
+    "  br i1 %none, label %done, label %some",
+    "some:",
+    "  %n = load atomic i32, ptr %x unordered, align 4",
+    "  %ib = and i32 %n, 1073741824",
+    "  %immortal = icmp ne i32 %ib, 0",
+    "  br i1 %immortal, label %done, label %mortal",
+    "mortal:",
+    "  %sb = and i32 %n, 536870912",
+    "  %shared0 = icmp ne i32 %sb, 0",
+    "  %shared = call i1 @llvm.expect.i1(i1 %shared0, i1 false)",
+    "  br i1 %shared, label %atomic, label %counted",
+    "atomic:",
+    "  %old = atomicrmw add ptr %x, i32 1 monotonic, align 4",
+    "  br label %done",
+    "counted:",
+    "  %m = add i32 %n, 1",
+    "  store atomic i32 %m, ptr %x unordered, align 4",
+    "  br label %done",
+    "done:",
+    "  ret void",
+    "}",
+    "define internal void @rt_free(ptr %x) alwaysinline {",
+    "  %none = icmp eq ptr %x, null",
+    "  br i1 %none, label %done, label %some",
+    "some:",
+    "  %n = load atomic i32, ptr %x unordered, align 4",
+    "  %ib = and i32 %n, 1073741824",
+    "  %immortal = icmp ne i32 %ib, 0",
+    "  br i1 %immortal, label %done, label %mortal",
+    "mortal:",
+    "  %sb = and i32 %n, 536870912",
+    "  %shared0 = icmp ne i32 %sb, 0",
+    "  %shared = call i1 @llvm.expect.i1(i1 %shared0, i1 false)",
+    "  br i1 %shared, label %gone, label %counted",
+    "counted:",
+    "  %m = sub i32 %n, 1",
+    "  store atomic i32 %m, ptr %x unordered, align 4",
+    "  %last = icmp eq i32 %m, 0",
+    "  br i1 %last, label %gone, label %done",
+    "gone:",
+    "  call void @lang_drop(ptr %x)",
+    "  br label %done",
+    "done:",
+    "  ret void",
+    "}",
+    // rt_free_held: as rt_free; when one holder is left a level-2 flag is cleared (M137).
+    "define internal void @rt_free_held(ptr %x) alwaysinline {",
+    "  %none = icmp eq ptr %x, null",
+    "  br i1 %none, label %done, label %some",
+    "some:",
+    "  %n = load atomic i32, ptr %x unordered, align 4",
+    "  %ib = and i32 %n, 1073741824",
+    "  %immortal = icmp ne i32 %ib, 0",
+    "  br i1 %immortal, label %done, label %mortal",
+    "mortal:",
+    "  %sb = and i32 %n, 536870912",
+    "  %shared0 = icmp ne i32 %sb, 0",
+    "  %shared = call i1 @llvm.expect.i1(i1 %shared0, i1 false)",
+    "  br i1 %shared, label %gone, label %counted",
+    "counted:",
+    "  %m = sub i32 %n, 1",
+    "  store atomic i32 %m, ptr %x unordered, align 4",
+    "  %one = icmp eq i32 %m, 1",
+    "  br i1 %one, label %lone, label %more",
+    "lone:",
+    "  %tp = getelementptr i8, ptr %x, i64 4",
+    "  %t = load i32, ptr %tp",
+    "  %ap = getelementptr i32, ptr @lang_flag_at, i32 %t",
+    "  %at = load i32, ptr %ap",
+    "  %has = icmp sgt i32 %at, 0",
+    "  br i1 %has, label %flagged, label %vector",
+    "flagged:",
+    "  %fp = getelementptr i8, ptr %x, i32 %at",
+    "  %f = load atomic i32, ptr %fp unordered, align 4",
+    "  %two = icmp eq i32 %f, 2",
+    "  br i1 %two, label %clear, label %done",
+    "clear:",
+    "  store atomic i32 0, ptr %fp unordered, align 4",
+    "  br label %done",
+    // A Vector's flag (offset -12, M336) is the top two bits of the word at byte 12.
+    "vector:",
+    "  %isv = icmp slt i32 %at, 0",
+    "  br i1 %isv, label %vflagged, label %done",
+    "vflagged:",
+    "  %vat = sub i32 0, %at",
+    "  %vp = getelementptr i8, ptr %x, i32 %vat",
+    "  %vw = load atomic i32, ptr %vp unordered, align 4",
+    "  %vl = lshr i32 %vw, 30",
+    "  %vtwo = icmp eq i32 %vl, 2",
+    "  br i1 %vtwo, label %vclear, label %done",
+    "vclear:",
+    "  %vs = and i32 %vw, 1073741823",
+    "  store atomic i32 %vs, ptr %vp unordered, align 4",
+    "  br label %done",
+    "more:",
+    "  %last = icmp eq i32 %m, 0",
+    "  br i1 %last, label %gone, label %done",
+    "gone:",
+    "  call void @lang_drop(ptr %x)",
+    "  br label %done",
+    "done:",
+    "  ret void",
+    "}"
+  ]
+  let! plain: Array<String> = []
+  for let line in full {
+    match {
+      when line.startsWith("define internal void @rt_") => {
+        plain.append!(line.replace("(ptr %x)", "_plain(ptr %x)"))
+      }
+      when line.startsWith("  br i1 %shared, label %") => {
+        if check {
+          plain.append!(line.replace("label %atomic,", "label %wrong,").replace("label %gone,", "label %wrong,"))
+          plain.append!("wrong:")
+          plain.append!("  call void @llvm.trap()")
+          plain.append!("  unreachable")
+        } else {
+          plain.append!("  br label %counted")
+        }
+      }
+      when !check && (line.startsWith("  %sb = ") || line.startsWith("  %shared0 = ") || line.startsWith("  %shared = ")) => {}
+      _ => { plain.append!(line) }
+    }
+  }
+  full.concat(plain).join("\n")
+}
+
+pub let declarations: String = `
+  declare void @llvm.trap()
+  declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+  declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+  declare double @llvm.sqrt.f64(double)
+  declare double @floor(double)
+  declare double @ceil(double)
+  declare double @trunc(double)
+  declare double @round(double)
+  declare double @exp(double)
+  declare double @log(double)
+  declare double @log10(double)
+  declare double @log2(double)
+  declare double @sin(double)
+  declare double @cos(double)
+  declare double @tan(double)
+  declare double @asin(double)
+  declare double @acos(double)
+  declare double @atan(double)
+  declare double @sinh(double)
+  declare double @cosh(double)
+  declare double @tanh(double)
+  declare double @asinh(double)
+  declare double @acosh(double)
+  declare double @atanh(double)
+  declare double @pow(double, double)
+  declare double @atan2(double, double)
+  declare double @fmod(double, double)
+  declare double @hypot(double, double)
+  declare i64 @llvm.fptosi.sat.i64.f64(double)
+  declare i32 @__gxx_personality_v0(...)
+  declare ptr @__cxa_begin_catch(ptr)
+  declare void @__cxa_end_catch()
+  declare void @lang_throw()
+  declare void @lang_overflow()
+  declare ptr @llvm.frameaddress.p0(i32)
+  declare ptr @lang_fresh(i32)
+  declare void @lang_dealloc(ptr, i64)
+  declare void @lang_drop(ptr)
+  declare i1 @llvm.expect.i1(i1, i1)
+  declare void @lang_cell_drop(ptr)
+  declare void @host_counted(ptr, ptr)
+  declare ptr @lang_array(i32, i32, i32)
+  declare void @lang_copy(ptr, i32, ptr, i32, i32, i32)
+  declare i32 @lang_same_bytes(ptr, ptr)
+  declare i64 @lang_hash_bytes(ptr)
+  declare void @lang_copy_refs(ptr, i32, ptr, i32, i32, i32)
+  declare void @lang_move_refs(ptr, i32, ptr, i32, i32, i32)
+  ; Recursion has to stay recursion: turned into a loop it will never overflow the stack.
+  attributes #0 = { "disable-tail-calls"="true" }
+  attributes #1 = { "disable-tail-calls"="true" noinline }
+  attributes #2 = { "disable-tail-calls"="true" alwaysinline }
+  attributes #3 = { "disable-tail-calls"="true" noinline cold }
+  !0 = !{!"branch_weights", i32 1, i32 1000000}
+  ; What memory an access is to (M343), for LLVM's alias analysis: an array's elements,
+  ; an array's header words (its length, a Vector's size and flag), and a struct's fields
+  ; (its shared flag among them) are never the same memory. Accesses without a tag may
+  ; be to any of them.
+  !1 = !{!"lang"}
+  !2 = !{!"items", !1, i64 0}
+  !3 = !{!"head", !1, i64 0}
+  !4 = !{!"fields", !1, i64 0}
+  !5 = !{!2, !2, i64 0}
+  !6 = !{!3, !3, i64 0}
+  !7 = !{!4, !4, i64 0}
+  `

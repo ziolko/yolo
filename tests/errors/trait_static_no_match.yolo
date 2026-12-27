@@ -1,0 +1,16 @@
+trait From<T> {
+  static func from(value: T) -> Self
+}
+struct C { n: Int }
+impl From<Int> for C {
+  static func from(value: Int) -> C { C(value) }
+}
+
+impl From<Bool> for C {
+  static func from(value: Bool) -> C { C(1) }
+}
+
+pub func main() -> Unit {
+  let c = C.from("text")
+  print(c.n)
+}

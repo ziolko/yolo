@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let x = 1
+  print(x + y)
+}

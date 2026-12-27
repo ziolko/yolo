@@ -1,0 +1,60 @@
+// M111: await in a while condition (also for ... while) and on the right side of && and ||.
+// The loop condition is evaluated before every iteration, and the right side of && and || only
+// when the left one does not decide the result.
+import std/test.{expect}
+struct Counter {
+  count: Int = 0
+}
+
+impl Counter {
+  func get() -> Int { self.count }
+  func inc!() -> Unit { self.count += 1 }
+}
+
+// Records which conditions were evaluated.
+struct Log {
+  lines: Array<String> = []
+}
+
+impl Log {
+  func add!(line: String) -> Unit { self.lines.append!(line) }
+  func all() -> Array<String> { self.lines }
+}
+
+async func check(log: Actor<Log>, label: String, value: Bool) -> Bool {
+  await log->add!(label)
+  value
+}
+
+test "await in a while condition" {
+  let counter = spawn Counter()
+  while await counter->get() < 3 { await counter->inc!() }
+  expect(await counter->get() == 3)
+}
+
+test "await on the right of && and || only when the left does not decide" {
+  let log = spawn Log()
+  let! taken: Array<String> = []
+  if false && await check(log, "should not", true) { taken.append!("x") } else { taken.append!("and: skipped") }
+  if true && await check(log, "right &&", true) { taken.append!("and: yes") }
+  if true || await check(log, "should not", false) { taken.append!("or: skipped") }
+  if false || await check(log, "right ||", true) { taken.append!("or: yes") }
+  expect(taken == ["and: skipped", "and: yes", "or: skipped", "or: yes"])
+  expect(await log->all() == ["right &&", "right ||"])
+  let both = true && await check(log, "in let", false)
+  expect(!both)
+  expect(await log->all() == ["right &&", "right ||", "in let"])
+}
+
+test "the loop condition is evaluated before every iteration" {
+  let log = spawn Log()
+  let! seen = 0
+  for let i in 0..10 while await check(log, "condition ${i}", i < 2) { seen += 1 }
+  expect(seen == 2)
+  expect(await log->all() == ["condition 0", "condition 1", "condition 2"])
+  let other = spawn Log()
+  let! n = 0
+  while n < 5 && await check(other, "iteration ${n}", true) { n += 2 }
+  expect(n == 6)
+  expect(await other->all() == ["iteration 0", "iteration 2", "iteration 4"])
+}

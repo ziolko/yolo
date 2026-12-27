@@ -1,0 +1,44 @@
+// A test tool for programs that keep running (M541): Start follows a file with tail -f,
+// showing its last line; Stop ends it.
+import std/grant.{PanelEvent, Clicked, Closed, Frames, Running, Lines}
+import std/net/stream.{Connection}
+import std/task
+import std/ui/item.{el, span}
+
+enum Woke {
+  Did(PanelEvent)
+  Wrote(Bytes)
+}
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  await panel.show(el("div.flex.gap-3", [span("button", "Start").on("start")]))
+  while await panel.next!() != Clicked("start") {}
+  let tail = (await grant.program("tail", "follows a file"))?
+  let running = (await tail.start(["-n", "1", "-f", "/etc/shells"]))?
+  let! lines = Lines()
+  let! reading: Future<Woke> = running.read().then(b => Wrote(b))
+  let! clicking: Future<Woke> = panel.event().then(e => Did(e))
+  while true {
+    match await task.first([reading, clicking]) {
+      Wrote(let b) when b.size() == 0 => {
+        let ran = (await running.wait())?
+        print("ended with ${ran.code}")
+        await panel.show(el("div.flex.gap-3", [span("div", "ended")]))
+        reading = task.forever()
+      }
+      Wrote(let b) => {
+        for let line in lines.took!(b) {
+          print("while running: ${line}")
+          await panel.show(el("div.flex.gap-3", [span("div", line), span("button", "Stop").on("stop")]))
+        }
+        reading = running.read().then(more => Wrote(more))
+      }
+      Did(_) => {
+        clicking = task.forever()
+        (await running.stop())?
+      }
+    }
+  }
+  Ok(())
+}

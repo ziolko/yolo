@@ -1,0 +1,88 @@
+// Int32 (M345): a 32-bit integer. Constants where one is expected, arithmetic that wraps
+// at 32 bits, the bit operators, comparison and order, patterns, conversions, and its
+// place in structs, arrays and maps.
+import std/test.{expect}
+
+struct Pair {
+  a: Int32
+  b: Int32
+}
+
+enum Shape {
+  Dot
+  Line(Int32)
+}
+
+func describe(n: Int32) -> String {
+  match n {
+    0 => "zero"
+    -1 => "minus one"
+    2147483647 => "max"
+    _ => "other ${n}"
+  }
+}
+
+test "the limits and wrapping arithmetic" {
+  let x: Int32 = 2147483647
+  let y: Int32 = -2147483648
+  expect("${x} ${y}" == "2147483647 -2147483648")
+  // Wraps like Int.
+  expect("${x + 1} ${y - 1} ${x * 2}" == "-2147483648 2147483647 -2")
+  expect("${y / -1}" == "-2147483648")
+}
+
+test "division and the bit operators" {
+  let a: Int32 = 7
+  let b: Int32 = -2
+  expect("${a / b} ${a % b} ${-a} ${a & 3} ${a | 8} ${a ^ 5}" == "-3 1 -7 3 15 2")
+  expect("${b << 1} ${b >> 1} ${b >>> 28} ${a << 33}" == "-4 -1 15 14")
+}
+
+test "comparison and order" {
+  let a: Int32 = 7
+  let b: Int32 = -2
+  expect(!(a < b))
+  expect(a >= b)
+  expect(a == 7)
+  expect(a != b)
+  expect(a.compare(b) == Greater)
+}
+
+test "constants in patterns" {
+  let x: Int32 = 2147483647
+  let a: Int32 = 7
+  expect(describe(0) == "zero")
+  expect(describe(-1) == "minus one")
+  expect(describe(x) == "max")
+  expect(describe(a) == "other 7")
+}
+
+test "conversions" {
+  let a: Int32 = 7
+  expect((1000000).toInt32().toInt() * 3000 == 3000000000)
+  expect(a.toFloat() / 2.0 == 3.5)
+}
+
+test "in structs, arrays, maps and variants" {
+  let p = Pair(3, 4)
+  expect("${p.a + p.b}" == "7")
+  let! xs: Array<Int32> = [1, 2, 3]
+  xs.append!(-4)
+  expect(xs.map(v => "${v}").join(",") == "1,2,3,-4")
+  let m: Map<Int32, String> = [2: "two", 1: "one"]
+  expect(m.keys().map(k => "${k}").join(",") == "1,2")
+  expect(m.get(1, default: "?") == "one")
+  let line = match Line(9) {
+    Line(let n) => "line ${n + 1}"
+    Dot => "dot"
+  }
+  expect(line == "line 10")
+}
+
+// A constant after ?? on an Option<Int32> is an Int32 (M349).
+test "a constant after ?? is an Int32" {
+  let some: Option<Int32> = Some(5)
+  let none: Option<Int32> = None
+  let picked: Int32 = (some ?? 0) + (none ?? -1)
+  expect("${picked} ${none ?? 2147483647}" == "4 2147483647")
+}

@@ -1,0 +1,9 @@
+trait A {
+  func name() -> String
+}
+
+func pick<T: A + Eq>(x: T) -> String { x.other() }
+
+pub func main() -> Unit {
+  print(1)
+}

@@ -1,0 +1,115 @@
+// A failure frees the memory of interrupted functions (M84). Each attempt holds, at the moment
+// of the failure, a 16 MB array; the test heap is 256 MB (the .heap file), so if memory
+// were lost after a failure, the program would end after a few attempts.
+struct Holder { kept: Int }
+
+func big(seed: Int) -> Array<Int> {
+  let! xs = [seed, 2, 3, 4, 5, 6, 7, 8]
+  for _ in 0..18 { xs = xs.concat(xs) }
+  xs
+}
+
+func fail(n: Int) -> Int { panic("attempt ${n}") }
+
+func size(xs: Array<Int>, extra: Int) -> Int { xs.size() + extra }
+
+// An array in a local variable.
+func inLocal(n: Int) -> Int {
+  let xs = big(n)
+  let got = fail(n)
+  xs.size() + got
+}
+
+// An array as a value waiting for the second argument.
+func inArgument(n: Int) -> Int { size(big(n), fail(n)) }
+
+// An array two functions above the failure, inside a struct.
+struct Box { items: Array<Int>, label: String }
+
+func deep(box: Box, n: Int) -> Int { if n >= 0 { fail(n) } else { box.items.size() } }
+
+func inStruct(n: Int) -> Int {
+  let box = Box(big(n), "box ${n}")
+  deep(box, n) + box.items.size()
+}
+
+// A failure directly in the function that holds the array (index out of bounds).
+func direct(n: Int) -> Int {
+  let xs = big(n)
+  let empty: Array<Int> = []
+  xs.size() + empty.get(n + 1)
+}
+
+// A variable overwritten in a loop.
+func inLoop(n: Int) -> Int {
+  let! xs = big(n)
+  let! total = 0
+  for let i in 0..3 {
+    xs = big(n + i)
+    if i == 2 { total += fail(n) }
+    total += xs.size()
+  }
+  total
+}
+
+impl Holder {
+  func sync!(kind: Int, n: Int) -> Int {
+    self.kept += 1
+    match kind {
+      0 => inLocal(n)
+      1 => inArgument(n)
+      2 => inStruct(n)
+      3 => direct(n)
+      _ => inLoop(n)
+    }
+  }
+
+  // An array held across await, failure after it.
+  async func later!(n: Int, other: Actor<Holder>) -> Int {
+    let xs = big(n)
+    let seen = await other->count()
+    self.kept += 1
+    xs.size() + seen + fail(n)
+  }
+
+  func count() -> Int { self.kept }
+}
+
+// An array in an async function outside an actor.
+async func task(n: Int, other: Actor<Holder>) -> Int {
+  let xs = big(n)
+  let seen = await other->count()
+  xs.size() + seen + fail(n)
+}
+
+pub async func main() -> Unit {
+  // A failed message fails its actor (M323): each attempt has its own.
+  let other = spawn Holder(0)
+  let! failed = 0
+  for let kind in 0..5 {
+    for let n in 0..12 {
+      let holder = spawn Holder(0)
+      match await holder->sync!(kind, n).recover() {
+        Err(_) => { failed += 1 }
+        Ok(_) => {}
+      }
+    }
+    print("kind ${kind}: ${failed}")
+  }
+  for let n in 0..12 {
+    let holder = spawn Holder(0)
+    match await holder->later!(n, other).recover() {
+      Err(_) => { failed += 1 }
+      Ok(_) => {}
+    }
+  }
+  print("after await in actor: ${failed}")
+  for let n in 0..12 {
+    match await task(n, other).recover() {
+      Err(_) => { failed += 1 }
+      Ok(_) => {}
+    }
+  }
+  print("after await in task: ${failed}")
+  print(await other->count())
+}

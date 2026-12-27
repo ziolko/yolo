@@ -1,0 +1,26 @@
+// Int: 64 bits, wrapping, division toward zero
+import std/test.{expect}
+
+test "division and remainder go toward zero" {
+  expect(7 / 2 == 3)
+  expect(-7 / 2 == -3)
+  expect(7 % 3 == 1)
+  expect(-7 % 3 == -1)
+}
+
+test "precedence and sign" {
+  expect(2 + 3 * 4 == 14)
+  expect((2 + 3) * 4 == 20)
+  expect(10 - 4 - 3 == 3)
+  expect(-2 * -3 == 6)
+}
+
+test "int wraps at 64 bits" {
+  let max = 9223372036854775807
+  let wrapped: Int = max + 1
+  expect("${wrapped}" == "-9223372036854775808")
+  let doubled: Int = max * 2
+  expect(doubled == -2)
+  let min = -9223372036854775808
+  expect(min == wrapped)
+}

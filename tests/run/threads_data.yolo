@@ -1,0 +1,136 @@
+// Threads: values in messages and results are copied between threads whole:
+// structs, enums, arrays, maps, strings, bytes, closures and values shared
+// by several fields.
+enum Shape {
+  Circle(Int)
+  Box(Int, Int)
+  Group(Array<Shape>)
+  Named(String, Option<Shape>)
+}
+
+struct Parcel {
+  id: Int
+  label: String
+  tags: Array<String>
+  shapes: Array<Shape>
+  index: Map<String, Int>
+  raw: Bytes
+  first: Array<Int>
+  second: Array<Int>
+  ratio: Float
+  note: Option<String>
+}
+
+func area(s: Shape) -> Int {
+  match s {
+    Circle(let r) => 3 * r * r
+    Box(let w, let h) => w * h
+    Group(let all) => {
+      let! sum: Int = 0
+      for let one: Shape in all { sum += area(one) }
+      sum
+    }
+    Named(_, let inner) => match inner {
+      Some(let one) => area(one)
+      None => 0
+    }
+  }
+}
+
+func weigh(p: Parcel) -> Int {
+  let! sum: Int = p.id
+  for let t: String in p.tags { sum += t.chars().size() }
+  for let s: Shape in p.shapes { sum += area(s) }
+  for let k: String in p.tags { sum += p.index.find(k) ?? 0 }
+  for let i: Int in 0..p.raw.size() { sum += p.raw.get(i).toInt() }
+  for let x: Int in p.first { sum += x }
+  for let x: Int in p.second { sum += x * 2 }
+  sum + p.label.chars().size() + (p.note ?? "").chars().size()
+}
+
+func make(id: Int) -> Parcel {
+  let! tags: Array<String> = []
+  let! index: Map<String, Int> = mapOf([])
+  let! shapes: Array<Shape> = []
+  let! bytes: Array<Byte> = []
+  let! numbers: Array<Int> = []
+  for let i: Int in 0..(id % 7 + 3) {
+    let tag: String = "tag-${id}-${i}"
+    tags.append!(tag)
+    index.set!(tag, i * id)
+    shapes.append!(Group([Circle(i), Box(i, id % 5), Named("n${i}", Some(Box(2, i))), Named("empty", None)]))
+    bytes.append!(((id + i) % 250).toByte())
+    numbers.append!(i * i)
+  }
+  let note: Option<String> = if id % 2 == 0 { Some("even ${id}") } else { None }
+  Parcel(id, "parcel number ${id}", tags, shapes, index, Bytes.fromArray(bytes), numbers, numbers, 0.5, note)
+}
+
+struct Scale {
+  handled: Int = 0
+  kept: Array<Parcel> = []
+}
+
+impl Scale {
+  func weigh!(p: Parcel) -> Int {
+    self.handled += 1
+    self.kept.append!(p)
+    weigh(p)
+  }
+  // Returns the parcel changed on its side: the sender still has its own.
+  func relabel!(p: Parcel) -> Parcel {
+    self.handled += 1
+    let! mine: Parcel = p
+    mine.tags.append!("appended")
+    mine.first.append!(1000)
+    Parcel(...mine, label: "${p.label}!")
+  }
+  func apply(f: (Int) -> Int, n: Int) -> Int { f(n) }
+  func keptWeight() -> Int {
+    let! sum: Int = 0
+    for let p: Parcel in self.kept { sum += weigh(p) }
+    sum
+  }
+  func getHandled() -> Int { self.handled }
+}
+
+pub async func main() -> Unit {
+  let! scales: Array<Actor<Scale>> = []
+  for let i: Int in 0..6 { scales.append!(spawn Scale()) }
+  let! wrong: Int = 0
+  let! local: Int = 0
+  let! remote: Int = 0
+  for let id: Int in 0..600 {
+    let! p: Parcel = make(id)
+    let scale: Actor<Scale> = scales.get(id % 6)
+    let pending: Future<Int> = scale->weigh!(p)
+    let expected: Int = weigh(p)
+    // A change after sending must not be visible to the receiver.
+    p.tags.append!("after sending")
+    p.first.append!(77)
+    let got: Int = await pending
+    if got != expected { wrong += 1 }
+    local += expected
+    remote += got
+    let back: Parcel = await scale->relabel!(p)
+    if back.tags.size() != p.tags.size() + 1 { wrong += 1 }
+    if back.first.size() != p.first.size() + 1 { wrong += 1 }
+    if back.second.size() != p.second.size() { wrong += 1 }
+    if back.label != "${p.label}!" { wrong += 1 }
+    let bonus: Int = id
+    let viaClosure: Int = await scale->apply(x => x * 2 + bonus, 20)
+    if viaClosure != 40 + id { wrong += 1 }
+  }
+  print("wrong: ${wrong}")
+  print("sums match: ${local == remote}")
+  let! kept: Int = 0
+  let! handled: Int = 0
+  for let s: Actor<Scale> in scales {
+    let k: Int = await s->keptWeight()
+    let h: Int = await s->getHandled()
+    kept += k
+    handled += h
+  }
+  print("kept by actors: ${kept == local}")
+  print("handled: ${handled}")
+}

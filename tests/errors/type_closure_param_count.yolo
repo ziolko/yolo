@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let f: (Int) -> Int = (a, b) => a
+  print(f(1))
+}

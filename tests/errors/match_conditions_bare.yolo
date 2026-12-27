@@ -1,0 +1,9 @@
+// An arm of a match without a value starts with `if` (M133)
+func sign(n: Int) -> String {
+  match {
+    n < 0 => "negative"
+    _ => "not negative"
+  }
+}
+
+pub func main() -> Unit { print(sign(1)) }

@@ -1,0 +1,66 @@
+// jit/opt/show: a function of emit's IR as text, to read what the passes made of it (M479).
+// JIT_SHOW_FN=name prints it before code is made for it.
+import jit/ll/ir.{Ty, TVoid, TInt, TDouble, TPtr, Val, VLocal, VInt, VNull, VZero, VSym, VAgg, VText, VAddr, Op, Inst, IBin, ICmp, FCmp, ICast, IFneg, ILoad, IStore, IAlloca, IGep, ICall, IPhi, ISelect, IExtract, IInsert, IAtomicAdd, ILanding, IBr, ICondBr, ISwitch, IRet, IResume, IUnreachable, Func}
+
+pub func showFunc(f: Func) -> String {
+  let! out: Array<String> = ["func ${f.name} (${f.params.size()} params, ${f.values} values)"]
+  for let b in f.blocks.enumerate() {
+    out.append!("b${b.index}:  ; ${b.item.name}")
+    for let inst in b.item.insts { out.append!("  ${showInst(inst)}") }
+  }
+  out.join("\n")
+}
+
+func ty(t: Ty) -> String {
+  match t {
+    TVoid => "void"
+    TInt(let n) => "i${n}"
+    TDouble => "double"
+    TPtr => "ptr"
+    _ => "agg"
+  }
+}
+
+func val(v: Val) -> String {
+  match v {
+    VLocal(let n) => "%${n}"
+    VInt(let k) => "${k}"
+    VNull => "null"
+    VZero => "zero"
+    VSym(let s) => "@${s}"
+    VAgg(let ops) => "{${ops.map(o => val(o.v)).join(", ")}}"
+    VText(_) => "c\"...\""
+    VAddr(let s) => "addr(@${s})"
+  }
+}
+
+pub func showInst(inst: Inst) -> String {
+  match inst {
+    IBin(let d, let op, let t, let a, let b) => "%${d} = ${op} ${ty(t)} ${val(a)}, ${val(b)}"
+    ICmp(let d, let p, let t, let a, let b) => "%${d} = icmp ${p} ${ty(t)} ${val(a)}, ${val(b)}"
+    FCmp(let d, let p, let a, let b) => "%${d} = fcmp ${p} ${val(a)}, ${val(b)}"
+    ICast(let d, let k, let from, let v, let to) => "%${d} = ${k} ${ty(from)} ${val(v)} to ${ty(to)}"
+    IFneg(let d, let v) => "%${d} = fneg ${val(v)}"
+    ILoad(let d, let t, let p) => "%${d} = load ${ty(t)}, ${val(p)}"
+    IStore(let v, let p) => "store ${ty(v.ty)} ${val(v.v)}, ${val(p)}"
+    IAlloca(let d, let t) => "%${d} = alloca ${ty(t)}"
+    IGep(let d, let t, let b, let i) => "%${d} = gep ${ty(t)}, ${val(b)}, ${ty(i.ty)} ${val(i.v)}"
+    ICall(let d, let t, let c, let args, let n, let u) => {
+      let head = if d >= 0 { "%${d} = " } else { "" }
+      let tail = if n >= 0 { " to b${n} unwind b${u}" } else { "" }
+      "${head}call ${ty(t)} ${val(c)}(${args.map(a => "${ty(a.ty)} ${val(a.v)}").join(", ")})${tail}"
+    }
+    IPhi(let d, let t, let vals, let froms) => "%${d} = phi ${ty(t)} ${vals.enumerate().map(e => "[${val(e.item)}, b${froms.get(e.index)}]").join(" ")}"
+    ISelect(let d, let t, let c, let a, let b) => "%${d} = select ${val(c)}, ${ty(t)} ${val(a)}, ${val(b)}"
+    IExtract(let d, _, let a, let path) => "%${d} = extract ${val(a)} ${path.map(p => "${p}").join(" ")}"
+    IInsert(let d, _, let a, let item, let path) => "%${d} = insert ${val(a)}, ${val(item.v)} ${path.map(p => "${p}").join(" ")}"
+    IAtomicAdd(let d, let t, let p, let v) => "%${d} = atomicadd ${ty(t)} ${val(p)}, ${val(v)}"
+    ILanding(let d) => "%${d} = landingpad"
+    IBr(let to) => "br b${to}"
+    ICondBr(let c, let y, let n) => "br ${val(c)}, b${y}, b${n}"
+    ISwitch(let v, let t, let low, let cases, let otherwise) => "switch ${ty(t)} ${val(v)} from ${low} [${cases.map(c => "b${c}").join(" ")}] else b${otherwise}"
+    IRet(let v) => "ret ${ty(v.ty)} ${val(v.v)}"
+    IResume => "resume"
+    IUnreachable => "unreachable"
+  }
+}

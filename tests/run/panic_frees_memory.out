@@ -1,0 +1,92 @@
+panic: attempt 0
+panic: attempt 1
+panic: attempt 2
+panic: attempt 3
+panic: attempt 4
+panic: attempt 5
+panic: attempt 6
+panic: attempt 7
+panic: attempt 8
+panic: attempt 9
+panic: attempt 10
+panic: attempt 11
+kind 0: 12
+panic: attempt 0
+panic: attempt 1
+panic: attempt 2
+panic: attempt 3
+panic: attempt 4
+panic: attempt 5
+panic: attempt 6
+panic: attempt 7
+panic: attempt 8
+panic: attempt 9
+panic: attempt 10
+panic: attempt 11
+kind 1: 24
+panic: attempt 0
+panic: attempt 1
+panic: attempt 2
+panic: attempt 3
+panic: attempt 4
+panic: attempt 5
+panic: attempt 6
+panic: attempt 7
+panic: attempt 8
+panic: attempt 9
+panic: attempt 10
+panic: attempt 11
+kind 2: 36
+panic: index 1 out of bounds for array of size 0
+panic: index 2 out of bounds for array of size 0
+panic: index 3 out of bounds for array of size 0
+panic: index 4 out of bounds for array of size 0
+panic: index 5 out of bounds for array of size 0
+panic: index 6 out of bounds for array of size 0
+panic: index 7 out of bounds for array of size 0
+panic: index 8 out of bounds for array of size 0
+panic: index 9 out of bounds for array of size 0
+panic: index 10 out of bounds for array of size 0
+panic: index 11 out of bounds for array of size 0
+panic: index 12 out of bounds for array of size 0
+kind 3: 48
+panic: attempt 0
+panic: attempt 1
+panic: attempt 2
+panic: attempt 3
+panic: attempt 4
+panic: attempt 5
+panic: attempt 6
+panic: attempt 7
+panic: attempt 8
+panic: attempt 9
+panic: attempt 10
+panic: attempt 11
+kind 4: 60
+panic: attempt 0
+panic: attempt 1
+panic: attempt 2
+panic: attempt 3
+panic: attempt 4
+panic: attempt 5
+panic: attempt 6
+panic: attempt 7
+panic: attempt 8
+panic: attempt 9
+panic: attempt 10
+panic: attempt 11
+after await in actor: 72
+panic: attempt 0
+panic: attempt 1
+panic: attempt 2
+panic: attempt 3
+panic: attempt 4
+panic: attempt 5
+panic: attempt 6
+panic: attempt 7
+panic: attempt 8
+panic: attempt 9
+panic: attempt 10
+panic: attempt 11
+after await in task: 84
+0

@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let a: Option<Bool> = None
+  print(a ?? false && true)
+}

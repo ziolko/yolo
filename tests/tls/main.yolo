@@ -1,0 +1,59 @@
+// Client for tests/tls/test.js: connects over TLS and reports what happened.
+//   client HOST PORT [ROOTS.pem [BYTES]]
+// Prints the first line the server sends; with BYTES, sends that many bytes and counts
+// what comes back.
+import std/env
+import std/net/stream.{Connection}
+import std/fs
+import std/tls.{UnknownHost, Refused, TimedOut, Untrusted, Expired, WrongHost, Handshake, Failed}
+
+func kindName(kind: tls.TlsErrorKind) -> String {
+  match kind {
+    UnknownHost => "UnknownHost", Refused => "Refused", TimedOut => "TimedOut", Untrusted => "Untrusted"
+    Expired => "Expired", WrongHost => "WrongHost", Handshake => "Handshake", Failed => "Failed"
+  }
+}
+
+// Reads until the other side has sent count bytes or ended.
+async func readExactly(connection: Connection, count: Int) -> Bytes {
+  let! parts: Array<Bytes> = []
+  let! got = 0
+  let! open = true
+  while open && got < count {
+    let more = await connection.read(count - got)
+    open = more.size() > 0
+    got += more.size()
+    parts.append!(more)
+  }
+  Bytes.concat(parts)
+}
+
+async func talk(connection: Connection, size: Int) -> Unit {
+  let hello = await readExactly(connection, 6)
+  print("greeting: ${(utf8Decode(hello) ?? "?").trim()}")
+  if size > 0 {
+    let data = Bytes.fromArray(Array.generate(size, i => (i % 251).toByte()))
+    // The echo is read while the data is written: neither side waits for the other.
+    let reading = readExactly(connection, size)
+    let sent = await connection.write(data)
+    let back = await reading
+    print("sent ${sent}, echoed ${back.size()} bytes, same: ${back == data}")
+  }
+  connection.close()
+  let after = await connection.write("x".utf8())
+  print("write after close: ${after}")
+}
+
+pub async func main() -> Result<Unit, String> {
+  let args = env.args()
+  ensure(args.size() >= 2, "usage: client HOST PORT [ROOTS.pem [BYTES]]")?
+  let roots = match args.at(2) {
+    Some(let file) => utf8Decode((await fs.read(file)).mapErr(e => "${e}")?) ?? ""
+    None => ""
+  }
+  match await tls.connect(args.get(0), args.get(1).toInt() ?? 0, extraRoots: roots) {
+    Ok(let connection) => await talk(connection, args.at(3).map(text => text.toInt() ?? 0) ?? 0)
+    Err(let error) => print("error: ${kindName(error.kind)}")
+  }
+  Ok(())
+}

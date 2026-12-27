@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let s = "zażółć"
+  print(s.size())
+}

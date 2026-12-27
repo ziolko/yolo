@@ -1,0 +1,57 @@
+aZ5 ~ => 'a' 'Z' '5' ' ' '~'
+żó€😀 => 'ż' 'ó' '€' '😀'
+^[A^[B^[C^[D^OA^OB^OC^OD => Up Down Right Left Up Down Right Left
+^[H^[F^[1~^[4~^[7~^[8~^OH^OF => Home End Home End Home End Home End
+^[2~^[3~^[5~^[6~ => Insert Delete PageUp PageDown
+^OP^OQ^OR^OS^[11~^[12~^[15~^[17~^[18~^[19~^[20~^[21~^[23~^[24~ => F1 F2 F3 F4 F1 F2 F5 F6 F7 F8 F9 F10 F11 F12
+^[1;2A^[1;3B^[1;5C^[1;6D^[1;8H^[3;5~^[5;2~^[1;5P => Shift-Up Alt-Down Ctrl-Right Ctrl-Shift-Left Ctrl-Alt-Shift-Home Ctrl-Delete Shift-PageUp Ctrl-F1
+^[Z^a^^[A^^ => Shift-Tab Alt-'a' Esc Up Esc + 1 waiting
+^[<0;10;5M^[?62;4c^[I^[O^[999~x => 'x'
+^[200~one\rtwo\r\nthree ^[A^[201~! => paste[one\ntwo\nthree [A] '!'
+^[200~never ends =>  + 16 waiting
+^[200~never ends (last) => paste[never ends]
+a^ => 'a' + 1 waiting
+a^ (last) => 'a' Esc
+a^[ => 'a' + 2 waiting
+a^[1; (last) => 'a'
+a^O => 'a' + 2 waiting
+a^O (last) => 'a' Alt-'O'
+ => 
+Ctrl-'a' Ctrl-'c' Ctrl-'z' Ctrl-' ' Alt-Enter Enter Enter Tab Backspace Backspace Ctrl-'\' Ctrl-'_'
+'a' + 1
+'ż'
+'a'
+'b' 'c' 'd'
+: 0
+abc: 3
+żółć: 4
+日本語: 6
+한국어: 6
+ｆｕｌｌ: 8
+é: 1
+😀: 2
+👍🏽: 4
+a\tb\a: 2
+​x️: 1
+→ ± ½ α: 7
+ภาษาไทย: 7
+🇵🇱: 2
+0: []
+1: [a]
+2: [a]
+3: [a日]
+4: [a日]
+5: [a日本]
+6: [a日本b]
+7: [a日本b]
+100: [a日本b語]
+6
+text
+^[1mtext^[0m
+^[4;34mlink^[0m
+^[1;2;3;4;7;97;41m
+^[100m
+^[1;1H|^[5;10H|^[1;1H|^[2J|^[K|^[0m|^[?25h|^[?25l
+true
+true
+false

@@ -1,0 +1,100 @@
+// higher-order functions on Array, also on an empty array
+import std/test.{expect}
+
+// Collects what forEach visits: a closure cannot change a name from outside it.
+struct Seen { items: Array<Int> = [] }
+
+impl Seen {
+  func add!(x: Int) -> Unit { self.items.append!(x) }
+  func all() -> Array<Int> { self.items }
+}
+
+test "map, filter, enumerate and forEach on an empty array" {
+  let none: Array<Int> = []
+  expect(none.map<Int>(x => x + 1).size() == 0)
+  expect(none.filter(x => true).size() == 0)
+  expect(none.enumerate().size() == 0)
+  let seen = spawn Seen()
+  none.forEach(x => seen->add!(x))
+  expect(await seen->all() == [])
+}
+
+test "at out of range is None" {
+  let xs: Array<Int> = [3, 4, 5]
+  let none: Array<Int> = []
+  expect(none.at(0) == None)
+  expect(xs.at(-1) == None)
+  expect(xs.at(2) != None)
+}
+
+test "forEach, enumerate, map and filter" {
+  let xs: Array<Int> = [3, 4, 5]
+  let seen = spawn Seen()
+  xs.forEach(x => seen->add!(x * 2))
+  expect(await seen->all() == [6, 8, 10])
+  let! products: Array<Int> = []
+  for let x: Indexed<Int> in xs.enumerate() { products.append!(x.index * x.item) }
+  expect(products == [0, 4, 10])
+  let lens: Array<Int> = ["a", "bcd", ""].map(s => s.chars().size())
+  expect(lens == [1, 3, 0])
+  expect(xs.filter(x => x != 4) == [3, 5])
+  expect(xs.map<Bool>(x => x > 3) == [false, true, true])
+}
+
+// zip: pairs of elements with the same index, up to the length of the shorter array
+test "zip" {
+  let xs: Array<Int> = [3, 4, 5]
+  let none: Array<Int> = []
+  let names: Array<String> = ["a", "b", "c"]
+  expect(Array.zip(xs, names).map(pair => "${pair.right}${pair.left}").join("") == "a3b4c5")
+  expect(Array.zip(xs, ["z"]).size() == 1)
+  expect(Array.zip(none, names).size() == 0)
+  let! pairs: Array<String> = []
+  for let pair: Zipped<Int, String> in Array.zip(xs, names) { pairs.append!("${pair.left}${pair.right}") }
+  expect(pairs == ["3a", "4b", "5c"])
+}
+
+test "filterMap, flatMap and concat" {
+  let xs: Array<Int> = [3, 4, 5]
+  let none: Array<Int> = []
+  // filterMap: transforms and keeps only Some
+  expect(xs.filterMap<String>(x => if x > 3 { Some("${x}!") } else { None }) == ["4!", "5!"])
+  expect(none.filterMap<Int>(x => Some(x)).size() == 0)
+  // flatMap: joins the arrays returned for successive elements
+  expect(xs.flatMap<Int>(x => [x, x * 10]) == [3, 30, 4, 40, 5, 50])
+  expect(xs.flatMap<Int>(x => []).size() == 0)
+  // concat: elements of the second array after elements of the first
+  expect(xs.concat([9]) == [3, 4, 5, 9])
+  expect(none.concat(none).size() == 0)
+}
+
+// any: whether some element satisfies the condition
+// all (M160): whether every element satisfies the condition; true for an empty array
+test "any and all" {
+  let xs: Array<Int> = [3, 4, 5]
+  let none: Array<Int> = []
+  expect(xs.any(x => x > 4))
+  expect(!xs.any(x => x > 5))
+  expect(!none.any(x => true))
+  expect(xs.all(x => x > 2))
+  expect(!xs.all(x => x > 3))
+  expect(none.all(x => false))
+}
+
+test "set addAll and map merge" {
+  expect(setOf([1]).addAll([2, 1, 3]).toArray() == [1, 2, 3])
+  let merged: Map<String, Int> = ["a": 1, "b": 2].merge(["b": 3, "c": 4])
+  expect(merged.get("a", default: 0) == 1)
+  expect(merged.get("b", default: 0) == 3)
+  expect(merged.get("c", default: 0) == 4)
+  expect(merged.size() == 3)
+}
+
+test "indexWhere and lastIndexWhere" {
+  let none: Array<Int> = []
+  let ys: Array<Int> = [1, 4, 2, 4]
+  expect(ys.indexWhere(y => y == 4) == Some(1))
+  expect(ys.lastIndexWhere(y => y == 4) == Some(3))
+  expect(ys.indexWhere(y => y > 9) == None)
+  expect(none.lastIndexWhere(y => true) == None)
+}

@@ -1,0 +1,8 @@
+func parse(s: String) -> Result<Int, String> { Ok(1) }
+
+func f() -> Option<Int> {
+  let v: Int = parse("1")?
+  Some(v)
+}
+
+pub func main() -> Unit {}

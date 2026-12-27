@@ -1,0 +1,14 @@
+// panic in main ends the program; defer blocks do not run on failure (M441)
+func safeDiv(a: Int, b: Int) -> Int {
+  match b {
+    0 => panic("division by zero in safeDiv")
+    _ => a / b
+  }
+}
+
+pub func main() -> Unit {
+  defer { print("defer runs only on a normal way out") }
+  print(safeDiv(10, 2))
+  print(safeDiv(1, 0))
+  print("unreachable")
+}

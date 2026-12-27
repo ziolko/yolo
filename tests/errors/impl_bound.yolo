@@ -1,0 +1,16 @@
+struct Box<T> {
+  item: T
+}
+
+impl<T: ToString> ToString for Box<T> {
+  func toString() -> String { "Box(${self.item})" }
+}
+
+struct Plain {
+  n: Int
+}
+
+pub func main() -> Unit {
+  print(Box<Int>(1))
+  print(Box<Plain>(Plain(2)))
+}

@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let inc = x => x + 1
+  print(inc(1))
+}

@@ -1,0 +1,21 @@
+// let with literals: annotation omitted, because the type is visible on the right
+import std/test.{expect}
+
+test "let takes the type of a literal" {
+  let x = 5
+  let name = "Ala"
+  let half = 3.5
+  let yes = true
+  let c = 'z'
+  let neg = -7
+  let hex = 0xFF
+  expect(x == 5)
+  expect(name == "Ala")
+  expect(half == 3.5)
+  expect("${half}" == "3.5")
+  expect(yes == true)
+  expect(c == 'z')
+  expect(neg == -7)
+  expect(hex == 255)
+  expect("${name} is ${x} years old" == "Ala is 5 years old")
+}

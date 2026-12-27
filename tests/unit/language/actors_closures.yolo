@@ -1,0 +1,69 @@
+// Async closures and async (A) -> B types: a call creates a task and gives a Future.
+import std/test.{expect}
+
+struct Counter { n: Int = 0 }
+impl Counter {
+  func inc!() -> Int {
+    self.n += 1
+    self.n
+  }
+  func get() -> Int { self.n }
+}
+
+struct Log { lines: Array<String> = [] }
+impl Log {
+  func add!(line: String) -> Unit { self.lines.append!(line) }
+  func all() -> Array<String> { self.lines }
+}
+
+struct Button {
+  handler: async (Int) -> Unit
+}
+
+impl Button {
+  init(onClick: async (Int) -> Unit) { self.handler = onClick }
+  async func click(e: Int) -> Unit { await self.handler(e) }
+}
+
+async func double(c: Actor<Counter>) -> Int {
+  let n: Int = await c->get()
+  n * 2
+}
+
+async func apply(f: async (Int) -> Int, x: Int) -> Int {
+  let a: Int = await f(x)
+  a + await f(a)
+}
+
+test "an async closure stored in a field is awaited" {
+  let c = spawn Counter()
+  let log = spawn Log()
+  let button = Button(onClick: async e => {
+    let n: Int = await c->inc!()
+    await log->add!("click ${e}: ${n}")
+  })
+  await button.click(7)
+  await button.click(8)
+  expect(await log->all() == ["click 7: 1", "click 8: 2"])
+}
+
+test "async closures, function values and Future.all" {
+  let c = spawn Counter(n: 2)
+  let base: Int = 100
+  let add: async (Int) -> Int = async x => base + x + await c->get()
+  expect(await apply(add, 1) == 308)
+  let two: async (Int, Int) -> Int = async (a, b) => {
+    let first: Int = await add(a)
+    first * 10 + await add(b)
+  }
+  expect(await two(1, 2) == 1134)
+  let f: async (Actor<Counter>) -> Int = double
+  expect(await f(c) == 4)
+  let pending: Array<Future<Int>> = [1, 2, 3].map(x => add(x))
+  expect(await Future.all(pending) == [103, 104, 105])
+  let nested: async (Int) -> Int = async x => {
+    let inner: async (Int) -> Int = async y => y + await add(x)
+    await inner(1000)
+  }
+  expect(await nested(5) == 1107)
+}

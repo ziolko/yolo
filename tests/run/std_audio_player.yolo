@@ -1,0 +1,66 @@
+// std/audio's Player without a device (LANG_AUDIO=null): the fixtures of
+// tests/fixtures/audio played from files, one after another, with pause, a jump and
+// the end of the list; then MP3 files. (The network and real sound are checked by hand.)
+import std/time
+import std/task
+import std/process
+import std/audio/player.{Player, Track, Status, PlayState, Stopped, Loading, Playing, Paused, Failed}
+
+func stateOf(s: Status) -> String {
+  match s.state {
+    Stopped => "stopped"
+    Loading => "loading"
+    Playing => "playing"
+    Paused => "paused"
+    Failed(let why) => "failed: ${why}"
+  }
+}
+
+func rounded(x: Float) -> String { "${(x * 10.0).toInt()}" }
+
+pub async func main() -> Unit {
+  let player = spawn Player() in task.pool(1)
+  let running = player->run!()
+  let a = "tests/fixtures/audio/s16-stereo-44k-seek.flac"
+  let b = "tests/fixtures/audio/s16-mono-8k-l5.flac"
+  await player->load!([Track(url: a, title: "First"), Track(url: b)], 0)
+  await time.sleep(150)
+  let one = await player->status()
+  print("${stateOf(one)} ${one.index}/${one.tracks} '${one.title}' duration ${rounded(one.duration)} moving ${one.position > 0.0}")
+  await player->pause!()
+  let paused = await player->status()
+  await time.sleep(150)
+  let still = await player->status()
+  print("${stateOf(still)} holds ${still.position == paused.position}")
+  await player->seek!(0.3)
+  await player->play!()
+  await time.sleep(60)
+  let jumped = await player->status()
+  print("${stateOf(jumped)} after the jump at ${rounded(jumped.position)}")
+  await time.sleep(300)
+  let second = await player->status()
+  print("${stateOf(second)} ${second.index}/${second.tracks} '${second.title}' duration ${rounded(second.duration)}")
+  await time.sleep(600)
+  let done = await player->status()
+  print("${stateOf(done)} ${done.index}")
+  await player->load!([Track(url: "tests/fixtures/audio/missing.flac")], 0)
+  await time.sleep(100)
+  print(stateOf(await player->status()))
+  // MP3: the title and artist from the file's tags, the length from its Xing header.
+  let m1 = "tests/fixtures/audio/joint-44k-128-tags.mp3"
+  let m2 = "tests/fixtures/audio/stereo-48k-vbr.mp3"
+  await player->load!([Track(url: m1), Track(url: m2)], 0)
+  await time.sleep(120)
+  let tagged = await player->status()
+  print("mp3: ${stateOf(tagged)} '${tagged.title}' by '${tagged.artist}' duration ${rounded(tagged.duration)} moving ${tagged.position > 0.0}")
+  await player->next!()
+  await time.sleep(60)
+  await player->seek!(0.2)
+  await time.sleep(60)
+  let vbr = await player->status()
+  print("mp3: ${stateOf(vbr)} ${vbr.index}/${vbr.tracks} after the jump at ${rounded(vbr.position)} duration ${rounded(vbr.duration)}")
+  await time.sleep(600)
+  let over = await player->status()
+  print("mp3: ${stateOf(over)} ${over.index}")
+  process.exit(0)
+}
