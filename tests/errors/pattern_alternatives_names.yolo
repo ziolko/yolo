@@ -1,0 +1,11 @@
+enum Shape { Circle(Float), Rect(Float, Float) }
+
+func size(s: Shape) -> Float {
+  match s {
+    Circle(let r) | Rect(let w, let h) => 1.0
+  }
+}
+
+pub func main() -> Unit {
+  print(size(Circle(1.0)))
+}

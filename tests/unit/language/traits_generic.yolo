@@ -1,0 +1,57 @@
+// a generic trait, impl for two structs
+import std/test.{expect}
+
+trait Seq<T> {
+  func size() -> Int
+  func get(i: Int) -> T
+}
+
+struct Buffer {
+  data: Array<Int> = []
+}
+
+impl Buffer {
+  func push!(x: Int) -> Unit { self.data = self.data.append(x) }
+}
+
+impl Seq<Int> for Buffer {
+  func size() -> Int { self.data.size() }
+  func get(i: Int) -> Int { self.data.get(i) }
+}
+
+struct Countdown { from: Int }
+
+impl Seq<Int> for Countdown {
+  func size() -> Int { self.from }
+  func get(i: Int) -> Int { self.from - i }
+}
+
+func sum<S: Seq<Int>>(xs: S) -> Int {
+  let! total = Var<Int>(0)
+  for let i: Int in 0..xs.size() {
+    let x: Int = xs.get(i)        // the owned object xs must not end up in a closure
+    total.update!(t => t + x)
+  }
+  total.get()
+}
+
+func first<S: Seq<Int>>(xs: S) -> Option<Int> {
+  if xs.size() > 0 {
+    Some(xs.get(0))
+  } else {
+    None
+  }
+}
+
+test "sum over two implementations" {
+  let! buf = Buffer()
+  buf.push!(4)
+  buf.push!(5)
+  expect(sum(buf) == 9)
+  expect(sum(Countdown(3)) == 6)
+}
+
+test "first of an empty and a full sequence" {
+  expect(first(Countdown(0)) == None)
+  expect(first(Countdown(8)) == Some(8))
+}

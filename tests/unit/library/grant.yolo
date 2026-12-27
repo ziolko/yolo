@@ -1,0 +1,32 @@
+// std/grant's pure parts: the lines of a running program's output.
+import std/toolhost
+import std/net
+import std/grant.{Lines}
+import std/test.{expect}
+
+test "lines come as they are complete, progress drawn over itself included" {
+  let! lines = Lines()
+  expect(lines.took!("one\ntw".utf8()) == ["one"])
+  expect(lines.took!("o\r\n 5%\r 10%\r".utf8()) == ["two", " 5%", " 10%"])
+  expect(lines.took!("last".utf8()) == [])
+  expect(lines.rest!() == "last")
+  expect(lines.rest!() == "")
+}
+
+test "a character cut between two reads is whole in its line" {
+  let! lines = Lines()
+  let data = "żółw\n".utf8()
+  expect(lines.took!(data.slice(0, 1)) == [])
+  expect(lines.took!(data.slice(1, data.size())) == ["żółw"])
+}
+
+test "a name of the internet does not lead into the person's network" {
+  for let near in ["localhost", "127.0.0.1", "192.168.1.1", "[::1]", "nas", "printer.local", "nas.home.arpa"] { expect(toolhost.reachable(near, 80) == 80) }
+  for let far in ["example.org", "localhost.example.org", "10.example.org"] { expect(toolhost.reachable(far, 80) == 80 + (1 << 20)) }
+  // The mark on an address that is this computer's: refused before anything is sent.
+  let told = match await net.connect("127.0.0.1", 9 + (1 << 20)) {
+    Ok(_) => "connected"
+    Err(let e) => e.reason
+  }
+  expect(told.contains("inside your own network"))
+}

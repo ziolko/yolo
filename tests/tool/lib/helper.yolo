@@ -1,0 +1,1 @@
+pub func twice(n: Int) -> Int { n * 2 }

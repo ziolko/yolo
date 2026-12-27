@@ -1,0 +1,7 @@
+// A Vector read outside its size stops the program (M336).
+pub func main() -> Unit {
+  let! v: Vector<Int> = Vector.empty()
+  v.append!(1)
+  print("${v.get(0)}")
+  print("${v.get(1)}")
+}

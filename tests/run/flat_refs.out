@@ -1,0 +1,25 @@
+a2:1,2,3 a:1,2 false true
+a2+3:1,2,3,0,1,2 a:1,2
+a2+3:1,2,3,0,1,2,9 c:1,2,3,0,1,2
+h/3/3 h/0/0 h/2/2
+shelf:5,7 weight=12 | shelf: weight=0
+10 6 3 2
+t0:0 changed:99 t2:4 t3:9 t4:16 changed:99
+t0:0 t1:1 t2:4 t3:9 t4:16
+changed t2 t3 t4 changed
+a2+3:1,2,3,0,1,2,9 | a:1,2,50 | new:10 last=new:10 n=3 sum=31
+a2+3:1,2,3,0,1,2,9 | a:1,2 | new:10 last=new:10 n=3 sum=31
+10 false a2+3:1,2,3,0,1,2,9 a:1,2
+2000 2007890 b1999:1999
+left 3 left yy
+pre-a-4 pre-pre-6
+too much: start!!
+small! 2
+constant:1,2,3 constant:1,2,3,4 p xy
+a2+3:1,2,3,0,1,2,9,100 a2+3:1,2,3,0,1,2,9
+actor:7,18,-1 actor:7,18,8,2
+actor:7,18,8,2 seen=2
+panic: failure with in task 0 and sack 0
+panic: failure with in task 1 and sack 1
+panic: failure with in task 2 and sack 2
+3

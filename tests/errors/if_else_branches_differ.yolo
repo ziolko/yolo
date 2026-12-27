@@ -1,0 +1,5 @@
+// the two branches of if ... else used as a value must have one type
+pub func main() -> Unit {
+  let x = if true { 1 } else { "one" }
+  print(x)
+}

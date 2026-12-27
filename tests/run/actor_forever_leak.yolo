@@ -1,0 +1,32 @@
+// M110: a future from forever() returned by an actor from another thread, or an actor
+// method that waits for it. The receiver's copy is also a "never" future: the sender does
+// not keep a request for its result, and first leaves no waiters on it. 16 MB heap, two threads: a leak ends
+// in out of memory.
+import std/task.{first, forever}
+import std/process
+
+struct Holder {
+  idle: Future<Int> = forever()
+}
+
+impl Holder {
+  func value() -> Int { 1 }
+  func result() -> Future<Int> { self.idle }
+  async func wait() -> Int { await self.idle }
+}
+
+async func ready(n: Int) -> Int { n }
+
+pub async func main() -> Unit {
+  let holder = spawn Holder()
+  let! sum = 0
+  for let i in 0..200000 {
+    sum += await first([holder->result(), ready(i)])
+    sum += await first([holder->wait(), ready(i)])
+    // Replies from one actor come back in order: after this one all earlier ones
+    // are already handled, so pending messages take no memory.
+    sum += await holder->value()
+  }
+  print(sum)
+  process.exit(0)
+}

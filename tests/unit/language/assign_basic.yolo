@@ -1,0 +1,173 @@
+// Assignment to a let name from a function body (decision M17).
+import std/test.{expect}
+struct Point {
+  x: Int
+  y: Int
+}
+
+func sum(items: Array<Int>) -> Int {
+  let! total: Int = 0
+  for let item: Int in items {
+    total += item
+  }
+  total
+}
+
+func countdown(from: Int) -> String {
+  let! n: Int = from
+  let! text: String = ""
+  for _: Int in 0.. while n > 0 {
+    text = "${text}${n}"
+    n -= 1
+  }
+  text
+}
+
+func total(items: Array<Float>) -> Float {
+  let! sum: Float = 0.0
+  for let item: Float in items {
+    sum += item
+  }
+  sum
+}
+
+func classify(n: Int) -> String {
+  let! label: String = "small"
+  if n > 10 {
+    label = "large"
+  }
+  match n {
+    0 => {
+      label = "zero"
+    }
+    _ => {}
+  }
+  label
+}
+
+func moved(p: Point, steps: Int) -> Point {
+  let! at: Point = p
+  for _: Int in 0..steps {
+    at = Point(...at, x: at.x + 1)
+  }
+  at
+}
+
+// The closure uses a name that will not change anymore.
+func snapshot() -> Int {
+  let! n: Int = 1
+  let seen: Int = n
+  n = 5
+  let add: (Int) -> Int = x => x + seen
+  add(n)
+}
+
+// defer sees the value the name has when the function ends.
+func deferred(log!: Array<String>) -> Int {
+  let! n: Int = 1
+  defer {
+    log.append!("cleanup ${n}")
+  }
+  n = 7
+  n
+}
+
+// A variable from the outer block changed in nested loops.
+func pairs(size: Int) -> Int {
+  let! count: Int = 0
+  for let i: Int in 0..size {
+    for let j: Int in 0..size {
+      if i < j {
+        count += 1
+      }
+    }
+  }
+  count
+}
+
+// A value collected by a loop, then used in a closure: after the closure it no longer changes.
+func scaled(items: Array<Int>) -> Array<Int> {
+  let! factor: Int = 0
+  for let item: Int in items {
+    factor += item
+  }
+  items.map(item => item * factor)
+}
+
+// A name declared in a loop is new in every iteration.
+func fresh(items: Array<Int>) -> Int {
+  let! sum: Int = 0
+  for let item: Int in items {
+    let! bumped: Int = item
+    bumped += 1
+    let parts: Array<Int> = [10].map(x => x + bumped)
+    sum += parts.get(0)
+  }
+  sum
+}
+
+// Two different names n: the closure uses the first, the second changes.
+func twoNames(log!: Array<Int>) -> Int {
+  let n: Int = 1
+  let add: (Int) -> Int = x => x + n
+  for _: Int in 0..1 {
+    let! n: Int = 10
+    n += 1
+    log.append!(n)
+  }
+  add(1)
+}
+
+// The pattern shadows the let name; the assignment after match refers to the let name.
+func shadowed(found: Option<Int>) -> Int {
+  let! n: Int = 0
+  let inner: Int = match found {
+    Some(let n) => n * 2
+    None => 0
+  }
+  n = inner + 1
+  n
+}
+
+// A closure has its own names and can change them.
+func ownNames(items: Array<Int>) -> Array<Int> {
+  items.map(item => {
+    let! twice: Int = item
+    twice += item
+    twice
+  })
+}
+
+test "assignment in loops" {
+  expect(sum([1, 2, 3, 4]) == 10)
+  expect(countdown(3) == "321")
+  expect(total([1.0, 2.0, 3.5]) == 6.5)
+  expect(pairs(4) == 6)
+}
+
+test "assignment in if and match" {
+  expect(classify(0) == "zero")
+  expect(classify(5) == "small")
+  expect(classify(50) == "large")
+  expect(shadowed(Some(4)) == 9)
+}
+
+test "assignment of a struct" {
+  expect(moved(Point(1, 2), 3) == Point(4, 2))
+}
+
+test "closures see names that no longer change" {
+  expect(snapshot() == 6)
+  expect(scaled([1, 2]) == [3, 6])
+  expect(fresh([1, 2]) == 25)
+  let! log: Array<Int> = []
+  expect(twoNames(log!) == 2)
+  expect(log == [11])
+  expect(ownNames([1, 2]) == [2, 4])
+}
+
+test "defer sees the last value" {
+  let! log: Array<String> = []
+  expect(deferred(log!) == 7)
+  expect(log == ["cleanup 7"])
+}

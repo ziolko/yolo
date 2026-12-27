@@ -1,0 +1,34 @@
+// M541: a main that waits on forever() keeps the program alive also when other threads
+// run actors: they were all found idle, the program was taken for finished, and main
+// ended with a trap. The program runs itself as a child, which must still be waiting
+// when its time is up. (The argument is for the JIT: env.executable() is then the JIT.)
+import std/task
+import std/env
+import std/process.{TimedOut}
+
+struct Counter { n: Int }
+
+impl Counter {
+  func add!() -> Int {
+    self.n += 1
+    self.n
+  }
+}
+
+async func helper() -> Unit { await task.forever<Unit>() }
+
+pub async func main() -> Unit {
+  if env.get("FOREVER_CHILD") == None {
+    let child = process.command(env.executable(), ["tests/run/actor_forever_main.yolo"]).env("FOREVER_CHILD", "1").timeout(2000)
+    match await child.output() {
+      Ok(let out) => print("${out.exit == TimedOut}")
+      Err(let e) => print("${e}")
+    }
+    return
+  }
+  let one = spawn Counter(0)
+  let two = spawn Counter(0)
+  print("${await one->add!()} ${await two->add!()}")
+  await helper()
+  print("we never get here")
+}

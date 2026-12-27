@@ -1,0 +1,58 @@
+// jit/opt: what is done to a function of emit's IR before code is made for it (M479):
+// its variables become values (ssa), small callees are put into it (inline), and what
+// emit wrote for LLVM to clean up is cleaned up (simplify).
+import jit/ll/ir.{Func, Op, Val, VLocal, VSym, ILoad, Block}
+import jit/opt/cfg.{mapOperands}
+import jit/opt/ssa.{toValues}
+import jit/opt/inline.{inlineAll}
+import jit/opt/simplify.{simplify}
+import jit/opt/hoist.{hoistConstants}
+import jit/opt/idiom.{fills}
+import jit/opt/fields.{fieldLoads}
+import jit/opt/switch.{switches}
+import jit/opt/loads.{sharedLoads}
+
+// bodies: the functions that may be put into it, already as values (see inlineBodies).
+pub func optimize(f: Func, bodies: Map<String, Func>, constants: Map<String, Op>) -> Func {
+  let mine = toValues(f)
+  let first = simplify(fieldLoads(constantLoads(if bodies.size() == 0 { mine } else { inlineAll(mine, bodies) }, constants)))
+  // Again once simplify has dropped the phis an inlined callee's result came through:
+  // only then are its aggregate's uses all extracts.
+  let split = fieldLoads(first)
+  let clean = sharedLoads(if count(split) == count(first) { first } else { simplify(split) })
+  let filled = fills(clean)
+  switches(hoistConstants(if filled.blocks == clean.blocks { clean } else { simplify(filled) }))
+}
+
+// A load of a `constant` global of a number type is its value (M490): emit makes a module
+// constant such a global, and natively LLVM folds it.
+func constantLoads(f: Func, constants: Map<String, Op>) -> Func {
+  if constants.size() == 0 { return f }
+  let! known: Map<Int, Val> = mapOf([])
+  for let b in f.blocks {
+    for let inst in b.insts {
+      match inst {
+        ILoad(let d, let ty, VSym(let name)) => match constants.find(name) {
+          Some(let c) when c.ty == ty => known.set!(d, c.v)
+          _ => {}
+        }
+        _ => {}
+      }
+    }
+  }
+  if known.size() == 0 { return f }
+  let blocks = f.blocks.map(b => Block(b.name, b.insts.filter(i => match i {
+    ILoad(let d, _, _) => !known.contains(d)
+    _ => true
+  }).map(i => mapOperands(i, v => match v {
+    VLocal(let n) => known.find(n) ?? v
+    _ => v
+  }))))
+  Func(...f, blocks: blocks)
+}
+
+func count(f: Func) -> Int {
+  let! n = 0
+  for let b in f.blocks { n += b.insts.size() }
+  n
+}

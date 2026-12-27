@@ -1,0 +1,919 @@
+// Brotli decoding (RFC 7932): the Content-Encoding "br" of the web. Like the decoders
+// of std/compress it works on whole Bytes in memory and takes a limit on the size of
+// its output, so a small input cannot expand into an arbitrary amount of memory.
+//
+// A stream is a window size and meta-blocks. A meta-block is metadata (skipped),
+// bytes stored as they are, or commands: each inserts literals and then copies bytes
+// from earlier output or a word of the static dictionary (std/compress/dictionary),
+// changed by one of 121 transforms. Literals, command lengths and distances are
+// read with prefix codes chosen by block types and by context (the last two bytes
+// for literals, the copy length for distances).
+import std/compress.{CompressError, Corrupt, TooLarge}
+import std/compress/dictionary.{dictionaryHex}
+
+func broken(reason: String) -> CompressError { CompressError(Corrupt, "brotli: ${reason}") }
+
+func ensure(ok: Bool, reason: String) -> Result<Unit, CompressError> {
+  if ok { Ok(()) } else { Err(broken(reason)) }
+}
+
+// --- Bits ---
+
+struct BitReader {
+  data: Bytes
+  at: Int = 0                   // the next byte to take into hold
+  hold: Int = 0                 // bits taken, not yet used; the next one lowest
+  held: Int = 0                 // how many
+}
+
+impl BitReader {
+  // Takes bytes until more than 48 bits are held. Past the end of the data the bytes
+  // are zeros; overrun() tells whether any of them were used.
+  func fill!() -> Unit {
+    while self.held <= 48 {
+      if self.at < self.data.size() { self.hold = self.hold | (self.data.get(self.at).toInt() << self.held) }
+      self.at += 1
+      self.held += 8
+    }
+  }
+
+  // The next count bits (at most 24) as a number, the first one lowest.
+  func take!(count: Int) -> Int {
+    if self.held < count { self.fill!() }
+    let value = self.hold & ((1 << count) - 1)
+    self.hold = self.hold >> count
+    self.held -= count
+    value
+  }
+
+  // The next 4 bits, left in place.
+  func peek4!() -> Int {
+    if self.held < 4 { self.fill!() }
+    self.hold & 15
+  }
+
+  func drop!(count: Int) -> Unit {
+    self.hold = self.hold >> count
+    self.held -= count
+  }
+
+  // The next symbol of the prefix code whose table starts at start (see codeTable).
+  func symbol!(table: Array<Int>, start: Int) -> Int {
+    if self.held < 15 { self.fill!() }
+    let! entry = table.get(start + (self.hold & 255))
+    if (entry & 31) > 15 {
+      self.hold = self.hold >> 8
+      self.held -= 8
+      entry = table.get(start + (entry >> 5) + (self.hold & ((1 << ((entry & 31) - 16)) - 1)))
+    }
+    self.hold = self.hold >> (entry & 31)
+    self.held -= entry & 31
+    entry >> 5
+  }
+
+  // A block length (RFC 7932, 6): a symbol of the code, then its extra bits.
+  func blockLength!(code: Array<Int>) -> Int {
+    let symbol = self.symbol!(code, 0)
+    blockLengthBase.get(symbol) + self.take!(blockLengthExtra.get(symbol))
+  }
+
+  // Whether bits past the end of the data were used: the data was cut short.
+  func overrun() -> Bool { self.at * 8 - self.held > self.data.size() * 8 }
+
+  // Drops the bits up to the next byte boundary; whether they were all zero.
+  func align!() -> Bool { self.take!(self.held % 8) == 0 }
+
+  // The position of the next byte not used, at a byte boundary.
+  func position() -> Int { self.at - self.held / 8 }
+
+  // Goes on reading from the byte at position at.
+  func seek!(at: Int) -> Unit {
+    self.at = at
+    self.hold = 0
+    self.held = 0
+  }
+}
+
+// --- Prefix codes ---
+
+// A prefix code is decoded with a table indexed by its next 8 bits. An entry is
+// symbol * 32 + bits for a code that ends there (bits: how many of the 8 it takes), or
+// offset * 32 + 16 + bits for a longer code: the next `bits` bits index the second
+// table at offset from the start.
+let rootBits: Int = 8
+
+// The table of a code with the given code lengths: a complete code, or a single
+// symbol, which takes no bits at all.
+func codeTable(lengths: Array<Int>) -> Array<Int> {
+  let! counts = Array.filled(16, 0)
+  for let n in lengths { counts.set!(n, counts.get(n) + 1) }
+  counts.set!(0, 0)
+  let sorted = byLength(lengths, counts)
+  match sorted.size() {
+    1 => Array.filled(1 << rootBits, sorted.get(0) * 32)
+    _ => canonicalTable(sorted, lengths, counts)
+  }
+}
+
+// The symbols with a code, by code length and then by value: the canonical order.
+func byLength(lengths: Array<Int>, counts: Array<Int>) -> Array<Int> {
+  let! next = Array.filled(17, 0)
+  for let n in 1..16 { next.set!(n + 1, next.get(n) + counts.get(n)) }
+  let! sorted = Array.filled(next.get(16), 0)
+  for let s in 0..lengths.size() {
+    let n = lengths.get(s)
+    if n > 0 {
+      sorted.set!(next.get(n), s)
+      next.set!(n, next.get(n) + 1)
+    }
+  }
+  sorted
+}
+
+// A code goes into the stream from its first bit, which the reader holds lowest.
+func reversed(code: Int, length: Int) -> Int {
+  let! out = 0
+  for let i in 0..length { out = out | (((code >> i) & 1) << (length - 1 - i)) }
+  out
+}
+
+func canonicalTable(sorted: Array<Int>, lengths: Array<Int>, counts: Array<Int>) -> Array<Int> {
+  let! table = Array.filled(1 << rootBits, 0)
+  let! left = counts              // codes of each length not yet placed
+  let! code = 0                   // the canonical code, first bit highest
+  let! length = 1
+  let! prefix = -1                // the first 8 bits of the codes of the second table
+  let! second = 0                 // where that table starts
+  let! secondBits = 0
+  for let symbol in sorted {
+    let n = lengths.get(symbol)
+    code = code << (n - length)
+    length = n
+    let bits = reversed(code, n)
+    if n <= rootBits {
+      for let k in 0..(1 << (rootBits - n)) { table.set!(bits | (k << n), symbol * 32 + n) }
+    } else {
+      if (bits & 255) != prefix {
+        prefix = bits & 255
+        secondBits = secondTableBits(left, n)
+        second = table.size()
+        table.set!(prefix, second * 32 + 16 + secondBits)
+        for _ in 0..(1 << secondBits) { table.append!(0) }
+      }
+      let rest = n - rootBits
+      for let k in 0..(1 << (secondBits - rest)) { table.set!(second + ((bits >> rootBits) | (k << rest)), symbol * 32 + rest) }
+    }
+    left.set!(n, left.get(n) - 1)
+    code += 1
+  }
+  table
+}
+
+// How many bits index a second table whose first code is length bits long: enough
+// for the codes not yet placed that start with the same 8 bits (as zlib's inflate).
+func secondTableBits(left: Array<Int>, length: Int) -> Int {
+  let! n = length
+  let! room = (1 << (n - rootBits)) - left.get(n)
+  while room > 0 && n < 15 {
+    n += 1
+    room = (room << 1) - left.get(n)
+  }
+  n - rootBits
+}
+
+// Several prefix codes in one table, and where each starts.
+struct Codes {
+  table: Array<Int>
+  starts: Array<Int>
+}
+
+// The order in which a complex prefix code lists the code lengths of the code length
+// code, and the fixed code those lengths are written with: for the next 4 bits, how
+// many of them it takes and the length they give.
+let lengthCodeOrder: Array<Int> = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+let lengthCodeBits: Array<Int> = [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4]
+let lengthCodeValue: Array<Int> = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5]
+
+// The code lengths of a complex prefix code as they are read: one length at a time
+// (0 to 15), or runs of the previous nonzero length (16) or of zeros (17), where a run
+// right after a run of the same kind extends it (RFC 7932, 3.5).
+struct LengthsRead {
+  lengths: Array<Int>
+  at: Int = 0
+  previous: Int = 8               // the last nonzero length
+  run: Int = 0                    // the length of the current run
+  runLength: Int = 0              // the code length it repeats
+  space: Int = 32768              // what is left of the code space, in 1/32768ths
+}
+
+impl LengthsRead {
+  func one!(length: Int) -> Unit {
+    self.run = 0
+    self.lengths.set!(self.at, length)
+    self.at += 1
+    if length != 0 {
+      self.previous = length
+      self.space -= 32768 >> length
+    }
+  }
+
+  func repeat!(symbol: Int, extra: Int) -> Result<Unit, CompressError> {
+    let length = if symbol == 16 { self.previous } else { 0 }
+    let shift = if symbol == 16 { 2 } else { 3 }
+    if self.runLength != length {
+      self.run = 0
+      self.runLength = length
+    }
+    let old = self.run
+    if self.run > 0 { self.run = (self.run - 2) << shift }
+    self.run += extra + 3
+    let count = self.run - old
+    ensure(self.at + count <= self.lengths.size(), "too many code lengths")?
+    self.lengths.fill!(self.at, self.at + count, length)
+    self.at += count
+    if length != 0 { self.space -= count << (15 - length) }
+    Ok(())
+  }
+}
+
+// The number of bits that hold the numbers below size.
+func widthBelow(size: Int) -> Int {
+  let! width = 0
+  while (1 << width) < size { width += 1 }
+  width
+}
+
+// --- Tables of the format ---
+
+// Block lengths (RFC 7932, 6): the base and the extra bits of each symbol.
+let blockLengthBase: Array<Int> = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]
+let blockLengthExtra: Array<Int> = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]
+
+// Insert and copy lengths (RFC 7932, 5): the codes of each 64 symbols of the
+// insert-and-copy alphabet, then the base and the extra bits of each code.
+let insertCells: Array<Int> = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16]
+let copyCells: Array<Int> = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16]
+let insertBase: Array<Int> = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+let insertExtra: Array<Int> = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+let copyBase: Array<Int> = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+let copyExtra: Array<Int> = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+
+// Distance codes 0 to 15 (RFC 7932, 4): which of the last four distances, and what
+// is added to it.
+let recentSlot: Array<Int> = [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+let recentDelta: Array<Int> = [0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3]
+
+// Context of a literal (RFC 7932, 7.1): for each of the four modes (LSB6, MSB6, UTF8,
+// signed), 512 entries: 256 for the last byte, then 256 for the byte before it. The
+// context is the two entries or'ed together.
+let utf8Ascii: Array<Int> = [
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12,
+  44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12,
+  12, 48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48,
+  52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 24, 12, 28, 12, 12,
+  12, 56, 60, 60, 60, 56, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56,
+  60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 24, 12, 28, 12, 0,
+]
+
+func utf8Last(b: Int) -> Int {
+  match {
+    when b < 128 => utf8Ascii.get(b)
+    when b < 192 => b & 1
+    _ => 2 + (b & 1)
+  }
+}
+
+func utf8Before(b: Int) -> Int {
+  match {
+    when b <= 32 || (b >= 127 && b < 224) => 0
+    when b >= 224 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) => 2
+    when b >= 97 && b <= 122 => 3
+    _ => 1
+  }
+}
+
+func signedClass(b: Int) -> Int {
+  match {
+    when b == 0 => 0
+    when b < 16 => 1
+    when b < 64 => 2
+    when b < 128 => 3
+    when b < 192 => 4
+    when b < 240 => 5
+    when b < 255 => 6
+    _ => 7
+  }
+}
+
+func makeContextLookup() -> Array<Int> {
+  let! table = Array.filled(2048, 0)
+  for let b in 0..256 {
+    table.set!(b, b & 63)
+    table.set!(512 + b, b >> 2)
+    table.set!(1024 + b, utf8Last(b))
+    table.set!(1280 + b, utf8Before(b))
+    table.set!(1536 + b, signedClass(b) << 3)
+    table.set!(1792 + b, signedClass(b))
+  }
+  table
+}
+
+let contextLookup: Array<Int> = makeContextLookup()
+
+// --- The static dictionary (RFC 7932, 8 and Appendix A, B) ---
+
+// For each word length, the number of bits of a word's index (0: no words that long),
+// and where the words of that length start.
+let wordBits: Array<Int> = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5]
+
+func makeWordStarts() -> Array<Int> {
+  let! starts = Array.filled(25, 0)
+  for let n in 4..24 { starts.set!(n + 1, starts.get(n) + (n << wordBits.get(n))) }
+  starts
+}
+
+let wordStarts: Array<Int> = makeWordStarts()
+
+// The prefixes and suffixes of the transforms.
+let affixes: Array<String> = [
+  " ", ", ", " of the ", " of ", "s ", ".", " and ", " in ", "\"", " to ", "\">", "\n", ". ", "]",
+  " for ", " a ", " that ", "'", " with ", " from ", " by ", "(", ". The ", " on ", " as ", " is ",
+  "ing ", "\n\t", ":", "ed ", "=\"", " at ", "ly ", ",", "='", ".com/", ". This ", " not ", "er ",
+  "al ", "ful ", "ive ", "less ", "est ", "ize ", "\u{a0}", "ous ", " the ", "e ", "",
+]
+
+// The 121 transforms, each prefix * 10000 + kind * 100 + suffix, where prefix and
+// suffix are indexes in affixes and the kind is 0 (the word as it is), 1 to 9 (without
+// that many last bytes), 10 (the first letter upper case), 11 (all upper case) or 12
+// to 20 (without the first 1 to 9 bytes).
+let transforms: Array<Int> = [
+  490049, 490000, 0, 491249, 491000, 490047, 49, 40000, 490003, 491049, 490006, 491349, 490149,
+  10000, 490001, 1000, 490007, 490009, 480000, 490008, 490005, 490010, 490011, 490349, 490013,
+  490014, 491449, 490249, 490015, 490016, 1049, 490012, 50049, 1, 491549, 490018, 490017, 490019,
+  490020, 491649, 491749, 470049, 490449, 490022, 491149, 490023, 490024, 490025, 490749, 490126,
+  490027, 490028, 12, 490029, 492049, 491849, 490649, 490021, 491001, 490849, 490031, 490032,
+  470003, 490549, 490949, 1001, 491008, 50021, 491100, 491010, 490030, 5, 350049, 470002, 491017,
+  490036, 490033, 50000, 491021, 491005, 490037, 30, 490038, 1100, 490039, 1149, 490034, 491108,
+  491012, 21, 490040, 1012, 490041, 490042, 491117, 490043, 1005, 491110, 34, 491033, 490044,
+  491105, 450049, 33, 491030, 491130, 490046, 491101, 491034, 1033, 1130, 1101, 491133, 491121,
+  491112, 1105, 491134, 1112, 1030, 1134, 1034,
+]
+
+func hexDigit(b: Byte) -> Int {
+  let d = b.toInt()
+  if d <= 0x39 { d - 0x30 } else { d - 0x57 }
+}
+
+// --- Decoding ---
+
+// The block switching of one category: literals, insert-and-copy lengths or distances.
+struct Blocks {
+  count: Int                      // block types
+  types: Array<Int>               // the code of block types
+  lengths: Array<Int>             // the code of block lengths
+  first: Int                      // the length of the first block
+  current: Int = 0
+  previous: Int = 1
+}
+
+// A single block type: its block is longer than any meta-block.
+func oneType() -> Blocks { Blocks(1, [], [], 1 << 28) }
+
+impl Blocks {
+  // The block type that a block switch command's symbol gives (RFC 7932, 6).
+  func switched!(symbol: Int) -> Unit {
+    let next = match symbol {
+      0 => self.previous
+      1 => (self.current + 1) % self.count
+      _ => symbol - 2
+    }
+    self.previous = self.current
+    self.current = next
+  }
+}
+
+struct Brotli {
+  bits: BitReader
+  limit: Int
+  out: Array<Byte> = []           // the output so far, and room after it
+  pos: Int = 0                    // how much of out is output
+  end: Int = 0                    // where the current meta-block ends
+  window: Int = 0                 // the largest distance back to earlier output
+  last: Int = 4                   // the last four distances, the latest first
+  last2: Int = 11
+  last3: Int = 15
+  last4: Int = 16
+  lit: Blocks = oneType()
+  ins: Blocks = oneType()
+  dis: Blocks = oneType()
+  litLeft: Int = 0                // what is left of the current block of each category
+  insLeft: Int = 0
+  disLeft: Int = 0
+  modes: Array<Int> = []          // for each literal block type, where its context mode starts in contextLookup
+  litMode: Int = 0                // that of the current literal block type
+  litBase: Int = 0                // its first entry in litMap
+  litMap: Array<Int> = []         // the start in litCodes of the code for each block type and context
+  litCodes: Array<Int> = []
+  insCodes: Array<Int> = []
+  insStarts: Array<Int> = []      // the start in insCodes of the code for each block type
+  insStart: Int = 0               // that of the current block type
+  disMap: Array<Int> = []         // the start in disCodes of the code for each block type and context
+  disCodes: Array<Int> = []
+  disBase: Int = 0
+  postfix: Int = 0                // NPOSTFIX
+  direct: Int = 0                 // NDIRECT
+}
+
+impl Brotli {
+  func run!() -> Result<Unit, CompressError> {
+    self.window = (1 << self.windowBits!()?) - 16
+    let! last = false
+    while !last { last = self.metaBlock!()? }
+    ensure(self.bits.align!(), "padding bits after the last meta-block are not zero")?
+    ensure(!self.bits.overrun(), "data cut short")
+  }
+
+  func windowBits!() -> Result<Int, CompressError> {
+    let! bits = 16
+    if self.bits.take!(1) == 1 {
+      let n = self.bits.take!(3)
+      if n != 0 {
+        bits = 17 + n
+      } else {
+        let m = self.bits.take!(3)
+        ensure(m != 1, "invalid window size")?
+        bits = if m == 0 { 17 } else { 8 + m }
+      }
+    }
+    Ok(bits)
+  }
+
+  // One meta-block; whether it was the last.
+  func metaBlock!() -> Result<Bool, CompressError> {
+    let last = self.bits.take!(1) == 1
+    let empty = if last { self.bits.take!(1) == 1 } else { false }
+    if !empty { self.content!(last)? }
+    ensure(!self.bits.overrun(), "data cut short")?
+    Ok(last)
+  }
+
+  func content!(last: Bool) -> Result<Unit, CompressError> {
+    let nibbles = self.bits.take!(2)
+    match nibbles {
+      3 => self.metadata!()
+      _ => {
+        let length = self.metaLength!(nibbles + 4)?
+        let plain = if last { false } else { self.bits.take!(1) == 1 }
+        self.room!(length)?
+        if plain { self.uncompressed!(length) } else { self.compressed!() }
+      }
+    }
+  }
+
+  func metaLength!(nibbles: Int) -> Result<Int, CompressError> {
+    let! length = 0
+    for let i in 0..nibbles {
+      let nibble = self.bits.take!(4)
+      ensure(nibble != 0 || i + 1 < nibbles || nibbles == 4, "meta-block length with a needless nibble")?
+      length = length | (nibble << (4 * i))
+    }
+    Ok(length + 1)
+  }
+
+  // Metadata: skipped.
+  func metadata!() -> Result<Unit, CompressError> {
+    ensure(self.bits.take!(1) == 0, "reserved bit set")?
+    let count = self.bits.take!(2)
+    let! length = 0
+    for let i in 0..count {
+      let byte = self.bits.take!(8)
+      ensure(byte != 0 || i + 1 < count || count == 1, "metadata length with a needless byte")?
+      length = length | (byte << (8 * i))
+    }
+    if count > 0 { length += 1 }
+    ensure(self.bits.align!(), "padding bits before metadata are not zero")?
+    let from = self.bits.position()
+    ensure(from + length <= self.bits.data.size(), "data cut short")?
+    self.bits.seek!(from + length)
+    Ok(())
+  }
+
+  // Makes room in out for a meta-block of length bytes.
+  func room!(length: Int) -> Result<Unit, CompressError> {
+    match {
+      when self.pos + length > self.limit => Err(CompressError(TooLarge, "brotli: output larger than the limit of ${self.limit} bytes"))
+      _ => {
+        self.end = self.pos + length
+        if self.end > self.out.size() { self.grow!() }
+        Ok(())
+      }
+    }
+  }
+
+  // A larger out for the meta-block: at least twice as large, but not past the limit.
+  func grow!() -> Unit {
+    let size = self.end.max(self.out.size() * 2).min(self.limit)
+    let! bigger = Array.filled(size, 0.toByte())
+    Array.paste(bigger!, 0, self.out, 0, self.pos)
+    self.out = bigger
+  }
+
+  func uncompressed!(length: Int) -> Result<Unit, CompressError> {
+    ensure(self.bits.align!(), "padding bits before an uncompressed meta-block are not zero")?
+    let from = self.bits.position()
+    ensure(from + length <= self.bits.data.size(), "data cut short")?
+    for let i in 0..length { self.out.set!(self.pos + i, self.bits.data.get(from + i)) }
+    self.pos += length
+    self.bits.seek!(from + length)
+    Ok(())
+  }
+
+  // A number 0 to 255 (RFC 7932, 9.2, VarLenUint8).
+  func varLen!() -> Int {
+    match self.bits.take!(1) {
+      0 => 0
+      _ => {
+        let n = self.bits.take!(3)
+        if n == 0 { 1 } else { (1 << n) + self.bits.take!(n) }
+      }
+    }
+  }
+
+  // The code lengths of a prefix code over size symbols (RFC 7932, 3.4 and 3.5).
+  func lengths!(size: Int) -> Result<Array<Int>, CompressError> {
+    match self.bits.take!(2) {
+      1 => self.simpleLengths!(size)
+      let skip => self.complexLengths!(size, skip)
+    }
+  }
+
+  // A simple prefix code: up to four symbols with lengths of a fixed shape. A single
+  // symbol gets length 1 here, which codeTable makes a code of no bits.
+  func simpleLengths!(size: Int) -> Result<Array<Int>, CompressError> {
+    let count = self.bits.take!(2) + 1
+    let width = widthBelow(size)
+    let! symbols: Array<Int> = []
+    for _ in 0..count {
+      let symbol = self.bits.take!(width)
+      ensure(symbol < size && !symbols.contains(symbol), "invalid simple prefix code")?
+      symbols.append!(symbol)
+    }
+    let shape: Array<Int> = match count {
+      1 => [1]
+      2 => [1, 1]
+      3 => [1, 2, 2]
+      _ => if self.bits.take!(1) == 0 { [2, 2, 2, 2] } else { [1, 2, 3, 3] }
+    }
+    let! lengths = Array.filled(size, 0)
+    for let i in 0..count { lengths.set!(symbols.get(i), shape.get(i)) }
+    Ok(lengths)
+  }
+
+  func complexLengths!(size: Int, skip: Int) -> Result<Array<Int>, CompressError> {
+    let! codeLengths = Array.filled(18, 0)
+    let! space = 32
+    let! used = 0
+    for let i in skip..18 while space > 0 {
+      let next = self.bits.peek4!()
+      self.bits.drop!(lengthCodeBits.get(next))
+      let length = lengthCodeValue.get(next)
+      codeLengths.set!(lengthCodeOrder.get(i), length)
+      if length != 0 {
+        space -= 32 >> length
+        used += 1
+      }
+    }
+    ensure(used == 1 || space == 0, "invalid code length code")?
+    self.symbolLengths!(codeTable(codeLengths), size)
+  }
+
+  func symbolLengths!(coder: Array<Int>, size: Int) -> Result<Array<Int>, CompressError> {
+    let! read = LengthsRead(lengths: Array.filled(size, 0))
+    while read.at < size && read.space > 0 {
+      let symbol = self.bits.symbol!(coder, 0)
+      if symbol < 16 {
+        read.one!(symbol)
+      } else {
+        read.repeat!(symbol, self.bits.take!(if symbol == 16 { 2 } else { 3 }))?
+      }
+    }
+    ensure(read.space == 0, "incomplete prefix code")?
+    Ok(read.lengths)
+  }
+
+  // count prefix codes over size symbols, one after another.
+  func codes!(count: Int, size: Int) -> Result<Codes, CompressError> {
+    let! table: Array<Int> = []
+    let! starts: Array<Int> = []
+    for _ in 0..count {
+      starts.append!(table.size())
+      let one = codeTable(self.lengths!(size)?)
+      for let entry in one { table.append!(entry) }
+    }
+    Ok(Codes(table, starts))
+  }
+
+  // The block types of one category: their number and, for two or more, the codes of
+  // block switch commands and the length of the first block.
+  func blocks!() -> Result<Blocks, CompressError> {
+    let count = self.varLen!() + 1
+    match {
+      when count == 1 => Ok(oneType())
+      _ => {
+        let types = codeTable(self.lengths!(count + 2)?)
+        let lengths = codeTable(self.lengths!(26)?)
+        let first = self.bits.blockLength!(lengths)
+        Ok(Blocks(count, types, lengths, first))
+      }
+    }
+  }
+
+  // A context map (RFC 7932, 7.3): which of trees codes serves each of size contexts.
+  func contextMap!(size: Int, trees: Int) -> Result<Array<Int>, CompressError> {
+    if trees == 1 { Ok(Array.filled(size, 0)) } else { self.readContextMap!(size, trees) }
+  }
+
+  func readContextMap!(size: Int, trees: Int) -> Result<Array<Int>, CompressError> {
+    let zeroRuns = if self.bits.take!(1) == 1 { self.bits.take!(4) + 1 } else { 0 }
+    let code = codeTable(self.lengths!(trees + zeroRuns)?)
+    let! map = Array.filled(size, 0)
+    let! at = 0
+    while at < size {
+      let symbol = self.bits.symbol!(code, 0)
+      match {
+        when symbol == 0 => { at += 1 }
+        when symbol <= zeroRuns => {
+          let run = (1 << symbol) + self.bits.take!(symbol)
+          ensure(at + run <= size, "context map longer than its contexts")?
+          at += run
+        }
+        _ => {
+          map.set!(at, symbol - zeroRuns)
+          at += 1
+        }
+      }
+    }
+    if self.bits.take!(1) == 1 { map = unmoved(map) }
+    Ok(map)
+  }
+
+  // The header of a compressed meta-block after its length, then its commands.
+  func compressed!() -> Result<Unit, CompressError> {
+    self.lit = self.blocks!()?
+    self.ins = self.blocks!()?
+    self.dis = self.blocks!()?
+    self.postfix = self.bits.take!(2)
+    self.direct = self.bits.take!(4) << self.postfix
+    let! modes: Array<Int> = []
+    for _ in 0..self.lit.count { modes.append!(self.bits.take!(2) * 512) }
+    self.modes = modes
+    self.trees!()?
+    self.litLeft = self.lit.first
+    self.insLeft = self.ins.first
+    self.disLeft = self.dis.first
+    self.litMode = self.modes.get(0)
+    self.litBase = 0
+    self.insStart = 0
+    self.disBase = 0
+    while self.pos < self.end {
+      self.command!()?
+      ensure(!self.bits.overrun(), "data cut short")?
+    }
+    Ok(())
+  }
+
+  // The context maps and the prefix codes of a compressed meta-block.
+  func trees!() -> Result<Unit, CompressError> {
+    let litTrees = self.varLen!() + 1
+    let litMap = self.contextMap!(64 * self.lit.count, litTrees)?
+    let disTrees = self.varLen!() + 1
+    let disMap = self.contextMap!(4 * self.dis.count, disTrees)?
+    let literals = self.codes!(litTrees, 256)?
+    let inserts = self.codes!(self.ins.count, 704)?
+    let distances = self.codes!(disTrees, 16 + self.direct + (48 << self.postfix))?
+    self.litMap = litMap.map(t => literals.starts.get(t))
+    self.disMap = disMap.map(t => distances.starts.get(t))
+    self.litCodes = literals.table
+    self.insCodes = inserts.table
+    self.insStarts = inserts.starts
+    self.disCodes = distances.table
+    Ok(())
+  }
+
+  func switchLiterals!() -> Unit {
+    let symbol = self.bits.symbol!(self.lit.types, 0)
+    self.lit.switched!(symbol)
+    self.litLeft = self.bits.blockLength!(self.lit.lengths)
+    self.litMode = self.modes.get(self.lit.current)
+    self.litBase = self.lit.current << 6
+  }
+
+  func switchInserts!() -> Unit {
+    let symbol = self.bits.symbol!(self.ins.types, 0)
+    self.ins.switched!(symbol)
+    self.insLeft = self.bits.blockLength!(self.ins.lengths)
+    self.insStart = self.insStarts.get(self.ins.current)
+  }
+
+  func switchDistances!() -> Unit {
+    let symbol = self.bits.symbol!(self.dis.types, 0)
+    self.dis.switched!(symbol)
+    self.disLeft = self.bits.blockLength!(self.dis.lengths)
+    self.disBase = self.dis.current << 2
+  }
+
+  // One command: literals, then a copy (RFC 7932, 9.3).
+  func command!() -> Result<Unit, CompressError> {
+    if self.insLeft == 0 { self.switchInserts!() }
+    self.insLeft -= 1
+    let symbol = self.bits.symbol!(self.insCodes, self.insStart)
+    let cell = symbol >> 6
+    let insertCode = insertCells.get(cell) + ((symbol >> 3) & 7)
+    let copyCode = copyCells.get(cell) + (symbol & 7)
+    let insert = insertBase.get(insertCode) + self.bits.take!(insertExtra.get(insertCode))
+    let copy = copyBase.get(copyCode) + self.bits.take!(copyExtra.get(copyCode))
+    ensure(insert <= self.end - self.pos, "more literals than the meta-block holds")?
+    self.literals!(insert)
+    if self.pos < self.end {
+      if symbol < 128 { self.copy!(self.last, copy, false)? } else { self.distance!(copy)? }
+    }
+    Ok(())
+  }
+
+  func literals!(count: Int) -> Unit {
+    let! p1 = if self.pos > 0 { self.out.get(self.pos - 1).toInt() } else { 0 }
+    let! p2 = if self.pos > 1 { self.out.get(self.pos - 2).toInt() } else { 0 }
+    for _ in 0..count {
+      if self.litLeft == 0 { self.switchLiterals!() }
+      self.litLeft -= 1
+      let context = contextLookup.get(self.litMode + p1) | contextLookup.get(self.litMode + 256 + p2)
+      let literal = self.bits.symbol!(self.litCodes, self.litMap.get(self.litBase + context))
+      self.out.set!(self.pos, literal.toByte())
+      self.pos += 1
+      p2 = p1
+      p1 = literal
+    }
+  }
+
+  // The distance of a copy, from its code (RFC 7932, 4), then the copy.
+  func distance!(copy: Int) -> Result<Unit, CompressError> {
+    if self.disLeft == 0 { self.switchDistances!() }
+    self.disLeft -= 1
+    let context = if copy > 4 { 3 } else { copy - 2 }
+    let code = self.bits.symbol!(self.disCodes, self.disMap.get(self.disBase + context))
+    match {
+      when code == 0 => self.copy!(self.last, copy, false)
+      when code < 16 => self.copy!(self.recent(code)?, copy, true)
+      when code < 16 + self.direct => self.copy!(code - 15, copy, true)
+      _ => {
+        let distance = self.far!(code)
+        self.copy!(distance, copy, true)
+      }
+    }
+  }
+
+  func recent(code: Int) -> Result<Int, CompressError> {
+    let base = match recentSlot.get(code) {
+      0 => self.last
+      1 => self.last2
+      2 => self.last3
+      _ => self.last4
+    }
+    let distance = base + recentDelta.get(code)
+    ensure(distance > 0, "invalid distance")?
+    Ok(distance)
+  }
+
+  func far!(code: Int) -> Int {
+    let d = code - self.direct - 16
+    let bits = 1 + (d >> (self.postfix + 1))
+    let offset = ((2 + ((d >> self.postfix) & 1)) << bits) - 4
+    ((offset + self.bits.take!(bits)) << self.postfix) + (d & ((1 << self.postfix) - 1)) + self.direct + 1
+  }
+
+  // Copies length bytes from distance back, or, past the earliest byte a distance can
+  // reach, a word of the static dictionary. remember: the distance becomes the last one.
+  func copy!(distance: Int, length: Int, remember: Bool) -> Result<Unit, CompressError> {
+    let reach = self.pos.min(self.window)
+    match {
+      when distance > reach => self.word!(distance - reach - 1, length)
+      _ => {
+        if remember {
+          self.last4 = self.last3
+          self.last3 = self.last2
+          self.last2 = self.last
+          self.last = distance
+        }
+        ensure(length <= self.end - self.pos, "copy past the end of the meta-block")?
+        self.repeat!(distance, length)
+        Ok(())
+      }
+    }
+  }
+
+  // Bytes from distance back; when the two overlap, in pieces of distance bytes.
+  func repeat!(distance: Int, length: Int) -> Unit {
+    let! done = 0
+    while done < length {
+      let piece = distance.min(length - done)
+      let from = self.pos - distance + done
+      Array.pasteWithin(self.out!, self.pos + done, from, from + piece)
+      done += piece
+    }
+    self.pos += length
+  }
+
+  // A word of the static dictionary, changed by a transform (RFC 7932, 8).
+  func word!(id: Int, length: Int) -> Result<Unit, CompressError> {
+    ensure(length >= 4 && length <= 24, "distance reaches before the start of the data")?
+    let bits = wordBits.get(length)
+    let transform = id >> bits
+    ensure(transform < 121, "invalid dictionary word")?
+    let packed = transforms.get(transform)
+    let prefix = affixes.get(packed / 10000).utf8()
+    let kind = (packed / 100) % 100
+    let suffix = affixes.get(packed % 100).utf8()
+    let skip = if kind >= 12 { kind - 11 } else { 0 }
+    let kept = if kind <= 9 { (length - kind).max(0) } else { (length - skip).max(0) }
+    ensure(prefix.size() + kept + suffix.size() <= self.end - self.pos, "copy past the end of the meta-block")?
+    self.bytes!(prefix)
+    let at = self.pos
+    self.dictionaryBytes!(wordStarts.get(length) + (id & ((1 << bits) - 1)) * length + skip, kept)
+    if kind == 10 { self.upper!(at, at + kept) }
+    if kind == 11 {
+      let! i = at
+      while i < at + kept { i += self.upper!(i, at + kept) }
+    }
+    self.bytes!(suffix)
+    Ok(())
+  }
+
+  func bytes!(data: Bytes) -> Unit {
+    for let i in 0..data.size() { self.out.set!(self.pos + i, data.get(i)) }
+    self.pos += data.size()
+  }
+
+  func dictionaryBytes!(from: Int, count: Int) -> Unit {
+    let hex = dictionaryHex.utf8()
+    for let i in 0..count {
+      let at = 2 * (from + i)
+      self.out.set!(self.pos + i, ((hexDigit(hex.get(at)) << 4) | hexDigit(hex.get(at + 1))).toByte())
+    }
+    self.pos += count
+  }
+
+  // Makes the character at at upper case the way Brotli does (an ASCII letter; for a
+  // longer UTF-8 sequence, a fixed bit of its second or third byte) and gives its
+  // length. Bytes from end on are not the word's and stay.
+  func upper!(at: Int, end: Int) -> Int {
+    let c = self.out.get(at).toInt()
+    let size = match {
+      when c < 0xC0 => 1
+      when c < 0xE0 => 2
+      _ => 3
+    }
+    let flip = match {
+      when size == 1 && c >= 0x61 && c <= 0x7A => 32
+      when size == 1 => 0
+      when size == 2 => 32
+      _ => 5
+    }
+    let changed = at + size - 1
+    if changed < end { self.out.set!(changed, (self.out.get(changed).toInt() ^ flip).toByte()) }
+    size
+  }
+
+  func output!() -> Bytes {
+    self.out.truncate!(self.pos)
+    Bytes.fromArray(self.out)
+  }
+}
+
+// The inverse move-to-front transform of a context map (RFC 7932, 7.3).
+func unmoved(map: Array<Int>) -> Array<Int> {
+  let! order = Array.generate(256, i => i)
+  let! out = map
+  for let i in 0..map.size() {
+    let index = map.get(i)
+    let value = order.get(index)
+    out.set!(i, value)
+    if index > 0 {
+      Array.pasteWithin(order!, 1, 0, index)
+      order.set!(0, value)
+    }
+  }
+  out
+}
+
+// Decodes a Brotli stream; bytes after its end are ignored. An output longer than
+// limit bytes is a TooLarge error.
+pub func brotliDecode(data: Bytes, limit: Int) -> Result<Bytes, CompressError> {
+  let! decoder = Brotli(bits: BitReader(data: data), limit: limit)
+  match decoder.run!() {
+    Ok(_) => Ok(decoder.output!())
+    Err(let e) when e.kind == Corrupt && decoder.bits.overrun() => Err(broken("data cut short"))
+    Err(let e) => Err(e)
+  }
+}

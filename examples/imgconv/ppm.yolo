@@ -1,0 +1,76 @@
+// PPM (P6) and PGM (P5): a text header, then raw bytes.
+import imgconv/bytes.{Reader, Writer, checkSize}
+import std/image.{Image, rgba, red, green, blue}
+
+func isSpace(b: Int) -> Bool { b == 32 || b == 10 || b == 13 || b == 9 }
+
+// Skips whitespace and comments from # to the end of the line.
+func skipBlank!(r!: Reader) -> Unit {
+  let! done = false
+  while !done {
+    let b = r.peek()
+    match {
+      when b == 35 => { while r.peek() >= 0 && r.peek() != 10 { r.advance!() } }
+      when isSpace(b) => r.advance!()
+      _ => { done = true }
+    }
+  }
+}
+
+func number!(r!: Reader) -> Result<Int, String> {
+  skipBlank!(r!)
+  let! value = 0
+  let! digits = 0
+  while isDigit(r.peek()) && digits < 10 {
+    value = value * 10 + r.peek() - 48
+    digits += 1
+    r.advance!()
+  }
+  match digits { 0 => Err("PPM: expected a number in the header"), _ => Ok(value) }
+}
+
+func isDigit(b: Int) -> Bool { b >= 48 && b <= 57 }
+
+pub func isPpm(data: Bytes) -> Bool {
+  data.size() > 2 && data.get(0).toInt() == 80 && (data.get(1).toInt() == 54 || data.get(1).toInt() == 53)
+}
+
+pub func decodePpm(data: Bytes) -> Result<Image, String> {
+  let! r = Reader(data: data)
+  let channels = if data.get(1).toInt() == 54 { 3 } else { 1 }
+  r.seek!(2)
+  let width = number!(r!)?
+  let height = number!(r!)?
+  let max = number!(r!)?
+  checkSize(width, height)?
+  match {
+    when max != 255 => Err("PPM: only depth 255 is supported, but the file has ${max}")
+    when r.left() < 1 + width * height * channels => Err("PPM: not enough pixel data")
+    _ => {
+      // Exactly one whitespace character follows the header.
+      let start = r.at + 1
+      let! pixels: Array<Int> = []
+      for let i in 0..width * height {
+        let at = start + i * channels
+        let first = data.get(at).toInt()
+        match channels {
+          3 => pixels.append!(rgba(first, data.get(at + 1).toInt(), data.get(at + 2).toInt(), 255))
+          _ => pixels.append!(rgba(first, first, first, 255))
+        }
+      }
+      Ok(Image(width, height, pixels))
+    }
+  }
+}
+
+// PPM has no transparency: the alpha channel is lost.
+pub func encodePpm(image: Image) -> Bytes {
+  let! w = Writer()
+  w.text!("P6\n${image.width} ${image.height}\n255\n")
+  for let p in image.pixels {
+    w.u8!(red(p))
+    w.u8!(green(p))
+    w.u8!(blue(p))
+  }
+  w.done()
+}

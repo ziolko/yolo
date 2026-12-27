@@ -1,0 +1,926 @@
+// Loading modules and resolving names.
+//
+// Input: sources (module path -> text) and the entry module.
+// Output: modules in dependency order, the visible names of each module
+// and the fields and methods of each type. Errors have codes E02xx (C45).
+import compiler/diagnostic.{Diagnostic}
+import compiler/token.{Token}
+import compiler/lexer.{tokenize}
+import compiler/parser.{parseAll, Parsed}
+import compiler/ast.{Pos, TypeExpr, TName, TFunc, NamedType, Expr, EInt, EFloat, EChar, EStr, EBool, EUnit, EName, EUpper, ESelf, EArray, EMap, EBlock, EMatch, EIf, ELambda, EBinary, EUnary, ECall, EMember, ETry, EReturn, ESpawn, EAwait, EAsync, ECopy, ETest, StrPiece, PieceText, PieceExpr, MapEntry, Arg, FieldInit, Arm, Pattern, PWild, PBind, PInt, PChar, PStr, PBool, PVariant, PArray, patternParts, patternBound, conditionNames, Block, Stmt, SLet, SDefer, SFor, SAssign, SSet, SExpr, LetStmt, ForStmt, ForPattern, ForWild, ForBind, ForMatch, TypeParam, Param, FuncDecl, Field, StructDecl, Variant, EnumDecl, TraitDecl, ImplMember, MInit, MFunc, MStatic, ImplDecl, Item, IConst, IFunc, IStruct, IEnum, ITrait, IImpl, Import, Module}
+
+pub struct Source {
+  pub path: String                  // module path, e.g. lib/geometry
+  file: String                  // name for diagnostics, e.g. lib/geometry.yolo
+  pub ast: Module
+}
+
+pub enum UpperKind {
+  UStruct
+  UEnum
+  UTrait
+  UVariant(String)              // enum name
+  UBuiltin
+}
+
+// A name written with a capital letter: a type, a trait or a variant.
+pub struct UpperSym {
+  pub module: String                // module of the declaration; "" for built-ins
+  name: String
+  pub kind: UpperKind
+  pub isPub: Bool
+  pub pos: Pos
+}
+
+pub enum LowerKind { LFunc, LConst, LBuiltin }
+
+// A module name written with a lowercase letter: a function or a constant.
+pub struct LowerSym {
+  pub module: String
+  name: String
+  pub kind: LowerKind
+  pub isPub: Bool
+  pub pos: Pos
+}
+
+pub struct Scope {
+  pub uppers: Map<String, UpperSym>
+  pub lowers: Map<String, LowerSym>
+  pub qualifiers: Map<String, String>   // qualifier -> module path
+}
+
+pub struct Program {
+  pub sources: Array<Source>            // dependencies before dependents
+  pub owns: Map<String, Scope>          // declarations of the module
+  pub scopes: Map<String, Scope>        // names visible in the module
+  pub fields: Map<String, Set<String>>  // type key -> fields
+  pub methods: Map<String, Set<String>> // type key -> methods from all impls
+}
+
+pub func typeKey(sym: UpperSym) -> String { "${sym.module}:${sym.name}" }
+
+// The directory of a module: "std/net" of std/net/stream, "" of main.
+pub func dirOf(module: String) -> String { module.splitOnceLast("/").map(split => split.before) ?? "" }
+
+// Whether module `from` sees what module `home` declares without pub (M615): the modules
+// of home's directory do, and those of the directories below it. So the parts of one
+// program see one another, an inner part sees the outer one, and nothing outside does.
+// (A module under std/ is always the library's own file, front.fileOf: no program puts
+// one of its own there.)
+pub func sees(from: String, home: String) -> Bool {
+  let inner = dirOf(from)
+  let outer = dirOf(home)
+  outer == "" || inner == outer || inner.startsWith("${outer}/")
+}
+
+// What E0204, E0361, E0325 and E0326 say of who may: "std/net and below".
+pub func whoSees(home: String) -> String {
+  match dirOf(home) {
+    "" => "this program"
+    let dir => "directory ${dir} and below"
+  }
+}
+
+// A lexer error ends the file; syntax errors are collected by the parser, one per broken declaration.
+func parseSource(text: String, file: String) -> Parsed {
+  match tokenize(text, file) {
+    Err(let d) => Parsed(Module([], []), [d])
+    Ok(let tokens) => parseAll(tokens, file)
+  }
+}
+
+// --- loading ---
+
+// Modules loaded so far, in order: the imported one before the importing one.
+// Modules imported by a source; empty when the source does not parse (resolve reports the error).
+// The import declarations of a module, with their positions.
+pub func importDecls(text: String, file: String) -> Array<Import> {
+  parseSource(text, file).module.imports
+}
+
+pub func importsOf(text: String, file: String) -> Array<String> {
+  parseSource(text, file).module.imports.map(decl => decl.path.join("/"))
+}
+
+struct Loaded {
+  state: Map<String, Bool>          // false: in progress, true: done
+  order: List<Source>
+  diags: List<Diagnostic>
+}
+
+impl Loaded {
+  func fail(code: String, message: String, file: String, pos: Pos) -> Loaded {
+    Loaded(...self, diags: self.diags.append(Diagnostic(code, message, file, pos.line, pos.column)))
+  }
+
+  func done(path: String) -> Loaded { Loaded(...self, state: self.state.set(path, true)) }
+
+  func load(path: String, fromFile: String, fromPos: Pos, sources: Map<String, String>) -> Loaded {
+    match self.state.find(path), sources.find(path) {
+      Some(true), _ => self
+      Some(false), _ => self.fail("E0205", "import cycle: module ${path} indirectly imports itself", fromFile, fromPos)
+      None, None => self.fail("E0206", "there is no module ${path}", fromFile, fromPos)
+      None, Some(let text) => {
+        let file = "${path}.yolo"
+        let started = Loaded(...self, state: self.state.set(path, false))
+        // A module with a syntax error also enters the program: with the declarations that could
+        // be read.
+        let parsed = parseSource(text, file)
+        let! imported = started
+        for let d in parsed.diags { imported = Loaded(...imported, diags: imported.diags.append(d)) }
+        for let decl in parsed.module.imports { imported = imported.load(decl.path.join("/"), file, decl.pos, sources) }
+        Loaded(...imported, order: imported.order.append(Source(path, file, parsed.module))).done(path)
+      }
+    }
+  }
+
+}
+
+// --- built-in names (C31) ---
+
+func builtinScope() -> Scope {
+  let none = Pos(0, 0)
+  let types = ["Int", "Int32", "Float", "Bool", "String", "Char", "Byte", "Unit", "Never", "Array", "Vector", "Bytes", "Actor", "Future"]
+  // __kept, __keptOver, __keptFrom (M613): for the methods compiler/kept writes.
+  let values = ["print", "panic", "sqrt", "__kept", "__keptOver", "__keptFrom"]
+  Scope(
+    mapOf(types.map(name => Entry(name, UpperSym("", name, UBuiltin, true, none)))),
+    mapOf(values.map(name => Entry(name, LowerSym("", name, LBuiltin, true, none)))),
+    mapOf([])
+  )
+}
+
+// Host functions (files, processes) are visible only to the standard library; a program
+// reaches them through its modules: std/fs, std/env, std/process.
+func baseScope(path: String) -> Scope {
+  let none = Pos(0, 0)
+  let base = builtinScope()
+  match {
+    // In std/, not a program's own module called std (M593): that one lies in its folder.
+    when path.startsWith("std/") => {
+      let host = [
+        "hostArgs", "hostProgram", "hostError", "hostKeyboard", "hostExit", "hostOutput", "hostOutputError", "hostEnv", "hostHome", "hostCurrentDir",
+        "hostRandom", "hostListen", "hostPort", "hostAccept", "hostReceive", "hostSend", "hostClose", "hostReady", "hostSleep", "hostWake", "hostFilled", "hostGone", "hostNever", "hostAttach", "hostDetach", "hostNow", "hostErrorKind", "hostCompareText", "hostIntText", "hostText", "hostFloatText", "hostParseFloat", "hostMath", "hostMath2",
+        "hostReadStart", "hostWriteStart", "hostListStart", "hostKindStart", "hostCreateDirStart", "hostRemoveStart", "hostRemoveAllStart", "hostInputLine", "hostInputSome", "hostInputEnded", "hostProcessStart", "hostConnectStart", "hostTlsConnectStart", "hostTerminalSize", "hostTerminalRaw", "hostTerminalRestore", "hostWindowOpen", "hostWindowShow", "hostWindowEventStart", "hostWindowTitle", "hostWindowClose", "hostWindowPointer", "hostWindowLayer", "hostWindowClipboard", "hostPool", "hostCores", "hostRenameStart", "hostInfoStart", "hostChildStart", "hostChildWaitStart", "hostJitMemory", "hostJitWrite", "hostJitSymbol", "hostJitCall", "hostJitBecome", "hostAudioOpen", "hostAudioWriteStart", "hostAudioControl", "hostFolderStart", "hostGrantStart", "hostGpuStart", "hostNumbers", "hostFloats", "hostDone", "hostBytes", "hostNumber"
+      ]
+      let! lowers = base.lowers
+      for let name in host { lowers.set!(name, LowerSym("", name, LBuiltin, true, none)) }
+      Scope(...base, lowers: lowers)
+    }
+    _ => base
+  }
+}
+
+func builtinMethods() -> Map<String, Set<String>> {
+  [
+    ":Int": setOf(["toFloat", "toByte", "toInt32"]),
+    ":Int32": setOf(["toInt", "toFloat"]),
+    ":Float": setOf(["toInt", "toBits"]),
+    ":Char": setOf(["toInt"]),
+    ":Byte": setOf(["toInt"]),
+    ":String": setOf(["chars"]),
+    ":Array": setOf(["size", "get", "append", "set", "join"]),
+    ":Vector": setOf(["size", "get", "append", "set", "dropLast"]),
+    ":Bytes": setOf(["size", "get", "slice"])
+  ]
+}
+
+// --- resolving: module scopes ---
+
+// Scope of the module under construction: first the imports, then its own declarations.
+struct Binder {
+  scope: Scope
+  taken: Set<String>                // names from imports and declarations of the module
+  imported: Set<String>             // imported modules
+  diags: List<Diagnostic>
+}
+
+// The module an import takes names from.
+struct Imported {
+  decl: Import
+  path: String
+  scope: Scope
+}
+
+impl Binder {
+  func fail(code: String, message: String, pos: Pos, home: Source) -> Binder {
+    Binder(...self, diags: self.diags.append(Diagnostic(code, message, home.file, pos.line, pos.column)))
+  }
+
+  func addUpper(name: String, kind: UpperKind, isPub: Bool, pos: Pos, home: Source) -> Binder {
+    match {
+      when builtinScope().uppers.contains(name) => self.fail("E0203", "the name ${name} is taken by a built-in type", pos, home)
+      when self.taken.contains(name) => self.fail("E0203", "the name ${name} is already declared or imported in this module", pos, home)
+      _ => {
+        let scope = Scope(...self.scope, uppers: self.scope.uppers.set(name, UpperSym(home.path, name, kind, isPub, pos)))
+        Binder(...self, taken: self.taken.add(name), scope: scope)
+      }
+    }
+  }
+
+  func addLower(name: String, kind: LowerKind, isPub: Bool, pos: Pos, home: Source) -> Binder {
+    match {
+      when self.taken.contains(name) => self.fail("E0203", "the name ${name} is already declared or imported in this module", pos, home)
+      _ => {
+        let scope = Scope(...self.scope, lowers: self.scope.lowers.set(name, LowerSym(home.path, name, kind, isPub, pos)))
+        Binder(...self, taken: self.taken.add(name), scope: scope)
+      }
+    }
+  }
+
+  func importName(name: String, source: Imported, home: Source) -> Binder {
+    match source.scope.uppers.find(name), source.scope.lowers.find(name) {
+      Some(let sym), _ when sym.isPub || sees(home.path, source.path) => match {
+        when self.taken.contains(name) => self.fail("E0203", "the name ${name} is already imported in this module", source.decl.pos, home)
+        _ => {
+          let scope = Scope(...self.scope, uppers: self.scope.uppers.set(name, sym))
+          Binder(...self, taken: self.taken.add(name), scope: scope)
+        }
+      }
+      _, Some(let sym) when sym.isPub || sees(home.path, source.path) => match {
+        when self.taken.contains(name) => self.fail("E0203", "the name ${name} is already imported in this module", source.decl.pos, home)
+        _ => {
+          let scope = Scope(...self.scope, lowers: self.scope.lowers.set(name, sym))
+          Binder(...self, taken: self.taken.add(name), scope: scope)
+        }
+      }
+      None, None => self.fail("E0204", "module ${source.path} has no name ${name}", source.decl.pos, home)
+      _, _ => self.fail("E0204", "the name ${name} in module ${source.path} is not pub: only ${whoSees(source.path)} sees it", source.decl.pos, home)
+    }
+  }
+
+  // Each import gives a qualifier (the last segment of the path); a list adds selected
+  // names available without it. A module is imported once.
+  func bindImport(decl: Import, owns: Map<String, Scope>, home: Source) -> Binder {
+    let depPath = decl.path.join("/")
+    let qualifier = decl.path.get(decl.path.size() - 1)
+    match owns.find(depPath) {
+      None => self                    // the module did not load; the error is already there
+      Some(let dep) => match {
+        when self.imported.contains(depPath) => {
+          // The names from the list are added anyway, so that one error does not cause more.
+          let! binder = self.fail("E0207", "module ${depPath} is already imported; names without a qualifier are given in one import: import ${depPath}.{...}", decl.pos, home)
+          for let name in (decl.names ?? []) { binder = binder.importName(name, Imported(decl, depPath, dep), home) }
+          binder
+        }
+        when self.scope.qualifiers.contains(qualifier) => self.fail("E0203", "the qualifier ${qualifier} is already taken by module ${self.scope.qualifiers.get(qualifier, default: "")}", decl.pos, home)
+        _ => {
+          let scope = Scope(...self.scope, qualifiers: self.scope.qualifiers.set(qualifier, depPath))
+          let! binder = Binder(...self, imported: self.imported.add(depPath), scope: scope)
+          for let name in (decl.names ?? []) { binder = binder.importName(name, Imported(decl, depPath, dep), home) }
+          binder
+        }
+      }
+    }
+  }
+
+  func declareItem(item: Item, home: Source) -> Binder {
+    match item {
+      IConst(let isPub, let decl) => self.addLower(decl.name, LConst, isPub, decl.pos, home)
+      IFunc(let isPub, let decl) => self.addLower(decl.name, LFunc, isPub, decl.pos, home)
+      IStruct(let isPub, let decl) => self.addUpper(decl.name, UStruct, isPub, decl.pos, home)
+      ITrait(let isPub, let decl) => self.addUpper(decl.name, UTrait, isPub, decl.pos, home)
+      IEnum(let isPub, let decl) => {
+        let! binder = self.addUpper(decl.name, UEnum, isPub, decl.pos, home)
+        for let variant in decl.variants { binder = binder.addUpper(variant.name, UVariant(decl.name), isPub, variant.pos, home) }
+        binder
+      }
+      IImpl(_) => self
+    }
+  }
+}
+
+// Scopes of the modules bound so far: own declarations (owns) and everything the
+// module sees (scopes).
+struct Tables {
+  owns: Map<String, Scope>
+  scopes: Map<String, Scope>
+  diags: List<Diagnostic>
+}
+
+impl Tables {
+  // Builds a module's scope: built-ins, prelude, imports, own declarations.
+  func bind(source: Source) -> Tables {
+    let empty = Scope(mapOf([]), mapOf([]), mapOf([]))
+    let known = self.owns
+    let! imports = Binder(empty, setOf([]), setOf([]), self.diags)
+    for let decl in source.ast.imports { imports = imports.bindImport(decl, known, source) }
+    let restart = Binder(...imports, scope: empty)
+    let! own = restart
+    for let item in source.ast.items { own = own.declareItem(item, source) }
+    let owns = known.set(source.path, own.scope)
+    let base = match owns.find("std/prelude") {
+      Some(let prelude) when source.path != "std/prelude" => overlay(baseScope(source.path), prelude, true)
+      _ => baseScope(source.path)
+    }
+    let visible = overlay(overlay(base, imports.scope, false), own.scope, false)
+    Tables(owns, self.scopes.set(source.path, Scope(...visible, qualifiers: imports.scope.qualifiers)), own.diags)
+  }
+}
+
+// --- fields and methods of types ---
+
+func findUpper(named: NamedType, scope: Scope, owns: Map<String, Scope>) -> Option<UpperSym> {
+  match named.qualifier {
+    None => scope.uppers.find(named.name)
+    Some(let qualifier) => match scope.qualifiers.find(qualifier) {
+      None => None
+      Some(let depPath) => match owns.find(depPath) {
+        None => None
+        Some(let dep) => dep.uppers.find(named.name)
+      }
+    }
+  }
+}
+
+struct TypeMembers {
+  fields: Map<String, Set<String>>
+  methods: Map<String, Set<String>>
+}
+
+impl TypeMembers {
+  func collect(source: Source, tables: Tables) -> TypeMembers {
+    let scope = tables.scopes.get(source.path, default: builtinScope())
+    let! members = self
+    for let item in source.ast.items {
+      members = match item {
+        IStruct(_, let decl) => {
+          let names = decl.fields.map(f => f.name)
+          TypeMembers(...members, fields: members.fields.set("${source.path}:${decl.name}", setOf(names)))
+        }
+        IImpl(let decl) => match findUpper(decl.target, scope, tables.owns) {
+          None => members                    // the declaration check will report the error
+          Some(let sym) => {
+            let key = typeKey(sym)
+            let! names = members.methods.get(key, default: setOf([]))
+            for let member in decl.members {
+              names = match member {
+                MFunc(let f) => names.add(f.name)
+                MStatic(_) | MInit(_, _, _) => names
+              }
+            }
+            TypeMembers(...members, methods: members.methods.set(key, names))
+          }
+        }
+        _ => members
+      }
+    }
+    members
+  }
+}
+
+// --- name checking ---
+
+// Result of looking up a name written with a capital letter: a symbol, or the code and text of an error.
+enum Lookup { Known(UpperSym), Missing(String, String) }
+
+// Immutable checking context: the program tables, the module and the declaration in progress.
+struct Ctx {
+  owns: Map<String, Scope>
+  fields: Map<String, Set<String>>
+  methods: Map<String, Set<String>>
+  path: String
+  file: String
+  scope: Scope
+  typeParams: Set<String>
+  ownFields: Set<String>
+  ownMethods: Set<String>
+  selfAllowed: Bool                 // the word self (method, not init)
+  selfTypeAllowed: Bool             // the type Self (trait declaration)
+}
+
+impl Ctx {
+  // Symbol of a name written with a capital letter; a missing one has the given code.
+  func upper(qualifier: Option<String>, name: String, missing: String) -> Lookup {
+    match qualifier {
+      None => match self.scope.uppers.find(name) {
+        Some(let sym) => Known(sym)
+        None => Missing(missing, "unknown name ${name}")
+      }
+      Some(let q) => match self.scope.qualifiers.find(q) {
+        None => Missing("E0201", "unknown module ${q}; import ... is missing")
+        Some(let depPath) => self.exportedUpper(depPath, name)
+      }
+    }
+  }
+
+  func exportedUpper(depPath: String, name: String) -> Lookup {
+    let dep = self.owns.get(depPath, default: builtinScope())
+    match dep.uppers.find(name) {
+      Some(let sym) when sym.isPub || sees(self.path, depPath) => Known(sym)
+      Some(_) => Missing("E0204", "the name ${name} in module ${depPath} is not pub: only ${whoSees(depPath)} sees it")
+      None => Missing("E0204", "module ${depPath} has no name ${name}")
+    }
+  }
+
+  // A bare name is a local variable or a module name; fields and own methods
+  // are available only through self. (decision M5).
+  func isLocalName(name: String, locals: Set<String>) -> Bool {
+    locals.contains(name) || self.scope.lowers.contains(name)
+  }
+
+  func withTypeParams(params: Array<TypeParam>) -> Ctx {
+    Ctx(...self, typeParams: self.typeParams.addAll(params.map(param => param.name)))
+  }
+}
+
+// Elements whose name repeats the name of an earlier element.
+func repeatsBy<T>(items: Array<T>, nameOf: (T) -> String) -> Array<T> {
+  let! names: Set<String> = setOf([])
+  let! again: Array<T> = []
+  for let item in items {
+    if names.contains(nameOf(item)) {
+      again.append!(item)
+    } else {
+      names.add!(nameOf(item))
+    }
+  }
+  again
+}
+
+func repeats(names: Array<String>) -> Array<String> {
+  repeatsBy(names, name => name)
+}
+
+// The hidden name a pattern gives in place of a compared name (M149).
+func isHidden(e: Expr) -> Bool {
+  match e.kind {
+    EName(let name) => name.startsWith("@")
+    _ => false
+  }
+}
+
+func patternNames(p: Pattern, acc: List<String>) -> List<String> {
+  match p {
+    PBind(let name) => acc.append(name)
+    PVariant(_, _, _, _) | PArray(_, _, _, _) => {
+      let! list = acc
+      for let item in patternParts(p) { list = patternNames(item, list) }
+      list
+    }
+    _ => acc
+  }
+}
+
+func rowNames(row: Array<Pattern>) -> Array<String> {
+  let! names: List<String> = Empty
+  for let p in row { names = patternNames(p, names) }
+  Array.fromList(names)
+}
+
+func paramSet(list: Array<Param>) -> Set<String> {
+  setOf(list.map(param => param.name))
+}
+
+// Names visible after successive statements of a block.
+struct Scoped {
+  locals: Set<String>
+  found: Found
+}
+
+// Collected diagnostics. Each method checks a piece of the tree and returns Found
+// extended with what it found.
+struct Found {
+  diags: List<Diagnostic>
+}
+
+impl Found {
+  func fail(code: String, message: String, pos: Pos, ctx: Ctx) -> Found {
+    Found(self.diags.append(Diagnostic(code, message, ctx.file, pos.line, pos.column)))
+  }
+
+  func lookup(found: Lookup, pos: Pos, ctx: Ctx) -> Found {
+    match found {
+      Known(_) => self
+      Missing(let code, let message) => self.fail(code, message, pos, ctx)
+    }
+  }
+
+  func repeated(names: Array<String>, before: String, after: String, pos: Pos, ctx: Ctx) -> Found {
+    let! found = self
+    for let name in repeats(names) { found = found.fail("E0208", "${before} ${name} ${after}", pos, ctx) }
+    found
+  }
+
+  // --- types ---
+
+  func namedType(named: NamedType, ctx: Ctx) -> Found {
+    let isParam = named.qualifier == None && ctx.typeParams.contains(named.name)
+    let head = match {
+      when named.qualifier == None && named.name == "Self" => {
+        if ctx.selfTypeAllowed {
+          self
+        } else {
+          self.fail("E0202", "the type Self is available only in a trait declaration", named.pos, ctx)
+        }
+      }
+      when isParam => self
+      _ => {
+        match ctx.upper(named.qualifier, named.name, "E0202") {
+          Known(let sym) => match sym.kind {
+            UVariant(let owner) => self.fail("E0211", "${named.name} is a variant, not a type; the type is ${owner}", named.pos, ctx)
+            _ => self
+          }
+          Missing(let code, let message) => self.fail(code, message, named.pos, ctx)
+        }
+      }
+    }
+    head.types(named.args, ctx)
+  }
+
+  func type(t: TypeExpr, ctx: Ctx) -> Found {
+    match t {
+      TName(let named) => self.namedType(named, ctx)
+      TFunc(let params, _, let result) => self.types(params, ctx).type(result, ctx)
+    }
+  }
+
+  func types(list: Array<TypeExpr>, ctx: Ctx) -> Found {
+    let! found = self
+    for let t in list { found = found.type(t, ctx) }
+    found
+  }
+
+  func optType(t: Option<TypeExpr>, ctx: Ctx) -> Found {
+    match t {
+      Some(let found) => self.type(found, ctx)
+      None => self
+    }
+  }
+
+  func traitRef(named: NamedType, ctx: Ctx) -> Found {
+    let found = if named.qualifier == None && !ctx.scope.uppers.contains(named.name) {
+      Missing("E0212", "unknown trait ${named.name}")
+    } else {
+      ctx.upper(named.qualifier, named.name, "E0212")
+    }
+    let head = match found {
+      Known(let sym) => match sym.kind {
+        UTrait => self
+        _ => self.fail("E0212", "${named.name} is not a trait", named.pos, ctx)
+      }
+      Missing(let code, let message) => self.fail(code, message, named.pos, ctx)
+    }
+    head.types(named.args, ctx)
+  }
+
+  // Type parameters of a declaration; ctx is the context before they are added.
+  func typeParams(params: Array<TypeParam>, pos: Pos, ctx: Ctx) -> Found {
+    let names = params.map(param => param.name)
+    // Taken are the name of a type parameter from the surroundings and a name repeated in this list.
+    let shadowing = names.filter(name => ctx.typeParams.contains(name))
+    let own = repeats(names.filter(name => !ctx.typeParams.contains(name)))
+    let inner = ctx.withTypeParams(params)
+    let! taken = shadowing
+    for let name in own { taken.append!(name) }
+    let! head = self
+    for let name in taken { head = head.fail("E0208", "type parameter ${name} is already declared", pos, ctx) }
+    let! found = head
+    for let param in params {
+      for let bound in param.bounds.enumerate() {
+        found = found.traitRef(bound.item, inner)
+        let earlier = param.bounds.slice(0, bound.index).any(one => one.name == bound.item.name && one.qualifier == bound.item.qualifier)
+        if earlier { found = found.fail("E0360", "bound ${bound.item.name} of parameter ${param.name} is written twice", bound.item.pos, inner) }
+      }
+    }
+    found
+  }
+
+  // --- expressions ---
+
+  func member(target: Expr, name: String, pos: Pos, locals: Set<String>, ctx: Ctx) -> Found {
+    match target.kind {
+      EName(let q) when !ctx.isLocalName(q, locals) && ctx.scope.qualifiers.contains(q) => {
+        let depPath = ctx.scope.qualifiers.get(q, default: "")
+        let dep = ctx.owns.get(depPath, default: builtinScope())
+        match dep.lowers.find(name) {
+          Some(let sym) => if sym.isPub || sees(ctx.path, depPath) {
+            self
+          } else {
+            self.fail("E0204", "the name ${name} in module ${depPath} is not pub: only ${whoSees(depPath)} sees it", pos, ctx)
+          }
+          None => self.lookup(ctx.exportedUpper(depPath, name), pos, ctx)
+        }
+      }
+      _ => self.expr(target, locals, ctx)
+    }
+  }
+
+  func exprs(items: Array<Expr>, locals: Set<String>, ctx: Ctx) -> Found {
+    let! found = self
+    for let item in items { found = found.expr(item, locals, ctx) }
+    found
+  }
+
+  func optional(e: Option<Expr>, locals: Set<String>, ctx: Ctx) -> Found {
+    match e {
+      Some(let found) => self.expr(found, locals, ctx)
+      None => self
+    }
+  }
+
+  func expr(e: Expr, locals: Set<String>, ctx: Ctx) -> Found {
+    match e.kind {
+      EInt(_) | EFloat(_) | EChar(_) | EBool(_) | EUnit => self
+      EStr(let pieces) => {
+        let! found = self
+        for let piece in pieces {
+          found = match piece {
+            PieceText(_) => found
+            PieceExpr(let inner) => found.expr(inner, locals, ctx)
+          }
+        }
+        found
+      }
+      EName(let name) => match {
+        when ctx.isLocalName(name, locals) => self
+        when ctx.ownFields.contains(name) || ctx.ownMethods.contains(name) => self.fail("E0201", "unknown name ${name}; did you mean self.${name}?", e.pos, ctx)
+        _ => self.fail("E0201", "unknown name ${name}", e.pos, ctx)
+      }
+      // A type parameter before the dot: T.function(...) from a trait in a bound (M74).
+      EUpper(let name) when ctx.typeParams.contains(name) => self
+      EUpper(let name) => self.lookup(ctx.upper(None, name, "E0201"), e.pos, ctx)
+      ESelf => if ctx.selfAllowed {
+        self
+      } else {
+        self.fail("E0209", "self is available only in a method and in init", e.pos, ctx)
+      }
+      EArray(let items) => self.exprs(items, locals, ctx)
+      EMap(let entries) => {
+        let! found = self
+        for let entry in entries { found = found.expr(entry.key, locals, ctx).expr(entry.value, locals, ctx) }
+        found
+      }
+      EBlock(let body) => self.block(body, locals, ctx)
+      EMatch(let scrutinees, let arms) => {
+        let! found = self.exprs(scrutinees, locals, ctx)
+        for let arm in arms { found = found.arm(arm, locals, ctx) }
+        found
+      }
+      EIf(let condition, let body, let otherwise) => self.expr(condition, locals, ctx).block(body, locals.addAll(conditionNames(condition)), ctx).optional(otherwise, locals, ctx)
+      ELambda(let params, _, let body) => {
+        let named = params.filter(param => param != "_")
+        self.repeated(named, "parameter", "is already declared", e.pos, ctx).expr(body, locals.addAll(named), ctx)
+      }
+      // Names from a test on the left are known on the right of && (M149).
+      EBinary("&&", let left, let right) => self.expr(left, locals, ctx).expr(right, locals.addAll(conditionNames(left)), ctx)
+      // A bare name in a pattern became @k == name (M149): name must exist.
+      EBinary("==", let hidden, let compared) when isHidden(hidden) => match compared.kind {
+        EName(let name) when !ctx.isLocalName(name, locals) => self.fail("E0201", "unknown name ${name}; a bare name in a pattern compares with an existing value, a new name is written let ${name}", compared.pos, ctx)
+        _ => self.expr(compared, locals, ctx)
+      }
+      EBinary(_, let left, let right) => self.expr(left, locals, ctx).expr(right, locals, ctx)
+      ETest(let subject, let p) => self.expr(subject, locals, ctx).patternVariants(p, ctx).repeated(patternBound(p), "name", "appears twice in the pattern", e.pos, ctx)
+      EUnary(_, let inner) | ETry(let inner) | EReturn(let inner) | ESpawn(let inner, None) | EAwait(let inner) | EAsync(let inner) => self.expr(inner, locals, ctx)
+      ESpawn(let inner, Some(let pool)) => self.expr(inner, locals, ctx).expr(pool, locals, ctx)
+      ECall(let callee, let typeArgs, let args) => {
+        let! found = self.expr(callee, locals, ctx).types(typeArgs, ctx)
+        for let arg in args { found = found.expr(arg.value, locals, ctx) }
+        found
+      }
+      EMember(let target, let name, _) => self.member(target, name, e.pos, locals, ctx)
+      ECopy(let callee, let typeArgs, let target, let inits) => {
+        let! found = self.expr(callee, locals, ctx).types(typeArgs, ctx).expr(target, locals, ctx)
+        for let item in inits { found = found.expr(item.value, locals, ctx) }
+        found
+      }
+    }
+  }
+
+  // Variants used in a pattern must exist.
+  func patternVariants(p: Pattern, ctx: Ctx) -> Found {
+    match p {
+      PVariant(let qualifier, let name, let items, let at) => {
+        let head = match ctx.upper(qualifier, name, "E0201") {
+          Known(let sym) => match sym.kind {
+            UVariant(_) | UStruct => self
+            _ => self.fail("E0201", "${name} is not a variant or a struct", at, ctx)
+          }
+          Missing(let code, let message) => self.fail(code, message, at, ctx)
+        }
+        let! found = head
+        for let item in items { found = found.patternVariants(item, ctx) }
+        found
+      }
+      PArray(_, _, _, _) => {
+        let! found = self
+        for let item in patternParts(p) { found = found.patternVariants(item, ctx) }
+        found
+      }
+      _ => self
+    }
+  }
+
+  // A match arm. Each alternative binds the same names; the scope takes them
+  // from the first one.
+  func arm(arm: Arm, locals: Set<String>, ctx: Ctx) -> Found {
+    let first = rowNames(arm.alternatives.get(0))
+    let! checked = self
+    for let alt in arm.alternatives.enumerate() {
+      let! variants = checked
+      for let p in alt.item { variants = variants.patternVariants(p, ctx) }
+      checked = if alt.index > 0 && rowNames(alt.item).sorted() != first.sorted() {
+        variants.fail("E0213", "alternatives of a pattern must bind the same names", arm.pos, ctx)
+      } else {
+        variants
+      }
+    
+    }
+    let inner = locals.addAll(first)
+    let tested = match arm.guard {
+      Some(let guard) => inner.addAll(conditionNames(guard))
+      None => inner
+    }
+    checked.repeated(first, "name", "appears twice in the pattern", arm.pos, ctx)
+      .optional(arm.guard, inner, ctx).expr(arm.body, tested, ctx)
+  }
+
+  // Assignment name = value: the name must exist. Whether it can be
+  // assigned to is checked by flow.yolo.
+  func settable(name: String, pos: Pos, locals: Set<String>, ctx: Ctx) -> Found {
+    match {
+      when name == "self" => if ctx.selfAllowed { self } else { self.fail("E0209", "self is available only in a method and in init", pos, ctx) }
+      when ctx.isLocalName(name, locals) => self
+      when ctx.ownFields.contains(name) => self.fail("E0201", "unknown name ${name}; did you mean self.${name}?", pos, ctx)
+      _ => self.fail("E0201", "unknown name ${name}", pos, ctx)
+    }
+  }
+
+  func block(body: Block, outer: Set<String>, ctx: Ctx) -> Found {
+    let! done = Scoped(outer, self)
+    for let stmt in body.stmts {
+      done = match stmt {
+        SLet(let decl) => Scoped(done.locals.add(decl.name), done.found.optType(decl.type, ctx).expr(decl.value, done.locals, ctx))
+        SSet(let name, _, let value, let pos) => Scoped(...done, found: done.found.settable(name, pos, done.locals, ctx).expr(value, done.locals, ctx))
+        SDefer(let inner, _) => Scoped(...done, found: done.found.block(inner, done.locals, ctx))
+        SFor(let loop) => Scoped(...done, found: done.found.forStmt(loop, done.locals, ctx))
+        SAssign(let name, _, let value, let pos) => {
+          let head = match {
+            when !ctx.selfAllowed => done.found.fail("E0209", "self is available only in a method and in init", pos, ctx)
+            when !ctx.ownFields.contains(name) => done.found.fail("E0210", "${name} is not a field; you can assign only to a field of your own type", pos, ctx)
+            _ => done.found
+          }
+          Scoped(...done, found: head.expr(value, done.locals, ctx))
+        }
+        SExpr(let e) => Scoped(...done, found: done.found.expr(e, done.locals, ctx))
+      }
+    }
+    done.found
+  }
+
+  func optBlock(body: Option<Block>, locals: Set<String>, ctx: Ctx) -> Found {
+    match body {
+      Some(let found) => self.block(found, locals, ctx)
+      None => self
+    }
+  }
+
+  func forStmt(loop: ForStmt, locals: Set<String>, ctx: Ctx) -> Found {
+    let end = match loop.range {
+      Some(let range) => range.end
+      None => None
+    }
+    let bound = match loop.pattern {
+      ForWild => []
+      ForBind(let name) => [name]
+      ForMatch(let p) => patternBound(p)
+    }
+    let inner = locals.addAll(bound)
+    let checked = match loop.pattern {
+      ForMatch(let p) => self.patternVariants(p, ctx).repeated(bound, "name", "appears twice in the pattern", loop.pos, ctx)
+      _ => self
+    }
+    checked.optType(loop.type, ctx).expr(loop.source, locals, ctx).optional(end, locals, ctx)
+      .optional(loop.condition, inner, ctx).block(loop.body, inner.addAll(match loop.condition {
+        Some(let condition) => conditionNames(condition)
+        None => []
+      }), ctx)
+  }
+
+  // --- declarations ---
+
+  func params(list: Array<Param>, pos: Pos, ctx: Ctx) -> Found {
+    let named = self.repeated(list.map(param => param.name), "parameter", "is already declared", pos, ctx)
+    let! found = named
+    // A default value sees neither the parameters nor self: only module names.
+    for let param in list { found = found.type(param.type, ctx).optional(param.default, setOf([]), ctx) }
+    found
+  }
+
+  func funcDecl(decl: FuncDecl, ctx: Ctx) -> Found {
+    let inner = ctx.withTypeParams(decl.typeParams)
+    self.typeParams(decl.typeParams, decl.pos, ctx).params(decl.params, decl.pos, inner)
+      .optType(decl.result, inner).optBlock(decl.body, paramSet(decl.params), inner)
+  }
+
+  func structDecl(decl: StructDecl, ctx: Ctx) -> Found {
+    let inner = ctx.withTypeParams(decl.typeParams)
+    let! found = self.typeParams(decl.typeParams, decl.pos, ctx)
+    for let field in repeatsBy(decl.fields, field => field.name) {
+      found = found.fail("E0208", "field ${field.name} is already declared", field.pos, inner)
+    }
+    for let field in decl.fields { found = found.type(field.type, inner).optional(field.default, setOf([]), inner) }
+    found
+  }
+
+  func implDecl(decl: ImplDecl, ctx: Ctx) -> Found {
+    let typed = ctx.withTypeParams(decl.typeParams)
+    let head = self.typeParams(decl.typeParams, decl.pos, ctx)
+    let withTrait = match decl.traitRef {
+      Some(let named) => head.traitRef(named, typed)
+      None => head
+    }
+    let inner = match findUpper(decl.target, ctx.scope, ctx.owns) {
+      Some(let sym) => Ctx(...typed,
+        ownFields: ctx.fields.get(typeKey(sym), default: setOf([])),
+        ownMethods: ctx.methods.get(typeKey(sym), default: setOf([]))
+      )
+      None => typed
+    }
+    let method = Ctx(...inner, selfAllowed: true)
+    let! found = withTrait.namedType(decl.target, typed)
+    for let member in decl.members {
+      found = match member {
+        MFunc(let f) => found.funcDecl(f, method)
+        MStatic(let f) => found.funcDecl(f, inner)
+        MInit(let list, let body, let pos) => found.params(list, pos, method).block(body, paramSet(list), method)
+      }
+    }
+    found
+  }
+
+  func item(item: Item, ctx: Ctx) -> Found {
+    match item {
+      IConst(_, let decl) => self.optType(decl.type, ctx).expr(decl.value, setOf([]), ctx)
+      IFunc(_, let decl) => self.funcDecl(decl, ctx)
+      IStruct(_, let decl) => self.structDecl(decl, ctx)
+      IEnum(_, let decl) => {
+        let inner = ctx.withTypeParams(decl.typeParams)
+        let! found = self.typeParams(decl.typeParams, decl.pos, ctx)
+        for let variant in decl.variants { found = found.types(variant.types, inner) }
+        found
+      }
+      ITrait(_, let decl) => {
+        let typed = ctx.withTypeParams(decl.typeParams)
+        let inner = Ctx(...typed, selfTypeAllowed: true)
+        let! found = self.typeParams(decl.typeParams, decl.pos, ctx)
+        for let sig in decl.sigs { found = found.funcDecl(sig, inner) }
+        for let sig in decl.statics { found = found.funcDecl(sig, inner) }
+        found
+      }
+      IImpl(let decl) => self.implDecl(decl, ctx)
+    }
+  }
+
+  func module(source: Source, tables: Tables, members: TypeMembers) -> Found {
+    let ctx = Ctx(
+      owns: tables.owns, fields: members.fields, methods: members.methods,
+      path: source.path, file: source.file, scope: tables.scopes.get(source.path, default: builtinScope()),
+      typeParams: setOf([]), ownFields: setOf([]), ownMethods: setOf([]),
+      selfAllowed: false, selfTypeAllowed: false
+    )
+    let! found = self
+    for let item in source.ast.items { found = found.item(item, ctx) }
+    found
+  }
+}
+
+// Puts the names from top over base. onlyPub: only pub names (prelude).
+func overlay(base: Scope, top: Scope, onlyPub: Bool) -> Scope {
+  let! uppers = base.uppers
+  for let entry in top.uppers.entries() { if entry.value.isPub || !onlyPub { uppers.set!(entry.key, entry.value) } }
+  let! lowers = base.lowers
+  for let entry in top.lowers.entries() { if entry.value.isPub || !onlyPub { lowers.set!(entry.key, entry.value) } }
+  Scope(uppers, lowers, base.qualifiers)
+}
+
+pub func resolve(sources: Map<String, String>, entry: String) -> Result<Program, Array<Diagnostic>> {
+  let found = resolveAll(sources, entry)
+  match found.diags.size() { 0 => Ok(found.program), _ => Err(found.diags) }
+}
+
+// The program together with errors. loaded says whether all modules could be loaded
+// and read in full: then diags are name errors, and the program is complete.
+// Otherwise diags are loading and syntax errors, and the program consists of the declarations
+// that could be read (for tools: the type under the cursor despite an error nearby).
+pub struct Resolved {
+  program: Program
+  diags: Array<Diagnostic>
+  loaded: Bool
+}
+
+pub func resolveAll(sources: Map<String, String>, entry: String) -> Resolved {
+  let start = Pos(0, 0)
+  let all = Loaded(mapOf([]), Empty, Empty)
+    .load("std/prelude", "${entry}.yolo", start, sources)
+    .load(entry, "${entry}.yolo", start, sources)
+  let loaded = Array.fromList(all.order)
+  let! tables = Tables(mapOf([]), mapOf([]), Empty)
+  for let source in loaded { tables = tables.bind(source) }
+  let! members = TypeMembers(mapOf([]), builtinMethods())
+  for let source in loaded { members = members.collect(source, tables) }
+  let! found = Found(tables.diags)
+  for let source in loaded { found = found.module(source, tables, members) }
+  let program = Program(loaded, tables.owns, tables.scopes, members.fields, members.methods)
+  if all.diags.isEmpty() { Resolved(program, Array.fromList(found.diags), true) } else { Resolved(program, Array.fromList(all.diags), false) }
+}

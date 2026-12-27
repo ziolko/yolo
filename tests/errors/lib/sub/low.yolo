@@ -1,0 +1,4 @@
+// For dir_private_above: a directory above does not see what has no pub here.
+func below() -> Int { 1 }
+
+pub func above() -> Int { below() }

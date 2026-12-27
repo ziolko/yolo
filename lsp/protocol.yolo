@@ -1,0 +1,70 @@
+// Messages to the editor: responses, notifications and their parts in JSON
+// (Language Server Protocol), and sending them to standard output.
+import std/io
+import std/json.{Json, JInt, JText, JList, JObject, Member}
+import std/uri.{fileUri}
+import compiler/diagnostic.{Diagnostic}
+import lsp/analysis.{Suggestion}
+import lsp/project.{isWord, units}
+import lsp/worker.{Hit}
+
+pub func send(message: Json) -> Unit {
+  let body = message.toString().utf8()
+  io.write(Bytes.concat(["Content-Length: ${body.size()}\r\n\r\n".utf8(), body]))
+}
+
+pub func reply(id: Json, result: Json) -> Json {
+  JObject([Member("jsonrpc", JText("2.0")), Member("id", id), Member("result", result)])
+}
+
+pub func failure(id: Json, code: Int, message: String) -> Json {
+  let error = JObject([Member("code", JInt(code)), Member("message", JText(message))])
+  JObject([Member("jsonrpc", JText("2.0")), Member("id", id), Member("error", error)])
+}
+
+func notice(method: String, params: Json) -> Json {
+  JObject([Member("jsonrpc", JText("2.0")), Member("method", JText(method)), Member("params", params)])
+}
+
+// --- diagnostics ---
+
+func position(line: Int, character: Int) -> Json {
+  JObject([Member("line", JInt(line)), Member("character", JInt(character))])
+}
+
+// The compiler gives one position; the range covers the name that starts there,
+// or one character if it is not a name.
+func rangeOf(lines: Array<String>, d: Diagnostic) -> Json {
+  let chars = (lines.at(d.line - 1) ?? "").chars()
+  let wanted = if d.column > 1 { d.column - 1 } else { 0 }
+  let start = if wanted < chars.size() { wanted } else { chars.size() }
+  let! end = start
+  while end < chars.size() && isWord(chars.get(end)) { end += 1 }
+  if end == start && end < chars.size() { end += 1 }
+  let line = if d.line > 1 { d.line - 1 } else { 0 }
+  JObject([Member("start", position(line, units(chars, start))), Member("end", position(line, units(chars, end)))])
+}
+
+pub func diagnosticJson(lines: Array<String>, d: Diagnostic) -> Json {
+  JObject([
+    Member("range", rangeOf(lines, d)),
+    Member("severity", JInt(1)),
+    Member("code", JText(d.code)),
+    Member("source", JText("yolo")),
+    Member("message", JText(d.message))
+  ])
+}
+
+pub func publish(file: String, found: Array<Json>) -> Json {
+  notice("textDocument/publishDiagnostics", JObject([Member("uri", JText(fileUri(file))), Member("diagnostics", JList(found))]))
+}
+
+pub func suggestionJson(one: Suggestion) -> Json {
+  let base = [Member("label", JText(one.label)), Member("kind", JInt(one.kind))]
+  JObject(match one.detail { "" => base, _ => base.append(Member("detail", JText(one.detail))) })
+}
+
+pub func hitJson(hit: Hit) -> Json {
+  let range = JObject([Member("start", position(hit.line, hit.start)), Member("end", position(hit.line, hit.end))])
+  JObject([Member("uri", JText(fileUri(hit.file))), Member("range", range)])
+}

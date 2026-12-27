@@ -1,0 +1,236 @@
+// Codex's own messages (M631) and the Agent Client Protocol's, one made of the other, so that
+// YOLO needs no program in between: `codex app-server`, JSON lines both ways, in the shapes
+// its own schema gives them (codex app-server generate-json-schema, 0.180). A conversation is
+// a thread of Codex's, and each message of the person's a turn in it; what Codex may do
+// without asking is said with every turn. What is not known here is passed over.
+import std/json.{Json, JNull, JBool, JInt, JText, JList, JObject, Member}
+import workshop/claude.{spoken}
+
+func obj(members: Array<Member>) -> Json { JObject(members) }
+
+func lineOf(value: Json) -> Bytes { "${value}\n".utf8() }
+
+func request(id: String, method: String, params: Array<Member>) -> Bytes { lineOf(obj([Member("method", JText(method)), Member("id", JText(id)), Member("params", obj(params))])) }
+
+// --- to Codex ---
+
+// What a process is told first.
+pub func helloLines(version: String) -> Bytes {
+  let client = obj([Member("name", JText("yolo")), Member("title", JText("YOLO!")), Member("version", JText(if version == "" { "0" } else { version }))])
+  let first = request("hello", "initialize", [Member("clientInfo", client)])
+  Bytes.fromArray(first.toArray().concat(lineOf(obj([Member("method", JText("initialized")), Member("params", obj([]))])).toArray()))
+}
+
+// Opens the thread of a conversation: a new one (thread: ""), or the one Codex has from before.
+// aside: one that nobody sees (auto mode's judge, an audit): it is not kept, reads no
+// instructions from the tool's folder and does not search the web.
+pub func threadLine(thread: String, dir: String, aside: Bool) -> Bytes {
+  let quiet = [Member("ephemeral", JBool(true)), Member("config", obj([Member("project_doc_max_bytes", JInt(0)), Member("web_search", JText("disabled"))]))]
+  let how = [Member("cwd", JText(dir)), Member("approvalPolicy", JText(if aside { "never" } else { "untrusted" })), Member("sandbox", JText("read-only"))]
+  if thread == "" { request("thread", "thread/start", how.concat(if aside { quiet } else { [] })) } else { request("resume", "thread/resume", [Member("threadId", JText(thread))].concat(how)) }
+}
+
+// A prompt (its content as in session/prompt), with what Codex may do in this turn. aside: it
+// only reads, and asks nothing. auto: it changes the tool's folder and runs commands that
+// cannot reach beyond it or the network, and asks for anything else. Otherwise it only reads
+// by itself, and asks before each change and each command it does not know as harmless.
+pub func sayLine(thread: String, dir: String, prompt: Json, aside: Bool, auto: Bool, model: String, level: String) -> Bytes {
+  let input = prompt.items().map(part => match part.field("type").text() ?? "" {
+    "image" => obj([Member("type", JText("image")), Member("url", JText("data:${part.field("mimeType").text() ?? "image/png"};base64,${part.field("data").text() ?? ""}"))])
+    _ => obj([Member("type", JText("text")), Member("text", part.field("text"))])
+  })
+  let reads = obj([Member("type", JText("readOnly")), Member("networkAccess", JBool(false))])
+  let writes = obj([Member("type", JText("workspaceWrite")), Member("writableRoots", JList([JText(dir)])), Member("networkAccess", JBool(false))])
+  let may = match {
+    when aside => [Member("approvalPolicy", JText("never")), Member("sandboxPolicy", reads)]
+    when auto => [Member("approvalPolicy", JText("on-request")), Member("sandboxPolicy", writes)]
+    _ => [Member("approvalPolicy", JText("untrusted")), Member("sandboxPolicy", reads)]
+  }
+  // The model and how hard it thinks, as the person chose (M637): they hold for this turn and
+  // those after it. A turn aside thinks as hard as Codex sees fit.
+  let chosen = (if model == "" { [] } else { [Member("model", JText(model))] }).concat(if level == "" || aside { [] } else { [Member("effort", JText(level))] })
+  request("turn", "turn/start", [Member("threadId", JText(thread)), Member("input", JList(input)), Member("cwd", JText(dir))].concat(may).concat(chosen))
+}
+
+pub func stopLine(thread: String, turn: String) -> Bytes { request("stop", "turn/interrupt", [Member("threadId", JText(thread)), Member("turnId", JText(turn))]) }
+
+// The person's answer to a question of Codex's (the request with this id and method); choice:
+// the option's id, "" when the turn is stopped.
+pub func answerLine(id: Json, method: String, choice: String) -> Bytes {
+  let decision = match choice {
+    "allow" => "accept"
+    "always" => "acceptForSession"
+    "" => "cancel"
+    _ => "decline"
+  }
+  lineOf(obj([Member("id", id), Member("result", obj([Member("decision", JText(decision))]))]))
+}
+
+// To a request of another kind: YOLO does not offer it.
+pub func unknownLine(id: Json, method: String) -> Bytes {
+  lineOf(obj([Member("id", id), Member("error", obj([Member("code", JInt(-32601)), Member("message", JText("YOLO! does not offer ${method}"))]))]))
+}
+
+// --- from Codex ---
+
+// Whether a request of Codex's asks the person to allow something.
+pub func asksLeave(method: String) -> Bool { method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" }
+
+// The params of session/request_permission for such a request. item: what it is about, as it
+// was told when it started (a file change is not repeated in the question).
+pub func questionOf(session: String, dir: String, method: String, params: Json, item: Json) -> Json {
+  let id = params.field("itemId").text() ?? ""
+  let call = match callOf(item, dir) {
+    Some(let fields) => fields
+    None => {
+      let command = params.field("command").text() ?? ""
+      let why = params.field("reason").text() ?? ""
+      let title = if command != "" { plain(command) } else { if why != "" { why } else { "Change files" } }
+      fields(id, title, if method == "item/fileChange/requestApproval" { "edit" } else { "execute" }, [], [], JNull)
+    }
+  }
+  let option: (String, String, String) -> Json = (id, words, kind) => obj([Member("optionId", JText(id)), Member("name", JText(words)), Member("kind", JText(kind))])
+  obj([Member("sessionId", JText(session)), Member("toolCall", obj(call)),
+    Member("options", JList([option("allow", "Allow", "allow_once"), option("always", "Allow in this conversation", "allow_always"), option("reject", "Reject", "reject_once")]))])
+}
+
+// What begins (item/started), as an update; None: nothing to show yet.
+pub func startedOf(item: Json, dir: String) -> Option<Json> {
+  callOf(item, dir).map(fields => obj([Member("sessionUpdate", JText("tool_call")), Member("status", JText("in_progress"))].concat(fields)))
+}
+
+// More of what a command printed is not shown.
+let longest: Int = 20000
+
+// What ended (item/completed), as updates: the agent's words whole, or how a tool call went.
+pub func endedOf(item: Json, dir: String) -> Array<Json> {
+  let kind = item.field("type").text() ?? ""
+  match kind {
+    "agentMessage" => {
+      let words = item.field("text").text() ?? ""
+      if words == "" { [] } else { [spoken("agent_message_chunk", words)] }
+    }
+    "reasoning" => {
+      let words = item.field("summary").items().filterMap(s => s.text()).join("\n\n")
+      if words == "" { [] } else { [spoken("agent_thought_chunk", words)] }
+    }
+    "plan" => []
+    _ => match callOf(item, dir) {
+      Some(let fields) => {
+        let failed = ["failed", "declined"].contains(item.field("status").text() ?? "") || (item.field("exitCode").int() ?? 0) != 0 || item.field("error") != JNull
+        let printed = item.field("aggregatedOutput").text() ?? item.field("error").field("message").text() ?? ""
+        let chars = printed.chars()
+        let shown = if chars.size() > longest { "${String.fromChars(chars.slice(0, longest))}\n…" } else { printed }
+        let said = if shown.trim() == "" { [] } else { [obj([Member("type", JText("content")), Member("content", obj([Member("type", JText("text")), Member("text", JText(shown))]))])] }
+        // The changes of a file change are told again, as they were made in the end.
+        let changes = fields.find(m => m.name == "content").map(m => m.value.items()) ?? []
+        [obj([Member("sessionUpdate", JText("tool_call_update")), Member("toolCallId", item.field("id")), Member("status", JText(if failed { "failed" } else { "completed" })),
+          Member("title", fields.find(m => m.name == "title").map(m => m.value) ?? JNull), Member("content", JList(changes.concat(said)))])]
+      }
+      None => []
+    }
+  }
+}
+
+// Codex's plan for a turn (turn/plan/updated).
+pub func planOf(params: Json) -> Json {
+  obj([Member("sessionUpdate", JText("plan")), Member("entries", JList(params.field("plan").items().map(s =>
+    obj([Member("content", s.field("step")), Member("status", JText(match s.field("status").text() ?? "" {
+      "inProgress" => "in_progress"
+      "completed" => "completed"
+      _ => "pending"
+    })), Member("priority", JText("medium"))]))))])
+}
+
+// What a thing Codex does is, for a person: a title, its kind, the files and how they change.
+// None: it is not a tool call (its words, its thoughts, the person's message).
+func callOf(item: Json, dir: String) -> Option<Array<Member>> {
+  let id = item.field("id").text() ?? ""
+  let word: (String) -> String = field => item.field(field).text() ?? ""
+  match item.field("type").text() ?? "" {
+    "commandExecution" => Some(fields(id, plain(word("command")), "execute", [], [], obj([Member("command", JText(plain(word("command"))))])))
+    "fileChange" => {
+      let changes = item.field("changes").items()
+      let files = changes.map(c => c.field("path").text() ?? "")
+      let short = files.map(f => f.stripPrefix("${dir}/") ?? f.stripPrefix("/private${dir}/") ?? f)
+      let verb = if changes.size() > 0 && changes.all(c => c.field("kind").field("type").text() == Some("add")) { "Write" } else { "Edit" }
+      let title = match short.size() {
+        0 => "Change files"
+        1 => "${verb} ${short.get(0)}"
+        let n => "${verb} ${short.get(0)} and ${n - 1} more"
+      }
+      let shown = changes.map(c => {
+        let diff = c.field("diff").text() ?? ""
+        let kind = c.field("kind").field("type").text() ?? ""
+        obj([Member("type", JText("diff")), Member("path", c.field("path")), Member("oldText", JText(side(kind, diff, false))), Member("newText", JText(side(kind, diff, true)))])
+      })
+      Some(fields(id, title, "edit", shown, files, JNull))
+    }
+    "mcpToolCall" => Some(fields(id, "${word("server")}: ${word("tool")}", "other", [], [], item.field("arguments")))
+    "dynamicToolCall" => Some(fields(id, word("tool"), "other", [], [], item.field("arguments")))
+    "webSearch" => Some(fields(id, "Search ${word("query")}".trim(), "fetch", [], [], JNull))
+    "imageView" => Some(fields(id, "Look at ${word("path").stripPrefix("${dir}/") ?? word("path")}", "read", [], [word("path")], JNull))
+    "collabAgentToolCall" => Some(fields(id, if word("prompt") == "" { "A helper" } else { word("prompt").lines().at(0) ?? "A helper" }, "think", [], [], JNull))
+    _ => None
+  }
+}
+
+func fields(id: String, title: String, kind: String, content: Array<Json>, files: Array<String>, input: Json) -> Array<Member> {
+  [Member("toolCallId", JText(id)), Member("title", JText(if title.trim() == "" { kind } else { title })), Member("kind", JText(kind)), Member("content", JList(content)),
+    Member("locations", JList(files.filter(f => f != "").map(f => obj([Member("path", JText(f))])))), Member("rawInput", input)]
+}
+
+// One side of a change: the lines before it (new: false) or after it. Codex gives a new or a
+// deleted file whole, and a changed one as a unified diff.
+func side(kind: String, diff: String, new: Bool) -> String {
+  let lines = diff.lines()
+  if !lines.any(l => l.startsWith("@@")) {
+    return match kind {
+      "add" => if new { diff } else { "" }
+      "delete" => if new { "" } else { diff }
+      _ => diff
+    }
+  }
+  let other = if new { "-" } else { "+" }
+  lines.filter(l => !(l.startsWith("@@") || l.startsWith("---") || l.startsWith("+++") || l.startsWith("\\") || l.startsWith(other)))
+    .map(l => String.fromChars(l.chars().slice(1.min(l.chars().size()), l.chars().size()))).join("\n")
+}
+
+// A command as the person would type it: Codex runs each through a shell.
+pub func plain(command: String) -> String {
+  for let shell in ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -lc ", "zsh -lc ", "bash -lc ", "sh -lc ", "/bin/sh -c ", "sh -c "] {
+    match command.stripPrefix(shell) {
+      Some(let rest) => return unquoted(rest.trim())
+      None => {}
+    }
+  }
+  command
+}
+
+func unquoted(words: String) -> String {
+  for let mark in ["'", "\""] {
+    match words.stripPrefix(mark).map(w => w.stripSuffix(mark)).flat() {
+      Some(let inner) when !inner.contains(mark) => return inner
+      _ => {}
+    }
+  }
+  words
+}
+
+// Whether a turn ended because nobody is logged in.
+pub func wantsLogin(turn: Json) -> Bool {
+  let info = turn.field("error").field("codexErrorInfo")
+  info.text() == Some("unauthorized") || (turn.field("error").field("message").text() ?? "").contains("401 Unauthorized")
+}
+
+// The end of a turn that went wrong, in words.
+pub func problemOf(turn: Json) -> String {
+  let said = turn.field("error").field("message").text() ?? ""
+  let more = turn.field("error").field("additionalDetails").text() ?? ""
+  match {
+    when wantsLogin(turn) => "Codex is not logged in. Open Terminal, type codex login, press Enter and log in; then send your message again."
+    when said == "" => "the turn failed"
+    when more == "" => said
+    _ => "${said} (${more})"
+  }
+}

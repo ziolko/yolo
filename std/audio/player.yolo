@@ -1,0 +1,480 @@
+// A player of tracks from files or the network, for a program that shows controls
+// (M487). It runs as an actor next to the program's own loop:
+//
+//   let player = spawn audio.Player() in task.pool(1)
+//   let running = player->run!()                 // the player's loop; keep the future
+//   await player->load!([Track(url: "https://...", title: "One")], 0)
+//   await player->pause!()
+//   let now = await player->status()             // for the controls, a few times a second
+//
+// - run! is the player's loop: it fetches, decodes and hands the sound to std/audio's
+//   output, and never ends. Every `await` in it lets the other messages in, so pause,
+//   seek and volume act at once, while it waits for the network or for room in the
+//   output.
+// - A file on the network is read in pieces with Range requests, the next one asked for
+//   while the one before plays; a jump asks for the piece the jump lands in.
+// - Tracks play one after another; at the end of the last one the player stops.
+// - Formats: FLAC and MP3, told apart by their first bytes. An MP3 file's encoder delay
+//   (from its LAME header) is skipped; a jump in one goes by its Xing table of contents,
+//   or by its bit rate.
+import std/fs
+import std/http
+import std/http/message.{Request, Header}
+import std/time
+import std/math
+import std/task
+import std/audio.{Output, pcm16}
+import std/audio/base.{DecodeError, Block, Tag, Truncated, tagOf}
+import std/audio/flac
+import std/audio/mp3
+
+pub struct Track {
+  pub url: String                   // https://... or a file's path
+  pub title: String = ""
+  pub artist: String = ""
+}
+
+pub enum PlayState {
+  Stopped                       // nothing loaded, or the end of the last track
+  Loading                       // fetching what is to play next
+  Playing
+  Paused
+  Failed(String)
+}
+
+// What the controls show.
+pub struct Status {
+  pub state: PlayState
+  pub index: Int                    // the track playing, in the list given to load
+  pub tracks: Int
+  pub title: String                 // the track's, or else its file's tag
+  pub artist: String
+  pub position: Float               // seconds
+  pub duration: Float               // seconds; 0.0 when not known yet
+  pub volume: Float
+}
+
+// Bytes asked for at a time, and how few may be left unplayed before the next piece
+// is asked for: about 16 and 8 seconds of a FLAC file at 500 kb/s. (The Internet
+// Archive's servers take 1-2 s to answer a request, and 3 s more through the
+// archive.org address that redirects.)
+let pieceSize = 1048576
+let ahead = 524288
+// The first piece of a track is smaller, so it starts sooner.
+let firstSize = 262144
+
+// The stream of a file in one of the formats.
+enum Format {
+  Flac(flac.Stream)
+  Mp3(mp3.Stream)
+}
+
+// What the player needs to know of a stream, whatever its format.
+struct About {
+  rate: Int
+  channels: Int
+  bits: Int
+  frames: Int                   // to play; 0 when not known
+  tags: Array<Tag>
+  audioStart: Int
+}
+
+// The stream at the start of a file's bytes.
+func formatOf(head: Bytes) -> Result<Format, DecodeError> {
+  match flac.readStream(head) {
+    Ok(let s) => Ok(Flac(s))
+    Err(DecodeError(Truncated, let reason)) => Err(DecodeError(Truncated, reason))
+    Err(_) => mp3.readStream(head).map(s => Mp3(s))
+  }
+}
+
+// An MP3 file says its length in its Xing header; one without is measured by its bit
+// rate and size.
+func aboutOf(format: Format, size: Int) -> About {
+  match format {
+    Flac(let s) => About(s.info.rate, s.info.channels, s.info.bits, s.info.frames, s.tags, s.audioStart)
+    Mp3(let s) => {
+      let i = s.info
+      let counted = if i.frames > 0 { i.frames - gapOf(s) - (i.padding - 529).max(0) } else { 0 }
+      let measured = if size > s.audioStart && i.bitrate > 0 { (size - s.audioStart) * 8 * i.rate / (i.bitrate * 1000) } else { 0 }
+      About(i.rate, i.channels, 16, if counted > 0 { counted } else { measured }, s.tags, s.audioStart)
+    }
+  }
+}
+
+// The frames an MP3 decoder gives before the sound: the encoder's delay and the
+// decoder's own 529.
+func gapOf(s: mp3.Stream) -> Int { if s.info.delay > 0 { s.info.delay + 529 } else { 0 } }
+
+// What is being played: the bytes at hand of a file, where they are in it, the stream.
+struct Current {
+  url: String                   // after redirects: the pieces after the first go there
+  size: Int                     // of the whole file; 0 while not known
+  data: Bytes
+  dataStart: Int                // where data[0] is in the file
+  at: Int                       // the next frame, in the file
+  format: Format
+  about: About
+  startFrame: Int               // the frame playing when output.played() was 0
+  skipTo: Int                   // frames before this are dropped (after a jump)
+}
+
+pub struct Player {
+  pub tracks: Array<Track> = []
+  pub index: Int = 0
+  pub state: PlayState = Stopped
+  pub volume: Float = 1.0
+  pub generation: Int = 0           // grows when what plays changes: work from before stops
+  pub seekTo: Option<Float> = None  // a jump asked for, in seconds
+  pub playing: Option<Current> = None
+  pub output: Option<Output> = None
+  pub fetching: Option<Future<Result<Bytes, String>>> = None
+  pub decoder: mp3.Decoder = mp3.Decoder()    // of an MP3 file: it keeps what goes on between frames
+}
+
+// A piece of a file: count bytes from `from` (fewer at its end), with the file's size
+// and the address that answered.
+struct Piece {
+  bytes: Bytes
+  size: Int
+  url: String
+}
+
+func either(first: String, second: String) -> String { if first != "" { first } else { second } }
+
+func isUrl(url: String) -> Bool { url.startsWith("https://") || url.startsWith("http://") }
+
+async func fetch(url: String, from: Int, count: Int) -> Result<Piece, String> {
+  if !isUrl(url) {
+    let all = (await fs.read(url)).mapErr(e => e.toString())?
+    let end = (from + count).min(all.size())
+    return Ok(Piece(all.slice(from.min(end), end), all.size(), url))
+  }
+  let request = Request("GET", url, [Header("Range", "bytes=${from}-${from + count - 1}"), Header("Accept-Encoding", "identity")], Bytes.empty())
+  let response = (await http.send(request, timeout: 60000)).mapErr(e => e.toString())?
+  ensure(response.status == 206 || response.status == 200, "${url}: ${response.status} ${response.reason}")?
+  // Content-Range: bytes 0-1048575/10497691
+  let size = match response.header("Content-Range").map(r => r.splitOnce("/")).flat() {
+    Some(let parts) => parts.after.toInt() ?? 0
+    None => if response.status == 200 { response.body.size() } else { 0 }
+  }
+  // A server that ignores Range sends the whole file.
+  let bytes = if response.status == 200 { response.body.slice(from.min(response.body.size()), (from + count).min(response.body.size())) } else { response.body }
+  Ok(Piece(bytes, size, response.url))
+}
+
+// Samples of a block at 16 bits, as the output takes them.
+func sound(block: Block, bits: Int, skip: Int) -> Bytes {
+  let from = skip * block.channels
+  let samples = if from > 0 { block.samples.slice(from, block.samples.size()) } else { block.samples }
+  if bits == 16 { return pcm16(samples) }
+  if bits > 16 { pcm16(samples.map(s => s >> (bits - 16))) } else { pcm16(samples.map(s => s << (16 - bits))) }
+}
+
+impl Player {
+  // --- what the controls say ---
+
+  // A new list of tracks, playing from the one at index.
+  pub func load!(tracks: Array<Track>, index: Int) -> Unit {
+    self.tracks = tracks
+    self.start!(index.clamp(0, (tracks.size() - 1).max(0)))
+  }
+
+  func start!(index: Int) -> Unit {
+    self.index = index
+    self.generation += 1
+    self.playing = None
+    self.fetching = None
+    self.seekTo = None
+    match self.output {
+      Some(let out) => out.flush()
+      None => {}
+    }
+    self.state = if index < self.tracks.size() { Loading } else { Stopped }
+  }
+
+  pub func pause!() -> Unit {
+    if self.state == Playing || self.state == Loading {
+      self.state = Paused
+      match self.output {
+        Some(let o) => o.pause()
+        None => {}
+      }
+    }
+  }
+
+  pub func play!() -> Unit {
+    match self.state {
+      Paused => {
+        self.state = if self.playing == None { Loading } else { Playing }
+        match self.output {
+          Some(let o) => o.play()
+          None => {}
+        }
+      }
+      Stopped when self.tracks.size() > 0 => self.start!(if self.index < self.tracks.size() { self.index } else { 0 })
+      Failed(_) => self.start!(self.index)
+      _ => {}
+    }
+  }
+
+  pub func toggle!() -> Unit {
+    if self.state == Playing || self.state == Loading { self.pause!() } else { self.play!() }
+  }
+
+  pub func next!() -> Unit {
+    if self.index + 1 < self.tracks.size() { self.start!(self.index + 1) }
+  }
+
+  // The start of this track, or the track before when it has only begun.
+  pub func previous!() -> Unit {
+    let position = self.status().position
+    if position < 3.0 && self.index > 0 { self.start!(self.index - 1) } else { self.seek!(0.0) }
+  }
+
+  pub func seek!(seconds: Float) -> Unit {
+    if self.tracks.size() == 0 { return }
+    self.generation += 1
+    self.seekTo = Some(if seconds < 0.0 { 0.0 } else { seconds })
+    self.fetching = None
+    match self.output {
+      Some(let o) => o.flush()
+      None => {}
+    }
+    if self.state != Paused { self.state = Loading }
+  }
+
+  pub func setVolume!(volume: Float) -> Unit {
+    self.volume = math.min(math.max(volume, 0.0), 1.0)
+    match self.output {
+      Some(let o) => o.setVolume(self.volume)
+      None => {}
+    }
+  }
+
+  pub func status() -> Status {
+    let track = self.tracks.at(self.index)
+    match self.playing {
+      Some(let p) => {
+        let about = p.about
+        let played = self.output.map(o => o.played()) ?? 0
+        let rate = about.rate.max(1).toFloat()
+        Status(self.state, self.index, self.tracks.size(),
+          either(track.map(t => t.title) ?? "", tagOf(about.tags, "title")),
+          either(track.map(t => t.artist) ?? "", tagOf(about.tags, "artist")),
+          self.seekTo ?? (p.startFrame + played).toFloat() / rate, about.frames.toFloat() / rate, self.volume)
+      }
+      None => Status(self.state, self.index, self.tracks.size(), track.map(t => t.title) ?? "", track.map(t => t.artist) ?? "",
+        self.seekTo ?? 0.0, 0.0, self.volume)
+    }
+  }
+
+  // --- the loop ---
+
+  // Fetches, decodes and plays, for as long as the program runs.
+  pub async func run!() -> Unit {
+    while true {
+      match self.state {
+        Loading => await self.open!()
+        Playing when self.seekTo != None => await self.open!()
+        Playing => await self.step!()
+        _ => await time.sleep(50)
+      }
+    }
+  }
+
+  func fail!(generation: Int, problem: String) -> Unit {
+    if generation == self.generation {
+      self.state = Failed(problem)
+      self.playing = None
+    }
+  }
+
+  // The stream of the track: known already (a jump in the track playing), or read from
+  // the file's first piece, with more asked for when tags or a picture come first.
+  async func known(track: Track) -> Result<Current, String> {
+    match self.playing {
+      Some(let p) => return Ok(p)
+      None => {}
+    }
+    let! head = await fetch(track.url, 0, firstSize)?
+    let! stream = formatOf(head.bytes)
+    while stream == Err(DecodeError(Truncated, _)) && head.bytes.size() < 16 * pieceSize && head.bytes.size() < head.size {
+      let more = await fetch(head.url, head.bytes.size(), 2 * head.bytes.size())?
+      head = Piece(Bytes.concat([head.bytes, more.bytes]), head.size, head.url)
+      stream = formatOf(head.bytes)
+    }
+    let found = stream.mapErr(e => "${track.url}: ${e}")?
+    let about = aboutOf(found, head.size)
+    Ok(Current(head.url, head.size, head.bytes, 0, about.audioStart, found, about, 0, 0))
+  }
+
+  // The output for the stream: the one open when it fits, or a new one.
+  func outputFor!(info: About) -> Bool {
+    match self.output {
+      Some(let out) when out.rate == info.rate && out.channels == info.channels.min(2) => return true
+      Some(let out) => out.close()
+      None => {}
+    }
+    self.output = audio.open(info.rate, info.channels.min(2))
+    match self.output {
+      Some(let o) => {
+        o.setVolume(self.volume)
+        true
+      }
+      None => false
+    }
+  }
+
+  // The track's start, or the place a jump asked for: the stream known and the bytes
+  // there at hand.
+  async func open!() -> Unit {
+    let generation = self.generation
+    let track = match self.tracks.at(self.index) {
+      Some(let t) => t
+      None => {
+        self.state = Stopped
+        return
+      }
+    }
+    let got = await self.known(track)
+    if generation != self.generation { return }
+    let current = match got {
+      Ok(let c) => c
+      Err(let problem) => return self.fail!(generation, problem)
+    }
+    let about = current.about
+    if !self.outputFor!(about) { return self.fail!(generation, "there is no sound device") }
+    // What an earlier write put in after the jump's flush.
+    match self.output {
+      Some(let o) => o.flush()
+      None => {}
+    }
+    let target = ((self.seekTo ?? 0.0) * about.rate.toFloat()).toInt()
+    let startAt = placeOf(current, target)
+    match current.format {
+      Mp3(let s) => self.decoder.reset!(if target > 0 { target } else { 0 - gapOf(s) })
+      Flac(_) => {}
+    }
+    let! data = current.data
+    let! dataStart = current.dataStart
+    if startAt < dataStart || startAt + 64 > dataStart + data.size() {
+      match await fetch(current.url, startAt, pieceSize) {
+        Ok(let piece) => {
+          data = piece.bytes
+          dataStart = startAt
+        }
+        Err(let problem) => return self.fail!(generation, problem)
+      }
+      if generation != self.generation { return }
+    }
+    // A guessed place is in the middle of a frame: the next frame is found.
+    let frameAt = match frameAfter(current.format, data, startAt - dataStart) {
+      Some(let a) => dataStart + a
+      None => return self.fail!(generation, "${track.url}: no frame after byte ${startAt}")
+    }
+    self.playing = Some(Current(...current, data: data, dataStart: dataStart, at: frameAt, startFrame: target, skipTo: target))
+    self.seekTo = None
+    if self.state == Loading { self.state = Playing }
+  }
+
+  // One block decoded and handed to the output, and the next piece asked for in time.
+  async func step!() -> Unit {
+    let generation = self.generation
+    let p = match self.playing {
+      Some(let p) => p
+      None => {
+        self.state = Loading
+        return
+      }
+    }
+    // The next piece, asked for while there is still enough left to play.
+    let unread = p.dataStart + p.data.size() - p.at
+    let fileLeft = p.size == 0 || p.dataStart + p.data.size() < p.size
+    if self.fetching == None && unread < ahead && fileLeft && isUrl(p.url) {
+      self.fetching = Some(fetch(p.url, p.dataStart + p.data.size(), pieceSize).then(r => r.map(piece => piece.bytes)))
+    }
+    let decoded = match p.format {
+      Flac(let s) => flac.decodeFrame(p.data, p.at - p.dataStart, s)
+      Mp3(_) => self.decoder.decode!(p.data, p.at - p.dataStart)
+    }
+    match decoded {
+      Ok(let block) => {
+        let skip = (p.skipTo - block.first).clamp(0, block.frames)
+        self.playing = Some(Current(...p, at: p.dataStart + block.end))
+        if skip < block.frames {
+          let bytes = sound(block, p.about.bits, skip)
+          match self.output {
+            Some(let out) => { let written = await out.write(bytes) }
+            None => {}
+          }
+        }
+      }
+      Err(DecodeError(Truncated, _)) => {
+        match self.fetching {
+          Some(let pending) => {
+            let got = await pending
+            if generation != self.generation { return }
+            self.fetching = None
+            match got {
+              Ok(let bytes) when bytes.size() > 0 => {
+                // What was played is let go of; the rest and the new piece stay.
+                let keep = p.at - p.dataStart
+                self.playing = Some(Current(...p, data: Bytes.concat([p.data.slice(keep, p.data.size()), bytes]), dataStart: p.at))
+              }
+              Ok(_) => await self.ended!(generation)
+              Err(let problem) => self.fail!(generation, problem)
+            }
+          }
+          None => await self.ended!(generation)
+        }
+      }
+      Err(let problem) => {
+        // A damaged frame: the next good one plays.
+        match frameAfter(p.format, p.data, p.at - p.dataStart + 1) {
+          Some(let next) => { self.playing = Some(Current(...p, at: p.dataStart + next)) }
+          None => await self.ended!(generation)
+        }
+      }
+    }
+  }
+
+  // The end of the track: when the output has played what waits, the next one.
+  async func ended!(generation: Int) -> Unit {
+    while (self.output.map(o => o.waiting()) ?? 0) > 0 && generation == self.generation { await time.sleep(20) }
+    if generation != self.generation { return }
+    if self.index + 1 < self.tracks.size() {
+      self.start!(self.index + 1)
+    } else {
+      self.state = Stopped
+      self.playing = None
+    }
+  }
+}
+
+// Where to start for the frame `target`: the beginning, or a place before it the file
+// says (FLAC's seek points, MP3's table of contents), or one guessed from the file's
+// size.
+func placeOf(current: Current, target: Int) -> Int {
+  let about = current.about
+  let guessed = if target > 0 && about.frames > 0 && current.size > about.audioStart {
+    Some(about.audioStart + (current.size - about.audioStart) * target / about.frames)
+  } else {
+    None
+  }
+  if target <= 0 { return about.audioStart }
+  match current.format {
+    Flac(let s) => match s.seekPoints.filter(p => p.frame <= target).last() {
+      Some(let point) => s.audioStart + point.offset
+      None => guessed ?? s.audioStart
+    }
+    Mp3(let s) => mp3.tocPlace(s, target.toFloat() / about.frames.max(1).toFloat()) ?? guessed ?? s.audioStart
+  }
+}
+
+func frameAfter(format: Format, data: Bytes, from: Int) -> Option<Int> {
+  match format {
+    Flac(let s) => flac.findFrame(data, from, s)
+    Mp3(_) => mp3.findFrame(data, from)
+  }
+}

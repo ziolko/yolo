@@ -1,0 +1,105 @@
+// jit/opt/select: a branch whose ways only choose values becomes selects (M479).
+//
+// `if a < b { a } else { b }` is written by emit as a branch to two blocks that jump on to
+// one, whose phi takes a from one and b from the other. A branch that is mispredicted
+// costs more than both ways together when each way does little, so such a branch becomes
+// a select for each phi: block A ends in a branch on c to y and n, each of which is
+// empty (or does at most a few pure operations that cannot fail) and jumps to d, which
+// only they reach; or one of them is d itself. The operations move up into A, the phis
+// of d become selects at the end of A, and A jumps to d.
+import jit/ll/ir.{Ty, TInt, TDouble, TPtr, Val, VLocal, Inst, IBin, ICast, IFneg, ICmp, FCmp, IGep, ISelect, IPhi, IBr, ICondBr, Block, Func}
+import jit/opt/cfg.{predecessors}
+
+// The most operations a way may do and still be done whether it is taken or not.
+let mostMoved = 3
+
+pub func ifConvert(f: Func) -> Func {
+  let preds = predecessors(f)
+  let! blocks = f.blocks
+  let! changed = false
+  for let a in 0..blocks.size() {
+    match blocks.get(a).insts.last() {
+      Some(ICondBr(let c, let y, let n)) when y != n => {
+        // The block both ways meet in, and the operations each way does.
+        let yWay = wayOf(blocks, preds, a, y)
+        let nWay = wayOf(blocks, preds, a, n)
+        let meet = match yWay, nWay {
+          Some(let wy), Some(let wn) when wy.to == wn.to => wy.to
+          Some(let wy), None when wy.to == n => n
+          None, Some(let wn) when wn.to == y => y
+          _, _ => -1
+        }
+        if meet >= 0 && meet != a && onlyFrom(preds.get(meet), [a, y, n]) && phisScalar(blocks.get(meet)) {
+          let yFrom = if meet == y { a } else { y }
+          let nFrom = if meet == n { a } else { n }
+          let! moved: Array<Inst> = []
+          if meet != y { moved = moved.concat(blocks.get(y).insts.slice(0, blocks.get(y).insts.size() - 1)) }
+          if meet != n { moved = moved.concat(blocks.get(n).insts.slice(0, blocks.get(n).insts.size() - 1)) }
+          let! rest: Array<Inst> = []
+          for let inst in blocks.get(meet).insts {
+            match inst {
+              IPhi(let d, let ty, let vals, let froms) => {
+                let vy = valueFrom(vals, froms, yFrom)
+                let vn = valueFrom(vals, froms, nFrom)
+                moved.append!(ISelect(d, ty, c, vy, vn))
+              }
+              _ => rest.append!(inst)
+            }
+          }
+          let mine = blocks.get(a).insts
+          blocks.set!(a, Block(blocks.get(a).name, mine.slice(0, mine.size() - 1).concat(moved).append(IBr(meet))))
+          blocks.set!(meet, Block(blocks.get(meet).name, rest))
+          // The ways are no longer reached; layout drops them.
+          changed = true
+        }
+      }
+      _ => {}
+    }
+  }
+  if !changed { return f }
+  Func(...f, blocks: blocks)
+}
+
+// A way of a branch from block a: block b, reached only from a, doing a few operations
+// that may be done anyway, then jumping on.
+struct Way {
+  to: Int
+}
+
+func wayOf(blocks: Array<Block>, preds: Array<Array<Int>>, a: Int, b: Int) -> Option<Way> {
+  if b == 0 || preds.get(b).size() != 1 || preds.get(b).get(0) != a { return None }
+  let insts = blocks.get(b).insts
+  if insts.size() > mostMoved + 1 { return None }
+  let body = insts.slice(0, insts.size() - 1)
+  if !body.all(i => movable(i)) { return None }
+  match insts.last() {
+    Some(IBr(let to)) when to != b => Some(Way(to))
+    _ => None
+  }
+}
+
+// Whether an operation may be done on a way not taken: it cannot fail or touch memory.
+func movable(inst: Inst) -> Bool {
+  match inst {
+    IBin(_, let op, _, _, _) => !(op == "sdiv" || op == "udiv" || op == "srem" || op == "urem" || op == "frem")
+    ICast(_, _, _, _, _) | IFneg(_, _) | ICmp(_, _, _, _, _) | FCmp(_, _, _, _) | IGep(_, _, _, _) | ISelect(_, _, _, _, _) => true
+    _ => false
+  }
+}
+
+// Whether every predecessor is one of the given blocks.
+func onlyFrom(preds: Array<Int>, allowed: Array<Int>) -> Bool { preds.size() == 2 && preds.all(p => allowed.contains(p)) }
+
+func phisScalar(b: Block) -> Bool {
+  b.insts.all(i => match i {
+    IPhi(_, let ty, _, _) => ty == TDouble || ty == TPtr || ty == TInt(64) || ty == TInt(32) || ty == TInt(8) || ty == TInt(1)
+    _ => true
+  })
+}
+
+func valueFrom(vals: Array<Val>, froms: Array<Int>, b: Int) -> Val {
+  match froms.indexWhere(x => x == b) {
+    Some(let k) => vals.get(k)
+    None => vals.get(0)
+  }
+}

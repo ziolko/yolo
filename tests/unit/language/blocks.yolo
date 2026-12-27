@@ -1,0 +1,41 @@
+// block and match are expressions; a block without a final expression has the value Unit
+import std/test.{expect}
+
+func compute() -> Int {
+  let a: Int = {
+    let t = 2
+    t * 3
+  }
+  let b: Int = match {
+    when a > 5 => {
+      let u: Int = a + 1
+      u * 2
+    }
+    _ => 0
+  }
+  a + b
+}
+
+func nothing() -> Unit {}
+
+func alsoNothing() -> Unit {
+  let x = 1
+}
+
+test "block and match give values" {
+  expect(compute() == 20)
+  expect({ 1 + 1 } == 2)
+}
+
+test "a block without a final expression is unit" {
+  expect(nothing() == alsoNothing())
+}
+
+test "a call chain over several lines" {
+  let xs: Array<Int> = [1, 2, 3]
+  let n: Int = xs
+    .map<Int>(x => x * 2)
+    .filter(x => x > 2)
+    .size()
+  expect(n == 2)
+}

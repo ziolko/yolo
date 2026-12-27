@@ -1,0 +1,12 @@
+// std/io: raw bytes to output, without a line end, in order with print.
+// (readAll is checked by the lexer and parser tests through compiler/debug.)
+import std/io
+
+pub async func main() -> Unit {
+  // The test input is not a terminal: there is no keyboard.
+  print((await io.readKey()) == None)
+  print("first")
+  print(io.write("without end ".utf8()))
+  print(io.write(Bytes.empty()))
+  print(io.write("of line\n".utf8()))
+}

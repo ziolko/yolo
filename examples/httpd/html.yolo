@@ -1,0 +1,80 @@
+// HTML as a tree built with plain functions (hyperscript):
+//
+//   ul([li(["one"]), li(["two"], attrs: [cls("last")])])
+//
+// The tree is valid by construction: tags close themselves, and text
+// and attribute values are always escaped in render().
+
+// What can be a child of an element: text, a number, an element, a list of elements,
+// an optional element.
+pub trait Node {
+  func render() -> String
+}
+
+pub struct Attr {
+  name: String
+  value: String
+}
+
+pub struct Element {
+  tag: String
+  attrs: Array<Attr>
+  children: Array<Node>
+}
+
+func escape(text: String) -> String {
+  text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+impl Node for String {
+  func render() -> String { escape(self) }
+}
+
+impl Node for Int {
+  func render() -> String { self.toString() }
+}
+
+impl Node for Element {
+  func render() -> String {
+    let attrs = self.attrs.map(a => ` ${a.name}="${escape(a.value)}"`).join("")
+    let inner = self.children.map(child => child.render()).join("")
+    "<${self.tag}${attrs}>${inner}</${self.tag}>"
+  }
+}
+
+impl Node for Array<Element> {
+  func render() -> String { self.map(one => one.render()).join("") }
+}
+
+impl Node for Option<Element> {
+  func render() -> String {
+    match self {
+      Some(let one) => one.render()
+      None => ""
+    }
+  }
+}
+
+// Element with any name; below are functions for the tags the server uses.
+pub func el(tag: String, children: Array<Node>, attrs: Array<Attr> = []) -> Element {
+  Element(tag, attrs, children)
+}
+
+pub func h1(children: Array<Node>, attrs: Array<Attr> = []) -> Element { el("h1", children, attrs) }
+pub func p(children: Array<Node>, attrs: Array<Attr> = []) -> Element { el("p", children, attrs) }
+pub func ul(children: Array<Node>, attrs: Array<Attr> = []) -> Element { el("ul", children, attrs) }
+pub func li(children: Array<Node>, attrs: Array<Attr> = []) -> Element { el("li", children, attrs) }
+pub func a(children: Array<Node>, attrs: Array<Attr> = []) -> Element { el("a", children, attrs) }
+pub func b(children: Array<Node>, attrs: Array<Attr> = []) -> Element { el("b", children, attrs) }
+pub func code(children: Array<Node>, attrs: Array<Attr> = []) -> Element { el("code", children, attrs) }
+
+pub func href(value: String) -> Attr { Attr("href", value) }
+pub func cls(value: String) -> Attr { Attr("class", value) }
+pub func title(value: String) -> Attr { Attr("title", value) }
+
+// Whole page: document head and body.
+pub func document(heading: String, body: Array<Node>) -> String {
+  let head = el("title", [heading]).render()
+  let content = el("body", body).render()
+  "<!doctype html>\n<meta charset=\"utf-8\">\n${head}\n${content}\n"
+}

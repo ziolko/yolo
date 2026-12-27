@@ -1,0 +1,42 @@
+// closures: types from a let annotation or from the signature, capturing values
+import std/test.{expect}
+
+func apply(f: (Int) -> Int, x: Int) -> Int { f(x) }
+
+func compose(f: (Int) -> Int, g: (Int) -> Int) -> (Int) -> Int {
+  x => g(f(x))
+}
+
+func makeAdder(n: Int) -> (Int) -> Int {
+  x => x + n
+}
+
+test "closures typed by a let annotation" {
+  let double: (Int) -> Int = x => x * 2
+  let add: (Int, Int) -> Int = (a, b) => a + b
+  let zero: () -> Int = () => 0
+  expect(double(21) == 42)
+  expect(add(2, 3) == 5)
+  expect(zero() == 0)
+  let block: (Int) -> Int = x => {
+    let y: Int = x * x
+    y + 1
+  }
+  expect(block(4) == 17)
+  let ignore: (Int) -> String = _ => "constant"
+  expect(ignore(9) == "constant")
+}
+
+test "closures typed by the signature" {
+  let double: (Int) -> Int = x => x * 2
+  expect(apply(double, 5) == 10)
+  expect(apply(x => x - 1, 5) == 4)
+}
+
+test "closures returned capture values" {
+  let double: (Int) -> Int = x => x * 2
+  let add10: (Int) -> Int = makeAdder(10)
+  expect(add10(5) == 15)
+  let both: (Int) -> Int = compose(double, add10)
+  expect(both(1) == 12)
+}

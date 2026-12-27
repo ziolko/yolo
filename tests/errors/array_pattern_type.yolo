@@ -1,0 +1,8 @@
+// an array pattern matches only an array
+pub func main() -> Unit {
+  let s = "ab"
+  match s {
+    [let a, let b] => print(a)
+    _ => {}
+  }
+}

@@ -1,0 +1,9 @@
+// An authority module directly, one through a std module built on it, one through the
+// tool's own helper.
+import std/process
+import std/http
+import lib/sneaky.{home}
+
+pub func main() -> Unit {
+  print(home())
+}

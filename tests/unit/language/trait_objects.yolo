@@ -1,0 +1,139 @@
+// Trait object (M68): a trait used as a type holds any value that
+// implements it; the method is chosen at run time.
+import std/test.{expect}
+
+trait Shape {
+  func area() -> Int
+  func name() -> String
+}
+
+struct Circle { r: Int }
+struct Rect {
+  w: Int
+  h: Int
+}
+enum Blob {
+  Small
+  Big(Int)
+}
+
+impl Shape for Circle {
+  func area() -> Int { 3 * self.r * self.r }
+  func name() -> String { "circle" }
+}
+
+impl Shape for Rect {
+  func area() -> Int { self.w * self.h }
+  func name() -> String { "rectangle ${self.w}x${self.h}" }
+}
+
+impl Shape for Blob {
+  func area() -> Int {
+    match self {
+      Small => 1
+      Big(let n) => n
+    }
+  }
+  func name() -> String { "blob" }
+}
+
+// A trait with a method that changes the value, and with a type parameter.
+trait Sink<T> {
+  func put!(x: T) -> Unit
+  func count() -> Int
+}
+
+struct Keep { items: Array<Int> = [] }
+struct Tally { n: Int = 0 }
+
+impl Sink<Int> for Keep {
+  func put!(x: Int) -> Unit { self.items.append!(x) }
+  func count() -> Int { self.items.size() }
+}
+
+impl Sink<Int> for Tally {
+  func put!(x: Int) -> Unit { self.n += x }
+  func count() -> Int { self.n }
+}
+
+struct Scene {
+  title: String
+  main: Shape
+  rest: Array<Shape>
+}
+
+func total(all: Array<Shape>) -> Int {
+  let! sum = 0
+  for let s in all { sum += s.area() }
+  sum
+}
+
+func describe(s: Shape) -> String { "${s.name()}: ${s.area()}" }
+
+func pick(n: Int) -> Shape {
+  match n {
+    0 => Circle(n + 1)
+    1 => Rect(n, 5)
+    _ => Big(n)
+  }
+}
+
+// A generic function also accepts a trait object.
+func twice<S: Shape>(s: S) -> Int { s.area() * 2 }
+
+func feed(sink!: Sink<Int>, n: Int) -> Unit {
+  for let i in 1..=n { sink.put!(i) }
+}
+
+func fill<S: Sink<Int>>(sink!: S) -> Unit { sink.put!(100) }
+
+test "an array of trait objects calls each value's own method" {
+  let c: Shape = Circle(2)
+  let shapes: Array<Shape> = [Circle(1), Rect(2, 3), Small, Big(7), c]
+  expect(shapes.map(s => describe(s)) == ["circle: 3", "rectangle 2x3: 6", "blob: 1", "blob: 7", "circle: 12"])
+  expect(total(shapes) == 29)
+  expect(describe(Rect(4, 4)) == "rectangle 4x4: 16")
+}
+
+test "a function returns a trait object and a generic function takes one" {
+  let c: Shape = Circle(2)
+  expect(pick(0).name() == "circle")
+  expect(pick(1).name() == "rectangle 1x5")
+  expect(pick(2).area() == 2)
+  expect(twice(c) == 24)
+  expect(twice(Circle(1)) == 6)
+}
+
+// A struct field and changing the value under a name.
+test "a trait object in a field and under a let! name" {
+  let! scene = Scene("scene", Rect(1, 1), [Circle(1)])
+  scene.rest.append!(Big(4))
+  scene = Scene(...scene, main: Circle(3))
+  expect(scene.title == "scene")
+  expect(scene.main.name() == "circle")
+  expect(total(scene.rest) == 7)
+  let! current: Shape = Small
+  expect(current.name() == "blob")
+  current = Rect(2, 2)
+  expect(current.name() == "rectangle 2x2")
+}
+
+// A method with ! through a trait object: changes the value under the name, the copy stays.
+test "a method with ! through a trait object leaves the copy alone" {
+  let! keep: Sink<Int> = Keep()
+  keep.put!(5)
+  let before = keep
+  keep.put!(6)
+  feed(keep!, 3)
+  expect(keep.count() == 5)
+  expect(before.count() == 1)
+  let! sinks: Array<Sink<Int>> = [Keep(), Tally()]
+  for let i in 0..sinks.size() {
+    let! one = sinks.get(i)
+    feed(one!, 4)
+    fill(one!)
+    sinks.set!(i, one)
+  }
+  expect(sinks.get(0).count() == 5)
+  expect(sinks.get(1).count() == 110)
+}

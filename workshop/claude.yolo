@@ -1,0 +1,237 @@
+// Claude Code's own messages (M583) and the Agent Client Protocol's, one made of the other,
+// so that YOLO needs no program in between: `claude -p` with JSON lines on both sides, as
+// Anthropic's Agent SDK runs it. Its help tells of the lines, but not of the questions for a
+// permission (control_request, control_response): those are read with care, and what is not
+// known here is passed over.
+import std/json.{Json, JNull, JBool, JText, JList, JObject, Member}
+import std/process.{Exit}
+import workshop/place.{Place}
+
+// What comes from the process of the conversation with this id.
+pub enum TalkStep {
+  Said(String, Bytes)
+  Complained(String, Bytes)     // on its standard error
+  Ended(String, Exit)
+  // Of what YOLO does meanwhile, for the request with this id:
+  Found(Json, Array<String>, Bool)               // the command, [] when there is none; whether it is logged in
+  Loaded(Json, String, String, Option<Array<Json>>, String)   // the conversation, its folder, what was said (None: it is gone), Codex's thread of it
+}
+
+func obj(members: Array<Member>) -> Json { JObject(members) }
+
+// The arguments that start a conversation or go on with one. aside: one that nobody sees (auto
+// mode's judge): it may use no tools, not those of the person's servers (MCP) either, takes no
+// settings or instructions from the tool's folder, and is not kept. auto: Claude Code's own auto mode decides
+// what the agent may do, and the person is asked less (M587).
+// model, level: what the person chose (M637), "" for Claude Code's own; a conversation aside
+// thinks as hard as Claude Code sees fit, whatever the person chose for the tools.
+pub func argsOf(id: String, begun: Bool, aside: Bool, auto: Bool, place: Place, model: String, level: String) -> Array<String> {
+  let chosen = (if model == "" || model == "default" { [] } else { ["--model", model] }).concat(if level == "" || aside { [] } else { ["--effort", level] })
+  // Tools for a person at a terminal, or that need Claude Code to stay running.
+  let unfit = "AskUserQuestion,ScheduleWakeup,CronCreate"
+  let which = if begun { ["--resume", id] } else { ["--session-id", id] }
+  let shape = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"]
+  shape.concat(which).concat(chosen).concat(if aside { ["--no-session-persistence", "--tools", "", "--strict-mcp-config", "--setting-sources", "user"] } else { ["--permission-mode", modeOf(auto), "--allowedTools", "Read(/${place.guides}/spec/**)", "Read(/${place.guides}/std/**)", "Bash(${checkCommand(place.jit)}:*)", "--disallowedTools", unfit] })
+}
+
+// Said also when it is off: the person's own settings for Claude Code may name another mode.
+pub func modeOf(auto: Bool) -> String { if auto { "auto" } else { "default" } }
+
+// The command that checks a tool, for the agent. It may run it, and read the guides, without
+// asking: neither does anything but look.
+pub func checkCommand(jit: String) -> String { "${if jit.contains(" ") { "\"${jit}\"" } else { jit }} check" }
+
+// --- to Claude Code ---
+
+// A prompt (its content as in session/prompt).
+pub func sayLine(prompt: Json) -> Bytes {
+  let content = prompt.items().map(part => match part.field("type").text() ?? "" {
+    "image" => obj([Member("type", JText("image")), Member("source", obj([Member("type", JText("base64")), Member("media_type", part.field("mimeType")), Member("data", part.field("data"))]))])
+    _ => obj([Member("type", JText("text")), Member("text", part.field("text"))])
+  })
+  lineOf(obj([Member("type", JText("user")), Member("message", obj([Member("role", JText("user")), Member("content", JList(content))])), Member("parent_tool_use_id", JNull)]))
+}
+
+pub func stopLine() -> Bytes {
+  lineOf(obj([Member("type", JText("control_request")), Member("request_id", JText("stop")), Member("request", obj([Member("subtype", JText("interrupt"))]))]))
+}
+
+// Puts a conversation that runs into the mode.
+pub func modeLine(auto: Bool) -> Bytes {
+  lineOf(obj([Member("type", JText("control_request")), Member("request_id", JText("mode")), Member("request", obj([Member("subtype", JText("set_permission_mode")), Member("mode", JText(modeOf(auto)))]))]))
+}
+
+// The person's answer to a question for a permission; choice: the option's id, "" when the
+// turn is stopped.
+pub func answerLine(id: String, request: Json, choice: String) -> Bytes {
+  let allow = [Member("behavior", JText("allow")), Member("updatedInput", request.field("input"))]
+  let said = match choice {
+    "allow" => allow
+    "always" => allow.append(Member("updatedPermissions", request.field("permission_suggestions")))
+    "" => [Member("behavior", JText("deny")), Member("message", JText("The person stopped this turn.")), Member("interrupt", JBool(true))]
+    _ => [Member("behavior", JText("deny")), Member("message", JText("The person does not allow this. Go on without it, or tell them why it is needed."))]
+  }
+  replyLine(id, [Member("subtype", JText("success")), Member("request_id", JText(id)), Member("response", obj(said))])
+}
+
+// To a request of another kind: YOLO does not offer it.
+pub func unknownLine(id: String, what: String) -> Bytes {
+  replyLine(id, [Member("subtype", JText("error")), Member("request_id", JText(id)), Member("error", JText("YOLO! does not offer ${what}"))])
+}
+
+func replyLine(id: String, response: Array<Member>) -> Bytes { lineOf(obj([Member("type", JText("control_response")), Member("response", obj(response))])) }
+
+func lineOf(value: Json) -> Bytes { "${value}\n".utf8() }
+
+// --- from Claude Code ---
+
+// The params of session/request_permission for a question of Claude Code's.
+pub func questionOf(session: String, dir: String, request: Json) -> Json {
+  let name = request.field("tool_name").text() ?? "a tool"
+  let input = request.field("input")
+  let call = toolFields(request.field("tool_use_id").text() ?? "", name, input, dir)
+  let option: (String, String, String) -> Json = (id, words, kind) => obj([Member("optionId", JText(id)), Member("name", JText(words)), Member("kind", JText(kind))])
+  let always = if request.field("permission_suggestions").items().size() > 0 { [option("always", "Always allow", "allow_always")] } else { [] }
+  obj([Member("sessionId", JText(session)), Member("toolCall", obj(call)),
+    Member("options", JList([option("allow", "Allow", "allow_once")].concat(always).append(option("reject", "Reject", "reject_once"))))])
+}
+
+// A piece of an answer while it is written, as an update; None: the message is of something else.
+pub func pieceOf(message: Json) -> Option<Json> {
+  let delta = message.field("event").field("delta")
+  match delta.field("type").text() ?? "" {
+    "text_delta" => Some(spoken("agent_message_chunk", delta.field("text").text() ?? ""))
+    "thinking_delta" when (delta.field("thinking").text() ?? "") != "" => Some(spoken("agent_thought_chunk", delta.field("thinking").text() ?? ""))
+    _ => None
+  }
+}
+
+// Whether an update is the agent's own words.
+pub func isSpoken(update: Json) -> Bool { (update.field("sessionUpdate").text() ?? "").startsWith("agent_") }
+
+pub func spoken(kind: String, words: String) -> Json {
+  obj([Member("sessionUpdate", JText(kind)), Member("content", obj([Member("type", JText("text")), Member("text", JText(words))]))])
+}
+
+// A note of YOLO's own in a kept conversation: that a turn was stopped or went wrong.
+pub func noteOf(words: String) -> Json { obj([Member("sessionUpdate", JText("yolo_note")), Member("text", JText(words))]) }
+
+// What a whole message (assistant or user) says, as updates. own: the person's words are among
+// them (a saved conversation), not only what tools gave back.
+pub func updatesOf(message: Json, dir: String, own: Bool) -> Array<Json> {
+  // A helper's of the agent: only what it gives back in the end is shown.
+  if message.field("parent_tool_use_id") != JNull { return [] }
+  let content = message.field("message").field("content")
+  let parts = match content {
+    JText(let words) => [obj([Member("type", JText("text")), Member("text", JText(words))])]
+    _ => content.items()
+  }
+  let agent = message.field("type").text() == Some("assistant")
+  parts.filterMap(part => match part.field("type").text() ?? "" {
+    "text" when agent => Some(spoken("agent_message_chunk", part.field("text").text() ?? ""))
+    "text" when own => ownWords(part.field("text").text() ?? "")
+    "image" when own && !agent => Some(spoken("user_message_chunk", "\n[a picture]"))
+    "thinking" when (part.field("thinking").text() ?? "") != "" => Some(spoken("agent_thought_chunk", part.field("thinking").text() ?? ""))
+    "tool_use" => Some(startedOf(part, dir))
+    "tool_result" => Some(endedOf(part))
+    _ => None
+  })
+}
+
+// Claude Code writes notes of its own among the person's words, in angle or square brackets.
+func ownWords(words: String) -> Option<Json> {
+  if words.startsWith("[Request interrupted") { return Some(noteOf("Stopped.")) }
+  if words.startsWith("<command-") || words.startsWith("<local-command") || words.startsWith("<system-reminder>") || words.startsWith("<task-notification>") { None } else { Some(spoken("user_message_chunk", withoutBriefing(words))) }
+}
+
+// The person's own words in a tool's first message: what YOLO tells the agent before them
+// (App.briefing) is not theirs, and not to be shown as if it were.
+pub func withoutBriefing(words: String) -> String {
+  if !words.startsWith("[YOLO]") { return words }
+  let lines = words.lines()
+  let last = lines.indexWhere(l => l.endsWith("the person runs it from YOLO.")) ?? return words
+  let rest = lines.slice(last + 1, lines.size())
+  let own = if (rest.at(0) ?? "").startsWith("- Somebody else wrote this tool") { rest.slice(1, rest.size()) } else { rest }
+  own.join("\n").trim()
+}
+
+func startedOf(part: Json, dir: String) -> Json {
+  let name = part.field("name").text() ?? "a tool"
+  let input = part.field("input")
+  if name == "TodoWrite" {
+    return obj([Member("sessionUpdate", JText("plan")), Member("entries", JList(input.field("todos").items().map(t =>
+      obj([Member("content", t.field("content")), Member("status", t.field("status")), Member("priority", JText("medium"))]))))])
+  }
+  obj([Member("sessionUpdate", JText("tool_call")), Member("status", JText("in_progress"))].concat(toolFields(part.field("id").text() ?? "", name, input, dir)))
+}
+
+// More of what a tool printed is not shown.
+let longest = 20000
+
+func endedOf(part: Json) -> Json {
+  let content = part.field("content")
+  let words = match content {
+    JText(let t) => t
+    _ => content.items().filterMap(c => c.field("text").text()).join("\n")
+  }
+  let failed = part.field("is_error").bool() ?? false
+  let chars = words.chars()
+  let shown = if chars.size() > longest { "${String.fromChars(chars.slice(0, longest))}\n…" } else { words }
+  // That a file was written is said by its state.
+  let quiet = !failed && (words.startsWith("File created successfully") || words.startsWith("The file ") && words.contains("has been updated"))
+  let said = if quiet || shown == "" { [] } else { [obj([Member("type", JText("content")), Member("content", obj([Member("type", JText("text")), Member("text", JText(shown))]))])] }
+  obj([Member("sessionUpdate", JText("tool_call_update")), Member("toolCallId", part.field("tool_use_id")), Member("status", JText(if failed { "failed" } else { "completed" })), Member("content", JList(said))])
+}
+
+// What a tool call is, for a person: a title, its kind, the file and how it changes.
+func toolFields(id: String, name: String, input: Json, dir: String) -> Array<Member> {
+  let word: (String) -> String = field => input.field(field).text() ?? ""
+  let file = if word("file_path") != "" { word("file_path") } else { word("notebook_path") }
+  let short = file.stripPrefix("${dir}/") ?? file.stripPrefix("/private${dir}/") ?? file
+  let kind = match name {
+    "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => "edit"
+    "Read" => "read"
+    "Bash" => "execute"
+    "Glob" | "Grep" | "ToolSearch" => "search"
+    "WebFetch" | "WebSearch" => "fetch"
+    "Task" | "Agent" => "think"
+    _ => "other"
+  }
+  let title = match name {
+    "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Read" => "${if name == "Read" || name == "Write" { name } else { "Edit" }} ${short}"
+    "Bash" => word("command")
+    "Glob" | "Grep" => "${name} ${word("pattern")}"
+    "WebFetch" => "Fetch ${word("url")}"
+    "WebSearch" | "ToolSearch" => "Search ${word("query")}"
+    "Task" | "Agent" => word("description")
+    _ => name
+  }
+  let change: (String, String) -> Json = (old, new) => obj([Member("type", JText("diff")), Member("path", JText(file)), Member("oldText", JText(old)), Member("newText", JText(new))])
+  let changes = match name {
+    "Write" => [change("", word("content"))]
+    "Edit" => [change(word("old_string"), word("new_string"))]
+    "MultiEdit" => input.field("edits").items().map(e => change(e.field("old_string").text() ?? "", e.field("new_string").text() ?? ""))
+    _ => []
+  }
+  [Member("toolCallId", JText(id)), Member("title", JText(if title.trim() == "" { name } else { title })), Member("kind", JText(kind)), Member("content", JList(changes)),
+    Member("locations", JList(if file == "" { [] } else { [obj([Member("path", JText(file))])] })), Member("rawInput", if changes.size() > 0 { JNull } else { input })]
+}
+
+pub func wantsLogin(result: Json) -> Bool { wrongIn(result).contains("/login") }
+
+func wrongIn(result: Json) -> String {
+  let said = result.field("result").text() ?? ""
+  if said != "" { said } else { result.field("errors").items().filterMap(e => e.text()).join(" ") }
+}
+
+// The end of a turn that went wrong, in words.
+pub func problemOf(result: Json) -> String {
+  let words = wrongIn(result)
+  match {
+    when wantsLogin(result) => "Claude Code is not logged in. ${loginHelp}"
+    when words == "" => "it ended with ${result.field("subtype").text() ?? "an error"}"
+    _ => words
+  }
+}
+
+pub let loginHelp = "Open Terminal, type claude, press Enter and log in; then send your message again."

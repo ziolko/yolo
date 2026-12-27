@@ -1,0 +1,14 @@
+// For language/directory_visibility: what is declared here without pub is seen from this
+// directory and the ones below it (M615).
+struct Thing { count: Int, label: String = "t" }
+
+impl Thing {
+  func doubled() -> Int { self.count * 2 }
+  static func of(count: Int) -> Thing { Thing(count) }
+}
+
+enum Kind { Plain, Odd(Int) }
+
+func quiet() -> Int { 7 }
+
+let hidden: Int = 3

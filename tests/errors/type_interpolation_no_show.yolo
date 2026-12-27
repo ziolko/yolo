@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let p: Option<Int> = Some(1)
+  print("${p}")
+}

@@ -1,0 +1,242 @@
+// Answers what a running tool asks for (std/grant): from what the person
+// allowed before (the tool's grants.json), or by asking them, or with a refusal.
+
+import std/toolhost.{Request}
+import std/json.{JList, JText, parse}
+import std/uri
+import std/process.{Child}
+import std/grant.{storageKey}
+import std/fs
+import std/path
+import workshop/store.{Grants, FolderGrant, plain, tempOf}
+
+pub enum Decision {
+  Give                          // allowed before: answer at once
+  AskPerson                     // show the request to the person
+  Refuse(String)
+}
+
+// What to do with a request, from what the person allowed before; home: YOLO's folder.
+pub func decide(grants: Grants, request: Request, home: String) -> Decision {
+  match wrongIn(request) ?? ownProgram(grants, request, home) {
+    Some(let reason) => return Refuse(reason)
+    None => {}
+  }
+  let allowed = match request.kind {
+    "readFolder" => grants.folders.any(f => f.why == request.why)
+    "folder" => grants.folders.any(f => f.why == request.why && f.writable)
+    "site" | "connection" => grants.origins.contains(request.origin)
+    "listen" => grants.servers.contains(serverKey(request))
+    "program" => grants.programs.contains(request.origin)
+    "speaker" => grants.sound
+    // Its own folder, always.
+    "storage" => true
+    // A connection or a run only for what was given: never asked about on its own.
+    "open" => return if grants.origins.contains(request.origin) { Give } else { Refuse("${request.origin} was not allowed") }
+    "run" => {
+      if !grants.programs.contains(request.origin) { return Refuse("${request.origin} was not allowed") }
+      if request.at != "" && request.at != storageKey && !grants.folders.any(f => f.why == request.at) { return Refuse("no folder \"${request.at}\" was allowed") }
+      grants.runs.contains(runKey(request))
+    }
+    let other => return Refuse("YOLO! does not know the permission ${other}")
+  }
+  match {
+    when allowed => Give
+    // A run is asked about even though std/grant asks with prompt: false: allowing the
+    // program does not allow every argument.
+    when request.prompt || request.kind == "run" => AskPerson
+    _ => Refuse("not allowed before")
+  }
+}
+
+// What makes a request one that the person is not asked about: they would read something else
+// than what it does. A tool's messages may say anything, whatever std/grant sends (M593).
+func wrongIn(request: Request) -> Option<String> {
+  match request.kind {
+    "site" | "connection" | "open" when !isOrigin(request.origin) => Some("not the address of a site or a server")
+    "program" | "run" when !isProgram(request.origin) => Some("not the name of a program, or a whole path to one")
+    "listen" when portOf(request) < 0 || portOf(request) > 65535 => Some("not a port")
+    "run" when request.args.any(a => a != plain(a)) => Some("an argument has characters that cannot be shown")
+    _ => None
+  }
+}
+
+// The port of a server a tool asks for; 0: any free one.
+func portOf(request: Request) -> Int { request.origin.splitOnceLast(":").map(s => s.after.toInt() ?? 0) ?? 0 }
+
+// How a server is remembered: a port asked for by number is part of it (M594).
+func serverKey(request: Request) -> String {
+  match portOf(request) {
+    0 => request.why
+    let port => "port ${port}: ${request.why}"
+  }
+}
+
+// A program the tool could have written itself: in YOLO's folder, or in one it may change.
+// It is not the program the person knows by that name (M594).
+func ownProgram(grants: Grants, request: Request, home: String) -> Option<String> {
+  let runs = request.kind == "program" || request.kind == "run"
+  if !runs || !request.origin.startsWith("/") { return None }
+  let at = straight(request.origin)
+  if grants.folders.filter(f => f.writable).map(f => f.path).append(home).any(f => at.startsWith(straight(f))) { Some("the program lies in a folder the tool can change") } else { None }
+}
+
+// Programs that do whatever they are told: a yes to one is a yes to anything, so the person
+// gives it, not auto mode (M594). There are others that can be made to; the judge sees the
+// arguments of those.
+let anything: Array<String> = [
+  "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "env", "xargs", "sudo", "su", "eval", "exec", "nohup", "time", "script", "expect",
+  "python", "pypy", "perl", "ruby", "node", "deno", "bun", "php", "lua", "tclsh", "swift", "java", "osascript", "awk", "gawk", "npx", "uv", "uvx",
+  "open", "launchctl", "crontab", "at", "ssh", "chmod", "ln", "security", "defaults", "docker"
+]
+
+pub func forPerson(request: Request) -> Option<String> {
+  if request.kind != "program" && request.kind != "run" { return None }
+  let name = (request.origin.splitOnceLast("/").map(s => s.after) ?? request.origin).lower()
+  // python3.12 is python.
+  let bare = String.fromChars(name.chars().slice(0, name.chars().indexWhere(c => c >= '0' && c <= '9' || c == '.' || c == '-') ?? name.chars().size()))
+  if anything.contains(name) || anything.contains(bare) { Some("${plain(name)} does whatever its arguments say, so auto mode leaves it to you.") } else { None }
+}
+
+// "scheme://host" or "scheme://host:port" and nothing else: no name before the host, no path.
+func isOrigin(text: String) -> Bool {
+  let parts = uri.parse(text) ?? return false
+  let host = parts.host ?? ""
+  let named = host != "" && host.chars().all(c => c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || ".-_:[]".contains(String.fromChars([c])))
+  let known = ["http", "https", "tcp", "tls"].contains(parts.scheme ?? "")
+  known && named && parts.userinfo == None && parts.path == "" && parts.query == None && parts.fragment == None
+}
+
+// A name to look up, or a path from the root: never a file beside the tool's data.
+func isProgram(text: String) -> Bool {
+  // "/a/../b" and "/.vol/..." would hide where it lies.
+  let plainPath = text.startsWith("/") && !text.split("/").any(p => p == "." || p == "..") && !text.contains("//") && !text.lower().startsWith("/.vol/")
+  text != "" && text == plain(text) && !text.startsWith("-") && (plainPath || !text.contains("/"))
+}
+
+// A tool's reason, as the person sees it.
+func reasonOf(request: Request) -> String {
+  let chars = plain(request.why).chars()
+  if chars.size() > 300 { "${String.fromChars(chars.slice(0, 300))}…" } else { String.fromChars(chars) }
+}
+
+// How a run is remembered: the program, the folder it runs in and its arguments, as a list in
+// JSON, so that no two runs have the same.
+pub func runKey(request: Request) -> String { "${JList([request.origin, request.at].concat(request.args).map(t => JText(t)))}" }
+
+// A remembered run, for the person to read; None: from before M593, when the folder was not
+// kept. It allows nothing any more.
+pub func runShown(key: String) -> Option<String> {
+  let parts = (parse(key).ok()?).items().map(p => p.text() ?? "")
+  if parts.size() < 2 { None } else { Some("${words(parts.get(0), parts.slice(2, parts.size()))}${placeIn(parts.get(1))}") }
+}
+
+// A command with each argument to be told from the next.
+func words(program: String, args: Array<String>) -> String {
+  [program].concat(args).map(a => if a == "" || a.contains(" ") || a.contains("\"") { "\"${a.replace("\"", "\\\"")}\"" } else { a }).join(" ")
+}
+
+func placeIn(at: String) -> String {
+  match at {
+    "" => ""
+    _ when at == storageKey => ", in its own folder"
+    _ => ", in the folder for “${plain(at)}”"
+  }
+}
+
+// Why a tool may not change this folder; None: it may. In YOLO's own are the tools' code and
+// what each was allowed.
+pub func closed(folder: String, home: String) -> Option<String> {
+  let a = straight(folder)
+  let b = straight(home)
+  if a.startsWith(b) || b.startsWith(a) { Some("YOLO! keeps the tools and their permissions in that folder, so a tool cannot be given it to change. Choose another, or one inside it.") } else { None }
+}
+
+// The grants with the person's yes to request; folder: the folder they picked.
+pub func allowed(grants: Grants, request: Request, folder: String) -> Grants {
+  match request.kind {
+    "readFolder" | "folder" => Grants(...grants, folders: grants.folders.filter(f => f.why != request.why).append(FolderGrant(request.why, folder, request.kind == "folder")))
+    "site" | "connection" => Grants(...grants, origins: grants.origins.filter(o => o != request.origin).append(request.origin))
+    "listen" => Grants(...grants, servers: grants.servers.filter(s => s != serverKey(request)).append(serverKey(request)))
+    "program" => Grants(...grants, programs: grants.programs.filter(p => p != request.origin).append(request.origin))
+    "speaker" => Grants(...grants, sound: true)
+    "run" => Grants(...grants, runs: grants.runs.filter(r => r != runKey(request)).append(runKey(request)))
+    _ => grants
+  }
+}
+
+// What the person reads about a request.
+pub func question(request: Request) -> String {
+  match request.kind {
+    "readFolder" => "wants to read a folder: ${reasonOf(request)}"
+    "folder" => "wants to read and change a folder: ${reasonOf(request)}"
+    "site" => "wants to reach ${request.origin}: ${reasonOf(request)}"
+    "connection" => "wants to connect to ${request.origin.stripPrefix("tcp://") ?? request.origin}: ${reasonOf(request)}"
+    "listen" => "wants to run a server on this computer${portShown(request)}: ${reasonOf(request)}"
+    "program" => "wants to run the program ${request.origin}: ${reasonOf(request)}"
+    "speaker" => "wants to play sound: ${reasonOf(request)}"
+    "run" => "wants to run: ${words(request.origin, request.args)}${placeIn(request.at)}"
+    _ => "asks for ${request.kind}"
+  }
+}
+
+// Gives what was decided (or allowed just now): the I/O of the grant. A run gives back
+// the program running, to keep for the tool's exit request. own: the tool's own folder; home: YOLO's.
+pub async func give(channel: Int, grants: Grants, request: Request, own: String, home: String) -> Result<Option<Child>, String> {
+  match request.kind {
+    "readFolder" | "folder" => {
+      let folder = grants.folders.find(f => f.why == request.why).okOr("no folder for ${request.why}")?
+      match if request.kind == "folder" { closed(folder.path, home) } else { None } {
+        Some(let reason) => (await toolhost.refuse(channel, reason))?
+        None => (await toolhost.grantFolder(channel, folder.path, request.kind == "folder"))?
+      }
+    }
+    "storage" => match await fs.createDir(own) {
+      Ok(_) => (await toolhost.grantFolder(channel, own, true))?
+      Err(let problem) => (await toolhost.refuse(channel, "no storage: ${problem}"))?
+    }
+    "site" | "connection" => (await toolhost.grantSite(channel, request.origin))?
+    "listen" => {
+      (await toolhost.grantListener(channel, portOf(request)))?
+    }
+    "program" => (await toolhost.grantProgram(channel, request))?
+    "open" => match await toolhost.openSite(request.origin) {
+      Ok(let connection) => (await toolhost.grantConnection(channel, connection))?
+      Err(let reason) => (await toolhost.refuse(channel, reason))?
+    }
+    "run" => {
+      let temp = tempOf(path.name(own), home)
+      for let folder in [own, temp] { (await fs.createDir(folder)).mapErr(e => "${e}")? }
+      let at = match {
+        when request.at == "" => ""
+        when request.at == storageKey => own
+        _ => grants.folders.find(f => f.why == request.at).map(f => f.path) ?? ""
+      }
+      // The folders the tool was given, and nothing else of the person's. One that is gone would
+      // keep every program from running.
+      let! there: Array<FolderGrant> = []
+      for let f in grants.folders { if (await fs.kind(f.path)).ok() == Some(fs.Directory) { there.append!(f) } }
+      let mayWrite: (FolderGrant) -> Bool = f => f.writable && closed(f.path, home) == None
+      let reach = toolhost.Reach(read: there.filter(f => !mayWrite(f)).map(f => f.path), write: there.filter(mayWrite).map(f => f.path).append(own), temp: temp, hidden: home)
+      return match await toolhost.runProgram(channel, request, at, reach) {
+        Ok(let child) => Ok(Some(child))
+        Err(let reason) => {
+          (await toolhost.refuse(channel, reason))?
+          Ok(None)
+        }
+      }
+    }
+    _ => (await toolhost.refuse(channel, "YOLO! does not know ${request.kind}"))?
+  }
+  Ok(None)
+}
+
+func portShown(request: Request) -> String { if portOf(request) == 0 { "" } else { " (port ${portOf(request)})" } }
+
+// A path to compare: ending in /, in lower case (as the disk takes names), by its shorter name.
+func straight(path: String) -> String {
+  let low = path.lower()
+  let short = low.stripPrefix("/system/volumes/data") ?? low
+  let own = if ["/private/tmp", "/private/var", "/private/etc"].any(p => short.startsWith(p)) { short.stripPrefix("/private") ?? short } else { short }
+  if own.endsWith("/") { own } else { "${own}/" }
+}

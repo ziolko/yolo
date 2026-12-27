@@ -1,0 +1,10 @@
+// A closure kept in a name may outlive the fast value it holds (M342).
+fast struct Engine {
+  depth: Int = 0
+}
+
+pub func main() -> Unit {
+  let e = Engine()
+  let deeper: (Int) -> Int = k => e.depth + k
+  print("${deeper(1)}")
+}

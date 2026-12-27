@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YOLO! language tour</title>
+<meta name="claude:search" content="An interactive introduction to the YOLO! programming language in four parts: safety, performance, simplicity and concurrency. You press buttons to see when a value is copied, what the compiler says about mistakes, how errors leave a function, and how an actor handles messages one at a time. Colourful single page with code samples and small animations; a language showcase or landing page.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&family=Martian+Mono:wdth,wght@75..112.5,400..600&family=Unbounded:wght@500;700;900&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one column of "stations", each a claim on the left and a thing to press on the
+   right. The exclamation mark is the only loud element; each station borrows one colour. */
+:root {
+  --paper: #eef2f8;
+  --card: #ffffff;
+  --ink: #111a38;
+  --soft: #56607f;
+  --line: #d3dbea;
+  --bang: #f5392b;
+  --cobalt: #2747f0;
+  --mint: #0c9a76;
+  --sun: #b97800;
+  --code-bg: #0f1630;
+  --code-ink: #e6ebfb;
+  --code-dim: #8d98c2;
+  --display: "Unbounded", "Arial Black", system-ui, sans-serif;
+  --body: "Hanken Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "Martian Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --tone: var(--bang);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: #0b1126; --card: #141c3a; --ink: #eaf0ff; --soft: #a3aed3; --line: #2a3562;
+    --bang: #ff5b4c; --cobalt: #8ea4ff; --mint: #3fd6aa; --sun: #f0b84a;
+    --code-bg: #070b1c; --code-ink: #e6ebfb; --code-dim: #8591be;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #0b1126; --card: #141c3a; --ink: #eaf0ff; --soft: #a3aed3; --line: #2a3562;
+  --bang: #ff5b4c; --cobalt: #8ea4ff; --mint: #3fd6aa; --sun: #f0b84a;
+  --code-bg: #070b1c; --code-ink: #e6ebfb; --code-dim: #8591be;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; background: var(--paper); color: var(--ink);
+  font: 400 17px/1.55 var(--body);
+  -webkit-font-smoothing: antialiased;
+}
+a { color: inherit; }
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid var(--cobalt); outline-offset: 2px; border-radius: 6px; }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+code, pre, .mono { font-family: var(--mono); }
+p code, li code, .note code { font-size: .82em; background: color-mix(in srgb, var(--ink) 8%, transparent); padding: .12em .4em; border-radius: 5px; }
+
+/* --- top bar --- */
+.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0; flex-wrap: wrap; }
+.brand { font: 900 22px/1 var(--display); letter-spacing: .02em; text-decoration: none; }
+.brand b { color: var(--bang); }
+.top nav { display: flex; gap: 4px 18px; flex-wrap: wrap; font-size: 15px; font-weight: 500; }
+.top nav a { text-decoration: none; color: var(--soft); padding: 4px 0; border-bottom: 2px solid transparent; }
+.top nav a:hover { color: var(--ink); border-color: var(--bang); }
+
+/* --- hero --- */
+.hero { padding: 36px 0 56px; }
+.hero h1 { font: 900 clamp(30px, 5vw, 60px)/1.08 var(--display); margin: 0 0 24px; text-wrap: balance; letter-spacing: -.01em; max-width: 17em; }
+.hero h1 .bang { color: var(--bang); display: inline-block; transform-origin: 50% 90%; animation: nod 4.5s ease-in-out 1s infinite; }
+@keyframes nod { 0%, 86%, 100% { transform: rotate(0); } 90% { transform: rotate(-14deg); } 94% { transform: rotate(9deg); } }
+.lede { font-size: 20px; line-height: 1.5; max-width: 34em; margin: 0 0 14px; }
+.lede.small { font-size: 16.5px; color: var(--soft); }
+
+/* --- shared pieces --- */
+.panel { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 18px; min-width: 0; }
+pre.code {
+  margin: 0; background: var(--code-bg); color: var(--code-ink); border-radius: 12px;
+  padding: 16px 0; font-size: 12.5px; line-height: 1.75; overflow-x: auto; tab-size: 2; font-stretch: 85%;
+}
+pre.code .ln { display: block; padding: 0 18px; border-left: 3px solid transparent; white-space: pre; transition: background .25s, border-color .25s; }
+pre.code .ln.on { background: color-mix(in srgb, var(--go, var(--tone)) 42%, transparent); border-left-color: var(--go, var(--tone)); }
+pre.code .ln.bad { background: color-mix(in srgb, var(--bang) 26%, transparent); border-left-color: var(--bang); }
+pre.code .ln.dim { opacity: .38; }
+.k { color: #9fb1ff; } .s { color: #8fe0c1; } .c { color: var(--code-dim); } .t { color: #ffd08a; } .n { color: #ffb3a8; }
+.b { color: #ff6a5c; font-weight: 600; }
+.btn {
+  border: 1.5px solid var(--ink); background: var(--card); border-radius: 999px; padding: 8px 16px;
+  font-weight: 600; font-size: 15px; cursor: pointer; transition: transform .12s, background .15s, color .15s, box-shadow .15s;
+  box-shadow: 0 3px 0 var(--ink);
+}
+.btn:hover { transform: translateY(-1px); box-shadow: 0 4px 0 var(--ink); }
+.btn:active { transform: translateY(3px); box-shadow: 0 0 0 var(--ink); }
+.btn.mono { font-family: var(--mono); font-size: 12.5px; }
+.btn.primary { background: var(--tone); border-color: var(--tone); color: var(--card); box-shadow: 0 3px 0 color-mix(in srgb, var(--tone) 55%, #000); }
+.btn.primary:hover { box-shadow: 0 4px 0 color-mix(in srgb, var(--tone) 55%, #000); }
+.btn[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.btn.quiet { border-color: var(--line); box-shadow: none; font-weight: 500; color: var(--soft); }
+.btn.quiet:hover, .btn.quiet:active { box-shadow: none; transform: none; color: var(--ink); border-color: var(--ink); }
+.btn:disabled { opacity: .45; cursor: default; transform: none; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.note { font-size: 14.5px; color: var(--soft); margin: 0; }
+.out {
+  font-family: var(--mono); font-size: 12.5px; line-height: 1.6; border-radius: 10px; padding: 10px 14px;
+  background: color-mix(in srgb, var(--mint) 13%, var(--card)); border: 1px solid color-mix(in srgb, var(--mint) 45%, var(--line));
+  overflow-wrap: anywhere;
+}
+.out.err { background: color-mix(in srgb, var(--bang) 11%, var(--card)); border-color: color-mix(in srgb, var(--bang) 45%, var(--line)); }
+.out .tag { font-weight: 600; margin-right: 8px; }
+.out.err .tag { color: var(--bang); } .out:not(.err) .tag { color: var(--mint); }
+.stack { display: grid; gap: 14px; min-width: 0; }
+
+/* --- hero demo: two names, one list --- */
+.shelves { display: grid; gap: 10px; }
+.shelf { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: center; gap: 12px; padding: 10px 12px; border-radius: 12px; background: color-mix(in srgb, var(--ink) 5%, transparent); }
+.shelf .name { font: 600 14px var(--mono); }
+.shelf .cells { display: flex; gap: 6px; flex-wrap: wrap; min-height: 38px; align-items: center; }
+.cell { width: 38px; height: 38px; border-radius: 9px; display: grid; place-items: center; font: 600 14px var(--mono); color: var(--card); background: var(--cobalt); }
+.shelf.kept .cell { background: var(--mint); }
+.cell.new { animation: drop .45s cubic-bezier(.2, 1.5, .4, 1); background: var(--bang); }
+@keyframes drop { from { transform: translateY(-26px) scale(.6); opacity: 0; } to { transform: none; opacity: 1; } }
+.shelf.kept.still { animation: still .5s; }
+@keyframes still { 40% { box-shadow: inset 0 0 0 2px var(--mint); } }
+
+/* --- stations --- */
+.station { padding: 64px 0; border-top: 1px solid var(--line); }
+.station .grid { display: grid; grid-template-columns: minmax(0, .82fr) minmax(0, 1.18fr); gap: 44px; align-items: start; }
+.eyebrow { font: 600 12px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--tone); margin: 0 0 14px; display: flex; align-items: center; gap: 10px; }
+.eyebrow::before { content: ""; width: 26px; height: 3px; background: var(--tone); border-radius: 2px; }
+.station h2 { font: 700 clamp(24px, 3vw, 34px)/1.15 var(--display); margin: 0 0 16px; text-wrap: balance; }
+.station p { margin: 0 0 14px; max-width: 34em; }
+.station p.plain { color: var(--soft); }
+#values, #fast { --tone: var(--cobalt); } #mark, #errors { --tone: var(--bang); } #actors { --tone: var(--mint); }
+#missing, #library { --tone: var(--sun); } #errors { --go: var(--mint); }
+.promises { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-top: 30px; }
+.promise { display: grid; gap: 6px; align-content: start; text-decoration: none; background: var(--card); border: 1px solid var(--line); border-top: 5px solid var(--tone); border-radius: 14px; padding: 16px; transition: transform .2s; }
+.promise:hover { transform: translateY(-4px); }
+.promise strong { font: 700 16px/1.2 var(--display); color: var(--tone); }
+.promise span { font-size: 15.5px; }
+.promise em { font-style: normal; font-size: 14px; font-weight: 600; color: var(--soft); }
+.chapter { padding: 72px 0 34px; border-top: 4px solid var(--tone); margin-top: 24px; }
+.chapter .num { font: 600 12px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--soft); margin: 0 0 12px; }
+.chapter h2 { font: 900 clamp(36px, 6.4vw, 76px)/1 var(--display); color: var(--tone); margin: 0 0 18px; letter-spacing: -.01em; }
+.chapter p { font-size: 20px; line-height: 1.5; max-width: 36em; margin: 0; }
+.chapter + .station { border-top: 0; padding-top: 20px; }
+
+/* errors: the trace */
+.trace { font-size: 14.5px; min-height: 1.6em; color: var(--soft); margin: 0; }
+.trace b { color: var(--ink); }
+
+/* actors */
+.actor { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: stretch; }
+.queue { border: 1.5px dashed var(--line); border-radius: 12px; padding: 10px; min-height: 58px; display: flex; gap: 8px; align-items: center; overflow: hidden; position: relative; }
+.queue:empty::after { content: "no messages waiting"; color: var(--soft); font-size: 14px; padding-left: 4px; }
+.msg { font: 600 12px var(--mono); padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--mint) 18%, var(--card)); border: 1px solid var(--mint); white-space: nowrap; animation: slide .3s ease-out; transition: transform .3s, opacity .3s; }
+.msg.going { transform: translateX(-40px) scale(.8); opacity: 0; }
+@keyframes slide { from { transform: translateX(30px); opacity: 0; } }
+.balance { border-radius: 12px; background: var(--mint); color: var(--card); padding: 8px 18px; display: grid; place-items: center; text-align: center; min-width: 124px; }
+.balance small { font: 600 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; opacity: .9; }
+.balance strong { font: 700 28px/1.1 var(--display); font-variant-numeric: tabular-nums; }
+.balance.tick strong { animation: tick .35s; }
+@keyframes tick { 40% { transform: scale(1.18); } }
+.log { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font: 400 12.5px/1.6 var(--mono); max-height: 172px; overflow-y: auto; }
+.log li { padding: 3px 10px; border-radius: 7px; background: color-mix(in srgb, var(--ink) 5%, transparent); overflow-wrap: anywhere; }
+.log li.no { background: color-mix(in srgb, var(--bang) 12%, transparent); }
+
+/* missing */
+.swap { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.swap .side { border-radius: 12px; padding: 14px; font: 400 13px/1.6 var(--mono); min-height: 56px; display: flex; align-items: center; white-space: pre; overflow-x: auto; font-stretch: 85%; }
+.swap .old { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--soft); text-decoration: line-through; text-decoration-color: var(--bang); text-decoration-thickness: 2px; }
+.swap .new { background: var(--code-bg); color: var(--code-ink); }
+.swap .arrow { font: 700 20px/1 var(--display); color: var(--tone); padding-left: 16px; }
+.swap .side.flip { animation: flip .35s ease-out; }
+@keyframes flip { from { transform: rotateX(70deg); opacity: 0; } }
+
+/* library */
+.shelfgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.group { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; border-top: 4px solid var(--g); transition: transform .2s; }
+.group:hover { transform: translateY(-3px); }
+.group h3 { font: 700 15px var(--display); margin: 0 0 4px; }
+.group p { font-size: 14.5px; color: var(--soft); margin: 0 0 10px; }
+.group ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.group li { font: 400 12px var(--mono); padding: 3px 8px; border-radius: 6px; background: color-mix(in srgb, var(--g) 14%, transparent); }
+
+/* gallery */
+.gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 22px; }
+.gallery figure { margin: 0; background: var(--card); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; transition: transform .2s; }
+.gallery figure:hover { transform: translateY(-4px); }
+.gallery img { display: block; width: 100%; max-width: 100%; height: auto; background: var(--code-bg); }
+.gallery figcaption { padding: 14px 16px 16px; font-size: 15.5px; color: var(--soft); }
+.gallery figcaption strong { display: block; font: 700 15px var(--display); color: var(--ink); margin-bottom: 4px; }
+/* facts + footer */
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; padding: 0; margin: 0; list-style: none; }
+.facts li { padding: 16px 0 0; border-top: 3px solid var(--ink); font-size: 16px; }
+.facts strong { display: block; font: 700 15px var(--display); margin-bottom: 6px; }
+footer { border-top: 1px solid var(--line); padding: 40px 0 60px; }
+.status { background: color-mix(in srgb, var(--sun) 14%, var(--card)); border: 1px solid color-mix(in srgb, var(--sun) 50%, var(--line)); border-radius: 14px; padding: 16px 18px; max-width: 46em; }
+.status strong { font-family: var(--display); font-size: 14px; }
+.status p { margin: 6px 0 0; font-size: 15.5px; }
+
+@media (max-width: 860px) {
+  .station .grid { grid-template-columns: minmax(0, 1fr); gap: 26px; }
+  .hero { padding-top: 12px; }
+  .station { padding: 44px 0; }
+  .actor { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="top">
+  <a class="brand" href="#top" id="top">YOLO<b>!</b></a>
+  <nav aria-label="Sections">
+    <a href="#safety">Safety</a>
+    <a href="#performance">Performance</a>
+    <a href="#simplicity">Simplicity</a>
+    <a href="#concurrency">Concurrency</a>
+  </nav>
+</header>
+
+<main>
+<section class="hero">
+  <h1><span style="color:var(--bang)">Safety</span>, <span style="color:var(--cobalt)">performance</span>, <span style="color:var(--sun)">simplicity</span>, <span style="color:var(--mint)">fearless concurrency</span>. You can have them all<span class="bang">!</span></h1>
+  <p class="lede">YOLO! is a programming language that doesn't make you pick. Here's how it does each of the four, with small examples you can try.</p>
+  <div class="promises">
+    <a class="promise" href="#safety" style="--tone:var(--bang)"><strong>Safety</strong><span>No null, no ignored errors, no hidden changes.</span><em>See how ↓</em></a>
+    <a class="promise" href="#performance" style="--tone:var(--cobalt)"><strong>Performance</strong><span>Compiles to native code. No garbage collector.</span><em>See how ↓</em></a>
+    <a class="promise" href="#simplicity" style="--tone:var(--sun)"><strong>Simplicity</strong><span>One way to do each thing. What you need is built in.</span><em>See how ↓</em></a>
+    <a class="promise" href="#concurrency" style="--tone:var(--mint)"><strong>Fearless concurrency</strong><span>Shared data lives in actors. No locks, no data races.</span><em>See how ↓</em></a>
+  </div>
+</section>
+
+<section class="chapter" id="safety" style="--tone:var(--bang)">
+  <p class="num">1 of 4</p>
+  <h2>Safety</h2>
+  <p>The compiler catches the usual mistakes before the program runs: hidden changes, missing values and ignored errors.</p>
+</section>
+<!-- 1. the mark -->
+<section class="station" id="mark">
+  <div class="grid">
+    <div>
+      <p class="eyebrow">The ! mark</p>
+      <h2>No <span style="color:var(--bang)">!</span>, no change</h2>
+      <p>If a function changes something you pass to it, it needs a <code>!</code> in two places: where the function is defined and where you call it. To find everything that changes in a program, search for <code>!</code>.</p>
+      <p class="plain">The compiler checks this. Try breaking the rule to see the error you'd get. These are the actual error messages.</p>
+    </div>
+    <div class="stack">
+      <pre class="code" id="mark-code"></pre>
+      <div class="row" role="group" aria-label="Try a change">
+        <button class="btn" type="button" data-mark="ok" aria-pressed="true">Original</button>
+        <button class="btn" type="button" data-mark="call" aria-pressed="false">Remove the ! from the call</button>
+        <button class="btn" type="button" data-mark="let" aria-pressed="false">Use let instead of let!</button>
+        <button class="btn" type="button" data-mark="idle" aria-pressed="false">Use let! without changing it</button>
+      </div>
+      <div class="out" id="mark-out" aria-live="polite"></div>
+    </div>
+  </div>
+</section>
+<!-- 2. errors -->
+<section class="station" id="errors">
+  <div class="grid">
+    <div>
+      <p class="eyebrow">Errors</p>
+      <h2>No null and no exceptions</h2>
+      <p>A value that might be missing is an <code>Option</code>. A function that might fail returns a <code>Result</code>. Put <code>?</code> after a call to get the value, or to return the error right away if there is one.</p>
+      <p class="plain">This keeps the normal case easy to read from top to bottom. Pick an input to see where the function stops.</p>
+    </div>
+    <div class="stack">
+      <pre class="code" data-code id="port-code">enum ConfigError {
+  Missing(String)
+  NotANumber(String)
+}
+
+func port(env: Map&lt;String, String&gt;) -&gt; Result&lt;Int, ConfigError&gt; {
+  let text = env.find("PORT").okOr(Missing("PORT"))?
+  let n = text.toInt().okOr(NotANumber(text))?
+  ensure(n &gt; 0 &amp;&amp; n &lt; 65536, NotANumber(text))?
+  Ok(n)
+}</pre>
+      <div class="row" role="group" aria-label="Choose a setting">
+        <button class="btn mono" type="button" data-port="0" aria-pressed="true">PORT=8080</button>
+        <button class="btn mono" type="button" data-port="1" aria-pressed="false">PORT=eighty</button>
+        <button class="btn mono" type="button" data-port="2" aria-pressed="false">no PORT at all</button>
+        <button class="btn mono" type="button" data-port="3" aria-pressed="false">PORT=70000</button>
+      </div>
+      <p class="trace" id="port-trace" aria-live="polite"></p>
+      <div class="out" id="port-out"></div>
+      <p class="note">If you call <code>port(env)</code> and ignore the result, you get an error:</p>
+      <div class="out err"><span class="tag">does not build</span>E0307 a result of type Result cannot be ignored; use ?, match or let</div>
+    </div>
+  </div>
+</section>
+
+<section class="chapter" id="performance" style="--tone:var(--cobalt)">
+  <p class="num">2 of 4</p>
+  <h2>Performance</h2>
+  <p>YOLO! compiles to native code through LLVM, the same way Rust and Swift do. There's no garbage collector, so there are no garbage-collection pauses.</p>
+</section>
+<section class="station" id="values">
+  <div class="grid">
+    <div>
+      <p class="eyebrow">Values</p>
+      <h2>Fast, even though values never change</h2>
+      <p>In YOLO! a value never changes once it's created. Changing a list gives the variable a new list. That sounds slow, but it isn't: if nobody else is using the old list, YOLO! just updates it in place.</p>
+      <p class="plain">It only makes a copy when something else still needs the old value. Try it: <code>a</code> and <code>kept</code> start as the same list.</p>
+    </div>
+    <div class="panel stack" aria-label="Demo: two names, one list">
+    <pre class="code" data-code>let! a = [1, 2]
+let kept = a      // the same list, no copy
+a.append!(3)      // a gets a new value
+print("${kept.size()} ${a.size()}")</pre>
+    <div class="shelves">
+      <div class="shelf"><span class="name">a</span><div class="cells" id="cells-a"></div></div>
+      <div class="shelf kept" id="shelf-kept"><span class="name">kept</span><div class="cells" id="cells-kept"></div></div>
+    </div>
+    <div class="out"><span class="tag">prints</span><span id="hero-out">2 3</span></div>
+    <div class="row">
+      <button class="btn primary mono" id="hero-add" type="button">a.append!(4)</button>
+      <button class="btn quiet" id="hero-reset" type="button">Start over</button>
+    </div>
+    <p class="note" id="hero-how" aria-live="polite"></p>
+  </div>
+  </div>
+  <ul class="facts" style="margin-top:40px">
+    <li><strong>Compiles to native code</strong>Programs are compiled through LLVM into normal executables.</li>
+    <li><strong>Has a JIT</strong>There's also a JIT compiler that runs a program right away, without a build step. It works on Apple silicon.</li>
+    <li><strong>No garbage collector</strong>Memory is freed with reference counting, so there are no GC pauses.</li>
+    <li><strong>Self-hosted</strong>The compiler is written in YOLO! itself.</li>
+  </ul>
+</section>
+<section class="station" id="fast">
+  <div class="grid">
+    <div>
+      <p class="eyebrow">Fast structs</p>
+      <h2>Fast structs for the hot parts</h2>
+      <p>Some code runs millions of times a second, like a game's physics or an interpreter's main loop. For that you can mark a struct as <code>fast</code>. A fast struct has exactly one owner, so YOLO! changes it in place without checking whether anything else is using it.</p>
+      <p class="plain">The compiler makes sure there's only one owner. Try to keep a second one and the program won't build. Use fast structs for the hot core of a program and normal structs everywhere else.</p>
+    </div>
+    <div class="stack">
+      <pre class="code" id="fast-code"></pre>
+      <div class="row" role="group" aria-label="Try a change">
+        <button class="btn" type="button" data-fast="ok" aria-pressed="true">Original</button>
+        <button class="btn" type="button" data-fast="two" aria-pressed="false">Keep a second copy</button>
+      </div>
+      <div class="out" id="fast-out" aria-live="polite"></div>
+    </div>
+  </div>
+</section>
+
+<section class="chapter" id="simplicity" style="--tone:var(--sun)">
+  <p class="num">3 of 4</p>
+  <h2>Simplicity</h2>
+  <p>The language is small on purpose. There's one way to do each thing, and the standard library covers most of what a program needs.</p>
+</section>
+<!-- 4. left out -->
+<section class="station" id="missing">
+  <div class="grid">
+    <div>
+      <p class="eyebrow">What's missing</p>
+      <h2>Some features are left out</h2>
+      <p>A lot of bugs come from features that do things you didn't ask for. YOLO! doesn't have them. Each one has a simple replacement.</p>
+      <p class="plain">Pick one to see the replacement.</p>
+    </div>
+    <div class="stack">
+      <div class="row" role="group" aria-label="Choose a feature" id="missing-chips"></div>
+      <div class="swap">
+        <div class="side old" id="swap-old"></div>
+        <div class="arrow" aria-hidden="true">↓</div>
+        <div class="side new" id="swap-new"></div>
+      </div>
+      <p class="note" id="swap-why" aria-live="polite"></p>
+    </div>
+  </div>
+</section>
+<!-- 5. library -->
+<section class="station" id="library">
+  <p class="eyebrow">Standard library</p>
+  <h2>A big standard library, no package manager</h2>
+  <p>A lot is built in, so your program doesn't need outside packages. Here are some of the modules.</p>
+  <div class="shelfgrid" style="margin-top:22px">
+    <div class="group" style="--g:var(--cobalt)"><h3>Network</h3><p>HTTP client and server, TLS, WebSockets.</p><ul><li>http</li><li>tls</li><li>websocket</li><li>net</li><li>uri</li><li>cookies</li></ul></div>
+    <div class="group" style="--g:var(--mint)"><h3>Data and text</h3><p>Common formats and text tools.</p><ul><li>json</li><li>html</li><li>markdown</li><li>regex</li><li>zip</li><li>compress</li><li>base64</li><li>unicode</li><li>charset</li></ul></div>
+    <div class="group" style="--g:var(--bang)"><h3>Images and sound</h3><p>Decoders written in YOLO! itself.</p><ul><li>image: png, jpeg, gif, webp</li><li>svg</li><li>font</li><li>color</li><li>audio: mp3, flac</li><li>fft</li></ul></div>
+    <div class="group" style="--g:var(--sun)"><h3>Screen</h3><p>Windows, a UI toolkit, 3D and the terminal.</p><ul><li>window</li><li>ui</li><li>scene</li><li>term</li><li>keys</li></ul></div>
+    <div class="group" style="--g:var(--cobalt)"><h3>System</h3><p>Files, processes, time and more.</p><ul><li>fs</li><li>process</li><li>env</li><li>args</li><li>time</li><li>task</li><li>random</li><li>hash</li><li>sha</li><li>path</li></ul></div>
+    <div class="group" style="--g:var(--mint)"><h3>Testing</h3><p>Tests are part of the language and the library.</p><ul><li>test</li></ul></div>
+  </div>
+</section>
+
+<section class="chapter" id="concurrency" style="--tone:var(--mint)">
+  <p class="num">4 of 4</p>
+  <h2>Fearless concurrency</h2>
+  <p>Code that runs at the same time can't change the same data at the same time, because shared data lives in actors. There are no locks and no data races.</p>
+</section>
+<!-- 3. actors -->
+<section class="station" id="actors">
+  <div class="grid">
+    <div>
+      <p class="eyebrow">Actors</p>
+      <h2>Shared data is handled one message at a time</h2>
+      <p>When several parts of a program need to change the same data, like an account balance or a cache, you put that data in an actor. Other code sends it messages. The actor handles them one by one, in order.</p>
+      <p class="plain">You don't need locks. Try sending five withdrawals at once: the balance never drops below zero.</p>
+    </div>
+    <div class="stack">
+      <pre class="code" data-code>impl Account {
+  pub func deposit!(amount: Int) -&gt; Unit { self.balance += amount }
+
+  pub func withdraw!(amount: Int) -&gt; Result&lt;Int, String&gt; {
+    ensure(amount &lt;= self.balance, "only ${self.balance} left")?
+    self.balance -= amount
+    Ok(self.balance)
+  }
+}
+
+let account = spawn Account(100)
+await account-&gt;deposit!(50)</pre>
+      <div class="actor">
+        <div class="queue" id="queue" aria-label="Messages waiting"></div>
+        <div class="balance" id="balance"><small>balance</small><strong id="balance-n">30</strong></div>
+      </div>
+      <div class="row">
+        <button class="btn mono" type="button" data-send="d50">deposit!(50)</button>
+        <button class="btn mono" type="button" data-send="w120">withdraw!(120)</button>
+        <button class="btn mono" type="button" data-send="w500">withdraw!(500)</button>
+        <button class="btn primary" type="button" data-send="burst">Send 5 withdrawals of 30</button>
+      </div>
+      <ul class="log" id="log" aria-live="polite"></ul>
+      <p class="note">The queue is simulated in your browser. The first three log lines match what the real program does.</p>
+    </div>
+  </div>
+</section>
+
+<section class="chapter" id="used" style="--tone:var(--ink)">
+  <p class="num">In real use</p>
+  <h2>Where is this used</h2>
+  <p>YOLO! is the language behind the YOLO! app for Mac. The app is written in it, and so is everything below. Each one is a YOLO! program.</p>
+</section>
+<section class="station" id="gallery">
+  <div class="gallery">
+    <figure><img src="media/flight.gif" alt="A 3D flight simulator: an airliner over land, with flight instruments below" loading="lazy" width="800" height="498"><figcaption><strong>A flight simulator</strong>An airliner in 3D, with instruments and an autopilot.</figcaption></figure>
+    <figure><img src="media/settlement.gif" alt="A 3D settlement game with buildings, roads and carriers on a green map" loading="lazy" width="800" height="498"><figcaption><strong>A settlement game</strong>Buildings, roads and carriers in a 3D world.</figcaption></figure>
+    <figure><img src="media/music.gif" alt="A music player with a search box, a queue and a playlist" loading="lazy" width="800" height="498"><figcaption><strong>A music player</strong>Search, a queue and a playlist.</figcaption></figure>
+    <figure><img src="media/wiki.gif" alt="A Wikipedia explorer that lists the articles you have followed" loading="lazy" width="800" height="498"><figcaption><strong>A Wikipedia explorer</strong>Follow links from one article; it remembers your path.</figcaption></figure>
+  </div>
+  <p style="margin-top:28px"><a class="btn primary" style="--tone:var(--cobalt); text-decoration:none; display:inline-block" href="https://github.com/ziolko/yolo">See it on GitHub: github.com/ziolko/yolo</a></p>
+</section>
+</main>
+
+<footer>
+  <p class="note" style="margin-top:18px">All code samples on this page were compiled and run. The error messages are copied from the compiler.</p>
+</footer>
+</div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// --- code colouring: one pass, so that what is shown is exactly the text given ---
+const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const TOKEN = /(\/\/.*$)|("(?:[^"\\]|\\.)*")|\b(pub|func|let|match|enum|struct|impl|for|in|import|async|await|spawn|if|else|return|self|ensure)\b|(!)|\b([A-Z]\w*)\b|\b(\d+)\b/g;
+function coloured(line) {
+  let out = '', at = 0;
+  for (const m of line.matchAll(TOKEN)) {
+    out += esc(line.slice(at, m.index));
+    const kind = m[1] ? 'c' : m[2] ? 's' : m[3] ? 'k' : m[4] ? 'b' : m[5] ? 't' : 'n';
+    out += `<span class="${kind}">${esc(m[0])}</span>`;
+    at = m.index + m[0].length;
+  }
+  return out + esc(line.slice(at));
+}
+function showCode(pre, text) {
+  pre.innerHTML = text.split('\n').map((l, i) => `<span class="ln" data-l="${i}">${coloured(l) || ' '}</span>`).join('');
+}
+const lines = (pre) => [...pre.querySelectorAll('.ln')];
+document.querySelectorAll('pre[data-code]').forEach((pre) => showCode(pre, pre.textContent));
+const pressed = (buttons, one) => buttons.forEach((b) => b.setAttribute('aria-pressed', String(b === one)));
+
+// --- hero: two names, one list ---
+const hero = { a: [1, 2, 3], kept: [1, 2] };
+function drawHero(fresh) {
+  $('cells-a').innerHTML = hero.a.map((n, i) => `<span class="cell${fresh && i === hero.a.length - 1 ? ' new' : ''}">${n}</span>`).join('');
+  $('cells-kept').innerHTML = hero.kept.map((n) => `<span class="cell">${n}</span>`).join('');
+  $('hero-out').textContent = `${hero.kept.length} ${hero.a.length}`;
+  const next = hero.a.length + 1;
+  $('hero-add').textContent = `a.append!(${next})`;
+  $('hero-add').disabled = hero.a.length >= 9;
+}
+$('hero-add').addEventListener('click', () => {
+  hero.a = hero.a.concat(hero.a.length + 1);
+  drawHero(true);
+  $('hero-how').textContent = `a.append!(${hero.a.length}) changed the list in place. Nothing else was using it, so there was no copy.`;
+  const kept = $('shelf-kept');
+  kept.classList.remove('still'); void kept.offsetWidth; kept.classList.add('still');
+});
+const copied = 'a.append!(3) made a copy, because kept was still using the old list. That is why kept did not change.';
+$('hero-reset').addEventListener('click', () => { hero.a = [1, 2, 3]; drawHero(false); $('hero-how').textContent = copied; });
+drawHero(false);
+$('hero-how').textContent = copied;
+
+// --- the mark: the compiler's real answers ---
+const MARK = `func addTwice(xs!: Array<Int>, x: Int) -> Unit {
+  xs.append!(x)
+  xs.append!(x)
+}
+
+pub func main() -> Unit {
+  let! xs = [1]
+  addTwice(xs!, 7)
+  print(xs.size())
+}`;
+const marks = {
+  ok:   { code: MARK, ok: 'Builds fine and prints 3.' },
+  call: { code: MARK.replace('addTwice(xs!, 7)', 'addTwice(xs, 7)'), line: 7, err: 'E0345 parameter xs is changed by the function: the argument is written with !, e.g. xs!' },
+  let:  { code: MARK.replace('let! xs = [1]', 'let xs = [1]'), line: 6, err: 'E0342 xs is constant: to change it, declare it with let! (line 7)' },
+  idle: { code: 'pub func main() -> Unit {\n  let! xs = [1]\n  print(xs.size())\n}', line: 1, err: 'E0347 xs is declared with let!, but never changes: use let' },
+};
+const markButtons = [...document.querySelectorAll('[data-mark]')];
+function drawMark(name) {
+  const m = marks[name];
+  showCode($('mark-code'), m.code);
+  if (m.err) lines($('mark-code'))[m.line].classList.add('bad');
+  $('mark-out').className = m.err ? 'out err' : 'out';
+  $('mark-out').innerHTML = m.err ? `<span class="tag">does not build</span>${esc(m.err)}` : `<span class="tag">builds</span>${esc(m.ok)}`;
+  pressed(markButtons, markButtons.find((b) => b.dataset.mark === name));
+}
+markButtons.forEach((b) => b.addEventListener('click', () => drawMark(b.dataset.mark)));
+drawMark('ok');
+
+// --- fast structs: one owner, checked by the compiler ---
+const FAST = `fast struct Particle {
+  x: Float
+  speed: Float
+}
+
+impl Particle {
+  func step!(dt: Float) -> Unit { self.x += self.speed * dt }
+}
+
+pub func main() -> Unit {
+  let! p = Particle(0.0, 2.0)
+  for let i in 0..1000 { p.step!(0.5) }
+  print(p.x)
+}`;
+const fasts = {
+  ok: { code: FAST, ok: 'Builds fine and prints 1000.0. Every step changes p in place.' },
+  two: { code: FAST.replace('  print(p.x)', '  let other = p\n  p.step!(0.5)\n  print("${other.x} ${p.x}")'), line: 12, err: 'E0410 a fast value would get a second holder here: keep a new value (a call\'s result, a constructor) or a local read for the last time, take a field of self (let x = self.field, then self.field = ... before self is used again), or read through it with a let while nothing changes it' },
+};
+const fastButtons = [...document.querySelectorAll('[data-fast]')];
+function drawFast(name) {
+  const m = fasts[name];
+  showCode($('fast-code'), m.code);
+  if (m.err) lines($('fast-code'))[m.line].classList.add('bad');
+  $('fast-out').className = m.err ? 'out err' : 'out';
+  $('fast-out').innerHTML = m.err ? `<span class="tag">does not build</span>${esc(m.err)}` : `<span class="tag">builds</span>${esc(m.ok)}`;
+  pressed(fastButtons, fastButtons.find((b) => b.dataset.fast === name));
+}
+fastButtons.forEach((b) => b.addEventListener('click', () => drawFast(b.dataset.fast)));
+drawFast('ok');
+
+// --- errors: follow a setting through port() ---
+// Lines are those of the sample: 6 = find, 7 = toInt, 8 = ensure, 9 = Ok(n).
+const ports = [
+  { steps: [[6, 'Found PORT: "8080"'], [7, '"8080" is a number'], [8, '8080 is in the valid range'], [9, 'Returns Ok(8080)']], out: 'port 8080', ok: true },
+  { steps: [[6, 'Found PORT: "eighty"'], [7, 'Not a number, so ? returns NotANumber("eighty")']], out: 'not a port: eighty' },
+  { steps: [[6, 'PORT is missing, so ? returns Missing("PORT")']], out: 'missing PORT' },
+  { steps: [[6, 'Found PORT: "70000"'], [7, '"70000" is a number'], [8, '70000 is too big, so ? returns NotANumber("70000")']], out: 'not a port: 70000' },
+];
+const portButtons = [...document.querySelectorAll('[data-port]')];
+let portRun = 0;
+function drawPort(index, animate) {
+  const run = ++portRun, p = ports[index], ls = lines($('port-code'));
+  pressed(portButtons, portButtons[index]);
+  const end = (at) => {
+    ls.forEach((l, i) => { l.classList.remove('on', 'bad'); l.classList.toggle('dim', i >= 6 && i <= 9 && i > p.steps[at][0]); });
+    ls[p.steps[at][0]].classList.add(at === p.steps.length - 1 && !p.ok ? 'bad' : 'on');
+    $('port-trace').innerHTML = `<b>Step ${at + 1}.</b> ${esc(p.steps[at][1])}`;
+  };
+  const finish = () => {
+    $('port-out').className = p.ok ? 'out' : 'out err';
+    $('port-out').innerHTML = `<span class="tag">prints</span>${esc(p.out)}`;
+  };
+  if (!animate || calm) { end(p.steps.length - 1); finish(); return; }
+  $('port-out').className = 'out'; $('port-out').innerHTML = '<span class="tag">running</span>…';
+  p.steps.forEach((_, at) => setTimeout(() => {
+    if (run !== portRun) return;
+    end(at);
+    if (at === p.steps.length - 1) finish();
+  }, at * 750));
+}
+portButtons.forEach((b) => b.addEventListener('click', () => drawPort(Number(b.dataset.port), true)));
+drawPort(0, false);
+
+// --- actors: a queue, one message at a time (acted out here; the rules are the sample's) ---
+const account = { balance: 30, waiting: [], busy: false };
+const said = (text, no) => {
+  const li = document.createElement('li');
+  li.textContent = text; if (no) li.className = 'no';
+  $('log').prepend(li);
+};
+// What the real program printed, oldest last.
+said('withdraw!(120)  →  Ok: left 30');
+said('withdraw!(500)  →  Err: only 150 left', true);
+said('deposit!(50)  →  balance 150');
+function handle(message) {
+  if (message.deposit) {
+    account.balance += message.amount;
+    said(`deposit!(${message.amount})  →  balance ${account.balance}`);
+  } else if (message.amount <= account.balance) {
+    account.balance -= message.amount;
+    said(`withdraw!(${message.amount})  →  Ok: left ${account.balance}`);
+  } else {
+    said(`withdraw!(${message.amount})  →  Err: only ${account.balance} left`, true);
+  }
+  $('balance-n').textContent = account.balance;
+  const box = $('balance'); box.classList.remove('tick'); void box.offsetWidth; box.classList.add('tick');
+}
+function work() {
+  if (account.busy || account.waiting.length === 0) return;
+  account.busy = true;
+  const chip = $('queue').firstElementChild;
+  if (chip) chip.classList.add('going');
+  setTimeout(() => {
+    handle(account.waiting.shift());
+    if (chip) chip.remove();
+    account.busy = false;
+    work();
+  }, calm ? 0 : 620);
+}
+function send(message) {
+  if (account.waiting.length >= 8) return;
+  account.waiting.push(message);
+  const chip = document.createElement('span');
+  chip.className = 'msg';
+  chip.textContent = `${message.deposit ? 'deposit' : 'withdraw'}!(${message.amount})`;
+  $('queue').append(chip);
+  work();
+}
+const sends = {
+  d50: () => send({ deposit: true, amount: 50 }),
+  w120: () => send({ amount: 120 }),
+  w500: () => send({ amount: 500 }),
+  burst: () => { for (let i = 0; i < 5; i++) send({ amount: 30 }); },
+};
+document.querySelectorAll('[data-send]').forEach((b) => b.addEventListener('click', sends[b.dataset.send]));
+
+// --- left out on purpose ---
+const missing = [
+  { name: 'null', old: 'user.name   // may be null. Or not.', here: 'ages.find("Ela") ?? 0', why: 'If a value might be missing, its type is Option. You have to say what to do when it\'s missing before you can use it.' },
+  { name: 'exceptions', old: 'try { … } catch (e) { … }', here: 'let n = text.toInt().okOr(NotANumber(text))?', why: 'An error is a normal return value. It can\'t skip past the caller, and you can\'t ignore it.' },
+  { name: 'shared lists', old: 'b = a\nb.push(3)   // a changed too', here: 'let! b = a\nb.append!(3)   // a still has 2 items', why: 'Two variables never secretly share one list. Changing b only changes b.' },
+  { name: 'locks', old: 'mutex.lock(); balance -= 10; mutex.unlock()', here: 'await account->withdraw!(10)', why: 'Shared data lives in an actor, which handles one message at a time. There\'s nothing to lock.' },
+  { name: 'global variables', old: 'var cache = {}   // anyone can change it, any time', here: 'let cache: Actor<Cache> = spawn Cache()', why: 'There are no global variables that change. Global state is an actor, so every change goes through its messages.' },
+  { name: 'inheritance', old: 'class Square extends Shape { … }', here: 'impl Shape for Square {\n  func area() -> Float { self.side * self.side }\n}', why: 'There are no classes and no inheritance. A struct holds data, and a trait says what it can do.' },
+  { name: '"12" + 3', old: '"12" + 3   // "123"? 15? an error?', here: '"${a}${b}"', why: 'Nothing is converted automatically. "12" + 3 is a compile error: operator + does not work on type String.' },
+];
+const chips = missing.map((m, i) => {
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'btn mono'; b.textContent = m.name;
+  b.addEventListener('click', () => drawMissing(i, true));
+  $('missing-chips').append(b);
+  return b;
+});
+function drawMissing(i, flip) {
+  const m = missing[i];
+  pressed(chips, chips[i]);
+  $('swap-old').textContent = m.old;
+  $('swap-new').innerHTML = `<div>${m.here.split('\n').map(coloured).join('\n')}</div>`;
+  $('swap-why').textContent = m.why;
+  if (flip) for (const id of ['swap-old', 'swap-new']) { const el = $(id); el.classList.remove('flip'); void el.offsetWidth; el.classList.add('flip'); }
+}
+drawMissing(0, false);
+
+</script>
+</body>
+</html>

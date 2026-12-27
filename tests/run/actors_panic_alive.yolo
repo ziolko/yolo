@@ -1,0 +1,47 @@
+// After failures in messages the program keeps running and ends normally; the failed
+// actors refuse further messages, the others go on.
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+struct Worker { done: Int = 0 }
+
+impl Worker {
+  func work!(n: Int) -> Int {
+    if n % 2 == 0 { panic("even ${n}") }
+    self.done += 1
+    self.done
+  }
+
+  func deep(n: Int) -> Int { 1 + self.deep(n + 1) }
+
+  func count() -> Int { self.done }
+}
+
+// Each attempt on its own actor: a failed message fails its actor for good (M323).
+async func tryAll() -> Int {
+  let! ok: Int = 0
+  for let n: Int in 1..=4 {
+    let w = spawn Worker()
+    match await w->work!(n).recover() {
+      Ok(_) => { ok += 1 }
+      Err(_) => {}
+    }
+  }
+  ok
+}
+
+pub async func main() -> Unit {
+  print(await tryAll())
+  let w = spawn Worker()
+  let lost: Result<Int, String> = await w->deep(0).recover()
+  print(isFailure(lost))
+  let after: Result<Int, String> = await w->count().recover()
+  print(isFailure(after))
+  let fresh = spawn Worker()
+  print(await fresh->work!(1))
+}

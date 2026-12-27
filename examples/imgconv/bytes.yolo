@@ -1,0 +1,121 @@
+// Reading and writing numbers in a byte sequence.
+
+pub struct Reader {
+  data: Bytes
+  at: Int = 0
+}
+
+impl Reader {
+  pub func left() -> Int { self.data.size() - self.at }
+
+  // Current byte without advancing; -1 at the end of data.
+  pub func peek() -> Int {
+    if self.at < self.data.size() { self.data.get(self.at).toInt() } else { -1 }
+  }
+
+  pub func advance!() -> Unit { self.at += 1 }
+
+  pub func seek!(at: Int) -> Unit { self.at = at }
+
+  pub func u8!() -> Result<Int, String> {
+    match {
+      when self.at < self.data.size() => {
+        let value = self.data.get(self.at).toInt()
+        self.at += 1
+        Ok(value)
+      }
+      _ => Err("unexpected end of data")
+    }
+  }
+
+  pub func u16le!() -> Result<Int, String> {
+    let low = self.u8!()?
+    let high = self.u8!()?
+    Ok(low | (high << 8))
+  }
+
+  pub func u32le!() -> Result<Int, String> {
+    let low = self.u16le!()?
+    let high = self.u16le!()?
+    Ok(low | (high << 16))
+  }
+
+  pub func u32be!() -> Result<Int, String> {
+    let a = self.u8!()?
+    let b = self.u8!()?
+    let c = self.u8!()?
+    let d = self.u8!()?
+    Ok((a << 24) | (b << 16) | (c << 8) | d)
+  }
+
+  pub func skip!(count: Int) -> Result<Unit, String> {
+    match {
+      when count >= 0 && count <= self.left() => {
+        self.at += count
+        Ok(())
+      }
+      _ => Err("unexpected end of data")
+    }
+  }
+
+  // Whether the given bytes stand at the current position; does not advance.
+  pub func startsWith(bytes: Array<Int>) -> Bool {
+    let! same = bytes.size() <= self.left()
+    for let b in bytes.enumerate() while same {
+      same = self.data.get(self.at + b.index).toInt() == b.item
+    }
+    same
+  }
+}
+
+pub struct Writer {
+  out: Array<Byte> = []
+}
+
+impl Writer {
+  func size() -> Int { self.out.size() }
+
+  pub func u8!(value: Int) -> Unit { self.out.append!((value & 0xFF).toByte()) }
+
+  pub func u16le!(value: Int) -> Unit {
+    self.u8!(value)
+    self.u8!(value >> 8)
+  }
+
+  pub func u32le!(value: Int) -> Unit {
+    self.u16le!(value)
+    self.u16le!(value >> 16)
+  }
+
+  pub func u32be!(value: Int) -> Unit {
+    self.u8!(value >> 24)
+    self.u8!(value >> 16)
+    self.u8!(value >> 8)
+    self.u8!(value)
+  }
+
+  pub func text!(text: String) -> Unit {
+    for let c in text.chars() { self.u8!(c.toInt()) }
+  }
+
+  func bytes!(data: Bytes) -> Unit {
+    for let b in data { self.out.append!(b) }
+  }
+
+  pub func done() -> Bytes { Bytes.fromArray(self.out) }
+}
+
+pub func zeros(count: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for _ in 0..count { out.append!(0) }
+  out
+}
+
+// Largest image we accept: protects against a header with a nonsensical size.
+pub func checkSize(width: Int, height: Int) -> Result<Unit, String> {
+  match {
+    when width < 1 || height < 1 => Err("image has size ${width} x ${height}")
+    when width * height > 64000000 => Err("image ${width} x ${height} is too large")
+    _ => Ok(())
+  }
+}

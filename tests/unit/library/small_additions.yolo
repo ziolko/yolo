@@ -1,0 +1,88 @@
+// Array.last, pop!, dropLast!, tryMap; String.splitOnce; Scanner.rest.
+import std/scan.{Scanner}
+import std/test.{expect}
+
+struct Box {
+  name: String
+}
+
+func half(n: Int) -> Result<Int, String> {
+  if n % 2 == 0 { Ok(n / 2) } else { Err("odd: ${n}") }
+}
+
+test "a stack" {
+  let! stack = [1, 2, 3]
+  expect(stack.last() == Some(3))
+  expect(stack.pop!() == Some(3))
+  expect(stack == [1, 2])
+  stack.append!(9)
+  expect(stack == [1, 2, 9])
+  let! drained: Array<Int> = []
+  while stack.pop!() == Some(let top) { drained.append!(top) }
+  expect(drained == [9, 2, 1])
+  expect(stack.pop!() == None)
+  expect(stack.last() == None)
+  stack.dropLast!()
+  expect(stack.size() == 0)
+}
+
+test "a shared array does not change with its copy" {
+  let! a = [1, 2, 3]
+  let b = a
+  a.dropLast!()
+  expect(a == [1, 2])
+  expect(b == [1, 2, 3])
+  expect(b.dropLast() == [1, 2])
+}
+
+// Objects as elements: popped ones live on, the rest stay intact.
+test "objects as elements" {
+  let! boxes = [Box(name: "a"), Box(name: "b"), Box(name: "c")]
+  let kept = boxes.pop!()
+  boxes.append!(Box(name: "d"))
+  expect(kept == Some(Box(name: "c")))
+  expect(boxes.map(x => x.name) == ["a", "b", "d"])
+}
+
+// Long arrays, also in the trie form (changed while shared).
+test "long arrays" {
+  let! long: Array<Int> = []
+  for let i in 0..100 { long.append!(i) }
+  let copy = long
+  long.set!(0, -1)
+  let! total = 0
+  for _ in 0..70 { total += long.pop!() ?? 0 }
+  expect(long.size() == 30)
+  expect(total == 4515)
+  expect(long.last() == Some(29))
+  expect(copy.size() == 100)
+  expect(copy.last() == Some(99))
+  for let i in 0..40 { long.append!(i) }
+  expect(long.size() == 70)
+  expect(long.get(29) == 29)
+  expect(long.get(30) == 0)
+  expect(long.last() == Some(39))
+}
+
+test "try map" {
+  expect([2, 4, 6].tryMap(half) == Ok([1, 2, 3]))
+  expect([2, 3, 5].tryMap(half) == Err("odd: 3"))
+  let none: Array<Int> = []
+  expect(none.tryMap(half) == Ok([]))
+}
+
+test "split once" {
+  expect("key = value = more".splitOnce(" = ") == Some(Split("key", "value = more")))
+  expect("abc".splitOnce(",") == None)
+  expect("abc".splitOnce("") == None)
+  expect("a,".splitOnce(",") == Some(Split("a", "")))
+}
+
+test "scanner rest" {
+  let! sc = Scanner.of("set A1 =1+2")
+  sc.eatUntil!(c => c == ' ')
+  expect(sc.rest() == " A1 =1+2")
+  expect(sc.pos() == 3)
+  sc.jump!(to: 100)
+  expect(sc.rest() == "")
+}

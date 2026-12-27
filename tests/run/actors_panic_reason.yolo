@@ -1,0 +1,50 @@
+// recover() gives Ok(result) or Err(the failure's text), also through await and from
+// another thread (M325).
+struct C { n: Int = 0 }
+
+impl C {
+  func boom!(x: Int) -> Int {
+    self.n += 1
+    if x > 0 { panic("boom ${x}") }
+    self.n
+  }
+  func get() -> Int { self.n }
+  func idx(i: Int) -> Int { [1, 2].get(i) }
+}
+
+struct W {}
+
+impl W {
+  async func relay(c: Actor<C>) -> Int { await c->boom!(7) }
+}
+
+pub async func main() -> Unit {
+  let c = spawn C()
+  match await c->boom!(0).recover() {
+    Ok(let v) => print("ok ${v}")
+    Err(let why) => print("failed: ${why}")
+  }
+  match await c->boom!(3).recover() {
+    Ok(let v) => print("ok ${v}")
+    Err(let why) => print("failed: ${why}")
+  }
+  match await c->get().recover() {
+    Ok(let v) => print("ok ${v}")
+    Err(let why) => print("failed: ${why}")
+  }
+  let d = spawn C()
+  match await d->idx(5).recover() {
+    Ok(let v) => print("ok ${v}")
+    Err(let why) => print("failed: ${why}")
+  }
+  let w = spawn W()
+  match await w->relay(spawn C()).recover() {
+    Ok(let v) => print("ok ${v}")
+    Err(let why) => print("relayed: ${why}")
+  }
+  // The actor that waited without recover failed too; a message to it says why.
+  match await w->relay(spawn C()).recover() {
+    Ok(let v) => print("ok ${v}")
+    Err(let why) => print("refused: ${why}")
+  }
+}

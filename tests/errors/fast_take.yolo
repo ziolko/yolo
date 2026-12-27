@@ -1,0 +1,20 @@
+// A field of self holding a fast value may be taken when the same block gives it a new
+// value before self is used again (M352): here the method reads self first.
+fast struct Engine {
+  moved: Vector<Int> = Vector.empty()
+  depth: Int = 0
+}
+
+impl Engine {
+  func moves!() -> Vector<Int> {
+    let moves = self.moved
+    let d = self.depth
+    self.moved = Vector.empty()
+    moves.append(d)
+  }
+}
+
+pub func main() -> Unit {
+  let! e = Engine()
+  print("${e.moves!().size()}")
+}

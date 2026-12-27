@@ -1,0 +1,2 @@
+# Programs of tests/run whose output under the JIT may differ, and why.
+out_of_memory_task  # the heap limit counts from the program's start (M479): blocks the compiler freed are the program's too, so more 32 MB blocks fit

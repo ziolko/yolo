@@ -1,0 +1,607 @@
+// The terminal: a full-screen program's keys, screen size, colours and text width (M157).
+//
+//   match term.open() {
+//     None => print("this needs a terminal")
+//     Some(let opened) => {
+//       let! screen = opened
+//       term.draw("${term.clear}${term.moveTo(0, 0)}press q")
+//       let! running = true
+//       while running {
+//         match await screen.next!() {
+//           Pressed(let key) when key.code == Character('q') => { running = false }
+//           Resized(let size) => term.draw("${term.clear}${term.moveTo(0, 0)}${size.columns} x ${size.rows}")
+//           Closed => { running = false }
+//           _ => {}
+//         }
+//       }
+//       screen.close()
+//     }
+//   }
+//
+// - open switches to a separate screen, hides the cursor and delivers every key at once,
+//   without echo. However the program ends (close, the end of main, a panic, exit, Ctrl-C,
+//   a kill), the terminal gets its ordinary screen and mode back; Ctrl-Z suspends the
+//   program with the ordinary screen and resuming gives a Resized event to draw again.
+// - Events come from one place, next!, in order: keys, pasted text (one event, not
+//   a key per character), a new screen size.
+// - The program draws by writing text with draw; moveTo, clear and Style give the
+//   pieces. Only sequences every terminal in use understands are produced.
+// - width tells how many columns text takes: 2 for East Asian wide characters and
+//   emoji, 0 for combining marks.
+
+import std/charset.{Utf8}
+import std/env
+import std/time
+
+pub struct Size {
+  pub columns: Int
+  pub rows: Int
+}
+
+pub enum KeyCode {
+  Character(Char)               // a letter, digit or sign as typed (upper case: the capital letter, no shift)
+  Enter
+  Tab
+  Backspace
+  Esc
+  Up
+  Down
+  Left
+  Right
+  Home
+  End
+  PageUp
+  PageDown
+  Insert
+  Delete
+  F(Int)                        // F1 to F12
+}
+
+// A key press. With ctrl the code is the lower-case letter: Ctrl-A is Character('a').
+// A terminal cannot tell Ctrl-I from Tab, Ctrl-M from Enter or Ctrl-H from Backspace:
+// they arrive as Tab, Enter and Backspace.
+pub struct Key {
+  pub code: KeyCode
+  pub ctrl: Bool
+  pub alt: Bool
+  pub shift: Bool                   // known for Tab and the named keys only
+  pub command: Bool = false         // the Command key: a window knows it, a terminal never does
+}
+
+// A key's name: "Enter", "Esc", "Left", "PageDown", "F5", or the character typed.
+pub func keyName(key: Key) -> String {
+  match key.code {
+    Character(let c) => c.toString()
+    F(let n) => "F${n}"
+    Enter => "Enter"
+    Tab => "Tab"
+    Backspace => "Backspace"
+    Esc => "Esc"
+    Up => "Up"
+    Down => "Down"
+    Left => "Left"
+    Right => "Right"
+    Home => "Home"
+    End => "End"
+    PageUp => "PageUp"
+    PageDown => "PageDown"
+    Insert => "Insert"
+    Delete => "Delete"
+  }
+}
+
+pub enum Event {
+  Pressed(Key)
+  Pasted(String)
+  Resized(Size)
+  Closed                        // input has ended; every later event is Closed too
+}
+
+// --- the screen ---
+
+pub struct Screen {
+  pub size: Size
+  pub pending: Bytes                // received, not yet a whole key
+  pub queued: Array<Event>
+  pub stamp: Int                    // what the system said about the size last time
+  pub ready: Option<Future<Unit>>   // filled when input arrives
+  pub ended: Bool
+}
+
+let escape: String = "\u{1B}"
+let enterText: String = "${escape}[?1049h${escape}[?25l${escape}[?2004h${escape}[2J${escape}[H"
+let leaveText: String = "${escape}[?2004l${escape}[0m${escape}[?25h${escape}[?1049l"
+
+// How long a lone Esc byte waits for the rest of a key's sequence, and how often
+// the screen size is looked at, in milliseconds.
+let escapeWait: Int = 40
+let sizeWait: Int = 150
+
+func sizeOf(stamp: Int) -> Size { Size((stamp >> 16) & 0xFFFF, stamp & 0xFFFF) }
+
+// The size of the terminal that output goes to; None when output is not a terminal.
+pub func size() -> Option<Size> {
+  match hostTerminalSize() {
+    0 => None
+    let stamp => Some(sizeOf(stamp))
+  }
+}
+
+// Takes over the terminal; None when input or output is not a terminal (a pipe, a file)
+// or the program runs in the background.
+//
+// Ctrl-C ends the program, with the terminal put back. With ctrlCAsKey it arrives as a
+// key instead (Character('c') with ctrl), for a program that gives it a meaning of its
+// own; ending is then the program's job. Ctrl-\ still ends a program that got stuck.
+pub func open(ctrlCAsKey: Bool = false) -> Option<Screen> {
+  let interrupt = if ctrlCAsKey { 0 } else { 1 }
+  match hostTerminalRaw(enterText.utf8(), interrupt, leaveText.utf8()) {
+    0 => None
+    _ => {
+      let stamp = hostTerminalSize()
+      Some(Screen(sizeOf(stamp), Bytes.empty(), [], stamp, None, false))
+    }
+  }
+}
+
+impl Screen {
+  // Gives the terminal back as it was. Also happens by itself when the program ends.
+  pub func close() -> Unit {
+    hostTerminalRestore()
+    {}
+  }
+
+  // The next event; waits for it.
+  pub async func next!() -> Event {
+    let! found: Option<Event> = None
+    while found == None {
+      found = self.take!()
+      if found == None { await self.wait!() }
+    }
+    found ?? Closed
+  }
+
+  // An event that is already there.
+  pub func take!() -> Option<Event> {
+    let stamp = hostTerminalSize()
+    match {
+      when stamp != self.stamp && stamp != 0 => {
+        self.stamp = stamp
+        self.size = sizeOf(stamp)
+        Some(Resized(self.size))
+      }
+      when self.queued.size() > 0 => {
+        let first = self.queued.get(0)
+        self.queued = self.queued.slice(1, self.queued.size())
+        Some(first)
+      }
+      when self.ended => Some(Closed)
+      _ => None
+    }
+  }
+
+  // Waits until there may be an event: input arrives, or it is time to look at the size.
+  pub async func wait!() -> Unit {
+    let partial = self.pending.size() > 0
+    match hostInputSome(4096) {
+      Some(let bytes) => {
+        if bytes.size() == 0 { self.ended = true }
+        self.feed!(bytes, bytes.size() == 0)
+      }
+      None => {
+        let ready = self.ready ?? hostReady(0, false)
+        self.ready = Some(ready)
+        match await time.timeout(ready, if partial { escapeWait } else { sizeWait }) {
+          Some(_) => { self.ready = None }
+          // Nothing followed in time: what waits is all there is (Esc alone is the Esc key).
+          None => { if partial { self.feed!(Bytes.empty(), true) } }
+        }
+      }
+    }
+  }
+
+  pub func feed!(bytes: Bytes, last: Bool) -> Unit {
+    let decoded = decode(Bytes.concat([self.pending, bytes]), last: last)
+    self.pending = decoded.rest
+    self.queued = self.queued.concat(decoded.events)
+  }
+}
+
+// Writes text to the terminal now. A frame written with one draw appears at once.
+pub func draw(text: String) -> Unit {
+  hostOutput(text.utf8())
+  {}
+}
+
+// Puts the cursor in a row and column, both counted from 0 at the top left.
+pub func moveTo(row: Int, column: Int) -> String { "${escape}[${row.max(0) + 1};${column.max(0) + 1}H" }
+
+pub let clear: String = "\u{1B}[2J"          // the whole screen; the cursor stays
+pub let clearLine: String = "\u{1B}[K"       // from the cursor to the end of its line
+pub let showCursor: String = "\u{1B}[?25h"
+pub let hideCursor: String = "\u{1B}[?25l"
+pub let reset: String = "\u{1B}[0m"          // ends every style
+
+// --- styles ---
+
+// The eight colours every terminal has, and their bright variants. What exactly they
+// look like is the user's choice (their terminal's theme).
+pub enum Color {
+  Black
+  Red
+  Green
+  Yellow
+  Blue
+  Magenta
+  Cyan
+  White
+  BrightBlack
+  BrightRed
+  BrightGreen
+  BrightYellow
+  BrightBlue
+  BrightMagenta
+  BrightCyan
+  BrightWhite
+}
+
+//   let heading = Style(...term.plain, bold: true, color: Some(term.Cyan))
+//   term.draw(heading.on("Title"))
+pub struct Style {
+  pub bold: Bool
+  pub dim: Bool
+  pub italic: Bool
+  pub underline: Bool
+  pub reverse: Bool
+  pub color: Option<Color>
+  pub background: Option<Color>
+}
+
+pub let plain: Style = Style(false, false, false, false, false, None, None)
+
+func colorNumber(color: Color) -> Int {
+  match color {
+    Black => 0, Red => 1, Green => 2, Yellow => 3, Blue => 4, Magenta => 5, Cyan => 6, White => 7
+    BrightBlack => 60, BrightRed => 61, BrightGreen => 62, BrightYellow => 63
+    BrightBlue => 64, BrightMagenta => 65, BrightCyan => 66, BrightWhite => 67
+  }
+}
+
+impl Style {
+  // The sequence that turns the style on; "" for the plain style.
+  pub func start() -> String {
+    let! codes: Array<Int> = []
+    if self.bold { codes.append!(1) }
+    if self.dim { codes.append!(2) }
+    if self.italic { codes.append!(3) }
+    if self.underline { codes.append!(4) }
+    if self.reverse { codes.append!(7) }
+    if self.color == Some(let color) { codes.append!(30 + colorNumber(color)) }
+    if self.background == Some(let color) { codes.append!(40 + colorNumber(color)) }
+    if codes.size() == 0 { "" } else { "${escape}[${codes.map(code => code.toString()).join(";")}m" }
+  }
+
+  // The text in this style, with the style ended after it.
+  pub func on(text: String) -> String {
+    let start = self.start()
+    if start == "" { text } else { "${start}${text}${reset}" }
+  }
+}
+
+// Whether styled output makes sense: output is a terminal that understands the
+// sequences and the user did not ask for none (the NO_COLOR variable, no-color.org).
+pub func hasStyles() -> Bool {
+  let kind = env.get("TERM") ?? ""
+  size() != None && kind != "dumb" && (env.get("NO_COLOR") ?? "") == ""
+}
+
+// --- keys ---
+
+pub struct Decoded {
+  pub events: Array<Event>
+  pub rest: Bytes                   // the start of a key whose other bytes have not arrived
+}
+
+// Turns bytes from a terminal into keys and pasted text. last: nothing more follows
+// right now, so an Esc byte at the end is the Esc key and not the start of a sequence.
+// Sequences that mean nothing here (mouse reports, answers of the terminal) are skipped.
+pub func decode(input: Bytes, last: Bool = false) -> Decoded {
+  let! decoder = Decoder(input, 0, [], false, last)
+  while decoder.at < input.size() && !decoder.stuck { decoder.step!() }
+  Decoded(decoder.events, input.slice(decoder.at, input.size()))
+}
+
+struct Decoder {
+  bytes: Bytes
+  at: Int
+  events: Array<Event>
+  stuck: Bool                   // the key at `at` is not whole yet
+  last: Bool
+}
+
+func key(code: KeyCode) -> Key { Key(code, false, false, false) }
+
+// The modifiers as terminals write them: 1 + (shift 1, alt 2, ctrl 4).
+func modified(code: KeyCode, mask: Int) -> Key {
+  let bits = (mask - 1).max(0)
+  Key(code, bits & 4 != 0, bits & 2 != 0, bits & 1 != 0)
+}
+
+func tildeKey(number: Int) -> Option<KeyCode> {
+  match number {
+    1 | 7 => Some(Home)
+    4 | 8 => Some(End)
+    2 => Some(Insert)
+    3 => Some(Delete)
+    5 => Some(PageUp)
+    6 => Some(PageDown)
+    11 | 12 | 13 | 14 | 15 => Some(F(number - 10))
+    17 | 18 | 19 | 20 | 21 => Some(F(number - 11))
+    23 | 24 => Some(F(number - 12))
+    _ => None
+  }
+}
+
+func letterKey(final: Int) -> Option<KeyCode> {
+  match final {
+    0x41 => Some(Up)
+    0x42 => Some(Down)
+    0x43 => Some(Right)
+    0x44 => Some(Left)
+    0x48 => Some(Home)
+    0x46 => Some(End)
+    0x50 | 0x51 | 0x52 | 0x53 => Some(F(final - 0x4F))
+    _ => None
+  }
+}
+
+let pasteEnd: Array<Int> = [0x1B, 0x5B, 0x32, 0x30, 0x31, 0x7E]
+
+impl Decoder {
+  func byte(at: Int) -> Option<Int> { self.bytes.at(at).map(b => b.toInt()) }
+
+  func step!() -> Unit {
+    match self.byte(self.at) ?? 0 {
+      0x1B => self.escaped!()
+      _ => {
+        if self.plain!(self.at) == Some(let found) { self.events.append!(Pressed(found)) }
+      }
+    }
+  }
+
+  // After an Esc byte: a sequence, a key held with Alt, or the Esc key itself.
+  func escaped!() -> Unit {
+    match self.byte(self.at + 1) {
+      None => {
+        if self.last {
+          self.events.append!(Pressed(key(Esc)))
+          self.at += 1
+        } else { self.stuck = true }
+      }
+      Some(0x5B) => self.sequence!()
+      Some(0x4F) => self.single!()
+      Some(0x1B) => {
+        self.events.append!(Pressed(key(Esc)))
+        self.at += 1
+      }
+      Some(_) => {
+        if self.plain!(self.at + 1) == Some(let found) { self.events.append!(Pressed(Key(...found, alt: true))) }
+      }
+    }
+  }
+
+  // Esc O and one letter: arrows and F1 to F4 in the terminal's other mode.
+  func single!() -> Unit {
+    match self.byte(self.at + 2) {
+      None => {
+        if self.last {
+          self.events.append!(Pressed(Key(Character('O'), false, true, false)))
+          self.at += 2
+        } else { self.stuck = true }
+      }
+      Some(let final) => {
+        if letterKey(final) == Some(let code) { self.events.append!(Pressed(key(code))) }
+        self.at += 3
+      }
+    }
+  }
+
+  // Esc [ numbers separated by ";" and a final byte.
+  func sequence!() -> Unit {
+    let! end = self.at + 2
+    while self.byte(end) == Some(let b) && b >= 0x20 && b <= 0x3F { end += 1 }
+    match self.byte(end) {
+      None => {
+        // Never finished: dropped.
+        if self.last { self.at = self.bytes.size() } else { self.stuck = true }
+      }
+      Some(let final) => {
+        let text = utf8Decode(self.bytes.slice(self.at + 2, end)) ?? ""
+        let numbers = text.split(";").map(part => part.toInt() ?? 1)
+        let first = numbers.at(0) ?? 1
+        if final == 0x7E && first == 200 {
+          self.paste!(end + 1)
+        } else {
+          let code = match final {
+            0x7E => tildeKey(first)
+            0x5A => Some(Tab)
+            _ => letterKey(final)
+          }
+          let mask = if final == 0x5A { 2 } else { numbers.at(1) ?? 1 }
+          if code == Some(let known) { self.events.append!(Pressed(modified(known, mask))) }
+          self.at = end + 1
+        }
+      }
+    }
+  }
+
+  // Pasted text: everything up to the sequence that ends it, as one event.
+  func paste!(from: Int) -> Unit {
+    let! end = from
+    let! found = false
+    while !found && end + pasteEnd.size() <= self.bytes.size() {
+      found = endsPaste(self.bytes, end)
+      if !found { end += 1 }
+    }
+    match {
+      when found => {
+        self.events.append!(Pasted(pasteText(self.bytes.slice(from, end))))
+        self.at = end + pasteEnd.size()
+      }
+      when self.last => {
+        self.events.append!(Pasted(pasteText(self.bytes.slice(from, self.bytes.size()))))
+        self.at = self.bytes.size()
+      }
+      _ => { self.stuck = true }
+    }
+  }
+
+  // A key that is not a sequence, at the given place; moves past it.
+  func plain!(at: Int) -> Option<Key> {
+    let b = self.byte(at) ?? 0
+    // A character of several bytes: the first says how many follow. Bytes that are
+    // not a character are skipped.
+    let expected = match { when b < 0xC0 || b >= 0xF8 => 1, when b >= 0xF0 => 4, when b >= 0xE0 => 3, _ => 2 }
+    let! size = 1
+    while size < expected && (self.byte(at + size) ?? 0) & 0xC0 == 0x80 { size += 1 }
+    match {
+      when size < expected && at + size == self.bytes.size() && !self.last => {
+        self.stuck = true
+        None
+      }
+      _ => {
+        self.at = at + size
+        match b {
+          0x0D | 0x0A => Some(key(Enter))
+          0x09 => Some(key(Tab))
+          0x7F | 0x08 => Some(key(Backspace))
+          0x00 => Some(Key(Character(' '), true, false, false))
+          _ => self.typed(b, at)
+        }
+      }
+    }
+  }
+
+  func typed(b: Int, at: Int) -> Option<Key> {
+    match {
+      when b <= 0x1A => Char.fromInt(b + 0x60).map(c => Key(Character(c), true, false, false))
+      when b < 0x20 => Char.fromInt(b + 0x40).map(c => Key(Character(c), true, false, false))
+      _ => (utf8Decode(self.bytes.slice(at, self.at)) ?? "").chars().at(0).map(c => key(Character(c)))
+    }
+  }
+}
+
+func endsPaste(bytes: Bytes, at: Int) -> Bool {
+  let! same = 0
+  while same < pasteEnd.size() && bytes.at(at + same).map(b => b.toInt()) == Some(pasteEnd.get(same)) { same += 1 }
+  same == pasteEnd.size()
+}
+
+// Pasted line ends arrive as "\r"; text gets "\n".
+func pasteText(bytes: Bytes) -> String {
+  charset.decode(bytes, Utf8).replace("\r\n", "\n").replace("\r", "\n")
+}
+
+// --- width ---
+
+// The number of columns a character takes in a terminal: 0 for combining marks and
+// other characters that join the one before, 2 for East Asian wide characters and
+// emoji, otherwise 1 (Unicode 17; characters of ambiguous width count as 1).
+// Control characters count as 0.
+pub func charWidth(c: Char) -> Int {
+  let code = c.toInt()
+  match {
+    when code < 0x20 || (code >= 0x7F && code < 0xA0) => 0
+    when code < 0x300 => 1
+    when within(zeroRanges, code) => 0
+    when within(wideRanges, code) => 2
+    _ => 1
+  }
+}
+
+// The columns text takes on one line. An emoji made of several characters joined
+// together counts as the sum of its parts where a terminal may show one picture.
+pub func width(text: String) -> Int { text.chars().map(c => charWidth(c)).sum() }
+
+// The longest start of text that fits in the given number of columns.
+pub func fit(text: String, columns: Int) -> String {
+  let chars = text.chars()
+  let! used = 0
+  let! count = 0
+  while count < chars.size() && used + charWidth(chars.get(count)) <= columns {
+    used += charWidth(chars.get(count))
+    count += 1
+  }
+  if count == chars.size() { text } else { String.fromChars(chars.slice(0, count)) }
+}
+
+// Whether code lies in one of the ranges (pairs first, last; sorted).
+func within(ranges: Array<Int>, code: Int) -> Bool {
+  let! low = 0
+  let! high = ranges.size() / 2
+  while low < high {
+    let middle = (low + high) / 2
+    if ranges.get(middle * 2 + 1) < code { low = middle + 1 } else { high = middle }
+  }
+  low < ranges.size() / 2 && ranges.get(low * 2) <= code
+}
+
+let zeroRanges: Array<Int> = [
+  0x300, 0x36F, 0x483, 0x489, 0x591, 0x5BD, 0x5BF, 0x5BF, 0x5C1, 0x5C2, 0x5C4, 0x5C5, 0x5C7, 0x5C7, 0x600, 0x605,
+  0x610, 0x61A, 0x61C, 0x61C, 0x64B, 0x65F, 0x670, 0x670, 0x6D6, 0x6DD, 0x6DF, 0x6E4, 0x6E7, 0x6E8, 0x6EA, 0x6ED,
+  0x70F, 0x70F, 0x711, 0x711, 0x730, 0x74A, 0x7A6, 0x7B0, 0x7EB, 0x7F3, 0x7FD, 0x7FD, 0x816, 0x819, 0x81B, 0x823,
+  0x825, 0x827, 0x829, 0x82D, 0x859, 0x85B, 0x890, 0x89F, 0x8CA, 0x902, 0x93A, 0x93A, 0x93C, 0x93C, 0x941, 0x948,
+  0x94D, 0x94D, 0x951, 0x957, 0x962, 0x963, 0x981, 0x981, 0x9BC, 0x9BC, 0x9C1, 0x9C4, 0x9CD, 0x9CD, 0x9E2, 0x9E3,
+  0x9FE, 0xA02, 0xA3C, 0xA3C, 0xA41, 0xA51, 0xA70, 0xA71, 0xA75, 0xA75, 0xA81, 0xA82, 0xABC, 0xABC, 0xAC1, 0xAC8,
+  0xACD, 0xACD, 0xAE2, 0xAE3, 0xAFA, 0xB01, 0xB3C, 0xB3C, 0xB3F, 0xB3F, 0xB41, 0xB44, 0xB4D, 0xB56, 0xB62, 0xB63,
+  0xB82, 0xB82, 0xBC0, 0xBC0, 0xBCD, 0xBCD, 0xC00, 0xC00, 0xC04, 0xC04, 0xC3C, 0xC3C, 0xC3E, 0xC40, 0xC46, 0xC56,
+  0xC62, 0xC63, 0xC81, 0xC81, 0xCBC, 0xCBC, 0xCBF, 0xCBF, 0xCC6, 0xCC6, 0xCCC, 0xCCD, 0xCE2, 0xCE3, 0xD00, 0xD01,
+  0xD3B, 0xD3C, 0xD41, 0xD44, 0xD4D, 0xD4D, 0xD62, 0xD63, 0xD81, 0xD81, 0xDCA, 0xDCA, 0xDD2, 0xDD6, 0xE31, 0xE31,
+  0xE34, 0xE3A, 0xE47, 0xE4E, 0xEB1, 0xEB1, 0xEB4, 0xEBC, 0xEC8, 0xECE, 0xF18, 0xF19, 0xF35, 0xF35, 0xF37, 0xF37,
+  0xF39, 0xF39, 0xF71, 0xF7E, 0xF80, 0xF84, 0xF86, 0xF87, 0xF8D, 0xFBC, 0xFC6, 0xFC6, 0x102D, 0x1030, 0x1032, 0x1037,
+  0x1039, 0x103A, 0x103D, 0x103E, 0x1058, 0x1059, 0x105E, 0x1060, 0x1071, 0x1074, 0x1082, 0x1082, 0x1085, 0x1086, 0x108D, 0x108D,
+  0x109D, 0x109D, 0x1160, 0x11FF, 0x135D, 0x135F, 0x1712, 0x1714, 0x1732, 0x1733, 0x1752, 0x1753, 0x1772, 0x1773, 0x17B4, 0x17B5,
+  0x17B7, 0x17BD, 0x17C6, 0x17C6, 0x17C9, 0x17D3, 0x17DD, 0x17DD, 0x180B, 0x180F, 0x1885, 0x1886, 0x18A9, 0x18A9, 0x1920, 0x1922,
+  0x1927, 0x1928, 0x1932, 0x1932, 0x1939, 0x193B, 0x1A17, 0x1A18, 0x1A1B, 0x1A1B, 0x1A56, 0x1A56, 0x1A58, 0x1A60, 0x1A62, 0x1A62,
+  0x1A65, 0x1A6C, 0x1A73, 0x1A7F, 0x1AB0, 0x1B03, 0x1B34, 0x1B34, 0x1B36, 0x1B3A, 0x1B3C, 0x1B3C, 0x1B42, 0x1B42, 0x1B6B, 0x1B73,
+  0x1B80, 0x1B81, 0x1BA2, 0x1BA5, 0x1BA8, 0x1BA9, 0x1BAB, 0x1BAD, 0x1BE6, 0x1BE6, 0x1BE8, 0x1BE9, 0x1BED, 0x1BED, 0x1BEF, 0x1BF1,
+  0x1C2C, 0x1C33, 0x1C36, 0x1C37, 0x1CD0, 0x1CD2, 0x1CD4, 0x1CE0, 0x1CE2, 0x1CE8, 0x1CED, 0x1CED, 0x1CF4, 0x1CF4, 0x1CF8, 0x1CF9,
+  0x1DC0, 0x1DFF, 0x200B, 0x200F, 0x202A, 0x202E, 0x2060, 0x206F, 0x20D0, 0x20F0, 0x2CEF, 0x2CF1, 0x2D7F, 0x2D7F, 0x2DE0, 0x2DFF,
+  0x302A, 0x302D, 0x3099, 0x309A, 0xA66F, 0xA672, 0xA674, 0xA67D, 0xA69E, 0xA69F, 0xA6F0, 0xA6F1, 0xA802, 0xA802, 0xA806, 0xA806,
+  0xA80B, 0xA80B, 0xA825, 0xA826, 0xA82C, 0xA82C, 0xA8C4, 0xA8C5, 0xA8E0, 0xA8F1, 0xA8FF, 0xA8FF, 0xA926, 0xA92D, 0xA947, 0xA951,
+  0xA980, 0xA982, 0xA9B3, 0xA9B3, 0xA9B6, 0xA9B9, 0xA9BC, 0xA9BD, 0xA9E5, 0xA9E5, 0xAA29, 0xAA2E, 0xAA31, 0xAA32, 0xAA35, 0xAA36,
+  0xAA43, 0xAA43, 0xAA4C, 0xAA4C, 0xAA7C, 0xAA7C, 0xAAB0, 0xAAB0, 0xAAB2, 0xAAB4, 0xAAB7, 0xAAB8, 0xAABE, 0xAABF, 0xAAC1, 0xAAC1,
+  0xAAEC, 0xAAED, 0xAAF6, 0xAAF6, 0xABE5, 0xABE5, 0xABE8, 0xABE8, 0xABED, 0xABED, 0xD7B0, 0xD7FF, 0xFB1E, 0xFB1E, 0xFE00, 0xFE0F,
+  0xFE20, 0xFE2F, 0xFEFF, 0xFEFF, 0xFFF9, 0xFFFB, 0x101FD, 0x101FD, 0x102E0, 0x102E0, 0x10376, 0x1037A, 0x10A01, 0x10A0F, 0x10A38, 0x10A3F,
+  0x10AE5, 0x10AE6, 0x10D24, 0x10D27, 0x10D69, 0x10D6D, 0x10EAB, 0x10EAC, 0x10EFA, 0x10EFF, 0x10F46, 0x10F50, 0x10F82, 0x10F85, 0x11001, 0x11001,
+  0x11038, 0x11046, 0x11070, 0x11070, 0x11073, 0x11074, 0x1107F, 0x11081, 0x110B3, 0x110B6, 0x110B9, 0x110BA, 0x110BD, 0x110BD, 0x110C2, 0x110CD,
+  0x11100, 0x11102, 0x11127, 0x1112B, 0x1112D, 0x11134, 0x11173, 0x11173, 0x11180, 0x11181, 0x111B6, 0x111BE, 0x111C9, 0x111CC, 0x111CF, 0x111CF,
+  0x1122F, 0x11231, 0x11234, 0x11234, 0x11236, 0x11237, 0x1123E, 0x1123E, 0x11241, 0x11241, 0x112DF, 0x112DF, 0x112E3, 0x112EA, 0x11300, 0x11301,
+  0x1133B, 0x1133C, 0x11340, 0x11340, 0x11366, 0x11374, 0x113BB, 0x113C0, 0x113CE, 0x113CE, 0x113D0, 0x113D0, 0x113D2, 0x113D2, 0x113E1, 0x113E2,
+  0x11438, 0x1143F, 0x11442, 0x11444, 0x11446, 0x11446, 0x1145E, 0x1145E, 0x114B3, 0x114B8, 0x114BA, 0x114BA, 0x114BF, 0x114C0, 0x114C2, 0x114C3,
+  0x115B2, 0x115B5, 0x115BC, 0x115BD, 0x115BF, 0x115C0, 0x115DC, 0x115DD, 0x11633, 0x1163A, 0x1163D, 0x1163D, 0x1163F, 0x11640, 0x116AB, 0x116AB,
+  0x116AD, 0x116AD, 0x116B0, 0x116B5, 0x116B7, 0x116B7, 0x1171D, 0x1171D, 0x1171F, 0x1171F, 0x11722, 0x11725, 0x11727, 0x1172B, 0x1182F, 0x11837,
+  0x11839, 0x1183A, 0x1193B, 0x1193C, 0x1193E, 0x1193E, 0x11943, 0x11943, 0x119D4, 0x119DB, 0x119E0, 0x119E0, 0x11A01, 0x11A0A, 0x11A33, 0x11A38,
+  0x11A3B, 0x11A3E, 0x11A47, 0x11A47, 0x11A51, 0x11A56, 0x11A59, 0x11A5B, 0x11A8A, 0x11A96, 0x11A98, 0x11A99, 0x11B60, 0x11B60, 0x11B62, 0x11B64,
+  0x11B66, 0x11B66, 0x11C30, 0x11C3D, 0x11C3F, 0x11C3F, 0x11C92, 0x11CA7, 0x11CAA, 0x11CB0, 0x11CB2, 0x11CB3, 0x11CB5, 0x11CB6, 0x11D31, 0x11D45,
+  0x11D47, 0x11D47, 0x11D90, 0x11D91, 0x11D95, 0x11D95, 0x11D97, 0x11D97, 0x11EF3, 0x11EF4, 0x11F00, 0x11F01, 0x11F36, 0x11F3A, 0x11F40, 0x11F40,
+  0x11F42, 0x11F42, 0x11F5A, 0x11F5A, 0x13430, 0x13440, 0x13447, 0x13455, 0x1611E, 0x16129, 0x1612D, 0x1612F, 0x16AF0, 0x16AF4, 0x16B30, 0x16B36,
+  0x16F4F, 0x16F4F, 0x16F8F, 0x16F92, 0x16FE4, 0x16FE4, 0x1BC9D, 0x1BC9E, 0x1BCA0, 0x1BCA3, 0x1CF00, 0x1CF46, 0x1D167, 0x1D169, 0x1D173, 0x1D182,
+  0x1D185, 0x1D18B, 0x1D1AA, 0x1D1AD, 0x1D242, 0x1D244, 0x1DA00, 0x1DA36, 0x1DA3B, 0x1DA6C, 0x1DA75, 0x1DA75, 0x1DA84, 0x1DA84, 0x1DA9B, 0x1DAAF,
+  0x1E000, 0x1E02A, 0x1E08F, 0x1E08F, 0x1E130, 0x1E136, 0x1E2AE, 0x1E2AE, 0x1E2EC, 0x1E2EF, 0x1E4EC, 0x1E4EF, 0x1E5EE, 0x1E5EF, 0x1E6E3, 0x1E6E3,
+  0x1E6E6, 0x1E6E6, 0x1E6EE, 0x1E6EF, 0x1E6F5, 0x1E6F5, 0x1E8D0, 0x1E8D6, 0x1E944, 0x1E94A, 0xE0001, 0xE01EF,
+]
+
+let wideRanges: Array<Int> = [
+  0x1100, 0x115F, 0x231A, 0x231B, 0x2329, 0x232A, 0x23E9, 0x23EC, 0x23F0, 0x23F0, 0x23F3, 0x23F3, 0x25FD, 0x25FE, 0x2614, 0x2615,
+  0x2630, 0x2637, 0x2648, 0x2653, 0x267F, 0x267F, 0x268A, 0x268F, 0x2693, 0x2693, 0x26A1, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE,
+  0x26C4, 0x26C5, 0x26CE, 0x26CE, 0x26D4, 0x26D4, 0x26EA, 0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26F5, 0x26FA, 0x26FA, 0x26FD, 0x26FD,
+  0x2705, 0x2705, 0x270A, 0x270B, 0x2728, 0x2728, 0x274C, 0x274C, 0x274E, 0x274E, 0x2753, 0x2755, 0x2757, 0x2757, 0x2795, 0x2797,
+  0x27B0, 0x27B0, 0x27BF, 0x27BF, 0x2B1B, 0x2B1C, 0x2B50, 0x2B50, 0x2B55, 0x2B55, 0x2E80, 0x3029, 0x302E, 0x303E, 0x3041, 0x3096,
+  0x309B, 0x3247, 0x3250, 0xA4C6, 0xA960, 0xA97C, 0xAC00, 0xD7A3, 0xF900, 0xFAFF, 0xFE10, 0xFE19, 0xFE30, 0xFE6B, 0xFF01, 0xFF60,
+  0xFFE0, 0xFFE6, 0x16FE0, 0x16FE3, 0x16FF0, 0x1B2FB, 0x1D300, 0x1D376, 0x1F004, 0x1F004, 0x1F0CF, 0x1F0CF, 0x1F18E, 0x1F18E, 0x1F191, 0x1F19A,
+  0x1F200, 0x1F320, 0x1F32D, 0x1F335, 0x1F337, 0x1F37C, 0x1F37E, 0x1F393, 0x1F3A0, 0x1F3CA, 0x1F3CF, 0x1F3D3, 0x1F3E0, 0x1F3F0, 0x1F3F4, 0x1F3F4,
+  0x1F3F8, 0x1F43E, 0x1F440, 0x1F440, 0x1F442, 0x1F4FC, 0x1F4FF, 0x1F53D, 0x1F54B, 0x1F54E, 0x1F550, 0x1F567, 0x1F57A, 0x1F57A, 0x1F595, 0x1F596,
+  0x1F5A4, 0x1F5A4, 0x1F5FB, 0x1F64F, 0x1F680, 0x1F6C5, 0x1F6CC, 0x1F6CC, 0x1F6D0, 0x1F6D2, 0x1F6D5, 0x1F6DF, 0x1F6EB, 0x1F6EC, 0x1F6F4, 0x1F6FC,
+  0x1F7E0, 0x1F7F0, 0x1F90C, 0x1F93A, 0x1F93C, 0x1F945, 0x1F947, 0x1F9FF, 0x1FA70, 0x1FAF8, 0x20000, 0x3FFFD,
+]

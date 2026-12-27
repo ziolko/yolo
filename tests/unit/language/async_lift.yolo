@@ -1,0 +1,54 @@
+// M114: a plain function can be given where an async function with the same types
+// is expected. Calling it gives a finished future with the result. A function that itself
+// returns a future fits directly (no double future).
+import std/test.{expect}
+enum Event {
+  Message(String)
+  Ended
+}
+
+struct Button {
+  handler: async (Int) -> String
+}
+
+func twice(n: Int) -> Int { n * 2 }
+async func apply<T, U>(f: Future<T>, g: async (T) -> U) -> U { await g(await f) }
+async func ready(n: Int) -> Int { n }
+async func slow(n: Int) -> Int { n * 100 }
+
+func describe(event: Event) -> String {
+  match event {
+    Message(let text) => "message ${text}"
+    Ended => "end"
+  }
+}
+
+// Plain closure, async closure, async function, plain function.
+test "plain and async functions fit an async parameter" {
+  expect(await apply(ready(1), n => n + 1) == 2)
+  expect(await apply(ready(2), async n => await slow(n)) == 200)
+  expect(await apply(ready(3), slow) == 300)
+  expect(await apply(ready(4), twice) == 8)
+  // A closure returning a future fits directly.
+  expect(await apply(ready(5), n => slow(n)) == 500)
+}
+
+test "an enum variant and a closure with a captured value" {
+  // An enum variant as a function.
+  expect(describe(await apply(ready(0).then(n => "abc"), Message)) == "message abc")
+  // A closure with a captured value.
+  let words = ["a", "bb"]
+  expect(await apply(ready(1), n => words.at(n) ?? "?") == "bb")
+}
+
+test "a variable, a field and an if of async type" {
+  // A variable and a field of async type.
+  let g: async (Int) -> Int = twice
+  expect(await g(21) == 42)
+  let button = Button(handler: n => "click ${n}")
+  expect(await button.handler(7) == "click 7")
+  // Choice in if: each branch separately.
+  let words = ["a", "bb"]
+  let h: async (Int) -> Int = if words.size() > 1 { twice } else { slow }
+  expect(await h(8) == 16)
+}

@@ -1,0 +1,33 @@
+// self in init: assigning fields, reading a field and calling its own method (decision M5)
+import std/test.{expect}
+
+struct Meter {
+  unit: String
+  total: Int
+  label: String
+}
+
+impl Meter {
+  init(unit: String, start: Int) {
+    self.unit = unit
+    self.total = start
+    self.label = self.describe()
+  }
+
+  func describe() -> String { "${self.total} ${self.unit}" }
+
+  func text() -> String { self.label }
+
+  func add!(total: Int) -> Unit {
+    self.total += total
+    self.label = self.describe()
+  }
+}
+
+test "init reads a field and calls a method of its own" {
+  let! m = Meter("km", 5)
+  expect(m.text() == "5 km")
+  m.add!(7)
+  expect(m.text() == "12 km")
+  expect(m.describe() == "12 km")
+}

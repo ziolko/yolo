@@ -1,0 +1,80 @@
+// compiler/views: what a tool's views say that std/ui would skip (M641): a class or a CSS
+// property it has no meaning for is left out without a word when the view is shown, so the
+// one who wrote it sees a wrong layout and no reason. Here each is a warning, where it is
+// written:
+//   W0501 a class in an element's spec (el, span, field ...) or in .cls,
+//   W0502 a property in .css.
+// Read from the tokens, without types: a text written out as the first argument of one of
+// std/ui/item's makers, or as the argument of .cls or .css, in a module that imports
+// std/ui. What the program puts together itself is not seen.
+//
+// Only modules outside std/ are checked.
+import compiler/diagnostic.{Diagnostic}
+import compiler/lexer.{tokenize}
+import compiler/token.{Token, TokenKind, StrPart, StrLit, Lower, Op, Text, Interp}
+import std/ui/lint.{skippedIn, skippedClasses, skippedProperties, hole}
+
+// The makers of std/ui/item (and std/scene's view) whose first argument is a spec.
+let makers: Array<String> = ["el", "span", "field", "surface", "svg", "canvas", "scroller", "view"]
+
+// The warnings for the views of a program. sources: module path -> text, as front.gather
+// gives them.
+pub func viewWarnings(sources: Map<String, String>) -> Array<Diagnostic> {
+  let! found: Array<Diagnostic> = []
+  for let entry in sources.entries() {
+    if !entry.key.startsWith("std/") && entry.value.contains("std/ui") {
+      let file = "${entry.key}.yolo"
+      match tokenize(entry.value, file) {
+        Ok(let tokens) => scan(tokens, file, found!)
+        Err(_) => {}
+      }
+    }
+  }
+  found
+}
+
+// A text as written, with `hole` where the program puts something in.
+func written(parts: Array<StrPart>) -> String {
+  parts.map(p => match p {
+    Text(let t) => t
+    Interp(_) => String.fromChars([hole])
+  }).join("")
+}
+
+func scan(tokens: Array<Token>, file: String, found!: Array<Diagnostic>) -> Unit {
+  for let t in tokens.enumerate() {
+    match t.item.kind {
+      StrLit(let parts) => {
+        let text = written(parts)
+        let called = tokens.at(t.index - 2).map(k => k.kind)
+        let dotted = tokens.at(t.index - 3).map(k => k.kind) == Some(Op("."))
+        if tokens.at(t.index - 1).map(k => k.kind) == Some(Op("(")) {
+          match called {
+            Some(Lower(let name)) when dotted && name == "css" => {
+              for let p in skippedProperties(text) { found.append!(Diagnostic("W0502", "std/ui does not read the CSS property '${p}': it is skipped (std/ui/style.yolo has those it reads)", file, t.item.line, t.item.column)) }
+            }
+            Some(Lower(let name)) when dotted && name == "cls" => {
+              for let c in skippedClasses(text) { found.append!(unknownClass(c, file, t.item)) }
+            }
+            Some(Lower(let name)) when makers.contains(name) => {
+              for let c in skippedIn(text) { found.append!(unknownClass(c, file, t.item)) }
+            }
+            _ => {}
+          }
+        }
+        // What is put into the text may hold views of its own.
+        for let p in parts {
+          match p {
+            Interp(let inner) => scan(inner, file, found!)
+            Text(_) => {}
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+func unknownClass(cls: String, file: String, at: Token) -> Diagnostic {
+  Diagnostic("W0501", "std/ui has no class '${cls}': it is skipped (the top of std/ui/utility.yolo lists the classes; any CSS it reads can go in .css)", file, at.line, at.column)
+}

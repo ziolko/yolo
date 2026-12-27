@@ -1,0 +1,5 @@
+func f(x: Int<String>) -> Int { 0 }
+
+pub func main() -> Unit {
+  print(1)
+}

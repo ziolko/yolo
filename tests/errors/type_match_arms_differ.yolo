@@ -1,0 +1,8 @@
+pub func main() -> Unit {
+  let n = 5
+  let s: String = match n {
+    1 => "a"
+    _ => 2
+  }
+  print(s)
+}

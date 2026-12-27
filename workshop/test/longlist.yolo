@@ -1,0 +1,33 @@
+// A test tool for a tool's layout (M543): a header, buttons and a card whose long list
+// takes the rest of the height and scrolls.
+import std/grant.{PanelEvent, Clicked, Closed}
+import std/ui/item.{Item, el, span}
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  let! said = "Nothing yet"
+  while true {
+    await panel.show(view(said))
+    match await panel.next!() {
+      Clicked(let what) => {
+        said = "clicked ${what}"
+        print(said)
+      }
+      Closed => return Ok(())
+      _ => {}
+    }
+  }
+  Ok(())
+}
+
+func view(said: String) -> Item {
+  let rows = Array.generate(200, i => span("div.py-1.border-b.border-stone-200", "Row ${i}").on("row${i}"))
+  el("div.flex.flex-col.gap-3", [
+    span("div.text-xl.font-bold", "A long list"),
+    el("div.flex.gap-2", [span("button", "One").on("one"), span("button", "Two").on("two")]),
+    el("div.flex.flex-col.gap-2.border.border-stone-300.rounded-lg.p-3", [
+      span("div.text-sm.text-stone-500", said),
+      el("div.flex.flex-col.overflow-y-auto", rows).css("flex: 1 1 auto; min-height: 0")
+    ]).css("flex: 1 1 auto; min-height: 0")
+  ]).css("flex: 1 1 auto; min-height: 0")
+}

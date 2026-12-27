@@ -1,0 +1,197 @@
+// std/html: the tree of a page, character references, finding elements, encodings.
+import std/html.{Node, ElementNode, TextNode, CommentNode, Element, parse, parseFragment, unescape, escape, isQuirky}
+import std/test.{expect}
+
+// The tree in one line: <tag attr="v">[children]; text in quotes.
+func show(e: Element) -> String {
+  let attrs = e.attrs.map(a => " ${a.name}=\"${a.value}\"").join("")
+  let inside = e.children.map(child => match child {
+    ElementNode(let inner) => show(inner)
+    TextNode(let text) => "\"${text.replace("\n", "\\n")}\""
+    CommentNode(let text) => "<!--${text}-->"
+  }).join(" ")
+  "<${e.tag}${attrs}>[${inside}]"
+}
+
+// The body's content only.
+func body(text: String) -> String {
+  parse(text).body().children.map(child => match child {
+    ElementNode(let inner) => show(inner)
+    TextNode(let found) => "\"${found.replace("\n", "\\n")}\""
+    CommentNode(let found) => "<!--${found}-->"
+  }).join(" ")
+}
+
+func whole(text: String) -> String { show(parse(text).root) }
+
+test "the structure of a document" {
+  expect(whole("") == "<html>[<head>[] <body>[]]")
+  expect(whole("text only") == "<html>[<head>[] <body>[\"text only\"]]")
+  expect(whole("<title>t</title>text") == "<html>[<head>[<title>[\"t\"]] <body>[\"text\"]]")
+  expect(whole("<!DOCTYPE html><html lang=en><head><meta charset=utf-8><title>A &amp; B</title></head><body class=x>hi</body></html>") == "<html lang=\"en\">[<head>[<meta charset=\"utf-8\">[] <title>[\"A & B\"]] <body class=\"x\">[\"hi\"]]")
+  expect(whole("<html><body>a</body></html>after<p>more") == "<html>[<head>[] <body>[\"aafter\" <p>[\"more\"]]]")
+  expect(whole("<head><script>if (a<b) {\"</p>\"}</script><style>p > a {}</style></head> <body>x") == "<html>[<head>[<script>[\"if (a<b) {\"</p>\"}\"] <style>[\"p > a {}\"]] <body>[\"x\"]]")
+  expect(whole("<meta name=a><p>x<title>late</title>") == "<html>[<head>[<meta name=\"a\">[]] <body>[<p>[\"x\" <title>[\"late\"]]]]")
+  expect(whole("<head></head><link rel=x><div>y</div>") == "<html>[<head>[] <body>[<link rel=\"x\">[] <div>[\"y\"]]]")
+  expect(whole("<body a=1><body b=2><html c=3>x") == "<html c=\"3\">[<head>[] <body a=\"1\">[\"x\"]]")
+  expect(whole("<noscript><img src=x></noscript><p>y") == "<html>[<head>[<noscript>[\"<img src=x>\"]] <body>[<p>[\"y\"]]]")
+}
+
+test "implied tags" {
+  expect(body("<p>one<p>two <b>bold</b> <i>it</i>") == "<p>[\"one\"] <p>[\"two \" <b>[\"bold\"] \" \" <i>[\"it\"]]")
+  expect(body("<ul><li>a<li>b<ul><li>c</ul><li>d</ul>") == "<ul>[<li>[\"a\"] <li>[\"b\" <ul>[<li>[\"c\"]]] <li>[\"d\"]]")
+  expect(body("<div>x</p>y</div>") == "<div>[\"x\" <p>[] \"y\"]")
+  expect(body("<p>a<div>b</div>c") == "<p>[\"a\"] <div>[\"b\"] \"c\"")
+  expect(body("<table><tr><td>1<td>2<tr><th>3</table>") == "<table>[<tr>[<td>[\"1\"] <td>[\"2\"]] <tr>[<th>[\"3\"]]]")
+  expect(body("<table><td>lone</table>") == "<table>[<tr>[<td>[\"lone\"]]]")
+  expect(body("<table> <thead><tr><th>h</th></tr></thead> <tbody><tr><td><p>x<table><tr><td>in</td></tr></table></td></tr></tbody> </table>") == "<table>[<thead>[<tr>[<th>[\"h\"]]] <tbody>[<tr>[<td>[<p>[\"x\"] <table>[<tr>[<td>[\"in\"]]]]]]]")
+  expect(body("<h1>h<h2>h2</h2>x") == "<h1>[\"h\"] <h2>[\"h2\"] \"x\"")
+  expect(body("<select><option>1<option>2<optgroup label=g><option>3</select>") == "<select>[<option>[\"1\"] <option>[\"2\"] <optgroup label=\"g\">[<option>[\"3\"]]]")
+  expect(body("<dl><dt>t<dd>d<dt>t2</dl>") == "<dl>[<dt>[\"t\"] <dd>[\"d\"] <dt>[\"t2\"]]")
+  expect(body("<a href=1>one<a href=2>two</a>") == "<a href=\"1\">[\"one\"] <a href=\"2\">[\"two\"]")
+  expect(body("<form><form><input name=q disabled></form>") == "<form>[<input name=\"q\" disabled=\"\">[]]")
+  expect(body("</br></p></div></span>3 < 4 <3") == "\"3 < 4 <3\"")
+  expect(body("<b><i>x</b>y</i>z") == "<b>[<i>[\"x\"]] \"yz\"")
+  expect(body("<td><div>a</div></div>b</td>") == "<td>[<div>[\"a\"] \"b\"]")
+  expect(body("<li>a<div><li>b</div>") == "<li>[\"a\" <div>[]] <li>[\"b\"]")
+  expect(body("<button>a<button>b") == "<button>[\"a\"] <button>[\"b\"]")
+}
+
+test "tokens" {
+  expect(body("<IMG SRC=a.png ALT='p \"q\"' width = 5 hidden/><br/>") == "<img src=\"a.png\" alt=\"p \"q\"\" width=\"5\" hidden=\"\">[] <br>[]")
+  expect(body("<a href=\"?a=1&copy=2&amp;b=3&lt\" title=a&#65;>x</a>") == "<a href=\"?a=1&copy=2&b=3<\" title=\"aA\">[\"x\"]")
+  expect(body("<p class=a class=b id='x'>dup</p>") == "<p class=\"a\" id=\"x\">[\"dup\"]")
+  expect(body("<svg><path d=\"M0\"/><g><circle/></g></svg><div/>after") == "<svg>[<path d=\"M0\">[] <g>[<circle>[]]] <div>[\"after\"]")
+  expect(body("<pre>\nkeep\n  this</pre><textarea>\nt &lt; <b>\nline</textarea>") == "<pre>[\"keep\\n  this\"] <textarea>[\"t < <b>\\nline\"]")
+  expect(body("<!-- c --><!----><!--> <!-- open") == "")
+  expect(body("<?xml version=1?><![CDATA[x]]>y<!x>") == "\"y\" <!--x-->")
+  expect(body("<p>a<br>b<hr>c<wbr>d<input>e") == "<p>[\"a\" <br>[] \"b\"] <hr>[] \"c\" <wbr>[] \"d\" <input>[] \"e\"")
+  expect(body("<script>a</scr</SCRIPT>b<style>c") == "\"b\" <style>[\"c\"]")
+  // A raw text that ends with the document, a < among its last characters.
+  expect(body("<script>if (a<b") == "")
+  expect(body("<style>p{}</s") == "")
+  expect(body("<textarea>x<") == "<textarea>[\"x<\"]")
+  expect(body("<div\nclass=a\n\tid=b>x</div\n>y") == "<div class=\"a\" id=\"b\">[\"x\"] \"y\"")
+  expect(body("<a b='unterminated>x") == "<a b=\"unterminated>x\">[]")
+  expect(body("<") == "\"<\"")
+  expect(body("a<b") == "\"a\" <b>[]")
+  expect(body("line\r\nbreaks\rhere") == "\"line\\nbreaks\\nhere\"")
+}
+
+test "character references" {
+  expect(unescape("a &lt; b &#8212; &copy;") == "a < b — ©")
+  expect(unescape("AT&T & co") == "AT&T & co")
+  expect(unescape("&copynk &notit; &amp;amp;") == "©nk ¬it; &amp;")
+  expect(unescape("&#65;&#x42;&#x63") == "ABc")
+  expect(unescape("&#150;&#128;&#0;&#xD800;&#x110000;&#99999999999;") == "–€\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+  expect(unescape("&bogus; &; &# &#x; &") == "&bogus; &; &# &#x; &")
+  expect(unescape("&nbsp;|&NotEqualTilde;|&nGt;|&hellip;") == "\u{A0}|≂\u{338}|≫\u{20D2}|…")
+  expect(unescape("&AMP &LT &GT &QUOT") == "& < > \"")
+  expect(escape("<a href=\"x\">it's & more</a>") == "&lt;a href=&quot;x&quot;&gt;it&#39;s &amp; more&lt;/a&gt;")
+  expect(unescape(escape("<a href=\"x\">it's & more</a>")) == "<a href=\"x\">it's & more</a>")
+}
+
+test "finding elements" {
+  let page = parse("<title> Shop </title><div id=top><p class=x>one <b>two</b></p><ul><li id=a>A</li><li>B<ul><li id=deep>C</li></ul></li></ul></div><p>last</p>")
+  expect(page.title() == Some("Shop"))
+  expect(parse("<p>x").title() == None)
+  expect(page.head().tag == "head")
+  let top = page.body()
+  expect(top.findAll("li").map(li => li.text()) == ["A", "BC", "C"])
+  expect(top.find("p").map(p => show(p)) == Some("<p class=\"x\">[\"one \" <b>[\"two\"]]"))
+  expect(top.find("table").map(p => show(p)) == None)
+  expect(top.byId("deep").map(e => show(e)) == Some("<li id=\"deep\">[\"C\"]"))
+  expect(top.byId("nope").map(e => show(e)) == None)
+  expect(top.find("p").map(p => p.attr("class") ?? "-") == Some("x"))
+  expect(top.find("p").map(p => p.attr("id") ?? "-") == Some("-"))
+  expect(top.elements().map(e => e.tag) == ["div", "p"])
+  expect(top.text() == "one twoABClast")
+}
+
+func bytes(codes: Array<Int>) -> Bytes { Bytes.fromArray(codes.map(code => code.toByte())) }
+
+test "encodings" {
+  let word = bytes([0xBF, 0xF3, 0xB3, 0xE6])     // "żółć" in ISO-8859-2
+  let page: (String) -> Bytes = head => Bytes.concat([head.utf8(), word])
+  expect(html.decode(page("<p>"), contentType: "text/html; charset=ISO-8859-2") == "<p>żółć")
+  expect(html.decode(page("<p>"), contentType: "text/html;charset=\"iso-8859-2\"") == "<p>żółć")
+  expect(html.decode(page("<meta charset=iso-8859-2><p>")) == "<meta charset=iso-8859-2><p>żółć")
+  expect(html.decode(page("<META HTTP-EQUIV='Content-Type' CONTENT='text/html; charset=iso-8859-2'><p>")) == "<META HTTP-EQUIV='Content-Type' CONTENT='text/html; charset=iso-8859-2'><p>żółć")
+  expect(html.decode(page("<meta charset=\"klingon\"><meta charset = 'windows-1250'><p>")) == "<meta charset=\"klingon\"><meta charset = 'windows-1250'><p>żółć")
+  // The Content-Type header wins over the page.
+  expect(html.decode(page("<meta charset=iso-8859-2><p>"), contentType: "text/html; charset=windows-1251") == "<meta charset=iso-8859-2><p>їуіж")
+  expect(html.decode(page("<meta charset=iso-8859-2><p>"), contentType: "text/html; charset=unknown-9") == "<meta charset=iso-8859-2><p>żółć")
+  expect(html.decode(page("<p>")) == "<p>¿ó³æ")
+  expect(html.decode("<meta charset=iso-8859-2>żółć".utf8(), contentType: "text/html") == "<meta charset=iso-8859-2>ĹźĂłĹ\u{82}Ä\u{87}")
+  expect(html.decode("żółć".utf8()) == "żółć")
+  // A byte order mark wins over everything.
+  expect(html.decode(Bytes.concat([bytes([0xEF, 0xBB, 0xBF]), "<meta charset=iso-8859-2>żółć".utf8()]), contentType: "text/html; charset=iso-8859-2") == "<meta charset=iso-8859-2>żółć")
+  expect(html.parseBytes(page("<title>"), contentType: "text/html; charset=iso-8859-2").title() == Some("żółć"))
+}
+
+// Nesting far deeper than a page has: flattened past a limit, nothing fails.
+test "deep nesting" {
+  let nested = parse("${Array.filled(5000, "<div>").join("")}x${Array.filled(5000, "</div>").join("")}y")
+  let! depth = 0
+  let! at = nested.body()
+  while at.find("div") == Some(let inner) && at.elements().size() > 0 && at.elements().get(0).tag == "div" {
+    depth += 1
+    at = at.elements().get(0)
+  }
+  expect(depth == 511)
+  expect(nested.body().text() == "xy")
+  expect(nested.body().findAll("div").size() == 5000)
+  expect(parse(Array.filled(3000, "<b><i>").join("")).body().findAll("i").size() == 3000)
+}
+
+// As a browser that runs scripts reads it, what is in <noscript> is text: the page's
+// <style> there is not an element. With scripting off, it is.
+test "noscript" {
+  let page = "<head><noscript><style>body{opacity:0}</style></noscript></head><body><noscript><p>Turn on JavaScript</p></noscript>x"
+  let scripted = parse(page)
+  expect(scripted.root.findAll("style").size() == 0)
+  expect(scripted.root.findAll("p").size() == 0)
+  expect(scripted.root.findAll("noscript").map(e => e.text()) == ["<style>body{opacity:0}</style>", "<p>Turn on JavaScript</p>"])
+  let plain = html.parse(page, scripting: false)
+  expect(plain.root.findAll("style").size() == 1)
+  expect(plain.root.findAll("p").size() == 1)
+  expect(plain.body().text() == "Turn on JavaScriptx")
+}
+
+// What is in a template stays there, also in the head: a <p> in it does not start the body.
+test "templates" {
+  let page = parse("<head><title>t</title><template id=h><p>in<!--c--><body class=x></template><meta name=a></head><body>b")
+  let template = page.head().find("template")
+  expect(template.map(t => t.elements().map(e => e.tag)) == Some(["p"]))
+  expect(page.head().elements().map(e => e.tag) == ["title", "template", "meta"])
+  expect(page.body().text() == "b")
+  expect(page.body().attrs.size() == 0)
+}
+
+func shown(nodes: Array<Node>) -> String {
+  nodes.map(node => match node {
+    ElementNode(let element) => element.tag
+    TextNode(let text) => "'${text}'"
+    CommentNode(let text) => "<!${text}>"
+  }).join(",")
+}
+
+// Markup as the contents of an element: every comment kept where it is, also the
+// "bogus" ones (<!>, <!x>, <?pi>), blanks too; a head tag stays in its place.
+test "fragments" {
+  expect(shown(parseFragment("<!><h4 a></h4><!><!>")) == "<!>,h4,<!>,<!>")
+  expect(shown(parseFragment("<!--x--> <!y><?pi z><style>p{}</style>t<body class=b><meta>")) == "<!x>,' ',<!y>,<!?pi z>,style,'t',meta")
+}
+
+// Quirks mode, as the doctype says.
+test "quirks mode" {
+  expect(isQuirky("<p>x"))
+  expect(!isQuirky("<!DOCTYPE html><p>"))
+  expect(!isQuirky("  <!-- a --> <!doctype HTML>"))
+  expect(!isQuirky("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">"))
+  expect(isQuirky("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">"))
+  expect(!isQuirky("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">"))
+  expect(isQuirky("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">"))
+  expect(isQuirky("<!doctype svg>"))
+  expect(!isQuirky("<!DOCTYPE html SYSTEM \"about:legacy-compat\">"))
+}

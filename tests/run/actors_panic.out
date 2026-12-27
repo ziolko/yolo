@@ -1,0 +1,36 @@
+1
+panic: boom 1
+true
+panic: message to an actor whose earlier message failed: boom 1
+true
+panic: message to an actor whose earlier message failed: boom 1
+true
+panic: division by zero
+true
+panic: message to an actor whose earlier message failed: division by zero
+true
+panic: index 7 out of bounds for array of size 3
+true
+panic: boom 2
+true
+panic: boom 1
+true
+panic: message to an actor whose earlier message failed: boom 1
+true
+panic: message to an actor whose earlier message failed: boom 1
+true
+panic: boom 5
+true
+panic: message to an actor whose earlier message failed: boom 5
+true
+panic: boom 6
+41
+1
+panic: boom 3
+panic: message to an actor whose earlier message failed: boom 3
+true
+1
+2
+panic: boom 4
+true
+panic: boom 9

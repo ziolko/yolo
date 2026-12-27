@@ -1,0 +1,5 @@
+pub func main() -> Unit {
+  let s: String = `text
+    `
+  print(s)
+}

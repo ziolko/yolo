@@ -1,0 +1,2946 @@
+// Type checking of expressions: the second part of type checking.
+//
+// Input: Program (resolve.yolo) and Decls (types.yolo). Output: diagnostics.
+// Types flow both ways: every expression is checked against the expected
+// type (want), which may be an unknown TyVar. Codes E03xx (C53).
+import compiler/diagnostic.{Diagnostic}
+import compiler/resolve.{Program, Source, Scope, UpperSym, LowerSym, UStruct, UEnum, UTrait, UVariant, UBuiltin, LFunc, LConst, LBuiltin, typeKey, sees, whoSees}
+import compiler/types.{hostSig, objectSafe, eqKey, mutKey, Type, TyCon, TyFunc, TyParam, TyVar, TyNever, TyError, builtin, showType, TraitBound, TypeParamInfo, ParamInfo, FuncSig, FieldInfo, StructInfo, VariantInfo, EnumInfo, TraitInfo, ImplInfo, Decls, TypeCtx, toType, substitute}
+import compiler/ast.{Pos, TypeExpr, NamedType, Expr, EInt, EFloat, EChar, EStr, EBool, EUnit, EName, EUpper, ESelf, EArray, EMap, EBlock, EMatch, EIf, ELambda, EBinary, EUnary, ECall, EMember, ETry, EReturn, ESpawn, EAwait, EAsync, ECopy, ETest, StrPiece, PieceText, PieceExpr, MapEntry, Arg, FieldInit, Arm, Pattern, PWild, PBind, PInt, PChar, PStr, PBool, PVariant, PArray, patternParts, hasTest, patternBound, conditionNames, optionalNames, Block, Stmt, SLet, SDefer, SFor, SAssign, SSet, SExpr, LetStmt, ForStmt, ForPattern, ForWild, ForBind, ForMatch, Param, FuncDecl, Field, StructDecl, ImplMember, MInit, MFunc, MStatic, ImplDecl, Item, IConst, IFunc, IStruct, IEnum, ITrait, IImpl}
+
+let resultKey = "std/prelude:Result"
+let optionKey = "std/prelude:Option"
+let keptKey = "std/prelude:__Kept"
+let actorKey = ":Actor"
+let poolKey = "std/task:Pool"
+let futureKey = ":Future"
+let mapKey = "std/prelude:Map"
+let setKey = "std/prelude:Set"
+// Trait of values printed by print and interpolation.
+let toStringKey = "std/prelude:ToString"
+let ordKey = "std/prelude:Ord"
+
+// A type must satisfy a trait; checked at the end of the declaration, when types are known.
+struct Obligation {
+  type: Type
+  bound: TraitBound
+  pos: Pos
+}
+
+// An unknown that must have a value at the end of the declaration.
+struct Unknown {
+  type: Type
+  pos: Pos
+}
+
+// A method together with the substitution of the type parameters of its impl or trait.
+struct Method {
+  sig: FuncSig
+  map: Map<String, Type>
+}
+
+// A method found in a bound of a type parameter.
+struct FromBound {
+  method: Method
+  bound: TraitBound
+}
+
+// The variant into which ? wraps an error: name and type of its field.
+struct Wrapper {
+  name: String
+  field: Type
+}
+
+// Result and error types of the expression under ?.
+struct Tried {
+  ok: Type
+  error: Type
+}
+
+enum Ctor { CVariant(String), CBool(Bool), CArray(Int) }   // CArray: an array of exactly n elements
+
+// What a name or a call means; a note for the code generator.
+// For a call the key is the node number of the called expression (callee).
+pub enum Use {
+  RFunc(String, Array<Type>)                        // function key, type arguments
+  RConst(String)                                    // module constant key
+  RBuiltin(String)                                  // print, panic, sqrt; in std also hostRead etc.
+  RStruct(String)                                   // constructor: type key
+  RVariant(String, String)                          // enum key, variant name
+  RStatic(Int, String, Array<Type>, Array<Type>)    // impl number, name, impl arguments, function arguments
+  RBound(Type, TraitBound, String, Array<Type>)     // T.function(...): type, its bound, name, function arguments (M74)
+  RMethod(String, Array<Type>)                      // method name, its type arguments
+  RSend(String, Array<Type>)                        // method called through Actor<T>: a message
+  RField                                            // call of a value from a field
+}
+
+// Notes of one module: the type of every expression and the meaning of names.
+pub struct Notes {
+  pub types: Map<Int, Type>
+  pub refs: Map<Int, Use>
+  pub casts: Map<Int, Type>         // expression whose value becomes a trait object (M68): its own type
+  pub lifts: Map<Int, Type>         // plain function given as async (M114): its own type
+  pub nevers: Set<Int>              // expressions that do not come back, whatever was wanted of them (M259)
+}
+
+struct Noted {
+  id: Int
+  want: Type
+  found: Type
+}
+
+struct NotedRef {
+  id: Int
+  ref: Use
+}
+
+// Closure: parameters, those with !, body.
+struct Lambda {
+  params: Array<String>
+  changed: Array<String>
+  body: Expr
+  isAsync: Bool                 // async closure: the body may wait, result in Future
+}
+
+// Place of an expression: names in scope, expected type and position for diagnostics.
+struct Place {
+  locals: Map<String, Type>
+  want: Type
+  pos: Pos
+}
+
+// One call: arguments and the place where it stands.
+struct Call {
+  id: Int                     // node of the called name; notes go there
+  typeArgs: Array<TypeExpr>
+  args: Array<Arg>
+  locals: Map<String, Type>
+  want: Type
+  pos: Pos
+}
+
+// The type whose copy Type(...value, field: new) builds; known says whether Type is a struct.
+struct CopyShape {
+  result: Type
+  known: Bool
+}
+
+// Where a call knows its signature from; tells which note to leave.
+enum Site {
+  SiteFunc(Int, String)
+  SiteStatic(Int, Int, Array<TypeParamInfo>)
+  SiteBound(Int, Type, TraitBound)
+  SiteMethod(Int)
+  SiteSend(Int)
+}
+
+// A name used in a closure but declared outside it; "self" is the word self.
+pub struct Free {
+  name: String
+  pos: Pos
+}
+
+func patternBinds(p: Pattern, bound: Set<String>) -> Set<String> {
+  match p {
+    PBind(let name) => bound.add(name)
+    PVariant(_, _, _, _) | PArray(_, _, _, _) => {
+      let! set = bound
+      for let item in patternParts(p) { set = patternBinds(item, set) }
+      set
+    }
+    _ => bound
+  }
+}
+
+func forBinds(p: ForPattern, bound: Set<String>) -> Set<String> {
+  match p {
+    ForWild => bound
+    ForBind(let name) => bound.add(name)
+    ForMatch(let p) => patternBinds(p, bound)
+  }
+}
+
+func freeInOption(e: Option<Expr>, bound: Set<String>, acc: List<Free>) -> List<Free> {
+  match e {
+    Some(let found) => freeIn(found, bound, acc)
+    None => acc
+  }
+}
+
+// Enum type (with unknowns for parameters) and field types of one variant.
+struct VariantSig {
+  type: Type
+  fields: Array<Type>
+}
+
+// Names bound so far in a block and the collected free variables.
+struct BlockScope {
+  bound: Set<String>
+  free: List<Free>
+}
+
+func freeInBlock(body: Block, outer: Set<String>, start: List<Free>) -> List<Free> {
+  let! done = BlockScope(outer, start)
+  for let stmt in body.stmts {
+    done = match stmt {
+      SLet(let decl) => BlockScope(done.bound.add(decl.name), freeIn(decl.value, done.bound, done.free))
+      SDefer(let inner, _) => BlockScope(...done, free: freeInBlock(inner, done.bound, done.free))
+      SFor(let loop) => {
+        let ends = match loop.range {
+          Some(let range) => range.end
+          None => None
+        }
+        let inner = forBinds(loop.pattern, done.bound)
+        let before = freeInOption(ends, done.bound, freeIn(loop.source, done.bound, done.free))
+        BlockScope(...done, free: freeInBlock(loop.body, inner.addAll(optionalNames(loop.condition)), freeInOption(loop.condition, inner, before)))
+      }
+      SAssign(_, _, let value, let pos) => BlockScope(...done, free: freeIn(value, done.bound, done.free.append(Free("self", pos))))
+      SSet(_, _, let value, _) => BlockScope(...done, free: freeIn(value, done.bound, done.free))
+      SExpr(let e) => BlockScope(...done, free: freeIn(e, done.bound, done.free))
+    }
+  }
+  done.free
+}
+
+// Free names of an expression: used but not bound within it.
+pub func freeIn(e: Expr, bound: Set<String>, acc: List<Free>) -> List<Free> {
+  match e.kind {
+    EInt(_) | EFloat(_) | EChar(_) | EBool(_) | EUnit | EUpper(_) => acc
+    EStr(let pieces) => {
+      let! list = acc
+      for let piece in pieces {
+        list = match piece {
+          PieceText(_) => list
+          PieceExpr(let inner) => freeIn(inner, bound, list)
+        }
+      }
+      list
+    }
+    EName(let name) => if bound.contains(name) { acc } else { acc.append(Free(name, e.pos)) }
+    ESelf => acc.append(Free("self", e.pos))
+    EArray(let items) => {
+      let! list = acc
+      for let item in items { list = freeIn(item, bound, list) }
+      list
+    }
+    EMap(let entries) => {
+      let! list = acc
+      for let entry in entries { list = freeIn(entry.value, bound, freeIn(entry.key, bound, list)) }
+      list
+    }
+    EBlock(let body) => freeInBlock(body, bound, acc)
+    EMatch(let scrutinees, let arms) => {
+      let! list = acc
+      for let one in scrutinees { list = freeIn(one, bound, list) }
+      for let arm in arms {
+        let! inner = bound
+        for let p in arm.alternatives.get(0) { inner = patternBinds(p, inner) }
+        list = freeIn(arm.body, inner.addAll(optionalNames(arm.guard)), freeInOption(arm.guard, inner, list))
+      }
+      list
+    }
+    EIf(let condition, let body, let otherwise) => freeInOption(otherwise, bound, freeInBlock(body, bound.addAll(conditionNames(condition)), freeIn(condition, bound, acc)))
+    ELambda(let params, _, let body) => freeIn(body, bound.addAll(params), acc)
+    EBinary("&&", let left, let right) => freeIn(right, bound.addAll(conditionNames(left)), freeIn(left, bound, acc))
+    EBinary(_, let left, let right) => freeIn(right, bound, freeIn(left, bound, acc))
+    ETest(let subject, _) => freeIn(subject, bound, acc)
+    EUnary(_, let inner) | ETry(let inner) | EReturn(let inner) | ESpawn(let inner, None) | EAwait(let inner) | EAsync(let inner) => freeIn(inner, bound, acc)
+    ESpawn(let inner, Some(let pool)) => freeIn(pool, bound, freeIn(inner, bound, acc))
+    ECall(let callee, _, let args) => {
+      let! list = freeIn(callee, bound, acc)
+      for let arg in args { list = freeIn(arg.value, bound, list) }
+      list
+    }
+    EMember(let target, _, _) => freeIn(target, bound, acc)
+    ECopy(_, _, let target, let inits) => {
+      let! list = freeIn(target, bound, acc)
+      for let item in inits { list = freeIn(item.value, bound, list) }
+      list
+    }
+  }
+}
+
+func isOpen(p: Pattern) -> Bool {
+  match p {
+    PWild | PBind(_) => true
+    _ => false
+  }
+}
+
+// Row after matching the first pattern against a constructor; None: does not match.
+func specializeRow(row: Array<Pattern>, ctor: Ctor, arity: Int) -> Option<Array<Pattern>> {
+  let tail = row.slice(1, row.size())
+  match row.get(0), ctor {
+    PWild, _ | PBind(_), _ => {
+      let! wilds: Array<Pattern> = []
+      for _ in 0..arity {
+        wilds.append!(PWild)
+      }
+      Some(wilds.concat(tail))
+    }
+    PVariant(_, let name, let items, _), CVariant(let wanted) => if name == wanted && items.size() == arity { Some(items.concat(tail)) } else { None }
+    PBool(let found), CBool(let wanted) => if found == wanted { Some(tail) } else { None }
+    PArray(let items, None, _, _), CArray(let size) => if items.size() == size { Some(items.concat(tail)) } else { None }
+    PArray(let front, Some(_), let back, _), CArray(let size) => if front.size() + back.size() <= size {
+      Some(front.concat(Array.filled(size - front.size() - back.size(), PWild)).concat(back).concat(tail))
+    } else {
+      None
+    }
+    _, _ => None
+  }
+}
+
+// Elements written in an array pattern; 0 for any other pattern.
+func arrayLength(p: Pattern) -> Int {
+  match p {
+    PArray(let front, _, let back, _) => front.size() + back.size()
+    _ => 0
+  }
+}
+
+func specialize(rows: Array<Array<Pattern>>, ctor: Ctor, arity: Int) -> Array<Array<Pattern>> {
+  rows.filterMap(row => specializeRow(row, ctor, arity))
+}
+
+// Rows whose first pattern matches everything.
+func defaultRows(rows: Array<Array<Pattern>>) -> Array<Array<Pattern>> {
+  rows.filter(row => isOpen(row.get(0))).map(row => row.slice(1, row.size()))
+}
+
+// Module constant without annotation: a literal or a struct constructor with a full type (C11, M67).
+func isLiteral(e: Expr) -> Bool {
+  match e.kind {
+    EInt(_) | EFloat(_) | EChar(_) | EStr(_) | EBool(_) => true
+    EUnary("-", let inner) => isLiteral(inner)
+    _ => false
+  }
+}
+
+func bind(names: Array<String>, types: Array<Type>) -> Map<String, Type> {
+  let! map: Map<String, Type> = mapOf([])
+  for let pair in Array.zip(names, types) { map.set!(pair.left, pair.right) }
+  map
+}
+
+// Method name with ! at the end: the method changes its object.
+pub func isBang(name: String) -> Bool {
+  let chars = name.chars()
+  chars.size() > 0 && chars.get(chars.size() - 1) == '!'
+}
+
+// --- reads: pure functions over the substitution and declarations ---
+
+// The module of a type, from its key ("std/space:Vec3").
+func homeOf(key: String) -> String { key.splitOnce(":").map(split => split.before) ?? "" }
+
+// Top of a type after substitution: an unknown with a settled value gives that value.
+
+func prune(t: Type, subst: Map<Int, Type>) -> Type {
+  match t {
+    TyVar(let n) => match subst.find(n) {
+      Some(let found) => prune(found, subst)
+      None => t
+    }
+    _ => t
+  }
+}
+
+// The whole type after substitution, at every depth.
+func zonk(t: Type, subst: Map<Int, Type>) -> Type {
+  match prune(t, subst) {
+    TyCon(let key, let args) => TyCon(key, zonkAll(args, subst))
+    TyFunc(let params, let result) => TyFunc(zonkAll(params, subst), zonk(result, subst))
+    let other => other
+  }
+}
+
+// Whether a type (after substitution) contains no unknowns.
+func isKnown(t: Type) -> Bool {
+  match t {
+    TyCon(_, let args) => !args.any(arg => !isKnown(arg))
+    TyFunc(let params, let result) => !params.any(p => !isKnown(p)) && isKnown(result)
+    TyVar(_) => false
+    _ => true
+  }
+}
+
+func zonkAll(list: Array<Type>, subst: Map<Int, Type>) -> Array<Type> {
+  list.map(t => zonk(t, subst))
+}
+
+// Field types of a struct or enum variants after substituting type arguments.
+func partsOf(key: String, args: Array<Type>, decls: Decls) -> Array<Type> {
+  match decls.structs.find(key) {
+    Some(let info) => {
+      let map = bind(info.params, args)
+      info.fields.map(f => substitute(f.type, map))
+    }
+    None => match decls.enums.find(key) {
+      Some(let info) => {
+        let map = bind(info.params, args)
+        info.variants.flatMap(variant => variant.types.map(one => substitute(one, map)))
+      }
+      None => []
+    }
+  }
+}
+
+// Whether == exists for a type: not for functions, Map and Set (R13, M3).
+// seen: types being checked (a recursive type does not loop).
+// Names of type parameters written in a type.
+func paramsIn(t: Type) -> Array<String> {
+  match t {
+    TyParam(let name) => [name]
+    TyCon(_, let args) => args.flatMap(arg => paramsIn(arg))
+    TyFunc(let params, let result) => params.flatMap(param => paramsIn(param)).concat(paramsIn(result))
+    _ => []
+  }
+}
+
+// A type has == when all its parts have it. A type parameter has it only
+// with an Eq bound (eq: names of such parameters).
+func hasEquality(t: Type, decls: Decls, subst: Map<Int, Type>, seen: Set<String>, eq: Set<String>) -> Bool {
+  match prune(t, subst) {
+    TyFunc(_, _) => false
+    TyParam(let name) => eq.contains(name)
+    TyCon(let key, let args) => match {
+      // A Map or Set compares its entries in key order (M437): when they compare.
+      when key == mapKey || key == setKey => allEquality(args, decls, subst, seen, eq)
+      when key == actorKey => true
+      when key == futureKey || decls.traits.contains(key) => {
+        // A trait object (M68) has no comparison: the type of the value it holds is unknown.
+        false
+      }
+      when seen.contains(key) => allEquality(args, decls, subst, seen, eq)
+      _ => {
+        let inner = seen.add(key)
+        allEquality(args, decls, subst, inner, eq) && allEquality(partsOf(key, args, decls), decls, subst, inner, eq)
+      }
+    }
+    _ => true
+  }
+}
+
+func allEquality(list: Array<Type>, decls: Decls, subst: Map<Int, Type>, seen: Set<String>, eq: Set<String>) -> Bool {
+  list.filter(t => !hasEquality(t, decls, subst, seen, eq)).size() == 0
+}
+
+struct Checker {
+  program: Program
+  decls: Decls
+  diags: List<Diagnostic>
+  subst: Map<Int, Type>
+  nextVar: Int
+  pending: List<Obligation>
+  unknowns: List<Unknown>
+  noted: List<Noted>                // notes of the declaration in progress
+  notedRefs: List<NotedRef>
+  notedCasts: List<Noted>
+  notedLifts: List<Noted>
+  types: Map<Int, Type>             // notes of the module in progress
+  refs: Map<Int, Use>
+  casts: Map<Int, Type>
+  lifts: Map<Int, Type>
+  nevers: Set<Int> = setOf([])
+  notes: Map<String, Notes>         // finished modules
+  settled: Int                      // number of diagnostics after the previous declaration
+  // module in progress
+  path: String
+  file: String
+  scope: Scope
+  // declaration in progress
+  typeParams: Set<String>
+  bounds: Map<String, Array<TraitBound>>
+  selfType: Option<Type>
+  inInit: Bool
+  mutating: Bool                    // the method in progress has ! in its name
+  inAsync: Bool                     // body of an async func: await may be written
+  awaitBan: String                  // nonempty: the place where await may not stand
+  inTest: Bool = false              // in a test block (M458): ? takes any error and fails the test
+  returnBan: String                 // nonempty: the place where return may not stand (M440)
+  awaited: Int                      // number of the call standing directly under await; -1 when none
+  resultType: Type
+  tested: Map<Int, Map<String, Type>> = mapOf([])   // names a test a == P gives, by node (M149)
+  allowed: Set<Int> = setOf([])     // tests in a condition: they may give names
+  chains: Set<Int> = setOf([])      // of the module in progress: ifs made of a match (M199)
+  links: Set<Int> = setOf([])       // ifs that are the else of another: not the head of a chain
+}
+
+impl Checker {
+  // Subsequent errors of the same kind on the same line are usually an echo of the first.
+  func fail!(code: String, message: String, pos: Pos) -> Unit {
+    let repeated = match self.diags {
+      Snoc(_, let last) => last.code == code && last.file == self.file && last.line == pos.line
+      Empty => false
+    }
+    if !repeated {
+      self.diags.append!(Diagnostic(code, message, self.file, pos.line, pos.column))
+    }
+  }
+
+  func noteType!(id: Int, t: Type) -> Unit {
+    self.noted.append!(Noted(id, t, t))
+  }
+
+  func noteRef!(id: Int, ref: Use) -> Unit {
+    self.notedRefs.append!(NotedRef(id, ref))
+  }
+
+  // --- unknowns and unification ---
+
+  func fresh!() -> Type {
+    self.nextVar += 1
+    TyVar(self.nextVar)
+  }
+
+  func freshAt!(pos: Pos) -> Type {
+    let found = self.fresh!()
+    self.unknowns.append!(Unknown(found, pos))
+    found
+  }
+
+  func unifyAll!(a: Array<Type>, b: Array<Type>) -> Bool {
+    match {
+      when a.size() != b.size() => false
+      _ => {
+        let! ok = true
+        for let t in a.enumerate() {
+          if !self.unifyInside!(t.item, b.get(t.index)) {
+            ok = false
+          }
+        }
+        ok
+      }
+    }
+  }
+
+  func unify!(a: Type, b: Type) -> Bool {
+    let x = prune(a, self.subst)
+    let y = prune(b, self.subst)
+    match x, y {
+      TyError, _ | _, TyError | TyNever, _ | _, TyNever => true
+      TyVar(let n), TyVar(let m) when n == m => true
+      TyVar(let n), _ => {
+        self.subst.set!(n, y)
+        true
+      }
+      _, TyVar(let m) => {
+        self.subst.set!(m, x)
+        true
+      }
+      TyCon(let k1, let a1), TyCon(let k2, let a2) => k1 == k2 && self.unifyAll!(a1, a2)
+      TyFunc(let p1, let r1), TyFunc(let p2, let r2) => self.unifyAll!(p1, p2) && self.unifyInside!(r1, r2)
+      TyParam(let n), TyParam(let m) => n == m
+      _, _ => false
+    }
+  }
+
+  // Inside a type (an argument, a function's result), Never matches only Never and Unit
+  // (M259): a value is laid out as Unit there, so Result<Never, E> is Result<Unit, E> and
+  // may not stand for Result<Int, E>. Alone, Never (panic, fail(e)?) matches everything.
+  func unifyInside!(a: Type, b: Type) -> Bool {
+    let x = prune(a, self.subst)
+    let y = prune(b, self.subst)
+    match x, y {
+      TyNever, TyNever | TyError, _ | _, TyError => true
+      TyNever, TyCon(let key, _) | TyCon(let key, _), TyNever => key == ":Unit"
+      TyNever, TyVar(let m) => {
+        self.subst.set!(m, x)
+        true
+      }
+      TyVar(let n), TyNever => {
+        self.subst.set!(n, y)
+        true
+      }
+      TyNever, _ | _, TyNever => false
+      _, _ => self.unify!(x, y)
+    }
+  }
+
+  func expect!(found: Type, want: Type, pos: Pos) -> Unit {
+    // Where Never is wanted (a function -> Never), only what does not come back fits (M259).
+    let strict = match prune(want, self.subst), prune(found, self.subst) {
+      TyNever, TyNever | TyNever, TyError | TyError, _ => false
+      TyNever, _ => true
+      _, _ => false
+    }
+    if strict || !self.unify!(found, want) {
+      self.fail!("E0302", "expected type ${showType(zonk(want, self.subst))}, found ${showType(zonk(found, self.subst))}", pos)
+    }
+  }
+
+  func give!(found: Type, want: Type, pos: Pos) -> Type {
+    self.expect!(found, want, pos)
+    found
+  }
+
+  // --- writing types ---
+
+  func convert!(t: TypeExpr) -> Type {
+    match toType(t, TypeCtx(self.scope, self.program.owns, self.decls.arities, self.typeParams, self.file)) {
+      Ok(let found) => found
+      Err(let d) => {
+        self.diags.append!(d)
+        TyError
+      }
+    }
+  }
+
+  func convertAll!(list: Array<TypeExpr>) -> Array<Type> {
+    let! out: Array<Type> = []
+    for let t in list {
+      let found = self.convert!(t)
+      out.append!(found)
+    }
+    out
+  }
+
+  // --- type parameters ---
+
+  // Unknowns for type parameters; explicit: arguments given in <...>.
+  func instantiate!(params: Array<TypeParamInfo>, explicit: Array<Type>, pos: Pos) -> Map<String, Type> {
+    if explicit.size() > 0 && explicit.size() != params.size() {
+      self.fail!("E0301", "type arguments given: ${explicit.size()}, needed: ${params.size()}", pos)
+    }
+    let! map: Map<String, Type> = mapOf([])
+    for let param in params.enumerate() {
+      let found = match explicit.at(param.index) {
+        Some(let t) => t
+        None => self.freshAt!(pos)
+      }
+      map.set!(param.item.name, found)
+    }
+    for let param in params {
+      for let bound in param.bounds {
+        let found = map
+        let args = bound.args.map(a => substitute(a, found))
+        let target = found.get(param.name, default: TyError)
+        self.pending.append!(Obligation(target, TraitBound(bound.key, args), pos))
+      }
+    }
+    map
+  }
+
+  // Eq is satisfied by every type that has ==; a type parameter only with its own bound.
+  func implements!(t: Type, bound: TraitBound) -> Bool {
+    let param = match t {
+      TyParam(_) => true
+      _ => false
+    }
+    if bound.key == eqKey && !param { hasEquality(t, self.decls, self.subst, setOf([]), self.eqParams()) } else { self.declared!(t, bound) }
+  }
+
+  // Type parameters that have an Eq bound at this point.
+  func eqParams() -> Set<String> {
+    setOf(self.bounds.keys().filter(name => self.bounds.get(name, default: []).any(bound => bound.key == eqKey)))
+  }
+
+  // Addendum to E0310 when == fails through a type parameter without Eq.
+  func eqHint(t: Type) -> String {
+    let names = paramsIn(zonk(t, self.subst)).filter(name => !self.eqParams().contains(name))
+    match names.at(0) {
+      Some(let name) => ": type parameter ${name} has no Eq bound (write ${name}: Eq)"
+      None => ""
+    }
+  }
+
+  func declared!(t: Type, bound: TraitBound) -> Bool {
+    match t {
+      TyParam(let name) => {
+        let! found = false
+        for let own in self.bounds.get(name, default: []) {
+          if !found && own.key == bound.key { found = self.unifyAll!(own.args, bound.args) }
+        }
+        found
+      }
+      TyCon(let key, _) => {
+        let showable = [":Int", ":Int32", ":Float", ":Bool", ":String", ":Char", ":Byte"]
+        let builtinText = bound.key == toStringKey && showable.filter(k => k == key).size() > 0
+        let! found = builtinText
+        for let info in self.decls.impls {
+          match info.traitRef {
+            Some(let ref) when ref.key == bound.key && !found => {
+              let saved = self.subst
+              let savedPending = self.pending
+              let savedUnknowns = self.unknowns
+              let map = self.instantiate!(info.typeParams, [], Pos(0, 0))
+              let sameTarget = self.unify!(substitute(info.target, map), t)
+              let sameArgs = self.unifyAll!(ref.args.map(a => substitute(a, map)), bound.args)
+              self.pending = savedPending
+              self.unknowns = savedUnknowns
+              if sameTarget && sameArgs && self.boundsHold!(info.typeParams, map) {
+                found = true
+              } else {
+                self.subst = saved
+              }
+            }
+            _ => {}
+          }
+        }
+        found
+      }
+      TyFunc(_, _) => false
+      _ => true
+    }
+  }
+
+  // Bounds of impl parameters: impl<T: ToString> ToString for Box<T> applies
+  // only to those Box<T> whose T has ToString.
+  func boundsHold!(params: Array<TypeParamInfo>, map: Map<String, Type>) -> Bool {
+    let! ok = true
+    for let param in params {
+      for let bound in param.bounds {
+        let target = zonk(map.get(param.name, default: TyError), self.subst)
+        let args = bound.args.map(a => substitute(a, map))
+        if !self.implements!(target, TraitBound(bound.key, args)) { ok = false }
+      }
+    }
+    ok
+  }
+
+  // init sets every field without a default value, with a statement at the top
+  // level of its body (not in an if or a loop).
+  func initSetsFields!(target: StructInfo, body: Block, pos: Pos) -> Unit {
+    let! assigned: Set<String> = setOf([])
+    for let stmt in body.stmts {
+      assigned = match stmt {
+        SAssign(let field, "=", _, _) => assigned.add(field)
+        _ => assigned
+      }
+    }
+    for let field in target.fields {
+      if !field.hasDefault && !assigned.contains(field.name) {
+        self.fail!("E0338", "init does not set field ${field.name}; a field without a default value requires self.${field.name} = ... at the top level of init", pos)
+      }
+    }
+  }
+
+  // End of a declaration: pending bounds and unknowns without a value.
+  func undeterminedProblems!() -> Unit {
+    // After an error in this declaration, unknowns without a value are only its echo.
+    let clean = self.diags.size() == self.settled
+    for let unknown in Array.fromList(self.unknowns) {
+      match zonk(unknown.type, self.subst) {
+        TyVar(_) when clean => self.fail!("E0314", "cannot infer the type; add an annotation or type arguments", unknown.pos)
+        _ => {}
+      }
+    }
+  }
+
+  // Deferred "type implements trait" requirements; each pair once.
+  func obligationProblems!() -> Unit {
+    let! reported: Set<String> = setOf([])
+    for let one in Array.fromList(self.pending) {
+      let t = zonk(one.type, self.subst)
+      let id = "${showType(t)} ${one.bound.key}"
+      match t {
+        TyVar(_) | TyError | TyNever => {}
+        _ => if !reported.contains(id) && !self.implements!(t, one.bound) {
+          reported.add!(id)
+          // An unknown trait in a bound was already reported by an earlier phase.
+          let known = self.decls.traits.contains(one.bound.key)
+          let name = match self.decls.traits.find(one.bound.key) {
+            Some(let info) => info.name
+            None => "the trait"
+          }
+          let text = if one.bound.key == eqKey { "type ${showType(t)} has no ==, but the Eq bound requires it" } else { "type ${showType(t)} does not implement ${name}" }
+          if known { self.fail!("E0311", text, one.pos) }
+        }
+      }
+    }
+  }
+
+  // Notes for the code generator: types without unknowns.
+  func writeNotes!() -> Unit {
+    for let one in Array.fromList(self.noted) {
+      let wanted = zonk(one.want, self.subst)
+      let known = match wanted {
+        TyVar(_) => zonk(one.found, self.subst)
+        _ => wanted
+      }
+      self.types.set!(one.id, known)
+      match zonk(one.found, self.subst) {
+        TyNever => self.nevers.add!(one.id)
+        _ => {}
+      }
+    }
+    for let one in Array.fromList(self.notedCasts) {
+      self.casts.set!(one.id, zonk(one.found, self.subst))
+    }
+    for let one in Array.fromList(self.notedLifts) {
+      self.lifts.set!(one.id, zonk(one.found, self.subst))
+    }
+    for let one in Array.fromList(self.notedRefs) {
+      let known = match one.ref {
+        RFunc(let key, let args) => RFunc(key, zonkAll(args, self.subst))
+        RStatic(let index, let name, let outer, let own) => {
+          let first = zonkAll(outer, self.subst)
+          RStatic(index, name, first, zonkAll(own, self.subst))
+        }
+        RBound(let target, let bound, let name, let own) => {
+          let args = zonkAll(bound.args, self.subst)
+          RBound(zonk(target, self.subst), TraitBound(bound.key, args), name, zonkAll(own, self.subst))
+        }
+        RMethod(let name, let args) => RMethod(name, zonkAll(args, self.subst))
+        RSend(let name, let args) => RSend(name, zonkAll(args, self.subst))
+        let other => other
+      }
+      self.refs.set!(one.id, known)
+    }
+  }
+
+  // End of one declaration: unknowns already have values, so the deferred requirements
+  // can be checked, types saved for the code generator, and the state cleared.
+  func settle!() -> Unit {
+    self.undeterminedProblems!()
+    self.obligationProblems!()
+    self.writeNotes!()
+    self.noted = Empty
+    self.notedRefs = Empty
+    self.notedCasts = Empty
+    self.notedLifts = Empty
+    self.pending = Empty
+    self.unknowns = Empty
+    self.subst = mapOf([])
+    self.settled = self.diags.size()
+  }
+
+  // --- fields and methods ---
+
+  // A field without pub is reached from its struct's directory and below (M615,
+  // resolve.sees): a module elsewhere does not read it, set it or name it in a copy.
+  func reach!(recv: Type, name: String, pos: Pos) -> Unit {
+    match prune(recv, self.subst) {
+      TyCon(let key, _) => match self.decls.structs.find(key) {
+        Some(let info) => {
+          let home = homeOf(key)
+          if !sees(self.path, home) && info.fields.any(f => f.name == name && !f.isPub) {
+            self.fail!("E0325", "field ${name} of struct ${info.name} (${home}) is not pub: only ${whoSees(home)} reaches it. Mark it pub there, or ask the type with a method", pos)
+          }
+        }
+        None => {}
+      }
+      _ => {}
+    }
+  }
+
+  // A struct with a field without pub is made and taken apart only where the field is
+  // seen (M615): there the fields may be kept in step with one another.
+  func whole!(info: StructInfo, doing: String, pos: Pos) -> Unit {
+    let home = homeOf(info.key)
+    if !sees(self.path, home) && info.fields.any(f => !f.isPub) {
+      self.fail!("E0326", "struct ${info.name} (${home}) has fields without pub, so only ${whoSees(home)} ${doing}. Mark the fields pub there, or use what the module gives for it", pos)
+    }
+  }
+
+  func fieldType(recv: Type, name: String) -> Option<Type> {
+    match prune(recv, self.subst) {
+      TyCon(let key, let args) => match self.decls.structs.find(key) {
+        Some(let info) => match info.fields.filter(f => f.name == name).at(0) {
+          Some(let field) => Some(substitute(field.type, bind(info.params, args)))
+          None => None
+        }
+        None => None
+      }
+      _ => None
+    }
+  }
+
+  func findMethod!(recv: Type, name: String, pos: Pos) -> Option<Method> {
+    match prune(recv, self.subst) {
+      TyCon(let key, _) => {
+        let! found: Option<Method> = None
+        for let index in self.decls.methods.get(key, default: []) {
+          let info = self.decls.impls.get(index)
+          match info.methods.filter(m => m.name == name).at(0) {
+            Some(let sig) when found == None => {
+              let saved = self.subst
+              let savedPending = self.pending
+              let savedUnknowns = self.unknowns
+              let map = self.instantiate!(info.typeParams, [], pos)
+              if self.unify!(substitute(info.target, map), recv) {
+                found = Some(Method(sig, map))
+              } else {
+                self.subst = saved
+                self.pending = savedPending
+                self.unknowns = savedUnknowns
+              }
+            }
+            _ => {}
+          }
+        }
+        found
+      }
+      TyParam(let param) => {
+        let found = self.fromBounds(param, name, false)
+        if found.size() > 1 { self.fail!("E0360", "method ${name} is provided by two bounds of type parameter ${param}; it is unclear which one is meant", pos) }
+        match found.at(0) {
+          Some(let one) => Some(one.method)
+          None => None
+        }
+      }
+      _ => None
+    }
+  }
+
+  // --- calls ---
+
+  // Matches arguments to parameters: positional in order, named by name. Only the first
+  // `positional` take a positional argument (all when it is -1).
+  func arguments!(params: Array<ParamInfo>, optional: Set<String>, call: Call, positional: Int = -1) -> Unit {
+    let! filled: Set<String> = setOf([])
+    for let arg in call.args.enumerate() {
+      let target = match arg.item.name {
+        None => if positional >= 0 && arg.index >= positional { None } else { params.at(arg.index) }
+        Some(let name) => params.filter(p => p.name == name).at(0)
+      }
+      match target {
+        None => {
+          match arg.item.name {
+            Some(let name) => self.fail!("E0304", "there is no parameter named ${name}", arg.item.value.pos)
+            None => self.fail!("E0304", "too many arguments: given ${call.args.size()}, needed ${if positional >= 0 { positional } else { params.size() }}", arg.item.value.pos)
+          }
+          let ignored = self.expr!(arg.item.value, call.locals, self.fresh!())
+        }
+        Some(let param) => {
+          // Two parameters with the same name were already reported by an earlier phase.
+          if filled.contains(param.name) && params.filter(one => one.name == param.name).size() == 1 {
+            self.fail!("E0304", "argument ${param.name} is given twice", arg.item.value.pos)
+          }
+          filled.add!(param.name)
+          match {
+            when param.isMut && !arg.item.isMut => self.fail!("E0345", "parameter ${param.name} is changed by the function: the argument is written with !, e.g. ${param.name}!", arg.item.value.pos)
+            when arg.item.isMut && !param.isMut => self.fail!("E0345", "parameter ${param.name} is not declared with !, so the argument does not have it either", arg.item.value.pos)
+            _ => {}
+          }
+          // An argument with ! returns to the same name, so it must have exactly the parameter type.
+          let found = if arg.item.isMut { self.exact!(arg.item.value, call.locals, param.type) } else { self.expr!(arg.item.value, call.locals, param.type) }
+        }
+      }
+    }
+    // A parameter of type Unit may be left out: () is passed (M442), so a generic method
+    // whose type argument is Unit is called without it.
+    for let param in params {
+      if !filled.contains(param.name) && !optional.contains(param.name) && prune(param.type, self.subst) != builtin("Unit") {
+        self.fail!("E0304", "missing argument ${param.name}", call.pos)
+      }
+    }
+  }
+
+  // Unifies the result with the expected type before the arguments, so that the arguments
+  // (e.g. Empty, [] or a closure) know their type. A failed attempt changes nothing.
+  func hint!(result: Type, want: Type) -> Unit {
+    let saved = self.subst
+    if !self.unify!(result, want) {
+      self.subst = saved
+    }
+  }
+
+  func callSig!(sig: FuncSig, outer: Map<String, Type>, call: Call, site: Site) -> Type {
+    if !sig.isPub && !sees(self.path, sig.home) {
+      self.fail!("E0361", "${sig.name} is not pub: only ${whoSees(sig.home)} may call it (module ${sig.home} declares it, line ${sig.pos.line})", call.pos)
+    }
+    let explicit = self.convertAll!(call.typeArgs)
+    let own = self.instantiate!(sig.typeParams, explicit, call.pos)
+    let ownArgs = sig.typeParams.map(p => own.get(p.name, default: TyError))
+    match site {
+      SiteFunc(let id, let key) => self.noteRef!(id, RFunc(key, ownArgs))
+      SiteStatic(let id, let index, let params) => self.noteRef!(id, RStatic(index, sig.name, params.map(p => outer.get(p.name, default: TyError)), ownArgs))
+      SiteBound(let id, let target, let bound) => self.noteRef!(id, RBound(target, bound, sig.name, ownArgs))
+      SiteMethod(let id) => self.noteRef!(id, RMethod(sig.name, ownArgs))
+      SiteSend(let id) => self.noteRef!(id, RSend(sig.name, ownArgs))
+    }
+    let map = outer.merge(own)
+    let params = sig.params.map(p => ParamInfo(p.name, substitute(p.type, map), p.isMut))
+    let plain = substitute(sig.result, map)
+    let result = if sig.isAsync { TyCon(futureKey, [plain]) } else { plain }
+    self.hint!(result, call.want)
+    // Parameters with a default value may be omitted (M82).
+    let! optional: Set<String> = setOf([])
+    for let p in sig.params.enumerate() {
+      if sig.defaults.at(p.index).flat() != None { optional.add!(p.item.name) }
+    }
+    self.arguments!(params, optional, call)
+    self.give!(result, call.want, call.pos)
+  }
+
+  func callValue!(callee: Type, call: Call) -> Type {
+    match prune(callee, self.subst) {
+      TyFunc(let params, let result) => {
+        if params.size() != call.args.size() {
+          self.fail!("E0304", "the function takes arguments: ${params.size()}, given: ${call.args.size()}", call.pos)
+        }
+        for let arg in call.args.enumerate() {
+          if arg.item.name != None {
+            self.fail!("E0304", "a function value has no parameter names; pass the argument positionally", arg.item.value.pos)
+          }
+          let declared = match params.at(arg.index) {
+            Some(let t) => prune(t, self.subst)
+            None => self.fresh!()
+          }
+          let expected = match declared {
+            TyCon(let key, let inner) when key == mutKey => {
+              if !arg.item.isMut {
+                self.fail!("E0345", "this function parameter is declared with !: the argument is written with !", arg.item.value.pos)
+              }
+              inner.get(0)
+            }
+            let other => {
+              if arg.item.isMut {
+                self.fail!("E0345", "this function parameter is not declared with !, so the argument does not have it either", arg.item.value.pos)
+              }
+              other
+            }
+          }
+          let found = self.expr!(arg.item.value, call.locals, expected)
+        }
+        self.give!(result, call.want, call.pos)
+      }
+      TyError => {
+        self.ignoreArgs!(call.args, call.locals)
+        TyError
+      }
+      let other => {
+        self.fail!("E0316", "a value of type ${showType(zonk(other, self.subst))} is not a function", call.pos)
+        self.ignoreArgs!(call.args, call.locals)
+        TyError
+      }
+    }
+  }
+
+  func ignoreArgs!(args: Array<Arg>, locals: Map<String, Type>) -> Unit {
+    for let arg in args {
+      let ignored = self.expr!(arg.value, locals, self.fresh!())
+    }
+  }
+
+  // A host function with a plain signature: arguments in order, without names.
+  func hostCall!(sig: FuncSig, call: Call) -> Type {
+    match {
+      when call.args.size() == sig.params.size() => {
+        for let one in sig.params.enumerate() {
+          let found = self.expr!(call.args.get(one.index).value, call.locals, one.item.type)
+        }
+        self.give!(sig.result, call.want, call.pos)
+      }
+      _ => {
+        self.fail!("E0304", "wrong number of arguments for built-in function ${sig.name}", call.pos)
+        self.ignoreArgs!(call.args, call.locals)
+        TyError
+      }
+    }
+  }
+
+  func builtinCall!(name: String, call: Call) -> Type {
+    match hostSig(name) {
+      Some(let sig) => self.hostCall!(sig, call)
+      None => self.namedBuiltin!(name, call)
+    }
+  }
+
+  func namedBuiltin!(name: String, call: Call) -> Type {
+    let unit = builtin("Unit")
+    match name, call.args.at(0) {
+      "print", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, self.fresh!())
+        self.pending.append!(Obligation(found, TraitBound(toStringKey, []), arg.value.pos))
+        self.give!(unit, call.want, call.pos)
+      }
+      "panic", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, builtin("String"))
+        TyNever
+      }
+      "hostExit", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, builtin("Int"))
+        TyNever
+      }
+      // A future that is filled when the socket is ready for reading or writing.
+      "hostReady", Some(let arg) when call.args.size() == 2 => {
+        let found = self.expr!(arg.value, call.locals, builtin("Int"))
+        let writing = self.expr!(call.args.get(1).value, call.locals, builtin("Bool"))
+        self.give!(TyCon(futureKey, [unit]), call.want, call.pos)
+      }
+      // A future that is filled after the given number of milliseconds (negative: never by itself).
+      "hostSleep", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, builtin("Int"))
+        self.give!(TyCon(futureKey, [unit]), call.want, call.pos)
+      }
+      "hostWake", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, TyCon(futureKey, [unit]))
+        self.give!(unit, call.want, call.pos)
+      }
+      "hostNever", None => self.give!(TyCon(futureKey, [self.fresh!()]), call.want, call.pos)
+      "hostAttach", Some(let arg) when call.args.size() == 2 => {
+        let found = self.expr!(arg.value, call.locals, TyCon(futureKey, [self.fresh!()]))
+        let signal = self.expr!(call.args.get(1).value, call.locals, TyCon(futureKey, [unit]))
+        self.give!(unit, call.want, call.pos)
+      }
+      "hostDetach", Some(let arg) when call.args.size() == 2 => {
+        let found = self.expr!(arg.value, call.locals, TyCon(futureKey, [self.fresh!()]))
+        let signal = self.expr!(call.args.get(1).value, call.locals, TyCon(futureKey, [unit]))
+        self.give!(unit, call.want, call.pos)
+      }
+      "hostFilled", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, TyCon(futureKey, [self.fresh!()]))
+        self.give!(builtin("Bool"), call.want, call.pos)
+      }
+      "hostGone", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, TyCon(futureKey, [self.fresh!()]))
+        self.give!(builtin("Bool"), call.want, call.pos)
+      }
+      // A future that is filled when the background work finishes.
+      "hostDone", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, builtin("Int"))
+        self.give!(TyCon(futureKey, [unit]), call.want, call.pos)
+      }
+      "hostBytes", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, builtin("Int"))
+        self.give!(TyCon("std/prelude:Option", [builtin("Bytes")]), call.want, call.pos)
+      }
+      "hostInputLine", None => self.give!(TyCon("std/prelude:Option", [builtin("Bytes")]), call.want, call.pos)
+      "hostInputSome", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, builtin("Int"))
+        self.give!(TyCon("std/prelude:Option", [builtin("Bytes")]), call.want, call.pos)
+      }
+      "hostError", None => self.give!(builtin("String"), call.want, call.pos)
+      "hostProgram", None | "hostHome", None | "hostCurrentDir", None => self.give!(builtin("String"), call.want, call.pos)
+      "hostArgs", None | "hostEnv", None => self.give!(TyCon(":Array", [builtin("String")]), call.want, call.pos)
+      "sqrt", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, builtin("Float"))
+        self.give!(builtin("Float"), call.want, call.pos)
+      }
+      // Kept values (M613, compiler/kept): a value of any type as data; data over a value of
+      // any type; data as a value of the type wanted. Lowering finds the type's methods.
+      "__kept", Some(let arg) when call.args.size() == 1 => {
+        let found = self.expr!(arg.value, call.locals, self.fresh!())
+        self.give!(TyCon(keptKey, []), call.want, call.pos)
+      }
+      "__keptOver", Some(let arg) when call.args.size() == 2 => {
+        let data = self.expr!(arg.value, call.locals, TyCon(keptKey, []))
+        let onto = self.expr!(call.args.get(1).value, call.locals, call.want)
+        self.give!(onto, call.want, call.pos)
+      }
+      "__keptFrom", Some(let arg) when call.args.size() == 1 => {
+        let data = self.expr!(arg.value, call.locals, TyCon(keptKey, []))
+        self.give!(TyCon(optionKey, [self.fresh!()]), call.want, call.pos)
+      }
+      _, _ => {
+        self.fail!("E0304", "wrong number of arguments for built-in function ${name}", call.pos)
+        self.ignoreArgs!(call.args, call.locals)
+        TyError
+      }
+    }
+  }
+
+  func lowerCall!(sym: LowerSym, call: Call) -> Type {
+    let key = "${sym.module}:${sym.name}"
+    match sym.kind {
+      LBuiltin => {
+        self.noteRef!(call.id, RBuiltin(sym.name))
+        self.builtinCall!(sym.name, call)
+      }
+      LFunc => match self.decls.funcs.find(key) {
+        Some(let sig) => self.callSig!(sig, mapOf([]), call, SiteFunc(call.id, key))
+        None => TyError
+      }
+      LConst => {
+        self.noteRef!(call.id, RConst(key))
+        self.callValue!(self.decls.consts.get(key, default: TyError), call)
+      }
+    }
+  }
+
+  func structCall!(key: String, call: Call) -> Type {
+    self.noteRef!(call.id, RStruct(key))
+    match self.decls.structs.find(key) {
+      None => TyError
+      Some(let info) => {
+        let explicit = self.convertAll!(call.typeArgs)
+        let map = self.instantiate!(info.params.map(name => TypeParamInfo(name, [])), explicit, call.pos)
+        let result = TyCon(key, info.params.map(name => map.get(name, default: TyError)))
+        self.hint!(result, call.want)
+        match info.initParams {
+          Some(let params) => self.arguments!(params.map(p => ParamInfo(p.name, substitute(p.type, map), false)), setOf([]), call)
+          None => {
+            // The constructor takes the fields without a default value, in declaration
+            // order; a field with one may be given by name (M437).
+            self.whole!(info, "makes one", call.pos)
+            let required = info.fields.filter(f => !f.hasDefault).map(f => ParamInfo(f.name, substitute(f.type, map), false))
+            let defaulted = info.fields.filter(f => f.hasDefault).map(f => ParamInfo(f.name, substitute(f.type, map), false))
+            self.arguments!(required.concat(defaulted), setOf(defaulted.map(f => f.name)), call, positional: required.size())
+          }
+        }
+        self.give!(result, call.want, call.pos)
+      }
+    }
+  }
+
+  // Enum type with unknowns and the field types of the variant.
+  func variantTypes!(sym: UpperSym, owner: String, pos: Pos) -> VariantSig {
+    let key = "${sym.module}:${owner}"
+    match self.decls.enums.find(key) {
+      None => VariantSig(TyError, [])
+      Some(let info) => {
+        let map = self.instantiate!(info.params.map(name => TypeParamInfo(name, [])), [], pos)
+        let fields = match info.variants.filter(v => v.name == sym.name).at(0) {
+          Some(let variant) => variant.types.map(t => substitute(t, map))
+          None => []
+        }
+        VariantSig(TyCon(key, info.params.map(name => map.get(name, default: TyError))), fields)
+      }
+    }
+  }
+
+  func variantCall!(sym: UpperSym, owner: String, call: Call) -> Type {
+    self.noteRef!(call.id, RVariant("${sym.module}:${owner}", sym.name))
+    let sig = self.variantTypes!(sym, owner, call.pos)
+    let result = sig.type
+    let fields = sig.fields
+    self.hint!(result, call.want)
+    if fields.size() != call.args.size() {
+      self.fail!("E0304", "variant ${sym.name} has fields: ${fields.size()}, given: ${call.args.size()}", call.pos)
+    }
+    for let arg in call.args.enumerate() {
+      if arg.item.name != None {
+        self.fail!("E0304", "variant fields have no names; pass the argument positionally", arg.item.value.pos)
+      }
+      let expected = match fields.at(arg.index) {
+        Some(let t) => t
+        None => self.fresh!()
+      }
+      let found = self.expr!(arg.item.value, call.locals, expected)
+    }
+    self.give!(result, call.want, call.pos)
+  }
+
+  func upperCall!(sym: UpperSym, call: Call) -> Type {
+    match sym.kind {
+      UStruct => self.structCall!(typeKey(sym), call)
+      UVariant(let owner) => self.variantCall!(sym, owner, call)
+      _ => {
+        self.fail!("E0316", "${sym.name} is not a constructor", call.pos)
+        self.ignoreArgs!(call.args, call.locals)
+        TyError
+      }
+    }
+  }
+
+  func isTypeName(sym: Option<UpperSym>) -> Bool {
+    match sym {
+      Some(let found) => match found.kind {
+        UStruct | UEnum | UBuiltin => true
+        _ => false
+      }
+      None => false
+    }
+  }
+
+  // module.Type in the form module.Type.function(...)
+  func isQualifiedType(inner: Expr, owner: String, locals: Map<String, Type>) -> Bool {
+    match inner.kind {
+      EName(let q) => self.isQualifier(q, locals) && self.isTypeName(self.program.owns.get(self.scope.qualifiers.get(q, default: ""), default: self.scope).uppers.find(owner))
+      _ => false
+    }
+  }
+
+  // Type.function(...): a static function from an impl of this type (decision M7).
+  func staticCall!(sym: UpperSym, name: String, call: Call) -> Type {
+    let impls = self.decls.impls
+    let candidates = self.decls.methods.get(typeKey(sym), default: []).filter(index => impls.get(index).statics.any(m => m.name == name))
+    match candidates.at(0) {
+      None => {
+        self.fail!("E0303", "type ${sym.name} has no static function ${name}", call.pos)
+        self.ignoreArgs!(call.args, call.locals)
+        TyError
+      }
+      Some(let only) when candidates.size() == 1 => self.staticWith!(only, name, call)
+      Some(let first) => self.staticAmong!(candidates, name, call)
+    }
+  }
+
+  func staticWith!(index: Int, name: String, call: Call) -> Type {
+    let info = self.decls.impls.get(index)
+    match info.statics.filter(m => m.name == name).at(0) {
+      Some(let sig) => {
+        let map = self.instantiate!(info.typeParams, [], call.pos)
+        self.callSig!(sig, map, call, SiteStatic(call.id, index, info.typeParams))
+      }
+      None => TyError
+    }
+  }
+
+  // Several impls of the same trait have a function with this name (impl From<A> for X,
+  // impl From<B> for X): the first one with which the call gives no type error wins.
+  // When none matches, the first one reports the errors.
+  func staticAmong!(candidates: Array<Int>, name: String, call: Call) -> Type {
+    let! chosen: Option<Type> = None
+    for let index in candidates {
+      if chosen == None {
+        let saved = self
+        let before = self.diags.size()
+        let found = self.staticWith!(index, name, call)
+        if self.diags.size() == before {
+          chosen = Some(found)
+        } else {
+          self = saved
+        }
+      }
+    }
+    match chosen {
+      Some(let found) => found
+      None => self.staticWith!(candidates.get(0), name, call)
+    }
+  }
+
+  // Methods (or static functions) named name from the bounds of type parameter param.
+  func fromBounds(param: String, name: String, statics: Bool) -> Array<FromBound> {
+    self.bounds.get(param, default: []).filterMap(bound => match self.decls.traits.find(bound.key) {
+      Some(let info) => {
+        let sigs = if statics { info.statics } else { info.sigs }
+        match sigs.filter(m => m.name == name).at(0) {
+          Some(let sig) => Some(FromBound(Method(sig, bind(info.params, bound.args).set("Self", TyParam(param))), bound))
+          None => None
+        }
+      }
+      None => None
+    })
+  }
+
+  // T.function(...): a static function from the trait that bounds type parameter T.
+  func boundStatic!(owner: String, name: String, call: Call) -> Type {
+    let found = self.fromBounds(owner, name, true)
+    if found.size() > 1 { self.fail!("E0360", "static function ${name} is provided by two bounds of type parameter ${owner}; it is unclear which one is meant", call.pos) }
+    match found.at(0) {
+      Some(let one) => self.callSig!(one.method.sig, one.method.map, call, SiteBound(call.id, TyParam(owner), one.bound))
+      None => {
+        self.fail!("E0303", "type parameter ${owner} has no static function ${name}; a trait in a bound provides it", call.pos)
+        self.ignoreArgs!(call.args, call.locals)
+        TyError
+      }
+    }
+  }
+
+  func isQualifier(name: String, locals: Map<String, Type>) -> Bool {
+    !locals.contains(name) && !self.scope.lowers.contains(name) && self.scope.qualifiers.contains(name)
+  }
+
+  // A method called through Actor<T>: a message to the actor, result in Future.
+  func send!(inner: Type, name: String, call: Call) -> Type {
+    match self.findMethod!(inner, name, call.pos) {
+      Some(let found) => {
+        if found.sig.params.any(p => p.isMut) {
+          self.fail!("E0352", "method ${name} has a parameter with !, so it cannot be called through Actor: the actor gets the argument values", call.pos)
+        }
+        let result = self.callSig!(found.sig, found.map, Call(...call, want: self.fresh!()), SiteSend(call.id))
+        // An async method gives a future itself; a plain one gets it from the message. A plain one
+        // that is declared to return Future<T> gives that future, not Future<Future<T>>
+        // (M108); what counts is the declaration, not the type after substituting parameters.
+        let future = if found.sig.isAsync || returnsFuture(found.sig) { result } else { TyCon(futureKey, [result]) }
+        self.give!(future, call.want, call.pos)
+      }
+      None => {
+        self.fail!("E0303", "type ${showType(zonk(inner, self.subst))} has no method ${name}; only methods are available through Actor", call.pos)
+        self.ignoreArgs!(call.args, call.locals)
+        TyError
+      }
+    }
+  }
+
+  // A dot calls a method of a value, -> sends a message to an actor; after a wrong form
+  // checking continues, so that one error does not drag others along.
+  func memberCall!(target: Expr, name: String, arrow: Bool, call: Call) -> Type {
+    let recv = self.expr!(target, call.locals, self.fresh!())
+    match prune(recv, self.subst) {
+      TyCon(let key, let args) when key == actorKey => {
+        if !arrow { self.fail!("E0357", "a message to an actor is written with ->, not with a dot: target->${name}(...)", call.pos) }
+        self.send!(args.get(0), name, call)
+      }
+      TyError => self.methodOrField!(recv, name, call)
+      _ => {
+        if arrow { self.fail!("E0358", "-> sends a message to an actor, but the target has type ${showType(zonk(recv, self.subst))}; a method of a value is called with a dot: target.${name}(...)", call.pos) }
+        self.methodOrField!(recv, name, call)
+      }
+    }
+  }
+
+  func methodOrField!(recv: Type, name: String, call: Call) -> Type {
+    match self.findMethod!(recv, name, call.pos) {
+      Some(let found) => {
+        // An async method with ! on a value returns the new state only after it finishes,
+        // so it must stand directly under await: then it is known when to collect it.
+        if found.sig.isAsync && isBang(name) && call.id != self.awaited {
+          self.fail!("E0355", "async method ${name} is called on a value directly with await: await x.${name}(...); without waiting only through Actor<T>", call.pos)
+        }
+        self.callSig!(found.sig, found.map, call, SiteMethod(call.id))
+      }
+      None => match self.fieldType(recv, name), prune(recv, self.subst) {
+        Some(let field), _ => {
+          self.reach!(recv, name, call.pos)
+          self.noteRef!(call.id, RField)
+          self.noteType!(call.id, field)
+          self.callValue!(field, call)
+        }
+        None, TyVar(_) => {
+          self.fail!("E0314", "the type before .${name} is not known yet; add an annotation", call.pos)
+          self.ignoreArgs!(call.args, call.locals)
+          TyError
+        }
+        None, TyError => {
+          self.ignoreArgs!(call.args, call.locals)
+          TyError
+        }
+        None, let other => {
+          let shown = showType(zonk(other, self.subst))
+          self.fail!("E0303", "type ${shown} has no method ${name}${methodHint(shown, name)}", call.pos)
+          self.ignoreArgs!(call.args, call.locals)
+          TyError
+        }
+      }
+    }
+  }
+
+  func call!(callee: Expr, call: Call) -> Type {
+    match callee.kind {
+      EName(let name) => match call.locals.find(name) {
+        Some(let known) => {
+          self.noteType!(call.id, known)
+          self.callValue!(known, call)
+        }
+        None => match self.scope.lowers.find(name) {
+          Some(let sym) => self.lowerCall!(sym, call)
+          None => TyError
+        }
+      }
+      EUpper(let name) => match self.scope.uppers.find(name) {
+        Some(let sym) => self.upperCall!(sym, call)
+        None => TyError
+      }
+      // The -> form is always a message: the target is neither a module nor a type.
+      EMember(let target, let name, true) => self.memberCall!(target, name, true, call)
+      EMember(let target, let name, false) => match target.kind {
+        EName(let q) when self.isQualifier(q, call.locals) => {
+          let dep = self.program.owns.get(self.scope.qualifiers.get(q, default: ""), default: self.scope)
+          match dep.lowers.find(name), dep.uppers.find(name) {
+            Some(let sym), _ => self.lowerCall!(sym, call)
+            None, Some(let sym) => self.upperCall!(sym, call)
+            None, None => TyError
+          }
+        }
+        EUpper(let owner) when self.typeParams.contains(owner) => self.boundStatic!(owner, name, call)
+        EUpper(let owner) when self.isTypeName(self.scope.uppers.find(owner)) => match self.scope.uppers.find(owner) {
+          Some(let sym) => self.staticCall!(sym, name, call)
+          None => TyError
+        }
+        EMember(let inner, let owner, _) when self.isQualifiedType(inner, owner, call.locals) => match inner.kind {
+          EName(let q) => match self.program.owns.get(self.scope.qualifiers.get(q, default: ""), default: self.scope).uppers.find(owner) {
+            Some(let sym) => self.staticCall!(sym, name, call)
+            None => TyError
+          }
+          _ => TyError
+        }
+        _ => self.memberCall!(target, name, false, call)
+      }
+      _ => self.callValue!(self.expr!(callee, call.locals, self.fresh!()), call)
+    }
+  }
+
+  // --- expressions ---
+
+  // Whether the expected type is Int32 (M345): an integer constant there is one.
+  func wantsInt32(want: Type) -> Bool {
+    match prune(want, self.subst) {
+      TyCon(let key, _) => key == ":Int32"
+      _ => false
+    }
+  }
+
+  func int32Literal!(n: Int, pos: Pos) -> Unit {
+    if n < 0 - 2147483648 || n > 2147483647 {
+      self.fail!("E0415", "the constant ${n} does not fit in Int32 (-2147483648 to 2147483647)", pos)
+    }
+  }
+
+  func requireOneOf!(t: Type, names: Array<String>, op: String, pos: Pos) -> Unit {
+    match prune(t, self.subst) {
+      TyError | TyNever => {}
+      TyVar(_) => self.fail!("E0314", "the type of the operand of operator ${op} is not known; add an annotation", pos)
+      TyCon(let key, _) when names.filter(n => ":${n}" == key).size() > 0 => {}
+      let other => self.fail!("E0310", "operator ${op} does not work on type ${showType(zonk(other, self.subst))}", pos)
+    }
+  }
+
+  // How many Options a type is wrapped in.
+  func optionDepth(t: Type) -> Int {
+    match prune(t, self.subst) {
+      TyCon(let key, let args) when key == optionKey => 1 + self.optionDepth(args.get(0))
+      _ => 0
+    }
+  }
+
+  // An Option whose innermost type is not known yet, as of None or Some(None).
+  func openOption(t: Type) -> Bool {
+    match prune(t, self.subst) {
+      TyCon(let key, let args) when key == optionKey => match prune(args.get(0), self.subst) {
+        TyVar(_) => true
+        let inner => self.openOption(inner)
+      }
+      _ => false
+    }
+  }
+
+  func binary!(op: String, left: Expr, right: Expr, at: Place) -> Type {
+    let bool = builtin("Bool")
+    let int = builtin("Int")
+    match op {
+      // The value from an Option, or the right-hand side when it is None (M113). When the
+      // right-hand side is an Option too, the result is one: the first with a value (M160).
+      "??" => {
+        let item = self.fresh!()
+        let l = self.expr!(left, at.locals, TyCon(optionKey, [item]))
+        // Where the expected type shapes the right-hand side (a closure, a trait value,
+        // Unit) or the value's type is not known yet, the right-hand side is the value.
+        // An integer constant after an Option<Int32> is an Int32 (M349).
+        let shaped = match prune(item, self.subst) {
+          TyCon(let key, _) => key == ":Unit" || self.objectOf(item) != None || (key == ":Int32" && isIntConstant(right))
+          _ => true
+        }
+        let found = if shaped {
+          self.expr!(right, at.locals, item)
+        } else {
+          self.expr!(right, at.locals, self.fresh!())
+        }
+        // An Option that can be of the left side's type is one (M161): a bare None, or
+        // one more deeply wrapped than the value.
+        let result = if !shaped && (self.openOption(found) || self.optionDepth(found) > self.optionDepth(item)) {
+          TyCon(optionKey, [item])
+        } else {
+          item
+        }
+        if !shaped { self.expect!(found, result, right.pos) }
+        self.give!(result, at.want, at.pos)
+      }
+      // The right side of && sees the names of tests on the left (M149).
+      "&&" => {
+        self.allow!(left)
+        let l = self.expr!(left, at.locals, bool)
+        let inner = self.conditionLocals(left, at.locals)
+        // await there would be computed before the test; it goes first or into a let.
+        let r = if hasTest(left) {
+          self.calm!(right, inner, "on the right of && after a test a == Pattern")
+        } else {
+          self.expr!(right, inner, bool)
+        }
+        self.give!(bool, at.want, at.pos)
+      }
+      "||" => {
+        let l = self.expr!(left, at.locals, bool)
+        let r = self.expr!(right, at.locals, bool)
+        self.give!(bool, at.want, at.pos)
+      }
+      "==" | "!=" => {
+        let l = self.expr!(left, at.locals, self.fresh!())
+        let r = self.expr!(right, at.locals, l)
+        if !hasEquality(l, self.decls, self.subst, setOf([]), self.eqParams()) {
+          self.fail!("E0310", "operator ${op} does not work on type ${showType(zonk(l, self.subst))}${self.eqHint(l)}", at.pos)
+        }
+        self.give!(bool, at.want, at.pos)
+      }
+      "<" | "<=" | ">" | ">=" => {
+        let l = self.expr!(left, at.locals, self.fresh!())
+        let r = self.expr!(right, at.locals, l)
+        self.requireOneOf!(l, ["Int", "Int32", "Float", "Byte", "Char", "String"], op, at.pos)
+        self.give!(bool, at.want, at.pos)
+      }
+      "+" | "-" | "*" | "/" | "%" => {
+        let l = self.expr!(left, at.locals, at.want)
+        let r = self.expr!(right, at.locals, l)
+        self.requireOneOf!(l, ["Int", "Int32", "Float"], op, at.pos)
+        l
+      }
+      // Bits: both sides Int, or both Int32 when one of them or the expected type is (M345).
+      _ => {
+        let side = if self.wantsInt32(at.want) { at.want } else { self.fresh!() }
+        let l = self.expr!(left, at.locals, side)
+        let r = self.expr!(right, at.locals, l)
+        match prune(l, self.subst) {
+          TyVar(_) => {
+            self.expect!(int, l, at.pos)
+            self.give!(int, at.want, at.pos)
+          }
+          _ => {
+            self.requireOneOf!(l, ["Int", "Int32"], op, at.pos)
+            self.give!(l, at.want, at.pos)
+          }
+        }
+      }
+    }
+  }
+
+  func lambda!(made: Lambda, at: Place) -> Type {
+    let params = made.params
+    let body = made.body
+    // The type of a parameter with ! is Mut<T>; in the body the name has type T.
+    let! types: Array<Type> = []
+    let! plain: Array<Type> = []
+    for let name in params {
+      let t = self.fresh!()
+      plain.append!(t)
+      types.append!(if made.changed.any(c => c == name) { TyCon(mutKey, [t]) } else { t })
+    }
+    let paramTypes = plain
+    let result = self.fresh!()
+    let found = TyFunc(types, if made.isAsync { TyCon(futureKey, [result]) } else { result })
+    if made.isAsync && made.changed.size() > 0 {
+      self.fail!("E0356", "an async closure cannot have a parameter with !: it finishes later, so there is nowhere to return the new value", at.pos)
+    }
+    self.expect!(found, at.want, at.pos)
+    let! inner = at.locals
+    for let pair in Array.zip(params, paramTypes) {
+      let local = match prune(pair.right, self.subst) {
+        TyCon(let key, let args) when key == mutKey => {
+          self.fail!("E0345", "the function type has a parameter with ! here, so the closure parameter is written with ! too: ${pair.left}!", at.pos)
+          args.get(0)
+        }
+        _ => pair.right
+      }
+      inner = match pair.left { "_" => inner, _ => inner.set(pair.left, local) }
+    }
+    // ? and the result in a closure refer to the closure (C20).
+    let outer = self.resultType
+    let outerAsync = self.inAsync
+    let outerBan = self.returnBan
+    let outerTest = self.inTest
+    self.resultType = result
+    self.inAsync = made.isAsync
+    self.inTest = false
+    self.returnBan = "in a closure: it would leave only the closure, whose result is its last expression"
+    let value = self.tail!(body, inner, result)
+    self.resultType = outer
+    self.inAsync = outerAsync
+    self.inTest = outerTest
+    self.returnBan = outerBan
+    found
+  }
+
+  // An expression of type Bool in a place where the function cannot be suspended.
+  // A condition of if, while or a guard; the result is the scope with the names its
+  // tests give (M149).
+  func condition!(e: Expr, locals: Map<String, Type>) -> Map<String, Type> {
+    self.allow!(e)
+    let c = self.expr!(e, locals, builtin("Bool"))
+    self.conditionLocals(e, locals)
+  }
+
+  // Tests on the chain a && b && c may give names.
+  func allow!(e: Expr) -> Unit {
+    match e.kind {
+      EBinary("&&", let left, let right) => {
+        self.allow!(left)
+        self.allow!(right)
+      }
+      ETest(_, _) => self.allowed.add!(e.id)
+      _ => {}
+    }
+  }
+
+  // The scope after condition e holds: with the names of its tests.
+  func conditionLocals(e: Expr, locals: Map<String, Type>) -> Map<String, Type> {
+    match e.kind {
+      EBinary("&&", let left, let right) => self.conditionLocals(right, self.conditionLocals(left, locals))
+      ETest(_, _) => locals.merge(self.tested.get(e.id, default: mapOf([])))
+      _ => locals
+    }
+  }
+
+  func calm!(e: Expr, locals: Map<String, Type>, place: String) -> Type {
+    let outer = self.awaitBan
+    self.awaitBan = place
+    let found = self.expr!(e, locals, builtin("Bool"))
+    self.awaitBan = outer
+    found
+  }
+
+  func tryExpr!(id: Int, inner: Expr, at: Place) -> Type {
+    let want = at.want
+    let pos = at.pos
+    let ok = self.fresh!()
+    let error = self.fresh!()
+    let found = self.expr!(inner, at.locals, self.fresh!())
+    // In a test (M458): Err or None ends the test as failed, whatever the error.
+    if self.inTest {
+      match prune(found, self.subst) {
+        TyCon(let key, let args) when key == resultKey || key == optionKey => {
+          self.noteRef!(id, RBuiltin("test ?"))
+          return self.give!(args.get(0), want, pos)
+        }
+        _ => {}
+      }
+    }
+    let onOption = match prune(found, self.subst) {
+      TyCon(let key, let args) when key == optionKey => args.at(0)
+      _ => None
+    }
+    match onOption {
+      Some(let item) => self.tryOption!(item, want, pos)
+      None => self.tryResult!(id, found, Tried(ok, error), Place(at.locals, want, pos))
+    }
+  }
+
+  // ? on Option: None ends the function with result None, so the function must return Option.
+  func tryOption!(item: Type, want: Type, pos: Pos) -> Type {
+    match prune(self.resultType, self.subst) {
+      TyCon(let key, _) when key == optionKey => self.give!(item, want, pos)
+      TyVar(_) => {
+        self.expect!(self.resultType, TyCon(optionKey, [self.fresh!()]), pos)
+        self.give!(item, want, pos)
+      }
+      TyCon(let key, _) when key == resultKey => {
+        self.fail!("E0313", "operator ? on Option in a function that returns Result: None carries no error, supply one with okOr, e.g. value.okOr(error)?", pos)
+        item
+      }
+      _ => {
+        self.fail!("E0313", "operator ? on Option is allowed only in a function that returns Option", pos)
+        item
+      }
+    }
+  }
+
+  // The error of the expression under ? relative to the function error: the same type or, when the types differ
+  // and the function error is an enum with exactly one variant whose only field
+  // is the expression error: wrapping in that variant (M78). The code generator gets the variant
+  // as a note at the expression with ?.
+  func tryError!(id: Int, error: Type, wanted: Type, pos: Pos) -> Unit {
+    let saved = self.subst
+    if !self.unify!(error, wanted) {
+      self.subst = saved
+      let from = prune(error, self.subst)
+      let to = prune(wanted, self.subst)
+      let known = match from, to {
+        TyVar(_), _ | _, TyVar(_) | TyError, _ | _, TyError => false
+        _, _ => true
+      }
+      let wraps = if known { self.wrappers!(from, to) } else { [] }
+      match to, wraps.size() {
+        TyCon(let key, _), 1 => {
+          // Unification once more, this time for good.
+          let fits = self.unify!(wraps.get(0).field, from)
+          self.noteRef!(id, RVariant(key, wraps.get(0).name))
+        }
+        _, 0 => self.expect!(error, wanted, pos)
+        _, _ => self.fail!("E0302", "an error of type ${showType(zonk(from, self.subst))} fits several variants of ${showType(zonk(to, self.subst))} (${wraps.map<String>(w => w.name).join(", ")}): choose explicitly with mapErr", pos)
+      }
+    }
+  }
+
+  // Variants of enum to whose only field is of type from.
+  func wrappers!(from: Type, to: Type) -> Array<Wrapper> {
+    let! out: Array<Wrapper> = []
+    match to {
+      TyCon(let key, let args) => match self.decls.enums.find(key) {
+        Some(let info) => {
+          let map = bind(info.params, args)
+          for let variant in info.variants {
+            if variant.types.size() == 1 {
+              let field = substitute(variant.types.get(0), map)
+              let saved = self.subst
+              if self.unify!(field, from) { out.append!(Wrapper(variant.name, field)) }
+              self.subst = saved
+            }
+          }
+        }
+        None => {}
+      }
+      _ => {}
+    }
+    out
+  }
+
+  func tryResult!(id: Int, found: Type, parts: Tried, at: Place) -> Type {
+    let ok = parts.ok
+    let error = parts.error
+    let want = at.want
+    let pos = at.pos
+    match {
+      when !self.unify!(found, TyCon(resultKey, [ok, error])) => {
+        self.fail!("E0313", "operator ? requires a value of type Result or Option, found ${showType(zonk(found, self.subst))}", pos)
+        TyError
+      }
+      _ => {
+        match prune(self.resultType, self.subst) {
+          TyCon(let key, let args) when key == resultKey => {
+            self.tryError!(id, error, args.get(1), pos)
+            self.give!(ok, want, pos)
+          }
+          TyVar(_) => {
+            self.expect!(self.resultType, TyCon(resultKey, [self.fresh!(), error]), pos)
+            self.give!(ok, want, pos)
+          }
+          _ => {
+            self.fail!("E0313", "operator ? on Result is allowed only in a function that returns Result", pos)
+            ok
+          }
+        }
+      }
+    }
+  }
+
+  // A choice between two ways (M198, M199, M437): an if ... else, also one that gives a
+  // value and has branches of several statements; a match { when c => ..., _ => { ... } }
+  // with one condition only where a value has several statements (the special case
+  // first), never as a statement (E0364). E0363 (an if ... else value of several
+  // statements) is gone since M437: adding a statement to a branch changed its form.
+  func twoWays!(e: Expr, body: Block, otherwise: Option<Expr>, want: Type) -> Unit {
+    let used = prune(want, self.subst) != builtin("Unit")
+    let long = match otherwise {
+      Some(let other) => match other.kind {
+        EBlock(let block) => Some(body.stmts.size() > 1 || block.stmts.size() > 1)
+        EIf(_, _, _) => {
+          self.links.add!(other.id)
+          None
+        }
+        _ => None
+      }
+      None => None
+    }
+    let made = self.chains.contains(e.id)
+    match long {
+      Some(_) when !used && made && !self.links.contains(e.id) => self.fail!("E0364", "this match with one condition is a statement: write if condition { ... } else { ... }", e.pos)
+      _ => {}
+    }
+  }
+
+  func matchExpr!(scrutinees: Array<Expr>, arms: Array<Arm>, at: Place) -> Type {
+    let! found: Array<Type> = []
+    for let scrutinee in scrutinees {
+      let subject = self.expr!(scrutinee, at.locals, self.fresh!())
+      found.append!(subject)
+    }
+    let subjects = found
+    // A choice by one condition is an if ... else (M196).
+    if subjects.size() == 1 && prune(subjects.get(0), self.subst) == builtin("Bool") {
+      self.fail!("E0362", "match on a Bool alone: write if ... else", at.pos)
+    }
+    let! rows: List<Array<Pattern>> = Empty
+    for let arm in arms {
+      let inner = self.patterns!(arm.alternatives.get(0), subjects, at.locals, arm.pos)
+      // The other alternatives bind the same names with the same types.
+      for let other in arm.alternatives.slice(1, arm.alternatives.size()) {
+        let next = self.patterns!(other, subjects, at.locals, arm.pos)
+        for let type in next.entries() {
+          match inner.find(type.key) {
+            Some(let wanted) => self.expect!(type.value, wanted, arm.pos)
+            None => {}
+          }
+        }
+      }
+      let tested = match arm.guard {
+        Some(let guard) => {
+          self.allow!(guard)
+          let g = self.calm!(guard, inner, "in a match arm guard")
+          self.conditionLocals(guard, inner)
+        }
+        None => {
+          for let row in arm.alternatives {
+            rows.append!(row)
+          }
+          inner
+        }
+      }
+      let value = self.tail!(arm.body, tested, at.want)
+    }
+    if !self.exhaustive(Array.fromList(rows), subjects) {
+      self.fail!("E0306", "match is not exhaustive: there are values that no arm matches", at.pos)
+    }
+    at.want
+  }
+
+  // Whether the pattern rows cover all values of the given types.
+  func exhaustive(rows: Array<Array<Pattern>>, types: Array<Type>) -> Bool {
+    match types.size() {
+      0 => rows.size() > 0
+      _ => {
+        let rest = types.slice(1, types.size())
+        let allOpen = rows.filter(row => !isOpen(row.get(0))).size() == 0
+        if allOpen {
+          // No row distinguishes constructors: there is nothing to split
+          // (without this a recursive type would unfold forever).
+          self.exhaustive(defaultRows(rows), rest)
+        } else {
+          self.exhaustiveSplit(rows, types)
+        }
+      }
+    }
+  }
+
+  // Splits the first column into the constructors of its type.
+  func exhaustiveSplit(rows: Array<Array<Pattern>>, types: Array<Type>) -> Bool {
+    {
+      let rest = types.slice(1, types.size())
+      match prune(types.get(0), self.subst) {
+        TyCon(let key, let args) => match self.decls.enums.find(key) {
+          Some(let info) => {
+            let map = bind(info.params, args)
+            let! ok = true
+            for let variant in info.variants {
+              let fields = variant.types.map(t => substitute(t, map))
+              if !self.exhaustive(specialize(rows, CVariant(variant.name), fields.size()), fields.concat(rest)) {
+                ok = false
+              }
+            }
+            ok
+          }
+          None => match key {
+            ":Bool" => self.exhaustive(specialize(rows, CBool(true), 0), rest) && self.exhaustive(specialize(rows, CBool(false), 0), rest)
+            // Arrays longer than every pattern behave alike: checking one more length suffices.
+            ":Array" => {
+              let longest = rows.map(row => arrayLength(row.get(0))).max() ?? 0
+              let! ok = true
+              for let size in 0..longest + 2 {
+                if !self.exhaustive(specialize(rows, CArray(size), size), Array.filled(size, args.get(0)).concat(rest)) {
+                  ok = false
+                }
+              }
+              ok
+            }
+            _ => match self.decls.structs.find(key) {
+              // A struct has one constructor: its fields (M150).
+              Some(let info) => {
+                let map = bind(info.params, args)
+                let fields = info.fields.map(f => substitute(f.type, map))
+                self.exhaustive(specialize(rows, CVariant(info.name), fields.size()), fields.concat(rest))
+              }
+              None => self.exhaustive(defaultRows(rows), rest)
+            }
+          }
+        }
+        _ => self.exhaustive(defaultRows(rows), rest)
+      }
+    }
+  }
+
+  func exprs!(items: Array<Expr>, locals: Map<String, Type>, want: Type) -> Unit {
+    for let item in items {
+      let found = self.expr!(item, locals, want)
+    }
+  }
+
+  // A name without a call.
+  func name!(text: String, locals: Map<String, Type>, pos: Pos, id: Int) -> Type {
+    match locals.find(text) {
+      Some(let known) => known
+      None => match self.scope.lowers.find(text) {
+        Some(let sym) => self.lowerValue!(sym, pos, id)
+        None => TyError
+      }
+    }
+  }
+
+  func lowerValue!(sym: LowerSym, pos: Pos, id: Int) -> Type {
+    let key = "${sym.module}:${sym.name}"
+    match sym.kind {
+      LConst => {
+        self.noteRef!(id, RConst(key))
+        self.decls.consts.get(key, default: TyError)
+      }
+      LFunc => match self.decls.funcs.find(key) {
+        Some(let sig) => {
+          let map = self.instantiate!(sig.typeParams, [], pos)
+          self.noteRef!(id, RFunc(key, sig.typeParams.map(p => map.get(p.name, default: TyError))))
+          // async func as a value has type async (A) -> B, i.e. (A) -> Future<B>.
+          let plain = substitute(sig.result, map)
+          TyFunc(sig.params.map(p => if p.isMut { TyCon(mutKey, [substitute(p.type, map)]) } else { substitute(p.type, map) }), if sig.isAsync { TyCon(futureKey, [plain]) } else { plain })
+        }
+        None => TyError
+      }
+      LBuiltin => {
+        self.fail!("E0316", "built-in function ${sym.name} must be called", pos)
+        TyError
+      }
+    }
+  }
+
+  // A variant used as a value: without fields it is an enum value, with fields a function
+  // (fields) -> enum, i.e. the same as x => Variant(x) (M77). When at this point
+  // a function certainly does not fit (want is a plain type), the error mentions parentheses.
+  func upperValue!(sym: UpperSym, want: Type, pos: Pos, id: Int) -> Type {
+    match sym.kind {
+      UVariant(let owner) => {
+        let sig = self.variantTypes!(sym, owner, pos)
+        let result = sig.type
+        let fields = sig.fields
+        self.noteRef!(id, RVariant("${sym.module}:${owner}", sym.name))
+        let plain = match prune(want, self.subst) {
+          TyCon(_, _) => true
+          _ => false
+        }
+        match {
+          when fields.size() == 0 => result
+          when plain => {
+            self.fail!("E0316", "variant ${sym.name} has fields; give them in parentheses", pos)
+            TyError
+          }
+          _ => TyFunc(fields, result)
+        }
+      }
+      _ => {
+        self.fail!("E0316", "${sym.name} is a type, not a value", pos)
+        TyError
+      }
+    }
+  }
+
+  func member!(e: Expr, target: Expr, text: String, locals: Map<String, Type>) -> Type {
+    match target.kind {
+      EName(let q) when self.isQualifier(q, locals) => {
+        let dep = self.program.owns.get(self.scope.qualifiers.get(q, default: ""), default: self.scope)
+        match dep.lowers.find(text), dep.uppers.find(text) {
+          Some(let sym), _ => self.lowerValue!(sym, e.pos, e.id)
+          None, Some(let sym) => self.upperValue!(sym, TyError, e.pos, e.id)
+          None, None => TyError
+        }
+      }
+      _ => {
+        let recv = self.expr!(target, locals, self.fresh!())
+        match self.fieldType(recv, text), prune(recv, self.subst) {
+          Some(let field), _ => {
+            self.reach!(recv, text, e.pos)
+            field
+          }
+          None, TyError => TyError
+          None, TyVar(_) => {
+            self.fail!("E0314", "the type before .${text} is not known yet; add an annotation", e.pos)
+            TyError
+          }
+          None, let other => {
+            self.fail!("E0303", "type ${showType(zonk(other, self.subst))} has no field ${text}", e.pos)
+            TyError
+          }
+        }
+      }
+    }
+  }
+
+  func expr!(e: Expr, locals: Map<String, Type>, want: Type) -> Type {
+    // if, match and a block pass the expected type to their branches; the conversion happens there.
+    let through = match e.kind {
+      EMatch(_, _) | EIf(_, _, _) | EBlock(_) => true
+      _ => false
+    }
+    let plain = match e.kind {
+      EAsync(_) => false
+      _ => !through
+    }
+    match self.objectOf(want), self.asyncResult(want), plain {
+      Some(let bound), _, true => self.intoObject!(e, locals, want, bound)
+      _, Some(let result), true => self.intoAsync!(e, locals, want, result)
+      _, _, _ => self.exact!(e, locals, want)
+    }
+  }
+
+  // Result of an async function when the expected type is async (A) -> B, i.e. (A) -> Future<B>.
+  func asyncResult(want: Type) -> Option<Type> {
+    match prune(want, self.subst) {
+      TyFunc(_, let result) => match prune(result, self.subst) {
+        TyCon(let key, let args) when key == futureKey => args.at(0)
+        _ => None
+      }
+      _ => None
+    }
+  }
+
+  // A plain function where an async one is expected (M114): the call gives a ready
+  // future with its result. A function that itself returns a future fits directly.
+  // A closure gets its parameter types from the expected type, and its own result.
+  func intoAsync!(e: Expr, locals: Map<String, Type>, want: Type, result: Type) -> Type {
+    let guess = match e.kind, prune(want, self.subst) {
+      ELambda(_, _, _), TyFunc(let params, _) => TyFunc(params, self.fresh!())
+      _, _ => self.fresh!()
+    }
+    let found = self.exprKind!(e, locals, guess)
+    let lifted = match prune(found, self.subst) {
+      TyFunc(let params, let own) => match prune(own, self.subst) {
+        TyCon(let key, _) when key == futureKey => None
+        TyVar(_) | TyError => None
+        _ => Some(TyFunc(params, TyCon(futureKey, [own])))
+      }
+      _ => None
+    }
+    match lifted {
+      Some(let asAsync) => {
+        self.expect!(asAsync, want, e.pos)
+        self.noted.append!(Noted(e.id, want, want))
+        self.notedLifts.append!(Noted(e.id, found, found))
+        want
+      }
+      None => {
+        self.expect!(found, want, e.pos)
+        self.noted.append!(Noted(e.id, want, found))
+        found
+      }
+    }
+  }
+
+  // An expression without conversion to a trait object.
+  func exact!(e: Expr, locals: Map<String, Type>, want: Type) -> Type {
+    let found = self.exprKind!(e, locals, want)
+    self.noted.append!(Noted(e.id, want, found))
+    found
+  }
+
+  // The trait, when the expected type is a trait object (M68).
+  func objectOf(want: Type) -> Option<TraitBound> {
+    match prune(want, self.subst) {
+      TyCon(let key, let args) when self.decls.traits.contains(key) => Some(TraitBound(key, args))
+      _ => None
+    }
+  }
+
+  // An expression where a trait object is expected: a value of a type that implements
+  // the trait becomes an object. The code generator gets its own type in casts.
+  func intoObject!(e: Expr, locals: Map<String, Type>, want: Type, bound: TraitBound) -> Type {
+    let found = self.exprKind!(e, locals, self.fresh!())
+    self.noted.append!(Noted(e.id, want, want))
+    match prune(found, self.subst) {
+      TyVar(_) | TyError | TyNever => self.expect!(found, want, e.pos)
+      TyCon(let key, _) when key == bound.key => self.expect!(found, want, e.pos)
+      let other => self.objectFrom!(other, bound, e)
+    }
+    want
+  }
+
+  func objectFrom!(found: Type, bound: TraitBound, e: Expr) -> Unit {
+    let name = match self.decls.traits.find(bound.key) {
+      Some(let info) => info.name
+      None => "the trait"
+    }
+    let safe = match self.decls.traits.find(bound.key) {
+      Some(let info) => objectSafe(info)
+      None => false
+    }
+    let plain = match found {
+      TyCon(let key, _) => key.chars().at(0) == Some(':')
+      _ => false
+    }
+    match {
+      when bound.key == eqKey => self.fail!("E0211", "Eq cannot be a type: it serves only as a bound <T: Eq>", e.pos)
+      when !safe => self.fail!("E0211", "trait ${name} cannot be a type: it has a static function or a method that uses Self, has its own type parameters, or is async with !", e.pos)
+      when !self.implements!(found, bound) => self.fail!("E0311", "type ${showType(zonk(found, self.subst))} does not implement ${name}", e.pos)
+      when plain && bound.key == toStringKey => self.fail!("E0211", "a value of built-in type ${showType(found)} cannot be a trait object of ${name}", e.pos)
+      _ => self.notedCasts.append!(Noted(e.id, found, found))
+    }
+  }
+
+  func exprKind!(e: Expr, locals: Map<String, Type>, want: Type) -> Type {
+    match e.kind {
+      // An Int32 where one is expected (M345): a constant out of its range is an error here.
+      EInt(let n) when self.wantsInt32(want) => {
+        self.int32Literal!(n, e.pos)
+        self.give!(builtin("Int32"), want, e.pos)
+      }
+      EInt(_) => self.give!(builtin("Int"), want, e.pos)
+      EFloat(_) => self.give!(builtin("Float"), want, e.pos)
+      EChar(_) => self.give!(builtin("Char"), want, e.pos)
+      EBool(_) => self.give!(builtin("Bool"), want, e.pos)
+      EUnit => self.give!(builtin("Unit"), want, e.pos)
+      EStr(let pieces) => {
+        for let piece in pieces {
+          match piece {
+            PieceText(_) => {}
+            PieceExpr(let inner) => {
+              let found = self.expr!(inner, locals, self.fresh!())
+              self.pending.append!(Obligation(found, TraitBound(toStringKey, []), e.pos))
+            }
+          }
+        }
+        self.give!(builtin("String"), want, e.pos)
+      }
+      EName(let text) => self.give!(self.name!(text, locals, e.pos, e.id), want, e.pos)
+      EUpper(let text) => match self.scope.uppers.find(text) {
+        Some(let sym) => self.give!(self.upperValue!(sym, want, e.pos, e.id), want, e.pos)
+        None => {
+          if self.typeParams.contains(text) {
+            self.fail!("E0316", "${text} is a type parameter, not a value; through a type parameter you call a static function from its bound: ${text}.function(...)", e.pos)
+          }
+          TyError
+        }
+      }
+      ESelf => match self.selfType {
+        Some(let t) => self.give!(t, want, e.pos)
+        None => TyError
+      }
+      EArray(let items) => {
+        let item = self.freshAt!(e.pos)
+        let found = TyCon(":Array", [item])
+        self.hint!(found, want)
+        self.exprs!(items, locals, item)
+        self.give!(found, want, e.pos)
+      }
+      EMap(let entries) => {
+        let key = self.freshAt!(e.pos)
+        let value = self.freshAt!(e.pos)
+        let found = TyCon(mapKey, [key, value])
+        self.hint!(found, want)
+        self.pending.append!(Obligation(key, TraitBound(ordKey, []), e.pos))
+        for let entry in entries {
+          let k = self.expr!(entry.key, locals, key)
+          let v = self.expr!(entry.value, locals, value)
+        }
+        self.give!(found, want, e.pos)
+      }
+      EBlock(let body) => self.block!(body, locals, want)
+      EMatch(let scrutinees, let arms) => self.matchExpr!(scrutinees, arms, Place(locals, want, e.pos))
+      EIf(let condition, let body, let otherwise) => {
+        self.twoWays!(e, body, otherwise, want)
+        let inner = self.condition!(condition, locals)
+        match otherwise {
+          Some(let other) => {
+            let first = self.block!(body, inner, want)
+            let second = self.expr!(other, locals, want)
+            // A branch that does not come back (return, panic) gives the whole the other one's type.
+            match prune(second, self.subst) {
+              TyNever => first
+              _ => second
+            }
+          }
+          None => {
+            // Without else: the branch has type Unit and the whole has type Unit (M2, rule 2).
+            let first = self.block!(body, inner, builtin("Unit"))
+            self.give!(builtin("Unit"), want, e.pos)
+          }
+        }
+      }
+      ELambda(let params, let changed, let body) => self.lambda!(Lambda(params, changed, body, false), Place(locals, want, e.pos))
+      EAsync(let inner) => match inner.kind {
+        ELambda(let params, let changed, let body) => self.lambda!(Lambda(params, changed, body, true), Place(locals, want, e.pos))
+        _ => TyError
+      }
+      EBinary(let op, let left, let right) => self.binary!(op, left, right, Place(locals, want, e.pos))
+      ETest(let subject, let p) => {
+        let t = self.expr!(subject, locals, self.fresh!())
+        let given = self.pattern!(p, t, mapOf([]), e.pos)
+        self.tested.set!(e.id, given)
+        if !self.allowed.contains(e.id) && patternBound(p).any(name => !name.startsWith("@")) {
+          self.fail!("E0214", "a name from let is given only in a condition: if, while, a guard or the left side of &&", e.pos)
+        }
+        self.give!(builtin("Bool"), want, e.pos)
+      }
+      EUnary(let op, let operand) => match op {
+        "!" => self.expr!(operand, locals, self.give!(builtin("Bool"), want, e.pos))
+        // -2147483648: the constant's own range is the negated one.
+        "-" when operand.kind == EInt(_) && self.wantsInt32(want) => {
+          match operand.kind {
+            EInt(let n) => self.int32Literal!(0 - n, e.pos)
+            _ => {}
+          }
+          self.types.set!(operand.id, builtin("Int32"))
+          self.give!(builtin("Int32"), want, e.pos)
+        }
+        _ => {
+          let found = self.expr!(operand, locals, want)
+          self.requireOneOf!(found, ["Int", "Int32", "Float"], op, e.pos)
+          found
+        }
+      }
+      ECall(let callee, let typeArgs, let args) => self.call!(callee, Call(callee.id, typeArgs, args, locals, want, e.pos))
+      EMember(let target, let text, _) => self.give!(self.member!(e, target, text, locals), want, e.pos)
+      ETry(let inner) => self.tryExpr!(e.id, inner, Place(locals, want, e.pos))
+      // return value (M440): the value is the function's result; the expression itself does not come back.
+      EReturn(let inner) => {
+        let banned = self.returnBan != ""
+        if banned { self.fail!("E0367", "return cannot stand ${self.returnBan}", e.pos) }
+        let value = self.expr!(inner, locals, if banned { self.fresh!() } else { self.resultType })
+        self.give!(TyNever, want, e.pos)
+      }
+      ESpawn(let inner, let pool) => {
+        let state = self.expr!(inner, locals, self.fresh!())
+        // The pool's threads (M448): a Pool of std/task.
+        if pool == Some(let given) { let placed = self.expr!(given, locals, TyCon(poolKey, [])) }
+        self.give!(TyCon(actorKey, [state]), want, e.pos)
+      }
+      EAwait(let inner) => {
+        match {
+          when !self.inAsync => self.fail!("E0351", "await may be written only in an async func and in an async closure", e.pos)
+          when self.awaitBan != "" => self.fail!("E0354", "await cannot stand ${self.awaitBan}: store the result earlier in a let", e.pos)
+          _ => {}
+        }
+        let result = self.fresh!()
+        self.awaited = match inner.kind {
+          ECall(let callee, _, _) => callee.id
+          _ => -1
+        }
+        let found = self.expr!(inner, locals, TyCon(futureKey, [result]))
+        self.give!(result, want, e.pos)
+      }
+      ECopy(let callee, let typeArgs, let target, let inits) => self.copy!(self.copyShape!(callee, typeArgs, e.pos), target, inits, Place(locals, want, e.pos))
+    }
+  }
+
+  // Type(...value, field: new): a copy of a struct value with changed fields.
+  func copyShape!(callee: Expr, typeArgs: Array<TypeExpr>, pos: Pos) -> CopyShape {
+    let sym = match callee.kind {
+      EUpper(let name) => self.scope.uppers.find(name)
+      EMember(let module, let name, _) => match module.kind {
+        EName(let q) => self.program.owns.get(self.scope.qualifiers.get(q, default: ""), default: self.scope).uppers.find(name)
+        _ => None
+      }
+      _ => None
+    }
+    let info = match sym {
+      Some(let found) => self.decls.structs.find(typeKey(found))
+      None => None
+    }
+    match info {
+      Some(let found) => {
+        let explicit = self.convertAll!(typeArgs)
+        let map = self.instantiate!(found.params.map(name => TypeParamInfo(name, [])), explicit, pos)
+        CopyShape(TyCon(found.key, found.params.map(name => map.get(name, default: TyError))), true)
+      }
+      None => {
+        self.fail!("E0316", "...value may stand only in a struct constructor", pos)
+        CopyShape(TyError, false)
+      }
+    }
+  }
+
+  func copy!(shape: CopyShape, target: Expr, inits: Array<FieldInit>, at: Place) -> Type {
+    let result = shape.result
+    let locals = at.locals
+    let pos = at.pos
+    self.hint!(result, at.want)
+    let base = self.expr!(target, locals, result)
+    for let item in inits {
+      match self.fieldType(result, item.name) {
+        Some(let field) => {
+          self.reach!(result, item.name, pos)
+          let value = self.expr!(item.value, locals, field)
+        }
+        None => {
+          if shape.known {
+            self.fail!("E0303", "type ${showType(zonk(result, self.subst))} has no field ${item.name}", pos)
+          }
+          let value = self.expr!(item.value, locals, self.fresh!())
+        }
+      }
+    }
+    self.give!(result, at.want, pos)
+  }
+
+  // --- patterns ---
+
+  func patterns!(items: Array<Pattern>, types: Array<Type>, locals: Map<String, Type>, pos: Pos) -> Map<String, Type> {
+    let! out = locals
+    for let item in items.enumerate() {
+      let expected = match types.at(item.index) {
+        Some(let t) => t
+        None => TyError
+      }
+      let next = self.pattern!(item.item, expected, out, pos)
+      out = next
+    }
+    out
+  }
+
+  // Checks a pattern against a type and returns the scope with its names.
+  func pattern!(p: Pattern, t: Type, locals: Map<String, Type>, pos: Pos) -> Map<String, Type> {
+    match p {
+      PWild => locals
+      PBind(let text) => locals.set(text, t)
+      PInt(let n) when self.wantsInt32(t) => {
+        self.int32Literal!(n, pos)
+        locals
+      }
+      PInt(_) => {
+        self.expect!(builtin("Int"), t, pos)
+        locals
+      }
+      PChar(_) => {
+        self.expect!(builtin("Char"), t, pos)
+        locals
+      }
+      PStr(_) => {
+        self.expect!(builtin("String"), t, pos)
+        locals
+      }
+      PBool(_) => {
+        self.expect!(builtin("Bool"), t, pos)
+        locals
+      }
+      PVariant(let qualifier, let text, let items, let at) => {
+        let found = match qualifier {
+          None => self.scope.uppers.find(text)
+          Some(let q) => self.program.owns.get(self.scope.qualifiers.get(q, default: ""), default: self.scope).uppers.find(text)
+        }
+        match found {
+          Some(let sym) => match sym.kind {
+            UVariant(let owner) => {
+              let sig = self.variantTypes!(sym, owner, at)
+              let enumType = sig.type
+              let fields = sig.fields
+              self.expect!(enumType, t, at)
+              match {
+                when fields.size() != items.size() => {
+                  self.fail!("E0304", "variant ${text} has fields: ${fields.size()}, the pattern has: ${items.size()}", at)
+                  self.patterns!(items, [], locals, pos)
+                }
+                _ => self.patterns!(items, fields, locals, pos)
+              }
+            }
+            // A struct matches by its fields in declaration order (M150): Entry(let key, let value).
+            UStruct => match self.decls.structs.find(typeKey(sym)) {
+              Some(let info) => {
+                let map = self.instantiate!(info.params.map(name => TypeParamInfo(name, [])), [], at)
+                self.expect!(TyCon(info.key, info.params.map(name => map.get(name, default: TyError))), t, at)
+                self.whole!(info, "takes one apart", at)
+                let fields = info.fields.map(f => substitute(f.type, map))
+                match {
+                  when fields.size() != items.size() => {
+                    self.fail!("E0304", "struct ${text} has fields: ${fields.size()}, the pattern has: ${items.size()}", at)
+                    self.patterns!(items, [], locals, pos)
+                  }
+                  _ => self.patterns!(items, fields, locals, pos)
+                }
+              }
+              None => self.patterns!(items, [], locals, pos)
+            }
+            _ => self.patterns!(items, [], locals, pos)
+          }
+          None => self.patterns!(items, [], locals, pos)
+        }
+      }
+      PArray(let front, let rest, let back, let at) => {
+        let item = self.fresh!()
+        self.expect!(TyCon(":Array", [item]), t, at)
+        let before = self.patterns!(front, Array.filled(front.size(), item), locals, pos)
+        let middle = match rest {
+          Some(let r) => self.pattern!(r, TyCon(":Array", [item]), before, pos)
+          None => before
+        }
+        self.patterns!(back, Array.filled(back.size(), item), middle, pos)
+      }
+    }
+  }
+
+  // --- statements ---
+
+  // The value of a statement is discarded; a Result may not be (plan, M3).
+  func discard!(t: Type, pos: Pos) -> Unit {
+    match prune(t, self.subst) {
+      TyCon(let key, _) when key == resultKey => self.fail!("E0307", "a result of type Result cannot be ignored; use ?, match or let", pos)
+      TyCon(let key, let args) when key == futureKey => match prune(args.get(0), self.subst) {
+        TyCon(let inner, _) when inner == resultKey => self.fail!("E0307", "a future with a result of type Result cannot be ignored; use await or let", pos)
+        _ => {}
+      }
+      _ => {}
+    }
+  }
+
+  // A call of a struct constructor or a copy Type(...value).
+  func isConstruction(e: Expr) -> Bool {
+    match e.kind {
+      ECopy(_, _, _, _) => true
+      ECall(let callee, _, _) => {
+        let found = match callee.kind {
+          EUpper(let text) => self.scope.uppers.find(text)
+          EMember(let target, let text, _) => match target.kind {
+            EName(let q) => self.program.owns.get(self.scope.qualifiers.get(q, default: ""), default: self.scope).uppers.find(text)
+            _ => None
+          }
+          _ => None
+        }
+        match found {
+          Some(let sym) => match sym.kind {
+            UStruct => true
+            _ => false
+          }
+          None => false
+        }
+      }
+      _ => false
+    }
+  }
+
+  // An expression whose value is the value of a block, a match arm or a closure.
+  // When Unit is expected of it, the value is ignored as inside a block (M29);
+  // a Result still may not be discarded. if, match and a block pass the expectation on.
+  func tail!(e: Expr, locals: Map<String, Type>, want: Type) -> Type {
+    let unit = match prune(want, self.subst) {
+      TyCon(let key, _) => key == ":Unit"
+      _ => false
+    }
+    let nested = match e.kind {
+      EMatch(_, _) | EIf(_, _, _) | EBlock(_) => true
+      _ => false
+    }
+    match {
+      when unit && !nested => {
+        self.discard!(self.expr!(e, locals, self.fresh!()), e.pos)
+        want
+      }
+      _ => self.expr!(e, locals, want)
+    }
+  }
+
+  func namesItsType(value: Expr) -> Bool {
+    isLiteral(value) || match value.kind {
+      ESpawn(let inner, _) => self.namesItsType(inner)
+      ECall(let callee, let typeArgs, _) => {
+        let found = match callee.kind {
+          EUpper(let text) => self.scope.uppers.find(text)
+          EMember(let target, let text, _) => match target.kind {
+            EName(let q) => self.program.owns.get(self.scope.qualifiers.get(q, default: ""), default: self.scope).uppers.find(text)
+            _ => None
+          }
+          _ => None
+        }
+        match found {
+          Some(let sym) => match sym.kind {
+            UStruct => typeArgs.size() == self.decls.arities.get(typeKey(sym), default: 0)
+            _ => false
+          }
+          None => false
+        }
+      }
+      _ => false
+    }
+  }
+
+  func letStmt!(decl: LetStmt, locals: Map<String, Type>) -> Type {
+    let t = match decl.type {
+      Some(let annotated) => {
+        let declared = self.convert!(annotated)
+        let found = self.expr!(decl.value, locals, declared)
+        declared
+      }
+      // Without an annotation the type comes from the right-hand side alone (M67). When it does not determine it (an empty
+      // collection, None, a closure), the annotation is required: the type does not follow
+      // from how the name is used later.
+      None => {
+        let closure = match decl.value.kind {
+          ELambda(_, _, _) | EAsync(_) => true
+          _ => false
+        }
+        let found = if closure { TyError } else { self.expr!(decl.value, locals, self.fresh!()) }
+        if closure || !isKnown(zonk(found, self.subst)) {
+          self.fail!("E0305", "let ${decl.name} requires a type annotation: the right-hand side alone does not determine the type", decl.pos)
+        }
+        found
+      }
+    }
+    t
+  }
+
+  func forPattern!(p: ForPattern, t: Type, locals: Map<String, Type>, pos: Pos) -> Map<String, Type> {
+    match p {
+      ForWild => locals
+      ForBind(let text) => locals.set(text, t)
+      // Every element must match: skipping is an if in the body, stopping is while (M150).
+      ForMatch(let one) => {
+        let inner = self.pattern!(one, t, locals, pos)
+        if !self.exhaustive([[one]], [t]) {
+          self.fail!("E0306", "the pattern of a for loop must match every element; skip with if in the body, stop with while", pos)
+        }
+        inner
+      }
+    }
+  }
+
+  // Type of a loop element without an annotation (M67): Int for a range, Byte for Bytes, and for
+  // an array the type of its element.
+  func forItem!(loop: ForStmt, locals: Map<String, Type>) -> Unit {
+    let item = match {
+      when loop.range != None => {
+        let int = builtin("Int")
+        let from = self.expr!(loop.source, locals, int)
+        match loop.range {
+          Some(let range) => match range.end {
+            Some(let end) => {
+              let to = self.expr!(end, locals, int)
+            }
+            None => {}
+          }
+          None => {}
+        }
+        int
+      }
+      _ => {
+        let source = self.expr!(loop.source, locals, self.fresh!())
+        match prune(source, self.subst) {
+          TyCon(let key, _) when key == ":Bytes" => builtin("Byte")
+          _ => {
+            let element = self.fresh!()
+            self.expect!(source, TyCon(":Array", [element]), loop.source.pos)
+            element
+          }
+        }
+      }
+    }
+    if !isKnown(zonk(item, self.subst)) {
+      self.fail!("E0305", "the loop variable requires a type annotation: the loop source alone does not determine the element type", loop.pos)
+    }
+    self.forRest!(loop, item, locals)
+  }
+
+  func forStmt!(loop: ForStmt, locals: Map<String, Type>) -> Unit {
+    match loop.type {
+      Some(let annotated) => self.forTyped!(loop, self.convert!(annotated), locals)
+      None => self.forItem!(loop, locals)
+    }
+  }
+
+  func forTyped!(loop: ForStmt, item: Type, locals: Map<String, Type>) -> Unit {
+    let byBytes = match prune(item, self.subst) {
+      TyCon(let key, _) => key == ":Byte"
+      _ => false
+    }
+    match loop.range {
+      Some(let range) => {
+        let int = builtin("Int")
+        self.expect!(item, int, loop.pos)
+        let from = self.expr!(loop.source, locals, int)
+        match range.end {
+          Some(let end) => {
+            let to = self.expr!(end, locals, int)
+          }
+          None => {}
+        }
+      }
+      // Bytes are iterated through Array<Byte> or Bytes.
+      None when byBytes => {
+        let source = self.expr!(loop.source, locals, self.fresh!())
+        match prune(source, self.subst) {
+          TyCon(let key, _) when key == ":Bytes" => {}
+          _ => self.expect!(source, TyCon(":Array", [item]), loop.source.pos)
+        }
+      }
+      None => {
+        let source = self.expr!(loop.source, locals, TyCon(":Array", [item]))
+      }
+    }
+    self.forRest!(loop, item, locals)
+  }
+
+  // The while condition and the loop body, with a loop variable of type item.
+  func forRest!(loop: ForStmt, item: Type, locals: Map<String, Type>) -> Unit {
+    let inner = self.forPattern!(loop.pattern, item, locals, loop.pos)
+    let tested = match loop.condition {
+      Some(let condition) => self.condition!(condition, inner)
+      None => inner
+    }
+    // The body expects Unit, as a statement does (M136).
+    let body = self.block!(loop.body, tested, builtin("Unit"))
+  }
+
+  // The type of a value that may be assigned to field self.field with operator op.
+  // When assignment is impossible, reports an error and returns an unknown.
+  func assignable!(field: String, op: String, pos: Pos) -> Type {
+    let target = self.selfType ?? TyError
+    let info = self.targetStruct(target)
+    match info, self.fieldType(target, field) {
+      Some(let found), Some(let t) => {
+        self.reach!(target, field, pos)
+        if !self.mutating && !self.inInit {
+          self.fail!("E0315", "a field can be changed only in a method with ! in its name or in init", pos)
+        }
+        if op != "=" {
+          self.requireOneOf!(t, ["Int", "Float"], op, pos)
+        }
+        t
+      }
+      _, _ => self.fresh!()
+    }
+  }
+
+  // The type of a value that may be assigned to a local name with operator op.
+  func settable!(declared: Option<Type>, op: String, pos: Pos) -> Type {
+    match declared {
+      Some(let t) => {
+        if op != "=" {
+          self.requireOneOf!(t, ["Int", "Float"], op, pos)
+        }
+        t
+      }
+      None => self.fresh!()
+    }
+  }
+
+  func block!(body: Block, outer: Map<String, Type>, want: Type) -> Type {
+    let! locals = outer
+    let last = body.stmts.size() - 1
+    let! result: Option<Type> = None
+    for let stmt in body.stmts.enumerate() {
+      match stmt.item {
+        SLet(let decl) => {
+          let t = self.letStmt!(decl, locals)
+          locals.set!(decl.name, t)
+        }
+        SSet(let name, let op, let value, let pos) => {
+          let target = match name {
+            "self" => {
+              if !self.mutating {
+                self.fail!("E0315", "self gets a new value only in a method with ! in its name", pos)
+              }
+              self.selfType ?? TyError
+            }
+            _ => self.settable!(locals.find(name), op, pos)
+          }
+          let assigned = self.expr!(value, locals, target)
+        }
+        SDefer(let inner, let pos) => {
+          let outerBan = self.returnBan
+          self.returnBan = "in defer: the cleanup runs while the function is already leaving"
+          let body = self.block!(inner, locals, builtin("Unit"))
+          self.returnBan = outerBan
+        }
+        SFor(let loop) => self.forStmt!(loop, locals)
+        SAssign(let field, let op, let value, let pos) => {
+          let assigned = self.expr!(value, locals, self.assignable!(field, op, pos))
+        }
+        SExpr(let e) => if stmt.index == last {
+          result = Some(self.tail!(e, locals, want))
+        } else {
+          // Unit is expected of any other statement: a match passes it to its arms (M136).
+          let ignored = self.tail!(e, locals, builtin("Unit"))
+        }
+      }
+    }
+    match result {
+      Some(let t) => t
+      None => self.give!(builtin("Unit"), want, body.pos)
+    }
+  }
+
+  // --- declarations ---
+
+  func enterParams!(params: Array<TypeParamInfo>) -> Unit {
+    for let param in params {
+      self.typeParams.add!(param.name)
+      if param.bounds.size() > 0 { self.bounds.set!(param.name, param.bounds) }
+    }
+  }
+
+  func body!(decl: FuncDecl, sig: FuncSig) -> Unit {
+    let outerParams = self.typeParams
+    let outerBounds = self.bounds
+    self.enterParams!(sig.typeParams)
+    let! locals: Map<String, Type> = mapOf([])
+    for let p in sig.params { locals.set!(p.name, p.type) }
+    self.resultType = sig.result
+    self.inAsync = sig.isAsync
+    self.inTest = decl.testName != None
+    if sig.isAsync && sig.params.any(p => p.isMut) {
+      self.fail!("E0356", "an async func cannot have a parameter with !: it finishes later, so there is nowhere to return the new value", decl.pos)
+    }
+    // Default values: expressions without parameters and self, of the parameter type. The
+    // type may depend on a type parameter (M614): the value is computed at each call, for
+    // what the parameter stands for there.
+    for let p in sig.params.enumerate() {
+      match sig.defaults.at(p.index).flat() {
+        Some(let value) => {
+          let outerSelf = self.selfType
+          self.selfType = None
+          self.inAsync = false
+          let found = self.expr!(value, mapOf([]), p.item.type)
+          self.selfType = outerSelf
+          self.inAsync = sig.isAsync
+        }
+        None => {}
+      }
+    }
+    match decl.body {
+      Some(let found) => {
+        self.returnBan = ""
+        let t = self.block!(found, locals, sig.result)
+        self.returnBan = "outside a function"
+      }
+      None => {}
+    }
+    self.settle!()
+    self.typeParams = outerParams
+    self.bounds = outerBounds
+  }
+
+  func targetStruct(target: Type) -> Option<StructInfo> {
+    match prune(target, self.subst) {
+      TyCon(let key, _) => self.decls.structs.find(key)
+      _ => None
+    }
+  }
+
+  func bodyOf!(f: FuncDecl, sig: Option<FuncSig>) -> Unit {
+    match sig {
+      Some(let found) => self.body!(f, found)
+      None => {}
+    }
+  }
+
+  func initDecl!(info: ImplInfo, body: Block, initPos: Pos) -> Unit {
+    self.inInit = true
+    let target = self.targetStruct(info.target)
+    let params = match target {
+      Some(let found) => {
+        self.initSetsFields!(found, body, initPos)
+        found.initParams ?? []
+      }
+      None => []
+    }
+    let! locals: Map<String, Type> = mapOf([])
+    for let p in params { locals.set!(p.name, p.type) }
+    self.resultType = builtin("Unit")
+    self.inTest = false
+    self.returnBan = "in init: it gives every field its value and then ends"
+    let t = self.block!(body, locals, builtin("Unit"))
+    self.returnBan = "outside a function"
+    self.settle!()
+    self.inInit = false
+  }
+
+  func implDecl!(decl: ImplDecl, info: ImplInfo) -> Unit {
+    self.enterParams!(info.typeParams)
+    self.selfType = Some(info.target)
+    let! sigs = info.methods
+    let! statics = info.statics
+    for let one in decl.members {
+      match one {
+        MFunc(let f) => {
+          self.inInit = false
+          self.mutating = isBang(f.name)
+          self.bodyOf!(f, sigs.at(0))
+          self.mutating = false
+          sigs = sigs.slice(1, sigs.size())
+        }
+        MStatic(let f) => {
+          self.inInit = false
+          self.bodyOf!(f, statics.at(0))
+          statics = statics.slice(1, statics.size())
+        }
+        MInit(_, let found, let initPos) => self.initDecl!(info, found, initPos)
+      }
+    }
+  }
+
+  // An expression at module or declaration level: a constant value, a default field value.
+  func standalone!(value: Expr, want: Type) -> Unit {
+    self.resultType = builtin("Unit")
+    self.inTest = false
+    let t = self.expr!(value, mapOf([]), want)
+    self.settle!()
+  }
+
+  func constDecl!(decl: LetStmt) -> Unit {
+    let declared = self.decls.consts.get("${self.path}:${decl.name}", default: TyError)
+    if decl.type == None && !self.namesItsType(decl.value) {
+      self.fail!("E0305", "module constant ${decl.name} requires a type annotation: the right-hand side is neither a literal nor a struct constructor with a full type", decl.pos)
+    }
+    self.standalone!(decl.value, declared)
+  }
+
+  // Default field values.
+  func structDecl!(decl: StructDecl, info: StructInfo) -> Unit {
+    self.typeParams = setOf(info.params)
+    for let field in decl.fields.enumerate() {
+      match field.item.default, info.fields.at(field.index) {
+        Some(let value), Some(let found) => self.standalone!(value, found.type)
+        _, _ => {}
+      }
+    }
+  }
+
+  func item!(item: Item, implInfo: Option<ImplInfo>) -> Unit {
+    self.typeParams = setOf([])
+    self.bounds = mapOf([])
+    self.selfType = None
+    self.inInit = false
+    match item, implInfo {
+      IConst(_, let decl), _ => self.constDecl!(decl)
+      IFunc(_, let decl), _ => self.bodyOf!(decl, self.decls.funcs.find("${self.path}:${decl.name}"))
+      IStruct(_, let decl), _ => match self.decls.structs.find("${self.path}:${decl.name}") {
+        Some(let info) => self.structDecl!(decl, info)
+        None => {}
+      }
+      IImpl(let decl), Some(let info) => self.implDecl!(decl, info)
+      _, _ => {}
+    }
+  }
+
+  func module!(source: Source) -> Unit {
+    self.path = source.path
+    self.file = source.file
+    self.scope = self.program.scopes.get(self.path, default: self.scope)
+    self.chains = source.ast.chains
+    // Expression ids start anew in every module: links of another would stand for other ifs.
+    self.links = setOf([])
+    let current = self.path
+    let! impls = self.decls.impls.filter(info => info.module == current)
+    for let item in source.ast.items {
+      match item {
+        IImpl(_) => {
+          self.item!(item, impls.at(0))
+          impls = impls.slice(1, impls.size())
+        }
+        _ => self.item!(item, None)
+      }
+    }
+    self.notes.set!(self.path, Notes(self.types, self.refs, self.casts, self.lifts, self.nevers))
+    self.types = mapOf([])
+    self.refs = mapOf([])
+    self.casts = mapOf([])
+    self.lifts = mapOf([])
+    self.nevers = setOf([])
+  }
+}
+
+impl Checker {
+}
+
+// Notes together with errors: the types of expressions that could be determined serve tools
+// even in a program with errors.
+pub struct Checked {
+  notes: Map<String, Notes>
+  diags: Array<Diagnostic>
+}
+
+// Whether a method returns a future in its declaration (Future<T>, not a type parameter).
+pub func returnsFuture(sig: FuncSig) -> Bool {
+  match sig.result {
+    TyCon(let key, _) => key == futureKey
+    _ => false
+  }
+}
+
+pub func checkProgram(program: Program, decls: Decls) -> Result<Map<String, Notes>, Array<Diagnostic>> {
+  let found = checkAll(program, decls)
+  match found.diags.size() { 0 => Ok(found.notes), _ => Err(found.diags) }
+}
+
+pub func checkAll(program: Program, decls: Decls) -> Checked {
+  let empty = Scope(mapOf([]), mapOf([]), mapOf([]))
+  let! checker = Checker(
+    program: program, decls: decls,
+    diags: Empty, subst: mapOf([]), nextVar: 0, pending: Empty, unknowns: Empty, noted: Empty, notedRefs: Empty, notedCasts: Empty, notedLifts: Empty, types: mapOf([]), refs: mapOf([]), casts: mapOf([]), lifts: mapOf([]), notes: mapOf([]), settled: 0,
+    path: "", file: "", scope: empty,
+    typeParams: setOf([]), bounds: mapOf([]), selfType: None, inInit: false, mutating: false, inAsync: false, awaitBan: "", returnBan: "outside a function", awaited: -1, resultType: builtin("Unit")
+  )
+  for let source in program.sources {
+    checker.module!(source)
+  }
+  Checked(checker.notes, Array.fromList(checker.diags))
+}
+
+// A hint after "has no method" for names other languages have: a String's length depends
+// on the unit, and both units are explicit here (M144).
+func methodHint(shown: String, name: String) -> String {
+  if shown == "String" && (name == "size" || name == "length" || name == "len" || name == "count") {
+    "; use s.chars().size() for characters or s.utf8().size() for bytes"
+  } else {
+    ""
+  }
+}
+
+// An integer constant, with or without a minus.
+func isIntConstant(e: Expr) -> Bool {
+  match e.kind {
+    EInt(_) => true
+    EUnary("-", let inner) => inner.kind == EInt(_)
+    _ => false
+  }
+}

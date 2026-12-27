@@ -1,0 +1,841 @@
+// What is under the cursor: the type of an expression and the declaration position of a name.
+//
+// The input is the program after type checking (compiler/front.typed). The cursor points
+// at a word in the text; the search is for a tree node that starts at the same position
+// and has that name. The type comes from the type checking notes, the declaration from
+// module names (functions, constants, types), from the type of the value before the dot
+// (fields and methods) or from the function body (let names, loop variables, parameters).
+import compiler/ast.{Pos, TypeExpr, TName, TFunc, NamedType, Pattern, PVariant, PArray, patternParts, patternBound, Expr, EStr, EName, EUpper, ESelf, EArray, EMap, EBlock, EMatch, EIf, ELambda, EBinary, EUnary, ECall, EMember, ETry, ESpawn, EAwait, EAsync, ECopy, StrPiece, PieceText, PieceExpr, Arm, Block, Stmt, SLet, SDefer, SFor, SAssign, SSet, SExpr, LetStmt, ForStmt, ForBind, ForMatch, ForWild, Param, FuncDecl, ImplMember, MInit, MFunc, MStatic, Item, IConst, IFunc, IStruct, IEnum, ITrait, IImpl, Module}
+import compiler/resolve.{Program, Source, Scope, UpperKind, UStruct, UEnum, UTrait, UVariant, UBuiltin, LowerKind, LFunc, LConst, LBuiltin}
+import compiler/check.{Notes}
+import compiler/types.{Type, TyCon, TyFunc, TyParam, TyNever, showType}
+import compiler/front.{Typed}
+
+// A position in a module; line and column counted from 1, in characters.
+// column is the start of the declaration (the word let, func, struct or the name itself);
+// name is the declared name, so that it can be located in that line.
+pub struct Spot {
+  module: String
+  line: Int
+  column: Int
+  name: String
+}
+
+// A word in a line: the name and the column of its first character.
+struct Word {
+  text: String
+  column: Int
+  line: Int
+}
+
+func isWord(c: Char) -> Bool {
+  let code = c.toInt()
+  let letter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code >= 128
+  letter || (code >= 48 && code <= 57) || code == 95
+}
+
+// The word the cursor is on or right after.
+func wordAt(text: String, line: Int, column: Int) -> Option<Word> {
+  let chars = (text.split("\n").at(line - 1) ?? "").chars()
+  let at = if column - 1 < chars.size() { column - 1 } else { chars.size() }
+  let! from = at
+  while from > 0 && isWord(chars.get(from - 1)) { from -= 1 }
+  let! to = at
+  while to < chars.size() && isWord(chars.get(to)) { to += 1 }
+  if to > from { Some(Word(String.fromChars(chars.slice(from, to)), from + 1, line)) } else { None }
+}
+
+// --- tree walk ---
+
+func pieceExprs(pieces: Array<StrPiece>) -> Array<Expr> {
+  pieces.filterMap(piece => match piece {
+    PieceExpr(let inner) => Some(inner)
+    PieceText(_) => None
+  })
+}
+
+func armExprs(arm: Arm) -> Array<Expr> {
+  match arm.guard {
+    Some(let guard) => [guard, arm.body]
+    None => [arm.body]
+  }
+}
+
+func optional(e: Option<Expr>) -> Array<Expr> {
+  match e {
+    Some(let found) => [found]
+    None => []
+  }
+}
+
+// Expressions directly under an expression, except blocks (Walk goes through those).
+func under(e: Expr) -> Array<Expr> {
+  match e.kind {
+    EStr(let pieces) => pieceExprs(pieces)
+    EArray(let items) => items
+    EMap(let entries) => entries.flatMap(entry => [entry.key, entry.value])
+    EMatch(let values, let arms) => values.concat(arms.flatMap(arm => armExprs(arm)))
+    ELambda(_, _, let body) => [body]
+    EBinary(_, let left, let right) => [left, right]
+    EUnary(_, let inner) => [inner]
+    ECall(let callee, _, let args) => [callee].concat(args.map(arg => arg.value))
+    EMember(let target, _, _) => [target]
+    ETry(let inner) | ESpawn(let inner, None) | EAwait(let inner) | EAsync(let inner) => [inner]
+    ESpawn(let inner, Some(let pool)) => [inner, pool]
+    ECopy(let maker, _, let value, let fields) => [maker, value].concat(fields.map(field => field.value))
+    _ => []
+  }
+}
+
+// Everything in a function body: expressions, let names and loops.
+struct Walk {
+  exprs: Array<Expr> = []
+  lets: Array<LetStmt> = []
+  loops: Array<ForStmt> = []
+  sets: Array<Word> = []        // names on the left side of assignments
+  fieldSets: Array<Word> = []   // fields on the left side of self.field = value (position: start of the statement)
+  variants: Array<Word> = []    // variants in match patterns
+  types: Array<Word> = []       // type names in annotations
+}
+
+// Type names written in a type.
+func typeWords(type: TypeExpr) -> Array<Word> {
+  match type {
+    TName(let named) => [Word(named.name, named.pos.column, named.pos.line)].concat(named.args.flatMap(arg => typeWords(arg)))
+    TFunc(let params, _, let result) => params.flatMap(param => typeWords(param)).concat(typeWords(result))
+  }
+}
+
+func optionalType(type: Option<TypeExpr>) -> Array<Word> {
+  match type {
+    Some(let found) => typeWords(found)
+    None => []
+  }
+}
+
+// Variants written in a pattern.
+func patternWords(pattern: Pattern) -> Array<Word> {
+  match pattern {
+    PVariant(_, let name, let fields, let pos) => [Word(name, pos.column, pos.line)].concat(fields.flatMap(field => patternWords(field)))
+    PArray(_, _, _, _) => patternParts(pattern).flatMap(part => patternWords(part))
+    _ => []
+  }
+}
+
+impl Walk {
+  // Types from the function signature.
+  func sig!(types: Array<Word>) -> Unit { self.types = types }
+
+  func block!(block: Block) -> Unit {
+    for let stmt in block.stmts { self.stmt!(stmt) }
+  }
+
+  func loop!(found: ForStmt) -> Unit {
+    self.loops.append!(found)
+    self.expr!(found.source)
+    match found.range {
+      Some(let range) => {
+        for let end in optional(range.end) { self.expr!(end) }
+      }
+      None => {}
+    }
+    for let condition in optional(found.condition) { self.expr!(condition) }
+    self.block!(found.body)
+  }
+
+  func stmt!(stmt: Stmt) -> Unit {
+    match stmt {
+      SLet(let found) => {
+        self.lets.append!(found)
+        self.types = self.types.concat(optionalType(found.type))
+        self.expr!(found.value)
+      }
+      SDefer(let body, _) => self.block!(body)
+      SFor(let found) => self.loop!(found)
+      SAssign(let name, _, let value, let pos) => {
+        self.fieldSets.append!(Word(name, pos.column, pos.line))
+        self.expr!(value)
+      }
+      SSet(let name, _, let value, let pos) => {
+        self.sets.append!(Word(name, pos.column, pos.line))
+        self.expr!(value)
+      }
+      SExpr(let e) => self.expr!(e)
+    }
+  }
+
+  func expr!(e: Expr) -> Unit {
+    self.exprs.append!(e)
+    match e.kind {
+      EBlock(let block) => self.block!(block)
+      EIf(let condition, let block, let other) => {
+        self.expr!(condition)
+        self.block!(block)
+        for let found in optional(other) { self.expr!(found) }
+      }
+      EMatch(_, let arms) => {
+        for let arm in arms { self.variants = self.variants.concat(arm.alternatives.flatMap(row => row.flatMap(pattern => patternWords(pattern)))) }
+        for let inner in under(e) { self.expr!(inner) }
+      }
+      _ => {
+        for let inner in under(e) { self.expr!(inner) }
+      }
+    }
+  }
+}
+
+// A body with parameters: function, method, init or the value of a module constant.
+struct Body {
+  pos: Pos
+  params: Array<Param>
+  block: Option<Block>
+  value: Option<Expr>
+  owner: String                 // the type whose impl holds the body; "" outside impl
+  result: Option<TypeExpr>
+}
+
+func funcBody(f: FuncDecl, owner: String) -> Body { Body(f.pos, f.params, f.body, None, owner, f.result) }
+
+func memberBody(member: ImplMember, owner: String) -> Body {
+  match member {
+    MInit(let params, let block, let pos) => Body(pos, params, Some(block), None, owner, None)
+    MFunc(let f) | MStatic(let f) => funcBody(f, owner)
+  }
+}
+
+func bodiesOf(module: Module) -> Array<Body> {
+  module.items.flatMap(item => match item {
+    IConst(_, let found) => [Body(found.pos, [], None, Some(found.value), "", found.type)]
+    IFunc(_, let f) => [funcBody(f, "")]
+    IImpl(let found) => found.members.map(member => memberBody(member, found.target.name))
+    _ => []
+  })
+}
+
+func before(a: Pos, line: Int, column: Int) -> Bool { a.line < line || (a.line == line && a.column <= column) }
+
+// The body the cursor is in: the last one that starts before it.
+func bodyAt(module: Module, line: Int, column: Int) -> Option<Body> {
+  let! found: Option<Body> = None
+  for let body in bodiesOf(module) {
+    if before(body.pos, line, column) { found = Some(body) }
+  }
+  found
+}
+
+func walked(body: Body) -> Walk {
+  let! walk = Walk()
+  walk.sig!(body.params.flatMap(param => typeWords(param.type)).concat(optionalType(body.result)))
+  for let block in optionalBlock(body.block) { walk.block!(block) }
+  for let value in optional(body.value) { walk.expr!(value) }
+  walk
+}
+
+func optionalBlock(block: Option<Block>) -> Array<Block> {
+  match block {
+    Some(let found) => [found]
+    None => []
+  }
+}
+
+func nameOf(e: Expr) -> String {
+  match e.kind {
+    EName(let name) | EUpper(let name) => name
+    EMember(_, let name, _) => name
+    ESelf => "self"
+    _ => ""
+  }
+}
+
+// The node that starts at the word's position and has its name (a method with ! has ! in its name).
+func nodeAt(walk: Walk, word: Word, line: Int) -> Option<Expr> {
+  let fits = walk.exprs.filter(e => e.pos.line == line && e.pos.column == word.column && (nameOf(e) == word.text || nameOf(e) == "${word.text}!"))
+  fits.at(0)
+}
+
+func sourceOf(program: Program, module: String) -> Option<Source> {
+  match program.sources.indexWhere(source => source.path == module) {
+    Some(let at) => Some(program.sources.get(at))
+    None => None
+  }
+}
+
+// --- type under the cursor ---
+
+// Description of the word under the cursor: "name: Type"; None if nothing with a type is there.
+pub func hoverAt(found: Typed, module: String, text: String, line: Int, column: Int) -> Option<String> {
+  match wordAt(text, line, column), sourceOf(found.program, module), found.notes.find(module) {
+    Some(let word), Some(let source), Some(let notes) => match bodyAt(source.ast, line, column) {
+      Some(let body) => described(walked(body), notes, word, line)
+      None => None
+    }
+    _, _, _ => None
+  }
+}
+
+// The last let with this name before position at.
+func localLet(walk: Walk, name: String, at: Pos) -> Option<LetStmt> {
+  let! best: Option<LetStmt> = None
+  for let one in walk.lets {
+    let later = match best {
+      Some(let now) => before(now.pos, one.pos.line, one.pos.column)
+      None => true
+    }
+    if one.name == name && before(one.pos, at.line, at.column) && later { best = Some(one) }
+  }
+  best
+}
+
+// A name on the left side of an assignment: its let has the type.
+func assigned(walk: Walk, word: Word) -> Array<Int> {
+  if walk.sets.contains(word) {
+    match localLet(walk, word.text, Pos(word.line, word.column)) {
+      Some(let found) => [found.value.id]
+      None => []
+    }
+  } else {
+    []
+  }
+}
+
+func described(walk: Walk, notes: Notes, word: Word, line: Int) -> Option<String> {
+  let named = walk.lets.filter(one => one.pos.line == line && one.name == word.text).map(one => one.value.id).concat(assigned(walk, word))
+  let id = match nodeAt(walk, word, line) {
+    Some(let node) => Some(node.id)
+    None => named.at(0)
+  }
+  match id {
+    Some(let found) => match notes.types.find(found) {
+      Some(let type) when settled(type) => Some("${word.text}: ${showType(type)}")
+      _ => None
+    }
+    None => None
+  }
+}
+
+// Whether the type is fully determined: in a program with errors some types are unknown.
+func settled(t: Type) -> Bool {
+  match t {
+    TyCon(_, let args) => args.filter(arg => !settled(arg)).size() == 0
+    TyFunc(let params, let result) => params.filter(param => !settled(param)).size() == 0 && settled(result)
+    TyParam(_) | TyNever => true
+    _ => false
+  }
+}
+
+// --- declaration of a name ---
+
+func spotOf(module: String, pos: Pos, name: String) -> Option<Spot> {
+  match module { "" => None, _ => Some(Spot(module, pos.line, pos.column, name)) }
+}
+
+// A name from a function body: the last let or loop with this name before the cursor, then a parameter.
+func localSpot(module: String, body: Body, walk: Walk, name: String, at: Pos) -> Option<Spot> {
+  let lets = walk.lets.filter(one => one.name == name && before(one.pos, at.line, at.column)).map(one => one.pos)
+  let loops = walk.loops.filter(one => one.pattern == ForBind(name) && before(one.pos, at.line, at.column)).map(one => one.pos)
+  let! best: Option<Pos> = None
+  for let pos in lets.concat(loops) {
+    let later = match best {
+      Some(let now) => before(now, pos.line, pos.column)
+      None => true
+    }
+    if later { best = Some(pos) }
+  }
+  match best {
+    Some(let pos) => spotOf(module, pos, name)
+    None => if body.params.any(param => param.name == name) { spotOf(module, body.pos, name) } else { None }
+  }
+}
+
+func lowerSpot(scope: Scope, name: String) -> Option<Spot> {
+  match scope.lowers.find(name) {
+    Some(let sym) => spotOf(sym.module, sym.pos, name)
+    None => None
+  }
+}
+
+func upperSpot(scope: Scope, name: String) -> Option<Spot> {
+  match scope.uppers.find(name) {
+    Some(let sym) => spotOf(sym.module, sym.pos, name)
+    None => None
+  }
+}
+
+// Key of the value's type: for Actor<T> it is T, because the message goes to a method of T.
+func typeKey(type: Type) -> String {
+  match type {
+    TyCon(let key, let args) => match key, args.at(0) {
+      ":Actor", Some(let inner) => typeKey(inner)
+      _, _ => key
+    }
+    _ => ""
+  }
+}
+
+func fieldPos(item: Item, type: String, name: String) -> Array<Pos> {
+  match item {
+    IStruct(_, let found) when found.name == type => found.fields.filter(field => field.name == name).map(field => field.pos)
+    _ => []
+  }
+}
+
+func memberPos(member: ImplMember, name: String) -> Array<Pos> {
+  match member {
+    MFunc(let f) | MStatic(let f) => if f.name == name { [f.pos] } else { [] }
+    MInit(_, _, _) => []
+  }
+}
+
+func methodPos(item: Item, type: String, name: String) -> Array<Pos> {
+  match item {
+    IImpl(let found) when found.target.name == type => found.members.flatMap(member => memberPos(member, name))
+    ITrait(_, let found) when found.name == type => found.sigs.concat(found.statics).filter(f => f.name == name).map(f => f.pos)
+    _ => []
+  }
+}
+
+// A field or method of the type with key key ("module:Name"; built-in types have an empty
+// module and their methods are in std/prelude). A field is in the type's module, a method may be in any.
+func memberSpot(program: Program, key: String, name: String) -> Option<Spot> {
+  let parts = key.split(":")
+  let type = parts.at(1) ?? ""
+  let! found: Option<Spot> = None
+  for let source in program.sources {
+    let fields = if source.path == parts.get(0) { source.ast.items.flatMap(item => fieldPos(item, type, name)) } else { [] }
+    let methods = source.ast.items.flatMap(item => methodPos(item, type, name))
+    for let pos in fields.concat(methods) {
+      if found == None { found = spotOf(source.path, pos, name) }
+    }
+  }
+  found
+}
+
+func nodeSpot(found: Typed, module: String, scope: Scope, node: Expr) -> Option<Spot> {
+  match node.kind {
+    EUpper(let name) => upperSpot(scope, name)
+    EName(let name) => lowerSpot(scope, name)
+    EMember(let target, let name, _) => match target.kind, scope.qualifiers.find(nameOf(target)) {
+      // module.name: the declaration in that module.
+      EName(_), Some(let path) => match found.program.owns.find(path) {
+        Some(let owned) => if lowerSpot(owned, name) != None { lowerSpot(owned, name) } else { upperSpot(owned, name) }
+        None => None
+      }
+      _, _ => match found.notes.get(module, default: Notes(mapOf([]), mapOf([]), mapOf([]), mapOf([]), setOf([]))).types.find(target.id) {
+        Some(let type) => memberSpot(found.program, typeKey(type), name)
+        None => None
+      }
+    }
+    _ => None
+  }
+}
+
+// Declaration position of the word under the cursor; None if the server does not know it.
+pub func definitionAt(found: Typed, module: String, text: String, line: Int, column: Int) -> Option<Spot> {
+  match wordAt(text, line, column), sourceOf(found.program, module), found.program.scopes.find(module) {
+    Some(let word), Some(let source), Some(let scope) => match bodyAt(source.ast, line, column) {
+      Some(let body) => located(found, source.ast, module, scope, body, word)
+      // Outside function bodies: a name in a declaration.
+      None => outside(source.ast, module, scope, word)
+    }
+    _, _, _ => None
+  }
+}
+
+// A word that is neither an expression nor a name from a function body: a field at its
+// declaration, a module name (function, constant) or a type in an annotation.
+func outside(ast: Module, module: String, scope: Scope, word: Word) -> Option<Spot> {
+  let fields = ast.items.flatMap(item => match item {
+    IStruct(_, let found) => found.fields.filter(field => field.name == word.text && field.pos.line == word.line)
+    _ => []
+  })
+  match {
+    when fields.size() > 0 => spotOf(module, Pos(word.line, word.column), word.text)
+    when lowerSpot(scope, word.text) != None => lowerSpot(scope, word.text)
+    _ => upperSpot(scope, word.text)
+  }
+}
+
+// A name at its own declaration (let or parameter) points to itself:
+// the editor then shows its uses instead of jumping elsewhere.
+func declaredHere(module: String, body: Body, walk: Walk, word: Word, other: Option<Spot>) -> Option<Spot> {
+  let named = walk.lets.any(one => one.name == word.text && one.pos.line == word.line)
+  let param = body.pos.line == word.line && body.params.any(one => one.name == word.text)
+  if named || param { spotOf(module, Pos(word.line, word.column), word.text) } else { other }
+}
+
+// A function body together with its module and the module's names.
+struct Site {
+  module: String
+  scope: Scope
+  body: Body
+  walk: Walk
+}
+
+// The declaration a node leads to: names from the function body first, then the rest.
+func resolved(found: Typed, site: Site, node: Expr) -> Option<Spot> {
+  let local = match node.kind {
+    EName(let name) => localSpot(site.module, site.body, site.walk, name, node.pos)
+    _ => None
+  }
+  if local != None { local } else { nodeSpot(found, site.module, site.scope, node) }
+}
+
+func located(found: Typed, source: Module, module: String, scope: Scope, body: Body, word: Word) -> Option<Spot> {
+  let walk = walked(body)
+  match nodeAt(walk, word, word.line) {
+    Some(let node) => resolved(found, Site(module, scope, body, walk), node)
+    // A word that is not an expression: a name on the left side of an assignment or
+    // a type name in an annotation.
+    None => if walk.sets.contains(word) { localSpot(module, body, walk, word.text, Pos(word.line, word.column)) } else { declaredHere(module, body, walk, word, outside(source, module, scope, word)) }
+  }
+}
+
+// A call whose function has no declaration in the sources (methods of built-in types):
+// "name(…) -> result type".
+pub func callAt(found: Typed, module: String, text: String, line: Int, column: Int) -> Option<String> {
+  match wordAt(text, line, column), sourceOf(found.program, module), found.notes.find(module) {
+    Some(let word), Some(let source), Some(let notes) => match bodyAt(source.ast, line, column) {
+      Some(let body) => called(walked(body), notes, word, line)
+      None => None
+    }
+    _, _, _ => None
+  }
+}
+
+func calleeId(e: Expr) -> Int {
+  match e.kind {
+    ECall(let callee, _, _) => callee.id
+    _ => -1
+  }
+}
+
+func called(walk: Walk, notes: Notes, word: Word, line: Int) -> Option<String> {
+  match nodeAt(walk, word, word.line) {
+    Some(let node) => match walk.exprs.indexWhere(e => calleeId(e) == node.id) {
+      Some(let at) => match notes.types.find(walk.exprs.get(at).id) {
+        Some(let type) => Some("${nameOf(node)}(…) -> ${showType(type)}")
+        None => None
+      }
+      None => None
+    }
+    None => None
+  }
+}
+
+// --- uses ---
+
+// The same position with the column of the name itself: the first occurrence of the name
+// in the line, counting from the start of the declaration. So "let x", "func f" and a plain "x" point to the same place.
+pub func anchor(texts: Map<String, String>, spot: Spot) -> Spot {
+  let chars = (texts.get(spot.module, default: "").split("\n").at(spot.line - 1) ?? "").chars()
+  let name = spot.name.chars()
+  let! column = spot.column
+  let! found = false
+  for let at in spot.column - 1..=chars.size() - name.size() while !found {
+    let fits = chars.slice(at, at + name.size()) == name
+    let ends = at + name.size() == chars.size() || !isWord(chars.get(at + name.size()))
+    if fits && ends && (at == 0 || !isWord(chars.get(at - 1))) {
+      column = at + 1
+      found = true
+    }
+  }
+  Spot(spot.module, spot.line, column, spot.name)
+}
+
+// A field of type owner on the left side of self.field = value.
+func fieldSpot(found: Typed, site: Site, name: String) -> Option<Spot> {
+  match site.scope.uppers.find(site.body.owner) {
+    Some(let sym) => memberSpot(found.program, "${sym.module}:${site.body.owner}", name)
+    None => None
+  }
+}
+
+// Words in a function body that may be uses of the name name, each with the declaration it leads to.
+struct Use {
+  at: Spot
+  to: Option<Spot>
+}
+
+func usesInBody(found: Typed, site: Site, name: String) -> Array<Use> {
+  let module = site.module
+  let spot: (Word) -> Spot = word => Spot(module, word.line, word.column, name)
+  let nodes = site.walk.exprs.filter(e => nameOf(e) == name).map(e => Use(Spot(module, e.pos.line, e.pos.column, name), resolved(found, site, e)))
+  let sets = site.walk.sets.filter(word => word.text == name).map(word => Use(spot(word), localSpot(module, site.body, site.walk, name, Pos(word.line, word.column))))
+  let fields = site.walk.fieldSets.filter(word => word.text == name).map(word => Use(spot(word), fieldSpot(found, site, name)))
+  let upper = site.walk.variants.concat(site.walk.types).filter(word => word.text == name).map(word => Use(spot(word), upperSpot(site.scope, name)))
+  nodes.concat(sets).concat(fields).concat(upper)
+}
+
+// Type names in declarations outside function bodies: fields, variants, impl targets.
+func declaredTypes(item: Item) -> Array<Word> {
+  match item {
+    IStruct(_, let found) => found.fields.flatMap(field => typeWords(field.type))
+    IEnum(_, let found) => found.variants.flatMap(variant => variant.types.flatMap(type => typeWords(type)))
+    IImpl(let found) => {
+      let target = [Word(found.target.name, found.target.pos.column, found.target.pos.line)]
+      match found.traitRef {
+        Some(let named) => target.append(Word(named.name, named.pos.column, named.pos.line))
+        None => target
+      }
+    }
+    _ => []
+  }
+}
+
+func usesInModule(found: Typed, source: Source, scope: Scope, name: String) -> Array<Use> {
+  let! out: Array<Use> = []
+  for let body in bodiesOf(source.ast) {
+    out = out.concat(usesInBody(found, Site(source.path, scope, body, walked(body)), name))
+  }
+  let outer = source.ast.items.flatMap(item => declaredTypes(item)).filter(word => word.text == name)
+  out.concat(outer.map(word => Use(Spot(source.path, word.line, word.column, name), upperSpot(scope, name))))
+}
+
+// Uses of the name under the cursor in all modules of the program (the file and what it
+// imports), without the declaration itself. The second result is the declaration. Positions have the name's column.
+pub struct Found {
+  target: Option<Spot>
+  uses: Array<Spot>
+  local: Bool                   // a name from a function body: it does not exist outside this file
+}
+
+// Whether the declaration is a let, a loop variable or a parameter.
+func isLocal(found: Typed, target: Spot) -> Bool {
+  let body = match sourceOf(found.program, target.module) {
+    Some(let source) => bodyAt(source.ast, target.line, target.column)
+    None => None
+  }
+  match body {
+    Some(let inside) => {
+      let walk = walked(inside)
+      let named = walk.lets.any(one => one.name == target.name && one.pos.line == target.line)
+      let looped = walk.loops.any(one => one.pattern == ForBind(target.name) && one.pos.line == target.line)
+      named || looped || inside.pos.line == target.line && inside.params.any(one => one.name == target.name)
+    }
+    None => false
+  }
+}
+
+// Uses of the name name in module source whose declaration satisfies same; in text order.
+pub func usesIn(found: Typed, texts: Map<String, String>, source: Source, name: String, same: (Spot) -> Bool) -> Array<Spot> {
+  let scope = found.program.scopes.get(source.path, default: Scope(mapOf([]), mapOf([]), mapOf([])))
+  let! spots: Array<Spot> = []
+  for let use in usesInModule(found, source, scope, name) {
+    let here = anchor(texts, use.at)
+    match use.to {
+      Some(let raw) => {
+        let to = anchor(texts, raw)
+        if same(to) && here != to { spots.append!(Spot(source.path, here.line, here.column, name)) }
+      }
+      None => {}
+    }
+  }
+  spots.sortedWith((a, b) => a.line.compare(b.line).then(a.column.compare(b.column)))
+}
+
+pub func referencesAt(found: Typed, texts: Map<String, String>, module: String, line: Int, column: Int) -> Found {
+  match definitionAt(found, module, texts.get(module, default: ""), line, column) {
+    Some(let raw) => {
+      let target = anchor(texts, raw)
+      let uses = found.program.sources.flatMap(source => usesIn(found, texts, source, target.name, to => to == target))
+      Found(Some(target), uses, isLocal(found, target))
+    }
+    None => Found(None, [], true)
+  }
+}
+
+// --- completions (M107) ---
+
+// The name inserted in place of the word under the cursor. Text being typed usually has
+// a syntax error ("point." without a name) that would drop the whole function from the program;
+// with the marker there the function parses, and the compiler computes the types.
+pub let marker = "zzCompleteHere"
+
+// Text prepared for completion: the marker instead of the word under the cursor.
+pub struct Prepared {
+  text: String
+  line: Int
+  column: Int                   // start of the marker (from 1, in characters)
+  prefix: String                // the part of the word typed before the cursor
+  member: Bool                  // the word comes after a dot or after ->
+  comment: Bool                 // the cursor is in a comment
+}
+
+func wordChar(c: Char) -> Bool {
+  let code = c.toInt()
+  (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code == 95 || code == 33 || code >= 128
+}
+
+// column: the cursor (from 1, in characters), i.e. the position right after the typed text.
+pub func prepare(text: String, line: Int, column: Int) -> Prepared {
+  let lines = text.split("\n")
+  let chars = (lines.at(line - 1) ?? "").chars()
+  let cursor = if column - 1 < chars.size() { column - 1 } else { chars.size() }
+  let! start = cursor
+  while start > 0 && wordChar(chars.get(start - 1)) { start -= 1 }
+  let! end = cursor
+  while end < chars.size() && wordChar(chars.get(end)) { end += 1 }
+  let dot = start > 0 && chars.get(start - 1) == '.'
+  let arrow = start > 1 && chars.get(start - 1) == '>' && chars.get(start - 2) == '-'
+  let before = String.fromChars(chars.slice(0, start))
+  let changed = "${before}${marker}${String.fromChars(chars.slice(end, chars.size()))}"
+  let edited = lines.enumerate().map(one => if one.index == line - 1 { changed } else { one.item })
+  Prepared(edited.join("\n"), line, start + 1, String.fromChars(chars.slice(start, cursor)), dot || arrow, before.contains("//"))
+}
+
+// One completion; kind is the protocol kind (CompletionItemKind).
+pub struct Suggestion {
+  label: String
+  kind: Int
+  detail: String
+}
+
+// The declaration line without the opening brace and the body.
+pub func declared(text: String, line: Int) -> String {
+  let chars = (text.split("\n").at(line - 1) ?? "").trim().chars()
+  match chars.indexWhere(c => c == '{') {
+    Some(let at) => String.fromChars(chars.slice(0, at)).trim()
+    None => String.fromChars(chars)
+  }
+}
+
+func spotLine(texts: Map<String, String>, spot: Option<Spot>) -> String {
+  match spot {
+    Some(let found) => declared(texts.get(found.module, default: ""), found.line)
+    None => ""
+  }
+}
+
+func upperKind(kind: UpperKind) -> Int {
+  match kind {
+    UStruct => 22
+    UEnum => 13
+    UTrait => 8
+    UVariant(_) => 20
+    UBuiltin => 7
+  }
+}
+
+func lowerKind(kind: LowerKind) -> Int {
+  match kind {
+    LConst => 21
+    LFunc | LBuiltin => 3
+  }
+}
+
+let keywords: Array<String> = ["let", "func", "struct", "enum", "impl", "init", "trait", "for", "in", "while", "match", "if", "when", "else", "defer", "pub", "import", "self", "Self", "static", "true", "false", "spawn", "async", "await"]
+
+// Completions at the marker. texts: texts of the program's modules (with the text
+// prepared by prepare for module).
+pub func completeAt(found: Typed, texts: Map<String, String>, module: String, at: Prepared) -> Array<Suggestion> {
+  let all = match sourceOf(found.program, module), found.program.scopes.find(module), found.notes.find(module) {
+    _, _, _ when at.comment => []
+    Some(let source), Some(let scope), Some(let notes) => {
+      let walk = match bodyAt(source.ast, at.line, at.column) {
+        Some(let body) => Some(Site(module, scope, body, walked(body)))
+        None => None
+      }
+      if at.member { members(found, texts, scope, notes, walk, at) } else { names(found, texts, scope, notes, walk, at) }
+    }
+    _, _, _ => []
+  }
+  let! seen: Set<String> = setOf([])
+  let! out: Array<Suggestion> = []
+  for let one in all {
+    if one.label.startsWith(at.prefix) && !seen.contains(one.label) {
+      seen.add!(one.label)
+      out.append!(one)
+    }
+  }
+  out
+}
+
+func isMarker(e: Expr, at: Prepared) -> Bool {
+  match e.kind {
+    EMember(_, let name, _) => name == marker && e.pos.line == at.line && e.pos.column == at.column
+    _ => false
+  }
+}
+
+func targetOf(e: Expr) -> Option<Expr> {
+  match e.kind {
+    EMember(let target, _, _) => Some(target)
+    _ => None
+  }
+}
+
+// Members of the value before the dot: fields and methods of its type, or module names.
+func members(found: Typed, texts: Map<String, String>, scope: Scope, notes: Notes, site: Option<Site>, at: Prepared) -> Array<Suggestion> {
+  let target = match site {
+    Some(let inside) => match inside.walk.exprs.indexWhere(e => isMarker(e, at)) {
+      Some(let index) => targetOf(inside.walk.exprs.get(index))
+      None => None
+    }
+    None => None
+  }
+  match target {
+    Some(let e) => match e.kind, scope.qualifiers.find(nameOf(e)) {
+      EName(_), Some(let path) => moduleNames(found, texts, path)
+      _, _ => match notes.types.find(e.id) {
+        Some(let type) => typeMembers(found, texts, typeKey(type))
+        None => []
+      }
+    }
+    None => []
+  }
+}
+
+func typeMembers(found: Typed, texts: Map<String, String>, key: String) -> Array<Suggestion> {
+  let program = found.program
+  let fields = program.fields.get(key, default: setOf([])).toArray().map(name => Suggestion(name, 5, spotLine(texts, memberSpot(program, key, name))))
+  let methods = program.methods.get(key, default: setOf([])).toArray().map(name => Suggestion(name, 2, spotLine(texts, memberSpot(program, key, name))))
+  fields.concat(methods)
+}
+
+// Public names of module path.
+func moduleNames(found: Typed, texts: Map<String, String>, path: String) -> Array<Suggestion> {
+  match found.program.owns.find(path) {
+    Some(let own) => {
+      let lowers = own.lowers.entries().filter(one => one.value.isPub).map(one => Suggestion(one.key, lowerKind(one.value.kind), declared(texts.get(path, default: ""), one.value.pos.line)))
+      let uppers = own.uppers.entries().filter(one => one.value.isPub).map(one => Suggestion(one.key, upperKind(one.value.kind), declared(texts.get(path, default: ""), one.value.pos.line)))
+      lowers.concat(uppers)
+    }
+    None => []
+  }
+}
+
+// Names visible at the marker: variables declared earlier in this function,
+// parameters, module and imported names, types, modules, keywords.
+func names(found: Typed, texts: Map<String, String>, scope: Scope, notes: Notes, site: Option<Site>, at: Prepared) -> Array<Suggestion> {
+  let locals = match site {
+    Some(let inside) => localNames(inside, notes, at)
+    None => []
+  }
+  let lowers = scope.lowers.entries().map(one => Suggestion(one.key, lowerKind(one.value.kind), match one.value.module { "" => "", _ => declared(texts.get(one.value.module, default: ""), one.value.pos.line) }))
+  let uppers = scope.uppers.entries().map(one => Suggestion(one.key, upperKind(one.value.kind), match one.value.module { "" => "", _ => declared(texts.get(one.value.module, default: ""), one.value.pos.line) }))
+  let modules = scope.qualifiers.entries().map(one => Suggestion(one.key, 9, one.value))
+  locals.concat(lowers).concat(uppers).concat(modules).concat(keywords.map(word => Suggestion(word, 14, "")))
+}
+
+func localNames(site: Site, notes: Notes, at: Prepared) -> Array<Suggestion> {
+  let line = at.line
+  let earlier: (Pos) -> Bool = pos => pos.line < line
+  // Nearest declarations first: a later let shadows an earlier one.
+  let lets = site.walk.lets.filter(one => earlier(one.pos)).map(one => Suggestion(one.name, 6, localType(notes, one))).reversed()
+  // A loop gives one name (for let x) or the names of its pattern (M150).
+  let loops = site.walk.loops.filter(one => earlier(one.pos)).flatMap(one => match one.pattern {
+    ForBind(let name) => [name]
+    ForMatch(let p) => patternBound(p)
+    ForWild => []
+  }).map(name => Suggestion(name, 6, ""))
+  let params = site.body.params.map(one => Suggestion(one.name, 6, ""))
+  lets.concat(loops).concat(params)
+}
+
+func localType(notes: Notes, one: LetStmt) -> String {
+  match notes.types.find(one.value.id) {
+    Some(let type) when settled(type) => "${one.name}: ${showType(type)}"
+    _ => ""
+  }
+}
+

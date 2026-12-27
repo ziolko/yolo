@@ -1,0 +1,25 @@
+// Time.
+
+// Clock: milliseconds since the start of 1970 (UTC).
+pub func now() -> Int { hostNow() }
+
+// Waits the given number of milliseconds. Other tasks run meanwhile.
+pub async func sleep(ms: Int) -> Unit {
+  await hostSleep(if ms < 0 { 0 } else { ms })
+}
+
+// Waits for f at most ms milliseconds: Some(result) or None if the time ran out.
+// The task behind f is not interrupted: it keeps running and its result is lost.
+// A failure of f passes to the waiter as with a plain await. If f turns out to be
+// "never" (std/task.forever), timeout still waits until the time ends and gives None.
+pub async func timeout<T>(f: Future<T>, ms: Int) -> Option<T> {
+  let wait = if ms < 0 { 0 } else { ms }
+  let deadline = now() + wait
+  let signal = hostSleep(wait)
+  hostAttach(f, signal)
+  await signal
+  // After the time, timeout stops waiting for f and leaves nothing attached to it.
+  hostDetach(f, signal)
+  if hostGone(f) && deadline > now() { await hostSleep(deadline - now()) }
+  if hostFilled(f) { Some(await f) } else { None }
+}

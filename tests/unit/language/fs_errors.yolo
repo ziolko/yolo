@@ -1,0 +1,51 @@
+// std/fs error types (M76): error kind; ? wraps FsError in an own enum (M78).
+import std/fs.{read, write, FsError, NotFound}
+import std/test.{expect}
+
+enum LoadError {
+  File(FsError)
+  Empty(String)
+}
+
+// ? wraps FsError in the File variant.
+async func size(path: String) -> Result<Int, LoadError> {
+  let data = await read(path)?
+  match data.size() { 0 => Err(Empty(path)), _ => Ok(data.size()) }
+}
+
+// FsError has ToString, so the error text comes from interpolation.
+async func copy(from: String, to: String) -> Result<Unit, String> {
+  let data = (await read(from)).mapErr(e => "${e}")?
+  (await write(to, data)).mapErr(e => "${e}")
+}
+
+test "? wraps the fs error in a variant of an own enum" {
+  (await write("build/fs_errors.tmp", "abc".utf8()))?
+  (await write("build/fs_errors.empty", Bytes.empty()))?
+  expect((await size("build/fs_errors.tmp")).ok() == Some(3))
+  let empty = match await size("build/fs_errors.empty") {
+    Err(Empty(let path)) => path
+    _ => "?"
+  }
+  expect(empty == "build/fs_errors.empty")
+  let missing = await size("build/fs_errors.missing")
+  let wrapped = match missing {
+    Err(File(let e)) => Some(e)
+    _ => None
+  }
+  expect(wrapped.map(e => e.kind) == Some(NotFound))
+  expect(wrapped.map(e => e.path) == Some("build/fs_errors.missing"))
+}
+
+test "an error names its kind and path" {
+  let result = await write("build/no-such-dir/file", "x".utf8())
+  expect(result.mapErr(e => e.kind) == Err(NotFound))
+  expect(result.mapErr(e => e.path) == Err("build/no-such-dir/file"))
+}
+
+test "the error text starts with the path" {
+  (await write("build/fs_errors.tmp", "abc".utf8()))?
+  expect(await copy("build/fs_errors.tmp", "build/fs_errors.copy") == Ok(()))
+  let failed = await copy("build/fs_errors.missing", "build/fs_errors.copy")
+  expect(failed.mapErr(message => message.split(": ").at(0) ?? "?") == Err("build/fs_errors.missing"))
+}

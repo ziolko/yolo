@@ -1,0 +1,193 @@
+// Arrays updated in place: append! and set! must not be visible through another
+// name, field, element, closure, loop or actor (M28).
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+struct Bag { items: Array<Int> = [], name: String = "" }
+
+impl Bag {
+  func add!(x: Int) -> Unit { self.items.append!(x) }
+  func put!(i: Int, x: Int) -> Unit { self.items.set!(i, x) }
+  func all() -> Array<Int> { self.items }
+  func sum() -> Int {
+    let! s: Int = 0
+    for let x: Int in self.items { s += x }
+    s
+  }
+  func doubled!() -> Unit {
+    for let x: Int in self.items { self.items.append!(x * 2) }
+  }
+  func zeroWhileReading!() -> Int {
+    let! seen: Int = 0
+    for let x: Int in self.items {
+      seen = seen * 10 + x
+      self.items.set!(self.items.size() - 1, 0)
+      self.items.set!(0, 9)
+    }
+    seen
+  }
+  func adopt!(given: Array<Int>) -> Unit {
+    self.items = given
+    self.items.append!(100)
+  }
+  func fail!() -> Unit {
+    self.items.append!(77)
+    self.items.set!(0, 78)
+    panic("after changes")
+  }
+}
+
+struct Shelf { bags: Array<Bag> = [], main: Bag = Bag() }
+
+impl Shelf {
+  func grow!(x: Int) -> Unit {
+    self.main.add!(x)
+    self.bags.append!(self.main)
+  }
+  func sizes() -> String { self.bags.map<String>(b => "${b.items.size()}").join(",") }
+}
+
+func show(xs: Array<Int>) -> String { xs.map<String>(x => "${x}").join(",") }
+
+func fill(n: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i: Int in 0..n { out.append!(i) }
+  out
+}
+
+func extend!(xs!: Array<Int>, other: Array<Int>) -> Unit {
+  for let x: Int in other { xs.append!(x) }
+  xs.set!(0, 50)
+}
+
+func tail(xs: Array<Int>) -> Array<Int> {
+  let! mine: Array<Int> = xs
+  mine.append!(-1)
+  mine
+}
+
+pub async func main() -> Unit {
+  // 1. alias through let before and after appending
+  let! a: Array<Int> = [1, 2]
+  let b: Array<Int> = a
+  a.append!(3)
+  let c: Array<Int> = a
+  a.append!(4)
+  a.set!(0, 10)
+  print("1: ${show(a)} | ${show(b)} | ${show(c)}")
+
+  // 2. many appends and snapshots along the way
+  let! grow: Array<Int> = []
+  let! snaps: Array<Array<Int>> = []
+  for let i: Int in 0..6 {
+    grow.append!(i)
+    if i % 2 == 0 { snaps.append!(grow) }
+  }
+  grow.set!(1, 99)
+  print("2: ${show(grow)} | ${snaps.map<String>(s => show(s)).join(" ")}")
+
+  // 3. two names grow from the same start
+  let start: Array<Int> = fill(3)
+  let! left: Array<Int> = start
+  let! right: Array<Int> = start
+  left.append!(7)
+  right.append!(8)
+  right.append!(9)
+  left.set!(0, 70)
+  print("3: ${show(start)} | ${show(left)} | ${show(right)}")
+
+  // 4. append and set without ! on an array that then grows in place
+  let! base: Array<Int> = fill(2)
+  let plus: Array<Int> = base.append(5)
+  let swapped: Array<Int> = base.set(0, 6)
+  base.append!(1)
+  base.set!(1, 2)
+  print("4: ${show(base)} | ${show(plus)} | ${show(swapped)} ${base == [0, 2, 1]} ${plus == swapped}")
+
+  // 5. a struct field and a struct alias
+  let! bag = Bag()
+  bag.add!(1)
+  let bagBefore: Bag = bag
+  let itemsBefore: Array<Int> = bag.all()
+  bag.add!(2)
+  bag.put!(0, 5)
+  print("5: ${show(bag.items)} | ${show(bagBefore.items)} | ${show(itemsBefore)} ${bag.sum()}")
+
+  // 6. a loop over an array that changes meanwhile
+  bag.doubled!()
+  print("6: ${show(bag.items)} ${bag.zeroWhileReading!()} ${show(bag.items)}")
+  let! loop: Array<Int> = [1, 2, 3]
+  let! steps: Int = 0
+  for let x: Int in loop {
+    loop.append!(x + 10)
+    loop.set!(2, 0)
+    steps = steps * 10 + x
+  }
+  print("6: ${show(loop)} ${steps}")
+
+  // 7. a ! parameter, an argument that is the same array, a function result
+  let! xs: Array<Int> = [1, 2]
+  extend!(xs!, xs)
+  let t: Array<Int> = tail(xs)
+  xs.append!(3)
+  print("7: ${show(xs)} | ${show(t)}")
+  let! given: Array<Int> = [4]
+  let! owner = Bag()
+  owner.adopt!(given)
+  given.append!(5)
+  print("7: ${show(owner.items)} | ${show(given)}")
+
+  // 8. an array of structs and a struct with an array in an array
+  let! shelf = Shelf()
+  shelf.grow!(1)
+  shelf.grow!(2)
+  let kept: Shelf = shelf
+  shelf.grow!(3)
+  print("8: ${shelf.sizes()} | ${kept.sizes()} ${show(shelf.main.items)} ${show(kept.main.items)}")
+
+  // 9. closure, Option, map
+  let! seen: Array<Int> = [1]
+  let frozen: Array<Int> = seen
+  let read: () -> Int = () => frozen.size()
+  let boxed: Option<Array<Int>> = Some(seen)
+  let! m: Map<String, Array<Int>> = mapOf([])
+  m.set!("a", seen)
+  seen.append!(2)
+  seen.set!(0, 0)
+  let! fromMap: Array<Int> = m.get("a", default: [])
+  fromMap.append!(3)
+  let inBox: Int = match boxed {
+    Some(let v) => v.size() * 10 + v.get(0)
+    None => -1
+  }
+  print("9: ${read()} ${inBox} ${show(m.get("a", default: []))} ${show(fromMap)} ${show(seen)}")
+
+  // 10. actor: argument, result, failure after changes
+  let actor = spawn Bag()
+  let! sent: Array<Int> = [1, 2]
+  let adopted: Future<Unit> = actor->adopt!(sent)
+  sent.append!(3)
+  await adopted
+  let! back: Array<Int> = await actor->all()
+  back.append!(4)
+  let before: Array<Int> = await actor->all()
+  // A failure fails the actor (M323); what was sent and given back stays as it was.
+  let failed: Result<Unit, String> = await actor->fail!().recover()
+  let after: Result<Array<Int>, String> = await actor->all().recover()
+  print("10: ${show(before)} | ${show(back)} | ${show(sent)} ${isFailure(failed)} ${isFailure(after)}")
+
+  // 11. chars, join, fromList and equality after appends
+  let! letters: Array<Char> = "ab".chars()
+  letters.append!('c')
+  let! words: Array<String> = []
+  words.append!("x")
+  words.append!(String.fromChars(letters))
+  let! viaList: Array<Int> = Array.fromList(Snoc(Snoc(Empty, 1), 2))
+  viaList.append!(3)
+  print("11: ${words.join("-")} ${show(viaList)} ${viaList == [1, 2, 3]} ${viaList.size()} ${letters.size()}")
+}

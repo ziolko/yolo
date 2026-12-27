@@ -1,0 +1,30 @@
+// M109: waiting on forever() and first/timeout with a losing future leave nothing
+// behind in memory. On a small heap (task_never_leak.heap) a leak ends in a failure.
+import std/task.{first, forever}
+import std/time.{timeout}
+import std/process.{exit}
+
+async func ready(n: Int) -> Int { n }
+
+pub async func main() -> Unit {
+  let never: Future<Int> = forever()
+  // On every iteration: a new map task waiting on never, and a first in which
+  // never loses.
+  let! total = 0
+  for let i in 0..200000 {
+    total += await first([never.then(k => k + 1), ready(i)])
+  }
+  print(total)
+  let! missed = 0
+  for let i in 0..20000 {
+    match await timeout(never, 0) {
+      None => { missed += 1 }
+      Some(_) => {}
+    }
+  }
+  print(missed)
+  // The winner is ready at once: first does not wait.
+  print(await first([ready(7), never]))
+  // The map tasks wait on forever(), and such tasks keep the program alive, so it ends through exit.
+  exit(0)
+}

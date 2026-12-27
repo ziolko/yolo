@@ -1,0 +1,16 @@
+// A parameter read in a later block (up to a call), next to one never read: both are put
+// in place on entry, so they must not share a register (jit/arm64/regs, M495).
+func count(n: Int, unused: Int) -> Int {
+  if n <= 0 { return 0 }
+  count(n - 1, 0) + 1
+}
+
+func total(xs: Array<Int>, unused: Int, at: Int) -> Int {
+  if at >= xs.size() { return 0 }
+  xs.get(at) + total(xs, 0, at + 1)
+}
+
+pub func main() -> Unit {
+  print("count ${count(100, 7)}")
+  print("total ${total([3, 4, 5], 9, 0)}")
+}

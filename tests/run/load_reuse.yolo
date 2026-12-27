@@ -1,0 +1,41 @@
+// Reading the same place twice: the second read sees what changed in between, through a
+// field, a method or an array (jit/opt/loads keeps a load only until memory may change).
+struct Counter {
+  n: Int
+  items: Array<Int>
+}
+
+impl Counter {
+  func bump!() -> Unit { self.n += 1 }
+
+  func push!(k: Int) -> Unit { self.items.append!(k) }
+
+  func twice!() -> Int {
+    let a = self.n
+    self.bump!()
+    let b = self.n
+    self.n = b + 10
+    a * 1000 + b * 100 + self.n
+  }
+
+  func sizes!() -> Int {
+    let first = self.items.size()
+    self.push!(first)
+    let second = self.items.size()
+    self.items.set!(0, 99)
+    first * 100 + second * 10 + self.items.get(0)
+  }
+}
+
+pub func main() -> Unit {
+  let! c = Counter(1, [5])
+  print("twice ${c.twice!()}")
+  print("sizes ${c.sizes!()}")
+  let! total = 0
+  for let i in 0..5 {
+    let before = c.items.size()
+    c.push!(i)
+    total += c.items.size() - before + c.items.get(c.items.size() - 1)
+  }
+  print("total ${total} n ${c.n}")
+}

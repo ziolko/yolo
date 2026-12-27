@@ -1,0 +1,1969 @@
+// Parser. Tests: tools/test-parser.js.
+import compiler/diagnostic.{Diagnostic}
+import compiler/token.{Token, TokenKind, StrPart, IntLit, FloatLit, CharLit, StrLit, Lower, Upper, Keyword, Op, Newline, Eof, Text, Interp}
+import compiler/ast.{Pos, TypeExpr, TName, TFunc, NamedType, Expr, ExprKind, EInt, EFloat, EChar, EStr, EBool, EUnit, EName, EUpper, ESelf, EArray, EMap, EBlock, EMatch, EIf, ELambda, EBinary, EUnary, ECall, EMember, ETry, EReturn, ESpawn, EAwait, EAsync, ECopy, ETest, StrPiece, PieceText, PieceExpr, MapEntry, Arg, FieldInit, Arm, Pattern, PWild, PBind, PInt, PChar, PStr, PBool, PVariant, PArray, patternParts, patternBound, Block, Stmt, SLet, SDefer, SFor, SAssign, SSet, SExpr, LetStmt, ForStmt, RangeEnd, ForPattern, ForWild, ForBind, ForMatch, TypeParam, Param, FuncDecl, Field, StructDecl, Variant, EnumDecl, TraitDecl, ImplMember, MInit, MFunc, MStatic, ImplDecl, Item, IConst, IFunc, IStruct, IEnum, ITrait, IImpl, Import, Module}
+
+// Precedence level of a binary operator (0 = weakest) or -1.
+func levelOf(op: String) -> Int {
+  match op {
+    "??" => 0
+    "||" => 1
+    "&&" => 2
+    "==" => 3
+    "!=" => 3
+    "<" => 3
+    "<=" => 3
+    ">" => 3
+    ">=" => 3
+    "|" => 4
+    "^" => 5
+    "&" => 6
+    "<<" => 7
+    ">>" => 7
+    ">>>" => 7
+    "+" => 8
+    "-" => 8
+    "*" => 9
+    "/" => 9
+    "%" => 9
+    _ => -1
+  }
+}
+
+func describe(tok: Token) -> String {
+  match tok.kind {
+    Newline => "end of line"
+    Eof => "end of file"
+    IntLit(_) => "number"
+    FloatLit(_) => "number"
+    StrLit(_) => "string"
+    CharLit(_) => "character"
+    Lower(let name) => "'${name}'"
+    Upper(let name) => "'${name}'"
+    Keyword(let name) => "'${name}'"
+    Op(let text) => "'${text}'"
+  }
+}
+
+// Operator text standing directly after the previous token, without whitespace.
+func adjacentOp(tok: Token, text: String) -> Bool {
+  !tok.space && tok.kind == Op(text)
+}
+
+// After ...value every argument has a name.
+func fieldName(a: Arg) -> String {
+  match a.name {
+    Some(let name) => name
+    None => ""
+  }
+}
+
+// Call arguments; spread is the value after "...".
+struct Args {
+  spread: Option<Expr>
+  list: Array<Arg>
+}
+
+// Closure parameters in parentheses and the index of the token after the arrow.
+struct LambdaHead {
+  names: Array<String>
+  changed: Array<String>
+  next: Int
+}
+
+// Binary operator and the number of its tokens.
+struct BinaryOp {
+  text: String
+  size: Int
+}
+
+struct Parser {
+  toks: Array<Token>
+  file: String
+  i: Int = 0
+  nextId: Int                   // number of the last Expr node
+  logic: Bool = false           // the last ?? argument had && or || outside parentheses
+  compared: Array<Compared> = []   // names compared by the pattern being read (M149)
+  chains: Array<Int> = []       // the ifs made of a match without a value (Module.chains)
+}
+
+// A name in a pattern compares with an existing value (M149): the pattern gets the hidden
+// name fresh in its place and the test fresh == name.
+struct Compared {
+  fresh: String
+  name: String
+  pos: Pos
+}
+
+// An assignment's operator and value after compound operators are spelled out.
+struct Assigned {
+  op: String
+  value: Expr
+}
+
+impl Parser {
+  // --- helpers ---
+
+  func node!(kind: ExprKind, pos: Pos) -> Expr {
+    self.nextId += 1
+    Expr(kind, pos, self.nextId)
+  }
+
+  func tokenAt(index: Int) -> Token {
+    if index < self.toks.size() {
+      self.toks.get(index)
+    } else {
+      self.toks.get(self.toks.size() - 1)
+    }
+  }
+
+  func tok() -> Token { self.toks.get(self.i) }
+
+  func peekAt(n: Int) -> Token { self.tokenAt(self.i + n) }
+
+  func here() -> Pos { Pos(self.tok().line, self.tok().column) }
+
+  func errorAt(at: Token, code: String, message: String) -> Diagnostic {
+    Diagnostic(code, message, self.file, at.line, at.column)
+  }
+
+  func error(message: String) -> Diagnostic { self.errorAt(self.tok(), "E0002", message) }
+
+  func fail(message: String) -> Result<Unit, Diagnostic> { Err(self.error(message)) }
+
+  func failAt(at: Token, message: String) -> Result<Unit, Diagnostic> {
+    Err(self.errorAt(at, "E0002", message))
+  }
+
+  func failWith(d: Diagnostic) -> Result<Unit, Diagnostic> { Err(d) }
+
+  func unsupported() -> Diagnostic {
+    self.errorAt(self.tok(), "E0003", "not supported in this version: ${describe(self.tok())}")
+  }
+
+  func isOp(text: String) -> Bool { self.tok().kind == Op(text) }
+
+  func isKw(text: String) -> Bool { self.tok().kind == Keyword(text) }
+
+  func isNewline() -> Bool { self.tok().kind == Newline }
+
+  func isEof() -> Bool { self.tok().kind == Eof }
+
+  func eatOp!(text: String) -> Bool {
+    match {
+      when self.isOp(text) => {
+        self.i += 1
+        true
+      }
+      _ => false
+    }
+  }
+
+  func eatKw!(text: String) -> Bool {
+    match {
+      when self.isKw(text) => {
+        self.i += 1
+        true
+      }
+      _ => false
+    }
+  }
+
+  func expectOp!(text: String) -> Result<Token, Diagnostic> {
+    let t = self.tok()
+    match {
+      when self.isOp(text) => {
+        self.i += 1
+        Ok(t)
+      }
+      _ => Err(self.error("expected '${text}', found ${describe(t)}"))
+    }
+  }
+
+  func expectKw!(text: String) -> Result<Token, Diagnostic> {
+    let t = self.tok()
+    match {
+      when self.isKw(text) => {
+        self.i += 1
+        Ok(t)
+      }
+      _ => Err(self.error("expected '${text}', found ${describe(t)}"))
+    }
+  }
+
+  func expectLower!(what: String) -> Result<String, Diagnostic> {
+    match self.tok().kind {
+      Lower(let name) => {
+        self.i += 1
+        Ok(name)
+      }
+      _ => Err(self.error("expected: ${what}, found ${describe(self.tok())}"))
+    }
+  }
+
+  func expectUpper!(what: String) -> Result<String, Diagnostic> {
+    match self.tok().kind {
+      Upper(let name) => {
+        self.i += 1
+        Ok(name)
+      }
+      _ => Err(self.error("expected: ${what}, found ${describe(self.tok())}"))
+    }
+  }
+
+  func skipNl!() -> Unit {
+    while self.isNewline() { self.i += 1 }
+  }
+
+  // List separator in braces: a new line or a comma.
+  func sep!(close: String) -> Result<Unit, Diagnostic> {
+    match self.isOp(close), self.isNewline() || self.isOp(",") {
+      true, _ => Ok(())
+      false, true => {
+        self.i += 1
+        self.skipNl!()
+        let afterComma = match self.toks.get(self.i - 1).kind {
+          Op(_) => true
+          _ => false
+        }
+        if self.isOp(close) && afterComma {
+          self.fail("a comma at the end of a list is not allowed")
+        } else {
+          Ok(())
+        }
+      }
+      _, _ => self.fail("expected a new line, ',' or '${close}', found ${describe(self.tok())}")
+    }
+  }
+
+  // After a list element in parentheses: consumes the closing one (true) or a comma (false).
+  func listNext!(close: String) -> Result<Bool, Diagnostic> {
+    match {
+      when self.eatOp!(close) => Ok(true)
+      _ => {
+        let comma = self.tok()
+        self.expectOp!(",")?
+        match {
+          when !self.isOp(close) => Ok(false)
+          when self.tok().line > comma.line => {
+            // A list over several lines: a comma may follow the last element.
+            self.i += 1
+            Ok(true)
+          }
+          _ => Err(self.error("a comma at the end of a list is not allowed when the closing bracket is on the same line"))
+        }
+      }
+    }
+  }
+
+  // After an element in a trait or impl block: a new line or the closing brace.
+  func memberEnd!() -> Result<Unit, Diagnostic> {
+    match self.isOp("}"), self.isNewline() {
+      true, _ => Ok(())
+      false, true => {
+        self.skipNl!()
+        Ok(())
+      }
+      _, _ => self.fail("expected a new line")
+    }
+  }
+
+  // --- module ---
+
+  func module!() -> Result<Module, Diagnostic> {
+    let! imports: Array<Import> = []
+    let! items: Array<Item> = []
+    self.skipNl!()
+    while self.isKw("import") {
+      let decl = self.importDecl!()?
+      imports.append!(decl)
+      self.endOfItem!()?
+    }
+    while !self.isEof() {
+      let decl = self.item!()?
+      items.append!(decl)
+      self.endOfItem!()?
+    }
+    Ok(Module(...Module(imports, testsNamed(items, imports)), chains: setOf(self.chains)))
+  }
+
+  // Like module!, but after a syntax error reads on from the next declaration (M103):
+  // each broken declaration gives one error, and the correct ones stay in the tree.
+  func moduleAll!() -> Parsed {
+    let! imports: Array<Import> = []
+    let! items: Array<Item> = []
+    let! diags: Array<Diagnostic> = []
+    self.skipNl!()
+    while self.isKw("import") {
+      let start = self.i
+      match self.importLine!() {
+        Ok(let decl) => imports.append!(decl)
+        Err(let d) => {
+          diags.append!(d)
+          self.recover!(start)
+        }
+      }
+    }
+    while !self.isEof() {
+      let start = self.i
+      match self.itemLine!() {
+        Ok(let decl) => items.append!(decl)
+        Err(let d) => {
+          diags.append!(d)
+          self.recover!(start)
+        }
+      }
+    }
+    Parsed(Module(...Module(imports, testsNamed(items, imports)), chains: setOf(self.chains)), diags)
+  }
+
+  func importLine!() -> Result<Import, Diagnostic> {
+    let decl = self.importDecl!()?
+    self.endOfItem!()?
+    Ok(decl)
+  }
+
+  func itemLine!() -> Result<Item, Diagnostic> {
+    let decl = self.item!()?
+    self.endOfItem!()?
+    Ok(decl)
+  }
+
+  // After an error: the next declaration is a word starting a declaration in the first
+  // column, further than the start of the broken declaration (start), not earlier than
+  // the error position.
+  func recover!(start: Int) -> Unit {
+    if self.i <= start { self.i = start + 1 }
+    while !self.isEof() && !startsItem(self.tok()) { self.i += 1 }
+  }
+
+  // Fragment: a sequence of imports, declarations and statements, as in the examples
+  // of the specification (tools/check-grammar.js).
+  func fragment!() -> Result<Array<Part>, Diagnostic> {
+    let! parts: Array<Part> = []
+    self.skipNl!()
+    while !self.isEof() {
+      match self.tok().kind {
+        Keyword("import") => {
+          let decl = self.importDecl!()?
+          parts.append!(PartImport(decl))
+        }
+        Keyword("pub") | Keyword("func") | Keyword("struct") | Keyword("enum") | Keyword("trait") | Keyword("impl") => {
+          let decl = self.item!()?
+          parts.append!(PartItem(decl))
+        }
+        Lower("fast") when self.toks.get(self.i + 1).kind == Keyword("struct") => {
+          let decl = self.item!()?
+          parts.append!(PartItem(decl))
+        }
+        Lower("test") when self.toks.get(self.i + 1).kind == StrLit(_) => {
+          let decl = self.item!()?
+          parts.append!(PartItem(decl))
+        }
+        // async func is a declaration; async alone starts a closure, that is a statement.
+        Keyword("async") when self.toks.get(self.i + 1).kind == Keyword("func") => {
+          let decl = self.item!()?
+          parts.append!(PartItem(decl))
+        }
+        _ => {
+          let one = self.stmt!()?
+          parts.append!(PartStmt(one))
+        }
+      }
+      self.endOfItem!()?
+    }
+    Ok(parts)
+  }
+
+  func endOfItem!() -> Result<Unit, Diagnostic> {
+    match self.isEof(), self.isNewline() {
+      true, _ => Ok(())
+      false, true => {
+        self.skipNl!()
+        Ok(())
+      }
+      _, _ => self.fail("expected a new line, found ${describe(self.tok())}")
+    }
+  }
+
+  func importName!() -> Result<String, Diagnostic> {
+    match self.tok().kind {
+      Lower(let name) => {
+        self.i += 1
+        Ok(name)
+      }
+      Upper(let name) => {
+        self.i += 1
+        Ok(name)
+      }
+      _ => Err(self.error("expected a name"))
+    }
+  }
+
+  func importDecl!() -> Result<Import, Diagnostic> {
+    let pos = self.here()
+    self.expectKw!("import")?
+    let first = self.expectLower!("module name")?
+    let! path = Snoc(Empty, first)
+    while self.eatOp!("/") {
+      let segment = self.expectLower!("module name")?
+      path.append!(segment)
+    }
+    let names = match {
+      when self.eatOp!(".") => {
+        self.expectOp!("{")?
+        let! out: Array<String> = []
+        let! done = self.eatOp!("}")
+        while !done {
+          let name = self.importName!()?
+          out.append!(name)
+          done = self.listNext!("}")?
+        }
+        Some(out)
+      }
+      _ => None
+    }
+    Ok(Import(Array.fromList(path), names, pos))
+  }
+
+  // test "name" { ... } (M458): an async function of no parameters, named later by
+  // testsNamed. The name is plain text, without ${...}.
+  func testBlock!() -> Result<Item, Diagnostic> {
+    let pos = self.here()
+    self.i += 1
+    let name = match self.tok().kind {
+      StrLit(let parts) when parts.size() == 1 => match parts.get(0) {
+        Text(let text) => text
+        _ => return Err(self.error("a test's name is plain text, without interpolation"))
+      }
+      _ => return Err(self.error("a test's name is plain text, without interpolation"))
+    }
+    self.i += 1
+    let body = self.block!()?
+    Ok(IFunc(true, FuncDecl("test", [], [], None, Some(body), pos, true, testName: Some(name))))
+  }
+
+  func item!() -> Result<Item, Diagnostic> {
+    let first = self.tok()
+    match self.tok().kind {
+      // A test block (M458). test is not a keyword: only a name followed by a string here.
+      Lower("test") when self.toks.get(self.i + 1).kind == StrLit(_) => self.testBlock!()
+      Keyword("impl") => {
+        let decl = self.implDecl!()?
+        Ok(IImpl(decl))
+      }
+      _ => {
+        let isPub = self.eatKw!("pub")
+        match self.tok().kind {
+          Keyword("async") => {
+            let decl = self.funcDecl!(true)?
+            Ok(IFunc(isPub, decl))
+          }
+          Keyword("let") => {
+            let decl = self.letStmt!("let")?
+            Ok(IConst(isPub, decl))
+          }
+          Keyword("func") => {
+            let decl = self.funcDecl!(true)?
+            Ok(IFunc(isPub, decl))
+          }
+          Keyword("struct") => {
+            let decl = self.structDecl!()?
+            Ok(IStruct(isPub, decl))
+          }
+          // fast struct (M342). fast is not a keyword: it stays a name everywhere else.
+          Lower("fast") when self.toks.get(self.i + 1).kind == Keyword("struct") => {
+            self.i += 1
+            let decl = self.structDecl!()?
+            Ok(IStruct(isPub, StructDecl(...decl, isFast: true)))
+          }
+          Keyword("enum") => {
+            let decl = self.enumDecl!()?
+            Ok(IEnum(isPub, decl))
+          }
+          Keyword("trait") => {
+            let decl = self.traitDecl!()?
+            Ok(ITrait(isPub, decl))
+          }
+          _ => Err(self.errorAt(first, "E0002", "expected a declaration, found ${describe(first)}"))
+        }
+      }
+    }
+  }
+
+  func typeParam!() -> Result<TypeParam, Diagnostic> {
+    let name = self.expectUpper!("type parameter name")?
+    let! bounds: Array<NamedType> = []
+    if self.eatOp!(":") {
+      bounds.append!(self.namedType!()?)
+      while self.eatOp!("+") { bounds.append!(self.namedType!()?) }
+    }
+    Ok(TypeParam(name, bounds))
+  }
+
+  func typeParams!() -> Result<Array<TypeParam>, Diagnostic> {
+    match {
+      when self.eatOp!("<") => {
+        let! out: Array<TypeParam> = []
+        let! done = self.eatOp!(">")
+        while !done {
+          let param = self.typeParam!()?
+          out.append!(param)
+          done = self.listNext!(">")?
+        }
+        Ok(out)
+      }
+      _ => Ok([])
+    }
+  }
+
+  // defaults: whether a parameter may have a default value (not in a trait signature and not in init).
+  func param!(defaults: Bool) -> Result<Param, Diagnostic> {
+    let name = self.expectLower!("parameter name")?
+    let isMut = self.eatOp!("!")
+    self.expectOp!(":")?
+    let type = self.type!()?
+    match {
+      when self.isOp("=") => {
+        if !defaults {
+          self.fail("a parameter cannot have a default value here")?
+        }
+        if isMut {
+          self.fail("a parameter with ! has no default value: the call must give the place the function changes")?
+        }
+        self.i += 1
+        let value = self.expr!()?
+        Ok(Param(name, type, isMut, Some(value)))
+      }
+      _ => Ok(Param(name, type, isMut, None))
+    }
+  }
+
+  func params!(defaults: Bool) -> Result<Array<Param>, Diagnostic> {
+    self.expectOp!("(")?
+    let! out: Array<Param> = []
+    let! done = self.eatOp!(")")
+    while !done {
+      let p = self.param!(defaults)?
+      out.append!(p)
+      done = self.listNext!(")")?
+    }
+    Ok(out)
+  }
+
+  func funcDecl!(withBody: Bool) -> Result<FuncDecl, Diagnostic> {
+    let pos = self.here()
+    let isAsync = self.eatKw!("async")
+    self.expectKw!("func")?
+    let name = self.expectLower!("function name")?
+    let typeParams = self.typeParams!()?
+    let params = self.params!(withBody)?
+    // The result type is mandatory, Unit too (M29).
+    if !self.isOp("->") {
+      self.fail("function ${name} has no result type: add -> Type, and when it returns nothing, -> Unit")?
+    }
+    self.expectOp!("->")?
+    let result = Some(self.type!()?)
+    let body = if withBody {
+      Some(self.block!()?)
+    } else {
+      None
+    }
+    Ok(FuncDecl(name, typeParams, params, result, body, pos, isAsync))
+  }
+
+  func field!() -> Result<Field, Diagnostic> {
+    let first = self.tok()
+    if self.isKw("let") {
+      self.fail("a field is written without let: values do not change, so every field is set when the value is created")?
+    }
+    let isPub = self.eatKw!("pub")
+    let name = self.expectLower!("field name")?
+    self.expectOp!(":")?
+    let type = self.type!()?
+    let default = if self.eatOp!("=") {
+      Some(self.expr!()?)
+    } else {
+      None
+    }
+    Ok(Field(name, type, default, Pos(first.line, first.column), isPub: isPub))
+  }
+
+  func structDecl!() -> Result<StructDecl, Diagnostic> {
+    let pos = self.here()
+    self.expectKw!("struct")?
+    let name = self.expectUpper!("type name")?
+    let typeParams = self.typeParams!()?
+    self.expectOp!("{")?
+    let! fields: Array<Field> = []
+    while !self.eatOp!("}") {
+      let f = self.field!()?
+      fields.append!(f)
+      self.sep!("}")?
+    }
+    Ok(StructDecl(name, typeParams, fields, pos))
+  }
+
+  func variant!() -> Result<Variant, Diagnostic> {
+    let first = self.tok()
+    let name = self.expectUpper!("variant name")?
+    let types = match {
+      when self.eatOp!("(") => {
+        let found = self.typeList!(")")?
+        if found.size() == 0 {
+          self.failAt(first, "a variant with parentheses must have fields")?
+        }
+        found
+      }
+      _ => []
+    }
+    Ok(Variant(name, types, Pos(first.line, first.column)))
+  }
+
+  func enumDecl!() -> Result<EnumDecl, Diagnostic> {
+    let pos = self.here()
+    self.expectKw!("enum")?
+    let name = self.expectUpper!("type name")?
+    let typeParams = self.typeParams!()?
+    self.expectOp!("{")?
+    let! variants: Array<Variant> = []
+    while !self.eatOp!("}") {
+      let v = self.variant!()?
+      variants.append!(v)
+      self.sep!("}")?
+    }
+    if variants.size() == 0 {
+      self.fail("an enum must have at least one variant")?
+    }
+    Ok(EnumDecl(name, typeParams, variants, pos))
+  }
+
+  func traitDecl!() -> Result<TraitDecl, Diagnostic> {
+    let pos = self.here()
+    self.expectKw!("trait")?
+    let name = self.expectUpper!("trait name")?
+    let typeParams = self.typeParams!()?
+    self.expectOp!("{")?
+    let! sigs: Array<FuncDecl> = []
+    let! statics: Array<FuncDecl> = []
+    while !self.eatOp!("}") {
+      if self.eatKw!("static") {
+        let sig = self.funcDecl!(false)?
+        statics.append!(sig)
+      } else {
+        let sig = self.funcDecl!(false)?
+        sigs.append!(sig)
+      }
+      self.memberEnd!()?
+    }
+    Ok(TraitDecl(name, typeParams, sigs, statics, pos))
+  }
+
+  func implMember!() -> Result<ImplMember, Diagnostic> {
+    // pub: other modules may call the method (M191).
+    let isPub = self.eatKw!("pub")
+    if isPub && self.isKw("init") { self.fail("init is as public as its type: pub does not stand before it")? }
+    let member = self.member!()?
+    Ok(match member {
+      MFunc(let decl) => MFunc(FuncDecl(...decl, isPub: isPub))
+      MStatic(let decl) => MStatic(FuncDecl(...decl, isPub: isPub))
+      let other => other
+    })
+  }
+
+  func member!() -> Result<ImplMember, Diagnostic> {
+    match self.tok().kind {
+      // async method: an actor task that can wait with await (actors, step 2).
+      Keyword("async") => {
+        let decl = self.funcDecl!(true)?
+        Ok(MFunc(decl))
+      }
+      Keyword("init") => {
+        let pos = self.here()
+        self.i += 1
+        let params = self.params!(false)?
+        let body = self.block!()?
+        Ok(MInit(params, body, pos))
+      }
+      Keyword("func") => {
+        let decl = self.funcDecl!(true)?
+        Ok(MFunc(decl))
+      }
+      Keyword("static") => {
+        self.i += 1
+        if !self.isKw("func") && !self.isKw("async") {
+          self.fail("expected func after static, found ${describe(self.tok())}")?
+        }
+        let decl = self.funcDecl!(true)?
+        Ok(MStatic(decl))
+      }
+      _ => Err(self.error("expected func, static func or init in an impl block, found ${describe(self.tok())}"))
+    }
+  }
+
+  func implDecl!() -> Result<ImplDecl, Diagnostic> {
+    let pos = self.here()
+    self.expectKw!("impl")?
+    let typeParams = self.typeParams!()?
+    let first = self.namedType!()?
+    let traitRef = if self.eatKw!("for") {
+      Some(first)
+    } else {
+      None
+    }
+    let target = if traitRef != None {
+      self.namedType!()?
+    } else {
+      first
+    }
+    self.expectOp!("{")?
+    let! members: Array<ImplMember> = []
+    while !self.eatOp!("}") {
+      let member = self.implMember!()?
+      members.append!(member)
+      self.memberEnd!()?
+    }
+    Ok(ImplDecl(typeParams, traitRef, target, members, pos))
+  }
+
+  // --- types ---
+
+  // List of types after the opening parenthesis, together with the closing one.
+  func typeList!(close: String) -> Result<Array<TypeExpr>, Diagnostic> {
+    let! out: Array<TypeExpr> = []
+    let! done = self.eatOp!(close)
+    while !done {
+      let t = self.type!()?
+      out.append!(t)
+      done = self.listNext!(close)?
+    }
+    Ok(out)
+  }
+
+  func type!() -> Result<TypeExpr, Diagnostic> {
+    let first = self.tok()
+    match first.kind {
+      // async (A) -> B is a function whose call gives Future<B>.
+      Keyword("async") => {
+        self.i += 1
+        if !self.isOp("(") {
+          self.fail("async in a type is followed by a function type: async (A) -> B")?
+        }
+        match self.type!()? {
+          TFunc(let items, let marks, let result) => Ok(TFunc(items, marks, TName(NamedType(None, "Future", [result], Pos(first.line, first.column)))))
+          let other => Ok(other)
+        }
+      }
+      Op("(") => {
+        self.i += 1
+        // Parameters of a function type; ! after the type means: the function gives the argument a new value.
+        let! found: Array<TypeExpr> = []
+        let! marks: Array<Bool> = []
+        let! done = self.eatOp!(")")
+        while !done {
+          let t = self.type!()?
+          found.append!(t)
+          marks.append!(self.eatOp!("!"))
+          done = self.listNext!(")")?
+        }
+        let items = found
+        // Parentheses in a type are only the parameters of a function type (decision M10: no tuples).
+        match {
+          when self.eatOp!("->") => {
+            let result = self.type!()?
+            Ok(TFunc(items, marks, result))
+          }
+          _ => Err(self.errorAt(first, "E0002", "a type in parentheses must be a function type: (A, B) -> C; there are no tuples, use struct"))
+        }
+      }
+      _ => {
+        let named = self.namedType!()?
+        Ok(TName(named))
+      }
+    }
+  }
+
+  func namedType!() -> Result<NamedType, Diagnostic> {
+    let first = self.tok()
+    let qualifier = match first.kind, self.peekAt(1).kind {
+      Lower(let name), Op(".") => {
+        self.i += 2
+        Some(name)
+      }
+      _, _ => None
+    }
+    let name = if self.eatKw!("Self") {
+      "Self"
+    } else {
+      self.expectUpper!("type name")?
+    }
+    let args = match {
+      when self.eatOp!("<") => {
+        let found = self.typeList!(">")?
+        if found.size() == 0 {
+          self.failAt(first, "empty type argument list")?
+        }
+        found
+      }
+      _ => []
+    }
+    Ok(NamedType(qualifier, name, args, Pos(first.line, first.column)))
+  }
+
+  // --- statements ---
+
+  func block!() -> Result<Block, Diagnostic> {
+    let pos = self.here()
+    self.expectOp!("{")?
+    let! stmts: Array<Stmt> = []
+    while !self.eatOp!("}") {
+      let s = self.stmt!()?
+      stmts.append!(s)
+      match self.isOp("}"), self.isNewline() {
+        true, _ => {}
+        false, true => self.skipNl!()
+        // r.at += 1, x.a.b = v: an assignment operator stands after the expression.
+        _, _ when self.isAssignOp(self.tok().kind) => self.fail("you can assign only to a let! name or to self.field in a method with !; a field of another value is changed by a method with ! of its type: add such a method or use an existing one")?
+        _, _ => self.fail("expected a new line or '}', found ${describe(self.tok())}")?
+      }
+    }
+    Ok(Block(stmts, pos))
+  }
+
+  func letStmt!(keyword: String) -> Result<LetStmt, Diagnostic> {
+    let pos = self.here()
+    self.expectKw!(keyword)?
+    let name = self.expectLower!("name")?
+    let type = if self.eatOp!(":") {
+      Some(self.type!()?)
+    } else {
+      None
+    }
+    self.expectOp!("=")?
+    let value = self.expr!()?
+    Ok(LetStmt(name, type, value, pos, keyword == "let!"))
+  }
+
+  func isAssignOp(kind: TokenKind) -> Bool {
+    kind == Op("=") || kind == Op("+=") || kind == Op("-=") || kind == Op("*=") || kind == Op("/=") || kind == Op("%=")
+  }
+
+  // x *= v, /= and %= are x = x * v (and / and %, M215): the operator's own checks and
+  // lowering apply, division by zero too. += and -= stay their own (C12).
+  // field: name is a field of self (self.name *= v), not a let name.
+  func spelled!(op: String, name: String, field: Bool, value: Expr, pos: Pos) -> Assigned {
+    match op {
+      "*=" | "/=" | "%=" => {
+        let target = if field { self.node!(EMember(self.node!(ESelf, pos), name, false), pos) } else { self.node!(EName(name), pos) }
+        Assigned("=", self.node!(EBinary(String.fromChars(op.chars().slice(0, 1)), target, value), pos))
+      }
+      _ => Assigned(op, value)
+    }
+  }
+
+  func stmt!() -> Result<Stmt, Diagnostic> {
+    let pos = self.here()
+    match self.tok().kind, self.peekAt(1).kind {
+      Keyword("let"), _ => {
+        let decl = self.letStmt!("let")?
+        Ok(SLet(decl))
+      }
+      Keyword("let!"), _ => {
+        let decl = self.letStmt!("let!")?
+        Ok(SLet(decl))
+      }
+      Keyword("defer"), _ => {
+        self.i += 1
+        let body = self.block!()?
+        Ok(SDefer(body, pos))
+      }
+      Keyword("for"), _ => {
+        let loop = self.forStmt!()?
+        Ok(SFor(loop))
+      }
+      // while condition { ... } (M70): the same as for _ in 0.. while condition { ... }.
+      Keyword("while"), _ => {
+        self.i += 1
+        let condition = self.headExpr!()?
+        let body = self.block!()?
+        Ok(SFor(ForStmt(ForWild, None, self.node!(EInt(0), pos), Some(RangeEnd(false, None)), Some(condition), body, pos)))
+      }
+      // Assignment to a let name (decision M17).
+      Lower(let name), Op(let op) when self.isAssignOp(Op(op)) => {
+        self.i += 2
+        let value = self.expr!()?
+        let set = self.spelled!(op, name, false, value, pos)
+        Ok(SSet(name, set.op, set.value, pos))
+      }
+      // New value of self in a method with ! (decision M21).
+      Keyword("self"), Op("=") => {
+        self.i += 2
+        let value = self.expr!()?
+        Ok(SSet("self", "=", value, pos))
+      }
+      // Assignment to a field: self.field = value (decision M5).
+      Keyword("self"), Op(".") when self.isAssignOp(self.peekAt(3).kind) => match self.peekAt(2).kind, self.peekAt(3).kind {
+        Lower(let name), Op(let op) => {
+          self.i += 4
+          let value = self.expr!()?
+          let set = self.spelled!(op, name, true, value, pos)
+          Ok(SAssign(name, set.op, set.value, pos))
+        }
+        _, _ => {
+          let e = self.expr!()?
+          Ok(SExpr(e))
+        }
+      }
+      _, _ => {
+        let e = self.expr!()?
+        Ok(SExpr(e))
+      }
+    }
+  }
+
+  func forPattern!() -> Result<ForPattern, Diagnostic> {
+    let first = self.tok()
+    match first.kind {
+      Op("_") => {
+        self.i += 1
+        Ok(ForWild)
+      }
+      Keyword("let") when self.peekAt(1).kind != Op("!") => match self.peekAt(1).kind {
+        Lower(let name) => {
+          self.i += 2
+          Ok(ForBind(name))
+        }
+        _ => Err(self.errorAt(first, "E0002", "for let needs a name: for let x in xs"))
+      }
+      Lower(let name) => Err(self.errorAt(first, "E0002", "the name a for loop gives is written with let: for let ${name} in ..."))
+      // A pattern that every element matches (M150): for Entry(let key, let value) in m.entries().
+      _ => {
+        self.compared = []
+        let p = self.pattern!()?
+        if self.compared.size() > 0 { self.failAt(first, "a for pattern gives names with let; it does not compare with existing values")? }
+        Ok(ForMatch(p))
+      }
+    }
+  }
+
+  func forStmt!() -> Result<ForStmt, Diagnostic> {
+    let pos = self.here()
+    self.expectKw!("for")?
+    let pattern = self.forPattern!()?
+    let type = if self.eatOp!(":") {
+      Some(self.type!()?)
+    } else {
+      None
+    }
+    self.expectKw!("in")?
+    let source = self.headExpr!()?
+    let range = match self.eatOp!(".."), self.isOp("..=") {
+      true, _ => if self.isKw("while") || self.isOp("{") {
+        Some(RangeEnd(false, None))
+      } else {
+        Some(RangeEnd(false, Some(self.headExpr!()?)))
+      }
+      false, true => {
+        self.i += 1
+        Some(RangeEnd(true, Some(self.headExpr!()?)))
+      }
+      _, _ => None
+    }
+    let condition = if self.eatKw!("while") {
+      Some(self.headExpr!()?)
+    } else {
+      None
+    }
+    let body = self.block!()?
+    Ok(ForStmt(pattern, type, source, range, condition, body, pos))
+  }
+
+  // --- expressions ---
+
+  func lambda!(params: Array<String>, changed: Array<String>, pos: Pos) -> Result<Expr, Diagnostic> {
+    let body = self.expr!()?
+    Ok(self.node!(ELambda(params, changed, body), pos))
+  }
+
+  func expr!() -> Result<Expr, Diagnostic> {
+    let pos = self.here()
+    match self.tok().kind, self.peekAt(1).kind {
+      Lower(let name), Op("=>") => {
+        self.i += 2
+        self.lambda!([name], [], pos)
+      }
+      Lower(let name), Op("!") when self.peekAt(2).kind == Op("=>") => {
+        self.i += 3
+        self.lambda!([name], [name], pos)
+      }
+      Op("_"), Op("=>") => {
+        self.i += 2
+        self.lambda!(["_"], [], pos)
+      }
+      Op("("), _ => match self.lambdaParamsAhead() {
+        None => self.headExpr!()
+        Some(let head) => match head.names.size() {
+          1 => Err(self.error("a single closure parameter is written without parentheses"))
+          _ => {
+            self.i = head.next
+            self.lambda!(head.names, head.changed, pos)
+          }
+        }
+      }
+      // async closure: async x => ..., async (a, b) => ...
+      Keyword("async"), _ => {
+        self.i += 1
+        let made = self.expr!()?
+        match made.kind {
+          ELambda(_, _, _) => Ok(self.node!(EAsync(made), pos))
+          _ => Err(self.errorAt(self.toks.get(self.i - 1), "E0002", "async in an expression is followed by a closure: async x => ..."))
+        }
+      }
+      _, _ => self.headExpr!()
+    }
+  }
+
+  // If a list of closure parameters ending with "=>" starts at "(",
+  // returns the names and the index of the token after the arrow. Consumes nothing.
+  func lambdaParamsAhead() -> Option<LambdaHead> {
+    let! names: Array<String> = []
+    let! changed: Array<String> = []
+    let! j = self.i + 1
+    let! ok = true
+    let! more = self.tokenAt(self.i + 1).kind != Op(")")
+    while more {
+      match self.tokenAt(j).kind {
+        Lower(let name) => {
+          names.append!(name)
+          if self.tokenAt(j + 1).kind == Op("!") {
+            changed.append!(name)
+            j = j + 1
+          }
+        }
+        Op("_") => { names.append!("_") }
+        _ => { ok = false }
+      }
+      if ok {
+        j = j + 1
+        if self.tokenAt(j).kind == Op(",") {
+          j = j + 1
+        } else {
+          more = false
+        }
+      } else {
+        more = false
+      }
+    }
+    if ok && self.tokenAt(j).kind == Op(")") && self.tokenAt(j + 1).kind == Op("=>") {
+      Some(LambdaHead(names, changed, j + 2))
+    } else {
+      None
+    }
+  }
+
+  // Expression without a bare closure (C8).
+  func headExpr!() -> Result<Expr, Diagnostic> { self.binary!(0) }
+
+  // Binary operator at the current position; size 0 when there is none.
+  // Joins adjacent ">" (C6).
+  func binaryOpAt() -> BinaryOp {
+    match self.tok().kind {
+      Op(">") => match adjacentOp(self.peekAt(1), ">"), adjacentOp(self.peekAt(2), ">"), adjacentOp(self.peekAt(1), "=") {
+        true, true, _ => BinaryOp(">>>", 3)
+        true, false, _ => BinaryOp(">>", 2)
+        false, _, true => BinaryOp(">=", 2)
+        _, _, _ => BinaryOp(">", 1)
+      }
+      Op(let text) when levelOf(text) >= 0 => BinaryOp(text, 1)
+      _ => BinaryOp("", 0)
+    }
+  }
+
+  func binary!(level: Int) -> Result<Expr, Diagnostic> {
+    match level {
+      10 => self.unary!()
+      0 => self.coalesce!()
+      _ => self.binaryChain!(level)
+    }
+  }
+
+  // a ?? b associates to the right: a ?? (b ?? c). && and || next to ?? only in parentheses (M113).
+  func coalesce!() -> Result<Expr, Diagnostic> {
+    let outer = self.logic
+    self.logic = false
+    let left = self.binary!(1)?
+    let leftLogic = self.logic
+    let op = self.binaryOpAt()
+    let result = match {
+      when op.size > 0 && op.text == "??" => {
+        if leftLogic { self.fail("&& and || next to ?? are written in parentheses: (a && b) ?? c or (a ?? b) && c")? }
+        let pos = self.here()
+        self.i += 1
+        self.logic = false
+        let right = self.binary!(1)?
+        if self.logic { self.fail("&& and || next to ?? are written in parentheses: (a && b) ?? c or (a ?? b) && c")? }
+        let rest = match {
+          when self.binaryOpAt().text == "??" => {
+            self.i += 1
+            let tail = self.coalesce!()?
+            self.node!(EBinary("??", right, tail), pos)
+          }
+          _ => right
+        }
+        self.node!(EBinary("??", left, rest), pos)
+      }
+      _ => left
+    }
+    self.logic = outer
+    Ok(result)
+  }
+
+  // Chain of operators of one level, left-associative: a - b - c.
+  func binaryChain!(level: Int) -> Result<Expr, Diagnostic> {
+    let first = self.binary!(level + 1)?
+    let! left = first
+    let! done = false
+    while !done {
+      let op = self.binaryOpAt()
+      if op.size > 0 && levelOf(op.text) == level {
+        let pos = self.here()
+        self.i += op.size
+        let combined = match {
+          when op.text == "==" || op.text == "!=" => self.compared!(op.text, left, pos)?
+          _ => {
+            let right = self.binary!(level + 1)?
+            self.node!(EBinary(op.text, left, right), pos)
+          }
+        }
+        left = combined
+        if op.text == "&&" || op.text == "||" { self.logic = true }
+        done = self.comparisonEnds(level)?
+      } else {
+        done = true
+      }
+    }
+    Ok(left)
+  }
+
+  // Comparisons (level 3) do not chain: after one the chain ends.
+  func comparisonEnds(level: Int) -> Result<Bool, Diagnostic> {
+    let next = self.binaryOpAt()
+    match {
+      when level != 3 => Ok(false)
+      when next.size > 0 && levelOf(next.text) == 3 => Err(self.error("comparisons do not chain; use && or parentheses"))
+      _ => Ok(true)
+    }
+  }
+
+  // await x.f()? means (await x.f())?: await goes under the trailing ? characters.
+  func awaited!(operand: Expr, pos: Pos) -> Expr {
+    match operand.kind {
+      ETry(let inner) => {
+        let below = self.awaited!(inner, pos)
+        self.node!(ETry(below), operand.pos)
+      }
+      _ => self.node!(EAwait(operand), pos)
+    }
+  }
+
+  func unary!() -> Result<Expr, Diagnostic> {
+    let pos = self.here()
+    match self.tok().kind {
+      Op("-") => {
+        self.i += 1
+        let operand = self.unary!()?
+        Ok(self.node!(EUnary("-", operand), pos))
+      }
+      Op("!") => {
+        self.i += 1
+        let operand = self.unary!()?
+        Ok(self.node!(EUnary("!", operand), pos))
+      }
+      Keyword("await") => {
+        self.i += 1
+        let operand = self.unary!()?
+        Ok(self.awaited!(operand, pos))
+      }
+      Keyword("spawn") => {
+        self.i += 1
+        let operand = self.postfix!()?
+        // spawn Type(...) in pool (M448): the actor goes to one of the pool's threads.
+        let pool = if self.isKw("in") {
+          self.i += 1
+          Some(self.postfix!()?)
+        } else { None }
+        Ok(self.node!(ESpawn(operand, pool), pos))
+      }
+      Keyword("async") => Err(self.unsupported())
+      // return, or return value (M440): without a value at the end of a line, before } or a comma.
+      Keyword("return") => {
+        self.i += 1
+        let bare = self.isNewline() || self.isEof() || self.isOp("}") || self.isOp(")") || self.isOp(",")
+        let value = if bare { self.node!(EUnit, pos) } else { self.expr!()? }
+        Ok(self.node!(EReturn(value), pos))
+      }
+      _ => self.postfix!()
+    }
+  }
+
+  // Tries to read "<types>" followed by "(" (C7). Does not consume "(".
+  func typeArgsAhead!() -> Option<Array<TypeExpr>> {
+    match {
+      when self.isOp("<") => {
+        let save = self.i
+        self.i += 1
+        match self.typeList!(">") {
+          Ok(let args) when args.size() > 0 && self.isOp("(") => Some(args)
+          _ => {
+            self.i = save
+            None
+          }
+        }
+      }
+      _ => None
+    }
+  }
+
+  // Call arguments. The first one may be ...value (a struct copy);
+  // after it only named arguments follow.
+  func args!() -> Result<Args, Diagnostic> {
+    self.expectOp!("(")?
+    let! out: Array<Arg> = []
+    let! done = self.eatOp!(")")
+    let spread = match {
+      when !done && self.eatOp!("...") => {
+        let value = self.expr!()?
+        done = self.listNext!(")")?
+        Some(value)
+      }
+      _ => None
+    }
+    let! named = spread != None
+    while !done {
+      let first = self.tok()
+      let name = match first.kind, self.peekAt(1).kind {
+        Lower(let label), Op(":") => {
+          self.i += 2
+          named = true
+          Some(label)
+        }
+        _, _ => None
+      }
+      if name == None && named {
+        self.failWith(self.errorAt(first, "E0004", "positional argument after a named one"))?
+      }
+      let value = self.expr!()?
+      let isMut = self.isOp("!") && (self.peekAt(1).kind == Op(",") || self.peekAt(1).kind == Op(")"))
+      if isMut {
+        self.i += 1
+      }
+      out.append!(Arg(name, value, isMut))
+      done = self.listNext!(")")?
+    }
+    Ok(Args(spread, out))
+  }
+
+  // A call or a struct copy, when the first argument is ...value.
+  func callOrCopy!(callee: Expr, typeArgs: Array<TypeExpr>, at: Token, pos: Pos) -> Result<Expr, Diagnostic> {
+    let found = self.args!()?
+    let isType = match callee.kind {
+      EUpper(_) => true
+      EMember(let target, let name, _) => match target.kind {
+        EName(_) => name.chars().get(0) >= 'A' && name.chars().get(0) <= 'Z'
+        _ => false
+      }
+      _ => false
+    }
+    match found.spread {
+      None => Ok(self.node!(ECall(callee, typeArgs, found.list), pos))
+      Some(let value) => if isType {
+        Ok(self.node!(ECopy(callee, typeArgs, value, found.list.map(a => FieldInit(fieldName(a), a.value))), pos))
+      } else {
+        Err(self.errorAt(at, "E0002", "...value stands only in a struct constructor: Type(...value, field: new)"))
+      }
+    }
+  }
+
+  func canTakeTypeArgs(e: Expr) -> Bool {
+    match e.kind {
+      EName(_) => true
+      EUpper(_) => true
+      EMember(_, _, _) => true
+      _ => false
+    }
+  }
+
+  func postfix!() -> Result<Expr, Diagnostic> {
+    let first = self.primary!()?
+    let! e = first
+    let! done = false
+    while !done {
+      let at = self.tok()
+      let pos = self.here()
+      match at.kind {
+        Op("(") => {
+          let call = self.callOrCopy!(e, [], at, pos)?
+          e = call
+        }
+        Op("<") when self.canTakeTypeArgs(e) => match self.typeArgsAhead!() {
+          None => { done = true }
+          Some(let typeArgs) => {
+            let call = self.callOrCopy!(e, typeArgs, at, pos)?
+            e = call
+          }
+        }
+        Op(".") => {
+          self.i += 1
+          let namePos = self.here()
+          let name = match self.tok().kind {
+            Lower(let text) => text
+            Upper(let text) => text
+            _ => {
+              self.fail("expected a name after the dot")?
+              ""
+            }
+          }
+          self.i += 1
+          let member = self.node!(EMember(e, name, false), namePos)
+          e = member
+        }
+        // target->method(...): message to an actor
+        Op("->") => {
+          self.i += 1
+          let namePos = self.here()
+          let name = match self.tok().kind {
+            Lower(let text) => text
+            _ => {
+              self.fail("expected a method name after ->")?
+              ""
+            }
+          }
+          self.i += 1
+          if !self.isOp("(") && !self.isOp("<") { self.fail("expected a call after ${name}: -> sends a message, target->${name}(...)")? }
+          let member = self.node!(EMember(e, name, true), namePos)
+          e = member
+        }
+        Op("?") => {
+          self.i += 1
+          let tried = self.node!(ETry(e), pos)
+          e = tried
+        }
+        _ => { done = true }
+      }
+    }
+    Ok(e)
+  }
+
+  func stringPieces!(parts: Array<StrPart>) -> Result<Array<StrPiece>, Diagnostic> {
+    let! out: Array<StrPiece> = []
+    for let part in parts {
+      match part {
+        Text(let text) => { out.append!(PieceText(text)) }
+        Interp(let inner) => {
+          let! sub = Parser(toks: inner, file: self.file, nextId: self.nextId)
+          let e = sub.interpolated!()?
+          self.nextId = sub.nextId
+          out.append!(PieceExpr(e))
+        }
+      }
+    }
+    Ok(out)
+  }
+
+  // A whole expression from ${...}: the end of tokens must follow it.
+  func interpolated!() -> Result<Expr, Diagnostic> {
+    let e = self.expr!()?
+    if self.isEof() {
+      Ok(e)
+    } else {
+      Err(self.error("unexpected token in interpolation"))
+    }
+  }
+
+  func exprList!(close: String) -> Result<Array<Expr>, Diagnostic> {
+    let! out: Array<Expr> = []
+    let! done = self.eatOp!(close)
+    while !done {
+      let e = self.expr!()?
+      out.append!(e)
+      done = self.listNext!(close)?
+    }
+    Ok(out)
+  }
+
+  // tag"a ${x} b" is the call tag(["a ", " b"], [x]): text parts (always one more
+  // than values) and values in the order written.
+  func tagged!(name: String, parts: Array<StrPart>, pos: Pos) -> Result<Expr, Diagnostic> {
+    let pieces = self.stringPieces!(parts)?
+    let! texts: Array<Expr> = []
+    let! values: Array<Expr> = []
+    let! current = ""
+    for let piece in pieces {
+      match piece {
+        PieceText(let text) => { current = "${current}${text}" }
+        PieceExpr(let value) => {
+          texts.append!(self.node!(EStr([PieceText(current)]), pos))
+          values.append!(value)
+          current = ""
+        }
+      }
+    }
+    texts.append!(self.node!(EStr([PieceText(current)]), pos))
+    let tag = self.node!(EName(name), pos)
+    let args = [Arg(None, self.node!(EArray(texts), pos), false), Arg(None, self.node!(EArray(values), pos), false)]
+    Ok(self.node!(ECall(tag, [], args), pos))
+  }
+
+  func primary!() -> Result<Expr, Diagnostic> {
+    let first = self.tok()
+    let pos = self.here()
+    match first.kind {
+      IntLit(let n) => {
+        self.i += 1
+        Ok(self.node!(EInt(n), pos))
+      }
+      FloatLit(let text) => {
+        self.i += 1
+        Ok(self.node!(EFloat(text), pos))
+      }
+      CharLit(let c) => {
+        self.i += 1
+        Ok(self.node!(EChar(c), pos))
+      }
+      StrLit(let parts) => {
+        self.i += 1
+        let pieces = self.stringPieces!(parts)?
+        Ok(self.node!(EStr(pieces), pos))
+      }
+      Lower(let name) => {
+        self.i += 1
+        let next = self.tok()
+        match next.kind {
+          // A name stuck to a string: a tagged literal (M80).
+          StrLit(let parts) when !next.space => {
+            self.i += 1
+            self.tagged!(name, parts, pos)
+          }
+          _ => Ok(self.node!(EName(name), pos))
+        }
+      }
+      Upper(let name) => {
+        self.i += 1
+        Ok(self.node!(EUpper(name), pos))
+      }
+      Keyword("true") => {
+        self.i += 1
+        Ok(self.node!(EBool(true), pos))
+      }
+      Keyword("false") => {
+        self.i += 1
+        Ok(self.node!(EBool(false), pos))
+      }
+      Keyword("self") => {
+        self.i += 1
+        Ok(self.node!(ESelf, pos))
+      }
+      Keyword("match") => self.matchExpr!()
+      Keyword("if") => self.ifExpr!()
+      Keyword("await") => Err(self.unsupported())
+      Keyword("spawn") => Err(self.unsupported())
+      Keyword("async") => Err(self.unsupported())
+      Keyword("return") => Err(self.unsupported())
+      Op("(") => {
+        self.i += 1
+        // && and || in parentheses do not count as an argument of ?? (M113).
+        let outer = self.logic
+        let items = self.exprList!(")")?
+        self.logic = outer
+        match items.size() {
+          0 => Ok(self.node!(EUnit, pos))
+          1 => Ok(items.get(0))
+          _ => Err(self.errorAt(first, "E0002", "there are no tuples: use a struct with named fields"))
+        }
+      }
+      Op("[") => self.collection!()
+      Op("{") => {
+        let body = self.block!()?
+        Ok(self.node!(EBlock(body), pos))
+      }
+      _ => Err(self.error("expected an expression, found ${describe(first)}"))
+    }
+  }
+
+  func collection!() -> Result<Expr, Diagnostic> {
+    let pos = self.here()
+    self.expectOp!("[")?
+    match self.isOp(":") && self.peekAt(1).kind == Op("]"), self.isOp("]") {
+      true, _ => {
+        self.i += 2
+        Ok(self.node!(EMap([]), pos))
+      }
+      false, true => {
+        self.i += 1
+        Ok(self.node!(EArray([]), pos))
+      }
+      _, _ => {
+        let first = self.expr!()?
+        if self.eatOp!(":") {
+          self.mapRest!(first, pos)
+        } else {
+          self.arrayRest!(first, pos)
+        }
+      }
+    }
+  }
+
+  // A comma followed by the next element. A comma after the last element is
+  // allowed when the closing bracket stands on a later line (a list over several lines).
+  func more!(close: String) -> Bool {
+    let comma = self.tok()
+    if !self.eatOp!(",") {
+      false
+    } else {
+      !(self.isOp(close) && self.tok().line > comma.line)
+    }
+  }
+
+  // Continuation of a map literal after "[key:".
+  func mapRest!(firstKey: Expr, pos: Pos) -> Result<Expr, Diagnostic> {
+    let firstValue = self.expr!()?
+    let! entries = Snoc(Empty, MapEntry(firstKey, firstValue))
+    while self.more!("]") {
+      let key = self.expr!()?
+      self.expectOp!(":")?
+      let value = self.expr!()?
+      entries.append!(MapEntry(key, value))
+    }
+    self.expectOp!("]")?
+    Ok(self.node!(EMap(Array.fromList(entries)), pos))
+  }
+
+  // Continuation of an array literal after the first element.
+  func arrayRest!(first: Expr, pos: Pos) -> Result<Expr, Diagnostic> {
+    let! items = Snoc(Empty, first)
+    while self.more!("]") {
+      let item = self.expr!()?
+      items.append!(item)
+    }
+    self.expectOp!("]")?
+    Ok(self.node!(EArray(Array.fromList(items)), pos))
+  }
+
+  // if condition { ... } [else { ... }] (M146): without else a statement, with else
+  // a choice between two ways. A chain of conditions is a match { when ... } (M133).
+  func ifExpr!() -> Result<Expr, Diagnostic> {
+    let pos = self.here()
+    self.expectKw!("if")?
+    let condition = self.headExpr!()?
+    let body = self.block!()?
+    let otherwise = match {
+      when self.eatKw!("else") => {
+        if self.isKw("if") { self.fail("there is no `else if`: write a chain as match { when a => x, when b => y, _ => z }")? }
+        let elsePos = self.here()
+        let block = self.block!()?
+        Some(self.node!(EBlock(block), elsePos))
+      }
+      _ => None
+    }
+    Ok(self.node!(EIf(condition, body, otherwise), pos))
+  }
+
+  // Patterns of one alternative: one for each match value.
+  func row!(count: Int) -> Result<Array<Pattern>, Diagnostic> {
+    let start = self.tok()
+    let first = self.pattern!()?
+    let! patterns = Snoc(Empty, first)
+    while self.eatOp!(",") {
+      let next = self.pattern!()?
+      patterns.append!(next)
+    }
+    if patterns.size() != count {
+      self.failAt(start, "the arm has ${patterns.size()} patterns, and match has ${count} values")?
+    }
+    Ok(Array.fromList(patterns))
+  }
+
+  func arm!(count: Int) -> Result<Arm, Diagnostic> {
+    self.compared = []
+    let first = self.row!(count)?
+    let compared = self.compared
+    let! alternatives = Snoc(Empty, first)
+    while self.eatOp!("|") {
+      let start = self.tok()
+      self.compared = []
+      let next = self.row!(count)?
+      if self.compared.size() > 0 || compared.size() > 0 {
+        self.failAt(start, "a pattern with | does not compare with an existing name: write one arm per alternative")?
+      }
+      alternatives.append!(next)
+    }
+    // A guard is `when` (M197): `if` in a match would read like an if statement.
+    if self.isKw("if") { self.fail("a guard in a match is written `when`: Some(let x) when x > 0 => ...")? }
+    let guard = if self.eatKw!("when") {
+      Some(self.headExpr!()?)
+    } else {
+      None
+    }
+    let arrow = self.expectOp!("=>")?
+    let body = self.expr!()?
+    Ok(Arm(Array.fromList(alternatives), self.withCompared!(compared, guard), body, Pos(arrow.line, arrow.column)))
+  }
+
+  // The test of compared names, before the condition written after the pattern.
+  func withCompared!(compared: Array<Compared>, condition: Option<Expr>) -> Option<Expr> {
+    let! result = condition
+    for let one in compared.reversed() {
+      let fresh = self.node!(EName(one.fresh), one.pos)
+      let name = self.node!(EName(one.name), one.pos)
+      let equal = self.node!(EBinary("==", fresh, name), one.pos)
+      result = Some(match result {
+        Some(let rest) => self.node!(EBinary("&&", equal, rest), one.pos)
+        None => equal
+      })
+    }
+    result
+  }
+
+  // The right side of == or != (M149): a pattern when it has _ or let, otherwise a value.
+  // a == Some(let k) is the test ETest; a != P is !(a == P) and gives no names.
+  func compared!(op: String, left: Expr, pos: Pos) -> Result<Expr, Diagnostic> {
+    let start = self.i
+    let outer = self.compared
+    self.compared = []
+    let attempt = self.pattern!()
+    let found = self.compared
+    self.compared = outer
+    // A variant without fields is a pattern too: x == None needs no == on the payload.
+    let bare = match attempt {
+      Ok(PVariant(_, _, let items, _)) => items.size() == 0 && !self.isOp(".") && !self.isOp("(")
+      _ => false
+    }
+    match attempt {
+      Ok(let p) when hasHole(p) || bare => {
+        let given = patternBound(p).filter(name => !name.startsWith("@"))
+        if op == "!=" && given.size() > 0 { self.failAt(self.toks.get(start), "!= gives no names: use == in a condition, e.g. if x == Some(let v) { ... }")? }
+        let test = self.node!(ETest(left, p), pos)
+        let full = match self.withCompared!(found, None) {
+          Some(let equal) => self.node!(EBinary("&&", test, equal), pos)
+          None => test
+        }
+        Ok(if op == "!=" { self.node!(EUnary("!", full), pos) } else { full })
+      }
+      _ => {
+        self.i = start
+        let right = self.binary!(4)?
+        Ok(self.node!(EBinary(op, left, right), pos))
+      }
+    }
+  }
+
+  func matchExpr!() -> Result<Expr, Diagnostic> {
+    let pos = self.here()
+    self.expectKw!("match")?
+    if self.isOp("{") { self.conditions!(pos) } else { self.subjectMatch!(pos) }
+  }
+
+  // match { when condition => ..., _ => ... } (M133, M197): the first arm whose condition holds.
+  // It is the chain if ... else if ... else, which only this form writes: conditions
+  // are evaluated one by one (and may await), and the last arm must be `_`.
+  func conditions!(pos: Pos) -> Result<Expr, Diagnostic> {
+    let start = self.tok()
+    self.expectOp!("{")?
+    let! guards: Array<Option<Expr>> = []
+    let! bodies: Array<Expr> = []
+    let! closed = false
+    while !self.eatOp!("}") {
+      let wild = self.isOp("_") && self.peekAt(1).kind == Op("=>")
+      if closed { self.fail("an arm after `_ =>` is never taken")? }
+      closed = wild
+      let guard = match {
+        when wild => {
+          self.i += 1
+          None
+        }
+        _ => {
+          if !self.eatKw!("when") { self.fail("an arm of a match without a value is `when condition =>` or `_ =>`")? }
+          Some(self.headExpr!()?)
+        }
+      }
+      self.expectOp!("=>")?
+      let body = self.expr!()?
+      guards.append!(guard)
+      bodies.append!(body)
+      self.sep!("}")?
+    }
+    let conds = guards
+    let arms = bodies
+    match conds.at(conds.size() - 1) {
+      // One condition and `_`, each arm one expression: a choice between two ways is
+      // if ... else (M198). An arm of several statements may stay a match.
+      Some(None) when conds.size() == 2 && !arms.any(arm => statements(arm) > 1) => Err(self.errorAt(start, "E0002", "a match with one condition is a choice between two ways: write if condition { ... } else { ... }"))
+      Some(None) => Ok(self.chain!(conds, arms, 0))
+      _ => Err(self.errorAt(start, "E0306", "match without a value must end with an arm `_ =>`: all conditions may be false"))
+    }
+  }
+
+  // The arms of a match without a value from k on as if ... else; the last is `_`.
+  func chain!(conds: Array<Option<Expr>>, bodies: Array<Expr>, k: Int) -> Expr {
+    let body = bodies.get(k)
+    match conds.get(k) {
+      Some(let cond) => {
+        let rest = self.chain!(conds, bodies, k + 1)
+        let otherwise = match rest.kind {
+          EIf(_, _, _) | EBlock(_) => rest
+          _ => self.node!(EBlock(blockOf(rest)), rest.pos)
+        }
+        let made = self.node!(EIf(cond, blockOf(body), Some(otherwise)), cond.pos)
+        self.chains.append!(made.id)
+        made
+      }
+      None => body
+    }
+  }
+
+  func subjectMatch!(pos: Pos) -> Result<Expr, Diagnostic> {
+    let first = self.headExpr!()?
+    let! scrutinees = Snoc(Empty, first)
+    while self.eatOp!(",") {
+      let next = self.headExpr!()?
+      scrutinees.append!(next)
+    }
+    let count = scrutinees.size()
+    self.expectOp!("{")?
+    let! arms: Array<Arm> = []
+    while !self.eatOp!("}") {
+      let a = self.arm!(count)?
+      arms.append!(a)
+      self.sep!("}")?
+    }
+    if arms.size() == 0 {
+      self.fail("match must have at least one arm")?
+    }
+    Ok(self.node!(EMatch(Array.fromList(scrutinees), arms), pos))
+  }
+
+  func patternList!() -> Result<Array<Pattern>, Diagnostic> {
+    let! out: Array<Pattern> = []
+    let! done = self.eatOp!(")")
+    while !done {
+      let p = self.pattern!()?
+      out.append!(p)
+      done = self.listNext!(")")?
+    }
+    Ok(out)
+  }
+
+  func variantPattern!(qualifier: Option<String>) -> Result<Pattern, Diagnostic> {
+    let pos = self.here()
+    let name = self.expectUpper!("pattern")?
+    let open = self.tok()
+    let fields = match {
+      when self.eatOp!("(") => {
+        let found = self.patternList!()?
+        if found.size() == 0 {
+          self.failAt(open, "a variant with parentheses must have fields")?
+        }
+        found
+      }
+      _ => []
+    }
+    Ok(PVariant(qualifier, name, fields, pos))
+  }
+
+  // [a, b], [first, ..rest], [..rest, last], [x, .., z] (M147, M148): the elements of
+  // an array; one `..` stands for the elements between those written before and after it.
+  func arrayPattern!() -> Result<Pattern, Diagnostic> {
+    let pos = self.here()
+    self.expectOp!("[")?
+    let! front: Array<Pattern> = []
+    let! back: Array<Pattern> = []
+    let! rest: Option<Pattern> = None
+    let! done = self.eatOp!("]")
+    while !done {
+      match {
+        when self.isOp("..") && rest != None => { self.fail("an array pattern has at most one `..`: [first, ..rest, last]")? }
+        when self.eatOp!("..") => {
+          let named = self.isKw("let")
+          if named { self.i += 1 }
+          let name = match self.tok().kind {
+            Lower(let text) => Some(text)
+            _ => None
+          }
+          if named && name == None { self.fail("`..let` needs a name: [first, ..let rest]")? }
+          if !named && name != None { self.fail("the rest of an array is named with let: [first, ..let rest]")? }
+          if name != None { self.i += 1 }
+          rest = Some(match name {
+            Some(let text) => PBind(text)
+            None => PWild
+          })
+        }
+        _ => {
+          let item = self.pattern!()?
+          match rest {
+            None => { front.append!(item) }
+            Some(_) => { back.append!(item) }
+          }
+        }
+      }
+      done = self.listNext!("]")?
+    }
+    Ok(PArray(front, rest, back, pos))
+  }
+
+  func pattern!() -> Result<Pattern, Diagnostic> {
+    let first = self.tok()
+    match first.kind, self.peekAt(1).kind {
+      Op("_"), _ => {
+        self.i += 1
+        Ok(PWild)
+      }
+      Op("-"), IntLit(let n) => {
+        self.i += 2
+        Ok(PInt(-n))
+      }
+      IntLit(let n), _ => {
+        self.i += 1
+        Ok(PInt(n))
+      }
+      CharLit(let c), _ => {
+        self.i += 1
+        Ok(PChar(c))
+      }
+      StrLit(let parts), _ => match parts.size(), parts.get(0) {
+        1, Text(let text) => {
+          self.i += 1
+          Ok(PStr(text))
+        }
+        _, _ => Err(self.error("a string in a pattern cannot contain interpolation"))
+      }
+      Keyword("true"), _ => {
+        self.i += 1
+        Ok(PBool(true))
+      }
+      Keyword("false"), _ => {
+        self.i += 1
+        Ok(PBool(false))
+      }
+      Op("("), _ => Err(self.errorAt(first, "E0002", "a pattern has no parentheses; several values are matched by match a, b { p, q => ... }"))
+      Op("["), _ => self.arrayPattern!()
+      Keyword("let"), Lower(let name) => {
+        self.i += 2
+        Ok(PBind(name))
+      }
+      Lower(let name), Op(".") => {
+        self.i += 2
+        self.variantPattern!(Some(name))
+      }
+      Lower(let name), _ => {
+        self.i += 1
+        let fresh = "@${self.compared.size()}"
+        self.compared.append!(Compared(fresh, name, Pos(first.line, first.column)))
+        Ok(PBind(fresh))
+      }
+      _, _ => self.variantPattern!(None)
+    }
+  }
+}
+
+// Whether a pattern has _ or let somewhere: then after == it is a pattern, not a value.
+func hasHole(p: Pattern) -> Bool {
+  match p {
+    PWild => true
+    PBind(let name) => !name.startsWith("@")
+    PVariant(_, _, _, _) | PArray(_, _, _, _) => patternParts(p).any(part => hasHole(part))
+    _ => false
+  }
+}
+
+pub enum Part { PartImport(Import), PartItem(Item), PartStmt(Stmt) }
+
+pub func parseFragment(tokens: Array<Token>, file: String) -> Result<Array<Part>, Diagnostic> {
+  let! parser = Parser(toks: tokens, file: file, nextId: 0)
+  parser.fragment!()
+}
+
+// Whether a token starts a module declaration: a declaration word in the first column.
+func startsItem(token: Token) -> Bool {
+  let starts = ["import", "pub", "func", "async", "struct", "enum", "trait", "impl"]
+  token.column == 1 && (starts.any(word => token.kind == Keyword(word)) || token.kind == Lower("fast") || token.kind == Lower("test"))
+}
+
+func isTest(item: Item) -> Bool {
+  match item {
+    IFunc(_, let decl) => decl.testName != None
+    _ => false
+  }
+}
+
+// Whether one of prefix1 ... prefix<count> is taken.
+func clashes(prefix: String, count: Int, taken: Set<String>) -> Bool {
+  let! n = 1
+  while n <= count && !taken.contains("${prefix}${n}") { n += 1 }
+  n <= count
+}
+
+// Test blocks get the names test1, test2, ... in written order, with "Block" added to
+// the start until none of them is a name the module declares or imports: the runner
+// of `compiler test` imports them by these names (M458).
+func testsNamed(items: Array<Item>, imports: Array<Import>) -> Array<Item> {
+  let! taken: Set<String> = setOf([])
+  for let item in items {
+    match item {
+      IFunc(_, let decl) => taken.add!(decl.name)
+      IConst(_, let decl) => taken.add!(decl.name)
+      _ => {}
+    }
+  }
+  for let one in imports {
+    match one.names {
+      Some(let names) => { for let name in names { taken.add!(name) } }
+      None => taken.add!(one.path.last() ?? "")
+    }
+  }
+  let count = items.filter(item => isTest(item)).size()
+  let! prefix = "test"
+  while clashes(prefix, count, taken) { prefix = "${prefix}Block" }
+  let! made = 0
+  let! out: Array<Item> = []
+  for let item in items {
+    match item {
+      IFunc(let isPub, let decl) when decl.testName != None => {
+        made += 1
+        out.append!(IFunc(isPub, FuncDecl(...decl, name: "${prefix}${made}")))
+      }
+      _ => out.append!(item)
+    }
+  }
+  out
+}
+
+// The whole module tree from the declarations that could be read, and all syntax errors.
+pub struct Parsed {
+  module: Module
+  diags: Array<Diagnostic>
+}
+
+pub func parseAll(tokens: Array<Token>, file: String) -> Parsed {
+  let! parser = Parser(toks: tokens, file: file, nextId: 0)
+  parser.moduleAll!()
+}
+
+pub func parseModule(tokens: Array<Token>, file: String) -> Result<Module, Diagnostic> {
+  let! parser = Parser(toks: tokens, file: file, nextId: 0)
+  parser.module!()
+}
+
+func blockOf(e: Expr) -> Block {
+  match e.kind {
+    EBlock(let block) => block
+    _ => Block([SExpr(e)], e.pos)
+  }
+}
+
+// The number of statements of an arm's body: those of its block, or one.
+func statements(body: Expr) -> Int {
+  match body.kind {
+    EBlock(let block) => block.stmts.size()
+    _ => 1
+  }
+}

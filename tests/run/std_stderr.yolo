@@ -1,0 +1,12 @@
+// M116: printError and io.writeError write to standard error; print
+// and io.write stay on standard output. Expected standard error: std_stderr.stderr.
+import std/io
+
+pub func main() -> Unit {
+  print("to output")
+  printError("to errors")
+  printError(42)
+  print(io.writeError("bytes without line end".utf8()))
+  printError("")
+  print("end")
+}

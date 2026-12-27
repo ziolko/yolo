@@ -1,0 +1,11 @@
+struct Counter { n: Int = 0 }
+
+impl Counter {
+  func get() -> Int { self.n }
+}
+
+pub async func main() -> Unit {
+  let c = spawn Counter()
+  let n = c->get()
+  print("${n + 1}")
+}

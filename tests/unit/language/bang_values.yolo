@@ -1,0 +1,115 @@
+// Values with state: ! parameters, fields, function results
+import std/test.{expect}
+
+struct Buffer {
+  data: Array<Int> = []
+}
+
+impl Buffer {
+  func push!(x: Int) -> Unit { self.data = self.data.append(x) }
+
+  func size() -> Int { self.data.size() }
+
+  func addAll!(other: Buffer) -> Unit {
+    for let x: Int in other.items() {
+      self.push!(x)
+    }
+  }
+
+  func items() -> Array<Int> { self.data }
+}
+
+struct Pair {
+  left: Buffer = Buffer()        // own object created in place
+  right: Buffer
+}
+
+impl Pair {
+  func fill!(n: Int) -> Unit {
+    fill(self.left!, n)
+    self.right.push!(n)
+    self.right.addAll!(self.left)   // two different fields: allowed
+    self.left.push!(self.left.size())   // the argument holds a value, not an object
+  }
+
+  func total() -> Int { self.left.size() + self.right.size() }
+}
+
+struct Box {
+  inner: Buffer
+}
+
+impl Box {
+  init(n: Int) {
+    self.inner = build(n)        // moving a function result into a field in init
+  }
+
+  func size() -> Int { self.inner.size() }
+}
+
+trait Sized {
+  func length() -> Int
+}
+
+impl Sized for Buffer {
+  func length() -> Int { self.data.size() }
+}
+
+func measure<S: Sized>(x: S) -> Int { x.length() }
+
+// buf borrowed from the caller
+func fill(buf!: Buffer, n: Int) -> Unit {
+  for let i: Int in 0..n {
+    buf.push!(i)
+  }
+}
+
+// move to the caller
+func build(n: Int) -> Buffer {
+  let! buf = Buffer()
+  fill(buf!, n)
+  buf
+}
+
+func choose(big: Bool) -> Buffer {
+  let small = Buffer()
+  if big {
+    build(10)
+  } else {
+    small
+  }
+}
+
+test "a built buffer and one filled from it change separately" {
+  let! a: Buffer = build(3)
+  let! b: Buffer = if a.size() > 2 { Buffer() } else { build(1) }
+  b.addAll!(a)
+  a.push!(a.size())
+  expect(a.size() == 4)
+  expect(b.size() == 3)
+  expect(a.items() == [0, 1, 2, 3])
+  expect(b.items() == [0, 1, 2])
+  expect(measure(a) == 4)
+}
+
+test "a ! method fills two fields of one struct" {
+  let! pair = Pair(right: Buffer())
+  pair.fill!(2)
+  expect(pair.total() == 6)
+}
+
+test "a function result moves into a field in init" {
+  expect(Box(4).size() == 4)
+}
+
+test "a function result moves to the caller" {
+  expect(choose(true).size() == 10)
+  expect(choose(false).size() == 0)
+  expect(build(5).size() == 5)
+}
+
+test "var set! changes the held value" {
+  let! acc = Var<Int>(1)
+  acc.set!(acc.get() + 1)
+  expect(acc.get() == 2)
+}

@@ -1,0 +1,35 @@
+// The repository's tools, written in the language itself (M456). Build them with
+//
+//   build/compiler build tools/main.yolo --root . -o build/tools
+//
+// and run `build/tools <command>`:
+//
+//   run [filter] [--check]   the programs in tests/run and what they print
+//
+// Test blocks need no tool: `build/compiler test <files and directories>` runs them.
+//
+// --with <compiler> tests another compiler than build/compiler (or YOLO_COMPILER).
+import std/args
+import std/env
+import std/process
+import tools/run.{runTests}
+
+pub async func main() -> Result<Unit, Int> {
+  let check = args.flag("check", help: "build the programs with poisoning freed memory")
+  let with = args.option("with", value: "COMPILER", help: "the compiler to test (default: build/compiler)")
+  let filter = args.rest("filter", help: "only the tests whose file names contain this")
+  let commands = [
+    args.command("run", [check, with, filter], help: "the programs in tests/run and what they print")
+  ]
+  let given = args.command("tools", [], help: "the repository's tools", commands: commands).parseOrExit(env.args())
+  let chosen = given.command() ?? return Err(2)
+  let part = chosen.rest(filter).join(" ")
+  let done = match chosen.name() {
+    "tools run" => await runTests(part, chosen.get(with), chosen.flag(check))
+    _ => Err("unknown command ${chosen.name()}")
+  }
+  done.mapErr(reason => {
+    if reason != "" { print(reason) }
+    1
+  })
+}

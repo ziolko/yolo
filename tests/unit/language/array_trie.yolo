@@ -1,0 +1,159 @@
+// Arrays across the sizes where the persistent vector changes shape (M138): the tail
+// alone (up to 32), one level of leaves (up to 1056), more levels (from 1057, from
+// 32800). Every change must leave the copies other names hold untouched.
+import std/test.{expect}
+struct Point { x: Int, y: Int }
+
+func build(n: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i in 0..n { out.append!(i * 3 + 1) }
+  out
+}
+
+func sum(xs: Array<Int>) -> Int {
+  let! s = 0
+  for let x in xs { s += x }
+  s
+}
+
+// Sum by index, without the loop.
+func sumAt(xs: Array<Int>) -> Int {
+  let! s = 0
+  for let i in 0..xs.size() { s += xs.get(i) }
+  s
+}
+
+func edges(xs: Array<Int>) -> String {
+  match xs.size() {
+    0 => "empty"
+    let n => "${xs.get(0)} ${xs.get(n / 2)} ${xs.get(n - 1)}"
+  }
+}
+
+// One line: the array, a copy changed in place, a changed copy, a mapped copy.
+func check(n: Int) -> String {
+  let xs = build(n)
+  // A kept copy, then changes in place on the other name.
+  let! ys = xs
+  for let i in 0..n {
+    if i % 7 == 0 { ys.set!(i, -i) }
+  }
+  ys.append!(5)
+  let zs = match n {
+    0 => xs.append(9)
+    _ => xs.set(n / 2, 0).append(9)
+  }
+  let twice = xs.map<Int>(x => x * 2)
+  "${n}: ${xs.size()} ${sum(xs)} ${sumAt(xs)} ${edges(xs)} | ${ys.size()} ${sum(ys)} ${sumAt(ys)} | ${zs.size()} ${sum(zs)} | ${sum(twice)} ${xs == build(n)} ${xs == ys}"
+}
+
+test "copies stay untouched across the sizes where the shape changes" {
+  expect(check(0) == "0: 0 0 0 empty | 1 5 5 | 1 9 | 0 true false")
+  expect(check(1) == "1: 1 1 1 1 1 1 | 2 5 5 | 2 9 | 2 true false")
+  expect(check(31) == "31: 31 1426 1426 1 46 91 | 32 1146 1146 | 32 1389 | 2852 true false")
+  expect(check(32) == "32: 32 1520 1520 1 49 94 | 33 1240 1240 | 33 1480 | 3040 true false")
+  expect(check(33) == "33: 33 1617 1617 1 49 97 | 34 1337 1337 | 34 1577 | 3234 true false")
+  expect(check(63) == "63: 63 5922 5922 1 94 187 | 64 4910 4910 | 64 5837 | 11844 true false")
+  expect(check(64) == "64: 64 6112 6112 1 97 190 | 65 4847 4847 | 65 6024 | 12224 true false")
+  expect(check(65) == "65: 65 6305 6305 1 97 193 | 66 5040 5040 | 66 6217 | 12610 true false")
+  expect(check(1000) == "1000: 1000 1499500 1499500 1 1501 2998 | 1001 1215078 1215078 | 1001 1498008 | 2999000 true false")
+  expect(check(1055) == "1055: 1055 1669010 1669010 1 1582 3163 | 1056 1351764 1351764 | 1056 1667437 | 3338020 true false")
+  expect(check(1056) == "1056: 1056 1672176 1672176 1 1585 3166 | 1057 1354930 1354930 | 1057 1670600 | 3344352 true false")
+  expect(check(1057) == "1057: 1057 1675345 1675345 1 1585 3169 | 1058 1358099 1358099 | 1058 1673769 | 3350690 true false")
+  expect(check(1100) == "1100: 1100 1814450 1814450 1 1651 3298 | 1101 1467013 1467013 | 1101 1812808 | 3628900 true false")
+  expect(check(2100) == "2100: 2100 6613950 6613950 1 3151 6298 | 2101 5357855 5357855 | 2101 6610808 | 13227900 true false")
+  expect(check(32800) == "32800: 32800 1613743600 1613743600 1 49201 98398 | 32801 1306384179 1306384179 | 32801 1613694408 | 3227487200 true false")
+  expect(check(33000) == "33000: 33000 1633483500 1633483500 1 49501 98998 | 33001 1322307650 1322307650 | 33001 1633434008 | 3266967000 true false")
+  expect(check(70000) == "70000: 70000 7349965000 7349965000 1 105001 209998 | 70001 5950095005 5950095005 | 70001 7349860008 | 14699930000 true false")
+}
+
+// An array that became a trie (written while shared) keeps growing and changing as one,
+// across the sizes where the trie gets a level; copies kept on the way stay as they were.
+test "a trie keeps growing and its copies stay" {
+  let! t = build(40)
+  let! kept: Array<Array<Int>> = []
+  let first = t
+  for let i in 0..40000 {
+    t.append!(i)
+    if i % 997 == 0 {
+      kept.append!(t)
+      t.set!(i / 2, -1)
+    }
+  }
+  expect(t.size() == 40040)
+  expect(sum(t) == 799575178)
+  expect(sumAt(t) == 799575178)
+  expect(first.size() == 40)
+  expect(sum(first) == 2380)
+  expect(sum(kept.map<Int>(k => k.size() + sum(k))) == 10999721731)
+}
+
+// A loop over the array sees it from its start while the body changes it.
+test "a loop sees the array from its start" {
+  let! a = build(100)
+  let! seen = 0
+  for let x in a {
+    seen += x
+    a.set!(99 - seen % 100, 0)
+    a.append!(x)
+  }
+  expect(seen == 14950)
+  expect(a.size() == 200)
+  expect(sum(a) == 23290)
+}
+
+// Elements with references, elements kept in place, arrays inside arrays.
+test "elements with references, structs and arrays inside arrays" {
+  let! words: Array<String> = []
+  for let i in 0..100 { words.append!("w${i}") }
+  let kept = words
+  words.set!(50, "changed")
+  expect(words.join(",").utf8().size() == 393)
+  expect(kept.join(",").utf8().size() == 389)
+  expect(kept.get(50) == "w50")
+  expect(words.get(50) == "changed")
+  expect(words.get(99) == "w99")
+  let! points: Array<Point> = []
+  for let i in 0..1100 { points.append!(Point(i, -i)) }
+  let before = points
+  points.set!(1099, Point(0, 0))
+  points.set!(3, Point(7, 7))
+  expect(points.get(1099).x == 0)
+  expect(before.get(1099).x == 1099)
+  expect(points.get(3).y == 7)
+  expect(before.get(3).y == -3)
+  expect(points.size() == 1100)
+  let! grid: Array<Array<Int>> = []
+  for let i in 0..40 { grid.append!(build(i)) }
+  let old = grid
+  grid.set!(39, [1])
+  expect(grid.get(39).size() == 1)
+  expect(old.get(39).size() == 39)
+  expect(sum(grid.get(38)) == 2147)
+}
+
+// Literals over 32 elements, a map literal, conversions that need one buffer.
+test "long literals and conversions" {
+  let lit = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+  expect(lit.size() == 35)
+  expect(sum(lit) == 630)
+  expect(lit.get(34) == 35)
+  let m: Map<String, Int> = ["a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6, "g": 7, "h": 8, "i": 9, "j": 10, "k": 11, "l": 12, "m": 13, "n": 14, "o": 15, "p": 16, "q": 17, "r": 18, "s": 19, "t": 20, "u": 21, "v": 22, "w": 23, "x": 24, "y": 25, "z": 26, "aa": 27, "bb": 28, "cc": 29, "dd": 30, "ee": 31, "ff": 32, "gg": 33, "hh": 34]
+  expect(m.size() == 34)
+  expect(m.get("hh", default: 0) == 34)
+  expect(m.get("a", default: 0) == 1)
+  let! chars: Array<Char> = []
+  for let i in 0..2000 { chars.append!(if i % 2 == 0 { 'a' } else { 'b' }) }
+  let text = String.fromChars(chars)
+  expect(text.utf8().size() == 2000)
+  expect(text.chars().size() == 2000)
+  expect(text.chars() == chars)
+  let! bytes: Array<Byte> = []
+  for let i in 0..3000 { bytes.append!((i % 256).toByte()) }
+  expect(Bytes.fromArray(bytes).size() == 3000)
+  expect(Bytes.fromArray(bytes).get(2999) == 183.toByte())
+  expect(build(5000).filter(x => x % 2 == 0).size() == 2500)
+  expect(build(3000).reversed().get(0) == 8998)
+  expect(build(2000).slice(100, 1500).size() == 1400)
+  expect(build(2000).sorted().get(1999) == 5998)
+}

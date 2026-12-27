@@ -1,0 +1,136 @@
+// One holder beyond fast struct itself (M352): a Vector is one-holder; a fast value goes
+// into generic code that keeps one holder of it (Array<T>, Option<T>, a function); a
+// field is taken and given a new value; a copy that replaces what it copies; a copy
+// that gives every fast field a new one; a local's fields handed over where it ends; a
+// let that reads through one while nothing changes it (M353).
+import std/test.{expect}
+
+fast struct Unit2 {
+  name: String
+  ops: Vector<Int>
+}
+
+fast struct Pool {
+  units: Vector<Unit2>
+  count: Int
+  moved: Vector<Int> = Vector.empty()
+}
+
+struct Draft {
+  name: String
+  ops: Array<Int>
+}
+
+// Reads its argument only: a fast type may be T.
+func sizeOf<T>(items: Array<T>) -> Int { items.size() }
+
+impl Pool {
+  func add!(draft: Draft) -> Unit {
+    self.units.append!(Unit2(draft.name, Vector.fromArray(draft.ops)))
+    self.count += 1
+  }
+
+  // Taken, then given a new value before self is used again.
+  func moves!() -> Vector<Int> {
+    let moves = self.moved
+    self.moved = Vector.empty()
+    moves
+  }
+
+  func note!(x: Int) -> Unit { self.moved.append!(x) }
+
+  // Renews element i: the copy replaces what it copies.
+  func rename!(i: Int, name: String) -> Unit {
+    self.units.set!(i, Unit2(...self.units.get(i), name: name))
+  }
+
+  // A copy with every fast field new is a second value, not a second holder.
+  func twin(i: Int) -> Unit2 {
+    Unit2(...self.units.get(i), ops: self.units.get(i).ops.copy())
+  }
+
+  func total(i: Int) -> Int {
+    let unit = self.units.get(i)
+    let! sum = 0
+    for let k in 0..unit.ops.size() { sum += unit.ops.get(k) }
+    sum
+  }
+
+  // The name is used before the change only.
+  func grown!(i: Int) -> Int {
+    let unit = self.units.get(i)
+    let before = unit.ops.size()
+    self.units.append!(Unit2("c", Vector.empty()))
+    before + self.units.size()
+  }
+}
+
+func built() -> Pool {
+  let! pool = Pool(Vector.empty(), 0)
+  pool.add!(Draft("a", [1, 2, 3]))
+  pool.add!(Draft("b", [10, 20]))
+  // The fields of a local that ends here go into the new value whole.
+  Pool(pool.units, pool.count)
+}
+
+test "a local's fields are handed over and read through a let" {
+  let pool = built()
+  expect(pool.count == 2)
+  expect(pool.units.size() == 2)
+  expect(pool.total(0) == 6)
+  expect(pool.total(1) == 30)
+}
+
+test "a let read before the change" {
+  let! pool = built()
+  expect(pool.grown!(0) == 6)
+}
+
+test "a field is taken and given a new value" {
+  let! pool = built()
+  pool.note!(7)
+  pool.note!(8)
+  let moved = pool.moves!()
+  expect(moved.size() == 2)
+  expect(pool.moved.size() == 0)
+}
+
+test "a copy replaces what it copies" {
+  let! pool = built()
+  pool.rename!(1, "bee")
+  expect(pool.units.get(1).name == "bee")
+  expect(pool.units.get(1).ops.get(1) == 20)
+}
+
+test "a copy with new fast fields is a second value" {
+  let pool = built()
+  let! twin = pool.twin(0)
+  twin.ops.set!(0, 100)
+  expect(twin.ops.get(0) == 100)
+  expect(pool.units.get(0).ops.get(0) == 1)
+}
+
+// Array<Unit2> and Option<Unit2>: get and at read through, pop! hands one out.
+test "generic code holds a fast value" {
+  let! list: Array<Unit2> = []
+  list.append!(Unit2("x", Vector.fromArray([5])))
+  list.append!(Unit2("y", Vector.fromArray([6, 7])))
+  expect(sizeOf(list) == 2)
+  expect(list.get(1).ops.size() == 2)
+  expect((list.at(0).map(u => u.ops.get(0)) ?? -1) == 5)
+  let last = list.pop!()
+  let name = match last {
+    Some(let u) => u.name
+    None => "none"
+  }
+  expect(name == "y")
+  expect(list.size() == 1)
+}
+
+test "a vector copy changes apart" {
+  let! v: Vector<Int> = Vector.fromArray([1, 2, 3])
+  let kept = v.copy()
+  v.set!(0, 9)
+  expect(v.get(0) == 9)
+  expect(kept.get(0) == 1)
+}

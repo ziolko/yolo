@@ -1,0 +1,7 @@
+func f() -> Int { 1 }
+
+func f() -> Int { 2 }
+
+pub func main() -> Unit {
+  print(f())
+}

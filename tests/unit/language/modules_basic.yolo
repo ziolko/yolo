@@ -1,0 +1,24 @@
+// qualified import and import of names; pub types, variants, constants and functions
+import lib/geometry
+import lib/text.{shout, Label, pointLabel}
+import std/test.{expect}
+
+test "qualified functions, constants and variants" {
+  let p = geometry.Point(3, -4)
+  expect(geometry.distance(geometry.origin, p) == 7)
+  expect(geometry.along(geometry.Vertical, p) == -4)
+  let axis: geometry.Axis = geometry.Horizontal
+  let name = match axis {
+    geometry.Horizontal => "horizontal"
+    geometry.Vertical => "vertical"
+  }
+  expect(name == "horizontal")
+}
+
+test "imported names" {
+  expect(shout("hey") == "hey!")
+  let l = Label("a", 2)
+  expect(l.render() == "a x2")
+  let pl: Label = pointLabel(geometry.Point(3, -4))
+  expect(pl.render() == "point x-1")
+}

@@ -1,0 +1,13 @@
+struct Canvas {
+  scale: Int
+}
+
+impl Canvas {
+  func area(left: Int, top: Int, right: Int, bottom: Int, unit: Int, layers: Int, copies: Int) -> Int {
+    (right - left) * (bottom - top) * self.scale * unit * layers * copies
+  }
+}
+
+pub func main() -> Unit {
+  print(Canvas(2).area(0, 0, 2, 3, 1, 1, 1))
+}

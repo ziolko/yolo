@@ -1,0 +1,121 @@
+// Threads: actors come and go by the thousands, also created by other actors
+// on their threads; a failure in an actor on another thread comes back as a failure of the future,
+// and a future without a result can be a message argument.
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+struct Cell {
+  value: Int
+}
+
+impl Cell {
+  func bump!(by: Int) -> Int {
+    self.value += by
+    self.value
+  }
+  func risky!(n: Int) -> Int {
+    self.value += 1
+    if n % 5 == 0 { panic("bad number ${n}") }
+    self.value
+  }
+  func get() -> Int { self.value }
+  async func after(f: Future<Int>, extra: Int) -> Int {
+    let got: Int = await f
+    got + extra + self.value
+  }
+}
+
+struct Factory {
+  made: Int = 0
+  last: Option<Actor<Cell>> = None
+}
+
+impl Factory {
+  // An actor creates an actor and hands it to the caller: the caller knows it only through a reference.
+  func make!(value: Int) -> Actor<Cell> {
+    self.made += 1
+    let cell: Actor<Cell> = spawn Cell(value)
+    self.last = Some(cell)
+    cell
+  }
+  async func lastValue() -> Int {
+    match self.last {
+      Some(let cell) => await cell->get()
+      None => -1
+    }
+  }
+  }
+
+async func slow(c: Actor<Cell>, rounds: Int) -> Int {
+  let! last: Int = 0
+  for let i: Int in 0..rounds {
+    let got: Int = await c->bump!(1)
+    last = got
+  }
+  last
+}
+
+pub async func main() -> Unit {
+  let! sum: Int = 0
+  for let i: Int in 0..20000 {
+    let c: Actor<Cell> = spawn Cell(i)
+    let got: Int = await c->bump!(1)
+    sum += got - i
+  }
+  print("short-lived: ${sum}")
+
+  let! factories: Array<Actor<Factory>> = []
+  for let i: Int in 0..5 { factories.append!(spawn Factory()) }
+  let! total: Int = 0
+  let! same: Int = 0
+  for let i: Int in 0..3000 {
+    let factory: Actor<Factory> = factories.get(i % 5)
+    let cell: Actor<Cell> = await factory->make!(i)
+    let got: Int = await cell->bump!(2)
+    let seen: Int = await factory->lastValue()
+    if seen == got { same += 1 }
+    total += got - i
+  }
+  print("from factories: ${total}, matching: ${same}")
+
+  // A failed message fails its actor (M323), also on another thread: one actor per attempt.
+  let! failed: Int = 0
+  let! fine: Int = 0
+  let! kept: Int = 0
+  let! refused: Int = 0
+  for let n: Int in 1..41 {
+    let faulty: Actor<Cell> = spawn Cell(0)
+    match await faulty->risky!(n).recover() {
+      Ok(let v) => {
+        fine += 1
+        kept += v
+      }
+      Err(_) => {
+        failed += 1
+        let after: Result<Int, String> = await faulty->get().recover()
+        if isFailure(after) { refused += 1 }
+      }
+    }
+  }
+  print("failures: ${failed}, refused after: ${refused}, succeeded: ${fine}, state: ${kept}")
+
+  let worker: Actor<Cell> = spawn Cell(0)
+  let! waiting: Array<Future<Int>> = []
+  for let i: Int in 0..50 {
+    let helper: Actor<Cell> = spawn Cell(1000)
+    waiting.append!(helper->after(slow(worker, 20), i))
+  }
+  let! chained: Int = 0
+  for let f: Future<Int> in waiting {
+    let got: Int = await f
+    chained += got
+  }
+  print("futures in messages: ${chained}")
+  let end: Int = await worker->get()
+  print("worker: ${end}")
+}

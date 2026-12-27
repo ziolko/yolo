@@ -1,0 +1,371 @@
+// Array<Byte> keeps its elements one byte each (M186). It must behave as every other
+// array does: in place and while held, flat and as a trie, in loops, patterns, generic
+// code, structs, between threads, and to Bytes and back.
+import std/test.{expect}
+struct Packet { head: Byte, body: Array<Byte> }
+
+struct Summer { calls: Int = 0 }
+
+impl Summer {
+  func total!(data: Array<Byte>) -> Int {
+    self.calls += 1
+    sum(data)
+  }
+
+  func made(n: Int) -> Array<Byte> { build(n) }
+}
+
+func build(n: Int) -> Array<Byte> {
+  let! out: Array<Byte> = []
+  for let i in 0..n { out.append!(((i * 7 + 3) % 256).toByte()) }
+  out
+}
+
+func sum(xs: Array<Byte>) -> Int {
+  let! s = 0
+  for let x in xs { s += x.toInt() }
+  s
+}
+
+func sumAt(xs: Array<Byte>) -> Int {
+  let! s = 0
+  for let i in 0..xs.size() { s += xs.get(i).toInt() }
+  s
+}
+
+// One line per array: size, sum by iteration, sum by index, first and last.
+func show(lines!: Array<String>, name: String, xs: Array<Byte>) -> Unit {
+  let edges = match xs {
+    [] => "empty"
+    [let only] => "${only.toInt()}"
+    [let first, .., let last] => "${first.toInt()}..${last.toInt()}"
+  }
+  lines.append!("${name}: ${xs.size()} ${sum(xs)} ${sumAt(xs)} ${edges}")
+}
+
+func twice<T>(xs: Array<T>) -> Array<T> {
+  let! out: Array<T> = []
+  for let x in xs { out.append!(x) }
+  for let x in xs { out.append!(x) }
+  out
+}
+
+func last<T>(xs: Array<T>, or: T) -> T { xs.at(xs.size() - 1) ?? or }
+
+func check(n: Int) -> Array<String> {
+  let! lines: Array<String> = []
+  let xs = build(n)
+  show(lines!, "built", xs)
+  let! ys = xs
+  for let i in 0..n { if i % 5 == 0 { ys.set!(i, 255.toByte()) } }
+  ys.append!(200.toByte())
+  show(lines!, "kept", xs)
+  show(lines!, "changed", ys)
+  for let i in 0..n { ys.set!(i, (i % 251).toByte()) }
+  let held = ys
+  ys.set!(n / 2, 1.toByte())
+  show(lines!, "held", held)
+  show(lines!, "after", ys)
+  let bytes = Bytes.fromArray(ys)
+  ys.set!(0, 9.toByte())
+  let! fromBytes = 0
+  for let b in bytes { fromBytes += b.toInt() }
+  lines.append!("bytes: ${bytes.size()} ${fromBytes} ${bytes.get(0).toInt()} ${bytes.get(n / 2).toInt()} ${ys.get(0).toInt()}")
+  show(lines!, "twice", twice(xs))
+  lines.append!("last: ${last(xs, 0.toByte()).toInt()} ${last(twice([true, false]), true)} ${last(twice(['a', 'b']), 'z')}")
+  show(lines!, "slice", xs.slice(n / 4, n / 2))
+  show(lines!, "mapped", xs.map(b => ((b.toInt() + 1) % 256).toByte()))
+  show(lines!, "filtered", xs.filter(b => b.toInt() % 2 == 0))
+  show(lines!, "filled", Array.filled(n, 17.toByte()))
+  show(lines!, "dropped", xs.dropLast())
+  lines.append!("equal: ${xs == build(n)} ${xs == ys} ${xs.set(0, xs.get(0)) == xs}")
+  let packet = Packet(4.toByte(), xs)
+  let other = Packet(...packet, body: packet.body.append(5.toByte()))
+  lines.append!("packets: ${packet == other} ${sum(packet.body)} ${sum(other.body)}")
+  let nested: Array<Array<Byte>> = [xs, ys, []]
+  lines.append!("nested: ${nested.map(one => "${sum(one)}").join(" ")}")
+  lines
+}
+
+func sumOf(bytes: Bytes) -> Int {
+  let! s = 0
+  for let b in bytes { s += b.toInt() }
+  s
+}
+
+// Bytes made of an array keep their elements whatever happens to the array after
+// (M188: an array with no spare room gives its own buffer).
+func handed(n: Int) -> Array<String> {
+  let! lines: Array<String> = []
+  let! exact = Array.filled(n, 3.toByte())
+  let first = Bytes.fromArray(exact)
+  exact.set!(0, 100.toByte())
+  exact.fill!(n / 2, n, 7.toByte())
+  let second = Bytes.fromArray(exact)
+  exact.append!(1.toByte())
+  let third = Bytes.fromArray(exact)
+  for let i in 0..n { exact.set!(i, 9.toByte()) }
+  lines.append!("handed ${n}: ${sumOf(first)} ${sumOf(second)} ${sumOf(third)} ${sum(exact)} ${first.size()} ${third.size()}")
+  // A second holder that goes away, then a change.
+  let! twice = Array.filled(n, 1.toByte())
+  let got = held(lines!, twice)
+  twice.set!(n - 1, 50.toByte())
+  let again = Bytes.fromArray(twice)
+  twice.set!(0, 60.toByte())
+  lines.append!("held ${n}: ${sumOf(got)} ${sumOf(again)} ${sum(twice)}")
+  let empty: Array<Byte> = Array.filled(0, 1.toByte())
+  lines.append!("none: ${Bytes.fromArray(empty).size()} ${Array.filled(n, 'x').size()} ${Array.filled(3, 2.5).get(2)} ${Array.filled(2, true).get(1)} ${Array.filled(n, 5).get(n - 1)}")
+  lines
+}
+
+func held(lines!: Array<String>, xs: Array<Byte>) -> Bytes {
+  let other = Packet(1.toByte(), xs)
+  let out = Bytes.fromArray(xs)
+  lines.append!("in: ${sum(other.body)}")
+  out
+}
+
+test "byte arrays behave as other arrays, 1 elements" {
+  expect(check(1) == [
+    "built: 1 3 3 3",
+    "kept: 1 3 3 3",
+    "changed: 2 455 455 255..200",
+    "held: 2 200 200 0..200",
+    "after: 2 201 201 1..200",
+    "bytes: 2 201 1 1 9",
+    "twice: 2 6 6 3..3",
+    "last: 3 false b",
+    "slice: 0 0 0 empty",
+    "mapped: 1 4 4 4",
+    "filtered: 0 0 0 empty",
+    "filled: 1 17 17 17",
+    "dropped: 0 0 0 empty",
+    "equal: true false true",
+    "packets: false 3 8",
+    "nested: 3 209 0",
+  ])
+}
+
+test "byte arrays behave as other arrays, 8 elements" {
+  expect(check(8) == [
+    "built: 8 220 220 3..52",
+    "kept: 8 220 220 3..52",
+    "changed: 9 889 889 255..200",
+    "held: 9 228 228 0..200",
+    "after: 9 225 225 0..200",
+    "bytes: 9 225 0 1 9",
+    "twice: 16 440 440 3..52",
+    "last: 52 false b",
+    "slice: 2 41 41 17..24",
+    "mapped: 8 228 228 4..53",
+    "filtered: 4 124 124 10..52",
+    "filled: 8 136 136 17..17",
+    "dropped: 7 168 168 3..45",
+    "equal: true false true",
+    "packets: false 220 225",
+    "nested: 220 234 0",
+  ])
+}
+
+test "byte arrays behave as other arrays, 32 elements" {
+  expect(check(32) == [
+    "built: 32 3568 3568 3..220",
+    "kept: 32 3568 3568 3..220",
+    "changed: 33 4797 4797 255..200",
+    "held: 33 696 696 0..200",
+    "after: 33 681 681 0..200",
+    "bytes: 33 681 0 1 9",
+    "twice: 64 7136 7136 3..220",
+    "last: 220 false b",
+    "slice: 8 668 668 59..108",
+    "mapped: 32 3600 3600 4..221",
+    "filtered: 16 1840 1840 10..220",
+    "filled: 32 544 544 17..17",
+    "dropped: 31 3348 3348 3..213",
+    "equal: true false true",
+    "packets: false 3568 3573",
+    "nested: 3568 690 0",
+  ])
+}
+
+test "byte arrays behave as other arrays, 33 elements" {
+  expect(check(33) == [
+    "built: 33 3795 3795 3..227",
+    "kept: 33 3795 3795 3..227",
+    "changed: 34 5024 5024 255..200",
+    "held: 34 728 728 0..200",
+    "after: 34 713 713 0..200",
+    "bytes: 34 713 0 1 9",
+    "twice: 66 7590 7590 3..227",
+    "last: 227 false b",
+    "slice: 8 668 668 59..108",
+    "mapped: 33 3828 3828 4..228",
+    "filtered: 16 1840 1840 10..220",
+    "filled: 33 561 561 17..17",
+    "dropped: 32 3568 3568 3..220",
+    "equal: true false true",
+    "packets: false 3795 3800",
+    "nested: 3795 722 0",
+  ])
+}
+
+test "byte arrays behave as other arrays, 64 elements" {
+  expect(check(64) == [
+    "built: 64 7392 7392 3..188",
+    "kept: 64 7392 7392 3..188",
+    "changed: 65 9418 9418 255..200",
+    "held: 65 2216 2216 0..200",
+    "after: 65 2185 2185 0..200",
+    "bytes: 65 2185 0 1 9",
+    "twice: 128 14784 14784 3..188",
+    "last: 188 false b",
+    "slice: 16 2680 2680 115..220",
+    "mapped: 64 7200 7200 4..189",
+    "filtered: 32 3680 3680 10..188",
+    "filled: 64 1088 1088 17..17",
+    "dropped: 63 7204 7204 3..181",
+    "equal: true false true",
+    "packets: false 7392 7397",
+    "nested: 7392 2194 0",
+  ])
+}
+
+test "byte arrays behave as other arrays, 1056 elements" {
+  expect(check(1056) == [
+    "built: 1056 134128 134128 3..220",
+    "kept: 1056 134128 134128 3..220",
+    "changed: 1057 161422 161422 255..200",
+    "held: 1057 127026 127026 0..200",
+    "after: 1057 127001 127001 0..200",
+    "bytes: 1057 127001 0 1 9",
+    "twice: 2112 268256 268256 3..220",
+    "last: 220 false b",
+    "slice: 264 33308 33308 59..108",
+    "mapped: 1056 134160 134160 4..221",
+    "filtered: 528 66864 66864 10..220",
+    "filled: 1056 17952 17952 17..17",
+    "dropped: 1055 133908 133908 3..213",
+    "equal: true false true",
+    "packets: false 134128 134133",
+    "nested: 134128 127010 0",
+  ])
+}
+
+test "byte arrays behave as other arrays, 1057 elements" {
+  expect(check(1057) == [
+    "built: 1057 134355 134355 3..227",
+    "kept: 1057 134355 134355 3..227",
+    "changed: 1058 161649 161649 255..200",
+    "held: 1058 127078 127078 0..200",
+    "after: 1058 127053 127053 0..200",
+    "bytes: 1058 127053 0 1 9",
+    "twice: 2114 268710 268710 3..227",
+    "last: 227 false b",
+    "slice: 264 33308 33308 59..108",
+    "mapped: 1057 134388 134388 4..228",
+    "filtered: 528 66864 66864 10..220",
+    "filled: 1057 17969 17969 17..17",
+    "dropped: 1056 134128 134128 3..220",
+    "equal: true false true",
+    "packets: false 134355 134360",
+    "nested: 134355 127062 0",
+  ])
+}
+
+test "byte arrays behave as other arrays, 40000 elements" {
+  expect(check(40000) == [
+    "built: 40000 5099232 5099232 3..188",
+    "kept: 40000 5099232 5099232 3..188",
+    "changed: 40001 6119560 6119560 255..200",
+    "held: 40001 4992920 4992920 0..200",
+    "after: 40001 4992750 4992750 0..200",
+    "bytes: 40001 4992750 0 1 9",
+    "twice: 80000 10198464 10198464 3..188",
+    "last: 188 false b",
+    "slice: 10000 1275640 1275640 115..220",
+    "mapped: 40000 5099040 5099040 4..189",
+    "filtered: 20000 2539616 2539616 10..188",
+    "filled: 40000 680000 680000 17..17",
+    "dropped: 39999 5099044 5099044 3..181",
+    "equal: true false true",
+    "packets: false 5099232 5099237",
+    "nested: 5099232 4992759 0",
+  ])
+}
+
+test "bytes made of an array keep their elements, 1 elements" {
+  expect(handed(1) == [
+    "handed 1: 3 7 8 10 1 2",
+    "in: 1",
+    "held 1: 1 50 60",
+    "none: 0 1 2.5 true 5",
+  ])
+}
+
+test "bytes made of an array keep their elements, 32 elements" {
+  expect(handed(32) == [
+    "handed 32: 96 257 258 289 32 33",
+    "in: 32",
+    "held 32: 32 81 140",
+    "none: 0 32 2.5 true 5",
+  ])
+}
+
+test "bytes made of an array keep their elements, 33 elements" {
+  expect(handed(33) == [
+    "handed 33: 99 264 265 298 33 34",
+    "in: 33",
+    "held 33: 33 82 141",
+    "none: 0 33 2.5 true 5",
+  ])
+}
+
+test "bytes made of an array keep their elements, 5000 elements" {
+  expect(handed(5000) == [
+    "handed 5000: 15000 25097 25098 45001 5000 5001",
+    "in: 5000",
+    "held 5000: 5000 5049 5108",
+    "none: 0 5000 2.5 true 5",
+  ])
+}
+
+test "literals, an empty array, an actor and Bytes round trip" {
+  let! lines: Array<String> = []
+  show(lines!, "literal", [1.toByte(), 2.toByte(), 250.toByte()])
+  show(lines!, "none", [])
+  expect(lines == ["literal: 3 253 253 1..250", "none: 0 0 0 empty"])
+  let summer = spawn Summer()
+  let big = build(100000)
+  expect(await summer->total!(big) == 12748976)
+  expect(sum(await summer->made(70000)) == 8924872)
+  expect(sum(big) == 12748976)
+  let text = Bytes.fromArray(build(300))
+  let! copy: Array<Byte> = []
+  for let b in text { copy.append!(b) }
+  expect(copy == build(300))
+  expect(Bytes.fromArray(copy) == text)
+  expect(utf8Decode(Bytes.fromArray([104.toByte(), 105.toByte()])) == Some("hi"))
+}
+
+test "Bytes.toArray: the same bytes, and changes stay in the array" {
+  let bytes = "hello, a text longer than a leaf of thirty-two bytes".utf8()
+  let! array = bytes.toArray()
+  expect(array.size() == bytes.size())
+  expect(Bytes.fromArray(array) == bytes)
+  let before = array
+  array.set!(0, 72.toByte())
+  array.append!(33.toByte())
+  expect(String.fromUtf8(Bytes.fromArray(array)) == Some("Hello, a text longer than a leaf of thirty-two bytes!"))
+  expect(String.fromUtf8(bytes) == Some("hello, a text longer than a leaf of thirty-two bytes"))
+  expect(Bytes.fromArray(before) == bytes)
+  let! none = Bytes.empty().toArray()
+  expect(none.size() == 0)
+  none.append!(7.toByte())
+  expect(none.get(0) == 7.toByte())
+  // A piece of it, pasted into another array.
+  let! target = Array.filled(8, 46.toByte())
+  Array.paste(target!, 2, bytes.toArray(), 0, 5)
+  expect(String.fromUtf8(Bytes.fromArray(target)) == Some("..hello."))
+  Array.paste(array!, 0, bytes.toArray(), 0, bytes.size())
+  expect(Bytes.fromArray(array.slice(0, bytes.size())) == bytes)
+}

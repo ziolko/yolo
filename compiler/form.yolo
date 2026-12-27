@@ -1,0 +1,309 @@
+// Form rules (SPEC, "Form rules"; decision M12): the shape of code, not its
+// correctness. Three measures computed on the syntax tree, without types:
+//   W0401 function nesting depth,
+//   W0402 number of function parameters,
+//   W0403 inner block length.
+// And two about return (M440), with no threshold:
+//   W0404 return at the end of a function, where the last expression is the result already,
+//   W0405 code after a return in the same block, which is never reached.
+// They are warnings (M338): the program is still built.
+import compiler/ast.{Pos, Expr, FieldInit, Arg, MapEntry, StrPiece, EInt, EFloat, EChar, EStr, EBool, EUnit, EName, EUpper, ESelf, EArray, EMap, EBlock, EMatch, EIf, ELambda, EBinary, EUnary, ETest, ECall, EMember, ETry, EReturn, ESpawn, EAwait, EAsync, ECopy, PieceText, PieceExpr, Arm, Block, Stmt, SLet, SDefer, SFor, SAssign, SSet, SExpr, ForStmt, Param, FuncDecl, ImplMember, MInit, MFunc, MStatic, Item, IFunc, IImpl, ITrait}
+import compiler/diagnostic.{Diagnostic}
+import compiler/resolve.{Program, Source}
+
+// Each return that stands where the function ends anyway: the last expression of the body,
+// or the last of a branch of an if or a match that is itself last.
+func tailReturns(body: Block) -> Array<Pos> {
+  match body.stmts.at(body.stmts.size() - 1) {
+    Some(SExpr(let e)) => tailReturnsIn(e)
+    _ => []
+  }
+}
+
+func tailReturnsIn(e: Expr) -> Array<Pos> {
+  match e.kind {
+    EReturn(_) => [e.pos]
+    EBlock(let body) => tailReturns(body)
+    EIf(_, let body, Some(let other)) => tailReturns(body).concat(tailReturnsIn(other))
+    EMatch(_, let arms) => arms.flatMap(arm => tailReturnsIn(arm.body))
+    _ => []
+  }
+}
+
+// Thresholds: the only place where they are written down.
+pub struct Limits {
+  depth: Int      // largest allowed nesting depth
+  params: Int     // largest allowed number of function parameters
+  block: Int      // largest allowed number of statements in an inner block
+}
+
+pub let standardLimits: Limits = Limits(5, 6, 20)
+
+// Result of measuring the code seen so far.
+struct Measure {
+  count: Int             // statements of the current block, including those added from nested ones
+  longest: Int           // longest inner block nested in the current one
+  deepAt: Option<Pos>    // first place deeper than the threshold
+  diags: List<Diagnostic>
+}
+
+// Kinds of inner blocks; the name goes into the message.
+let armKind: String = "match arm"
+
+func larger(a: Int, b: Int) -> Int {
+  if a > b { a } else { b }
+}
+
+// Inner block to measure; kind goes into the message.
+struct Inner {
+  kind: String
+  stmts: Array<Stmt>
+  pos: Pos
+}
+
+// Place of measurement: the file and the thresholds. Methods get the measurement so far
+// and return an enlarged one.
+struct Site {
+  file: String
+  limits: Limits
+}
+
+impl Site {
+  func problem(code: String, message: String, pos: Pos) -> Diagnostic {
+    Diagnostic(code, message, self.file, pos.line, pos.column)
+  }
+
+  // A construct at depth depth: remembers the first one that exceeds the threshold.
+  func deeper(depth: Int, pos: Pos, m: Measure) -> Measure {
+    if depth > self.limits.depth && m.deepAt == None {
+      Measure(...m, deepAt: Some(pos))
+    } else {
+      m
+    }
+  }
+
+  func exprs(list: Array<Expr>, depth: Int, m: Measure) -> Measure {
+    let! measured = m
+    for let e in list { measured = self.expr(e, depth, measured) }
+    measured
+  }
+
+  func expr(e: Expr, depth: Int, m: Measure) -> Measure {
+    match e.kind {
+      EInt(_) | EFloat(_) | EChar(_) | EBool(_) | EUnit | EName(_) | EUpper(_) | ESelf => m
+      EStr(let pieces) => {
+        let! measured = m
+        for let piece in pieces {
+          measured = match piece {
+            PieceExpr(let inner) => self.expr(inner, depth, measured)
+            PieceText(_) => measured
+          }
+        }
+        measured
+      }
+      EArray(let items) => self.exprs(items, depth, m)
+      EMap(let entries) => {
+        let! measured = m
+        for let entry in entries { measured = self.expr(entry.value, depth, self.expr(entry.key, depth, measured)) }
+        measured
+      }
+      EBlock(let block) => self.stmts(block.stmts, depth, m)
+      EMatch(let subjects, let arms) => self.matchExpr(arms, depth + 1, self.deeper(depth + 1, e.pos, self.exprs(subjects, depth, m)))
+      EIf(_, _, _) => self.ifChain(e, depth + 1, self.deeper(depth + 1, e.pos, m))
+      ELambda(_, _, let body) => self.lambda(body, depth, m)
+      EBinary(_, let left, let right) => self.expr(right, depth, self.expr(left, depth, m))
+      EUnary(_, let inner) | ETest(let inner, _) => self.expr(inner, depth, m)
+      ETry(let inner) | EReturn(let inner) | ESpawn(let inner, None) | EAwait(let inner) | EAsync(let inner) => self.expr(inner, depth, m)
+      ESpawn(let inner, Some(let pool)) => {
+        self.expr(inner, depth, m)
+        self.expr(pool, depth, m)
+      }
+      EMember(let object, _, _) => self.expr(object, depth, m)
+      ECall(let callee, _, let args) => {
+        let! measured = self.expr(callee, depth, m)
+        for let arg in args { measured = self.expr(arg.value, depth, measured) }
+        measured
+      }
+      ECopy(let callee, _, let base, let fields) => {
+        let! measured = self.expr(base, depth, self.expr(callee, depth, m))
+        for let field in fields { measured = self.expr(field.value, depth, measured) }
+        measured
+      }
+    }
+  }
+
+  // Match arms at depth depth. Each is a separate block.
+  func matchExpr(arms: Array<Arm>, depth: Int, m: Measure) -> Measure {
+    let! measured = m
+    for let arm in arms {
+      let guarded = match arm.guard {
+        Some(let guard) => self.expr(guard, depth - 1, measured)
+        None => measured
+      }
+      measured = match arm.body.kind {
+        EBlock(let block) => self.inner(Inner(armKind, block.stmts, arm.pos), depth, guarded)
+        _ => self.inner(Inner(armKind, [SExpr(arm.body)], arm.pos), depth, guarded)
+      }
+    
+    }
+    measured
+  }
+
+  // if with branches at depth depth; the next if of a match without a value is the same level.
+  func ifChain(e: Expr, depth: Int, m: Measure) -> Measure {
+    match e.kind {
+      EIf(let condition, let then, let otherwise) => {
+        let tested = self.expr(condition, depth - 1, m)
+        let first = self.inner(Inner("if branch", then.stmts, then.pos), depth, tested)
+        match otherwise {
+          None => first
+          Some(let next) => self.elseBranch(next, depth, first)
+        }
+      }
+      _ => m
+    }
+  }
+
+  func elseBranch(e: Expr, depth: Int, m: Measure) -> Measure {
+    match e.kind {
+      EIf(_, _, _) => self.ifChain(e, depth, m)
+      EBlock(let block) => self.inner(Inner("else branch", block.stmts, block.pos), depth, m)
+      _ => self.expr(e, depth, m)
+    }
+  }
+
+  // A closure with a body in braces is a block one level deeper; without braces it is an expression.
+  func lambda(body: Expr, depth: Int, m: Measure) -> Measure {
+    match body.kind {
+      EBlock(let block) => self.inner(Inner("closure body", block.stmts, block.pos), depth + 1, self.deeper(depth + 1, block.pos, m))
+      _ => self.expr(body, depth, m)
+    }
+  }
+
+  func forStmt(loop: ForStmt, depth: Int, m: Measure) -> Measure {
+    let source = self.expr(loop.source, depth, m)
+    let ranged = match loop.range {
+      Some(let range) => match range.end {
+        Some(let end) => self.expr(end, depth, source)
+        None => source
+      }
+      None => source
+    }
+    let tested = match loop.condition {
+      Some(let condition) => self.expr(condition, depth, ranged)
+      None => ranged
+    }
+    self.inner(Inner("for body", loop.body.stmts, loop.pos), depth + 1, self.deeper(depth + 1, loop.pos, tested))
+  }
+
+  func stmt(s: Stmt, depth: Int, m: Measure) -> Measure {
+    let counted = Measure(...m, count: m.count + 1)
+    match s {
+      SLet(let decl) => self.expr(decl.value, depth, counted)
+      SDefer(let body, let pos) => self.stmts(body.stmts, depth + 1, self.deeper(depth + 1, pos, counted))
+      SFor(let loop) => self.forStmt(loop, depth, counted)
+      SAssign(_, _, let value, _) => self.expr(value, depth, counted)
+      SSet(_, _, let value, _) => self.expr(value, depth, counted)
+      SExpr(let e) => self.expr(e, depth, counted)
+    }
+  }
+
+  // Statements added directly to the current block.
+  func stmts(list: Array<Stmt>, depth: Int, m: Measure) -> Measure {
+    let! measured = m
+    for let s in list.enumerate() {
+      measured = self.stmt(s.item, depth, measured)
+      if s.index < list.size() - 1 && s.item == SExpr(let e) && e.kind == EReturn(_) {
+        measured = Measure(...measured, diags: measured.diags.append(self.problem("W0405", "the code after this return is never reached: remove it, or put the value of return on the same line", e.pos)))
+      }
+    }
+    measured
+  }
+
+  // Inner block: measured separately. Too long is reported only when
+  // there is no too-long block inside it. The enclosing block does not count
+  // a match arm (it is a separate case) or a block with one statement
+  // (that is an expression, not a sequence of steps).
+  func inner(block: Inner, depth: Int, m: Measure) -> Measure {
+    let inside = self.stmts(block.stmts, depth, Measure(...m, count: 0, longest: 0))
+    let size = inside.count
+    let limit = self.limits.block
+    let diags = if size > limit && inside.longest <= limit {
+      inside.diags.append(self.problem("W0403", "${block.kind} has ${size} statements, and the threshold is ${limit}: move this block or part of it to a separate named function", block.pos))
+    } else {
+      inside.diags
+    }
+    let passed = if block.kind == armKind || size == 1 { 0 } else { size }
+    Measure(m.count + passed, larger(m.longest, larger(size, inside.longest)), inside.deepAt, diags)
+  }
+
+  // Parameters that appear together should be one struct. self does not count.
+  func signature(name: String, params: Array<Param>, pos: Pos, diags: List<Diagnostic>) -> List<Diagnostic> {
+    let limit = self.limits.params
+    if params.size() > limit {
+      diags.append(self.problem("W0402", "function ${name} has ${params.size()} parameters, and the threshold is ${limit}: combine the parameters that appear together into a struct", pos))
+    } else {
+      diags
+    }
+  }
+
+  func function(name: String, body: Block, diags: List<Diagnostic>) -> List<Diagnostic> {
+    let! measured = self.stmts(body.stmts, 0, Measure(0, 0, None, diags))
+    for let at in tailReturns(body) {
+      measured = Measure(...measured, diags: measured.diags.append(self.problem("W0404", "return at the end of function ${name}: its last expression is the result already, so write the value alone", at)))
+    }
+    match measured.deepAt {
+      Some(let at) => measured.diags.append(self.problem("W0401", "function ${name} is nested deeper than ${self.limits.depth} levels: move this part to a separate function or combine conditions (match on several values, filter before the loop)", at))
+      None => measured.diags
+    }
+  }
+
+  func optFunction(decl: FuncDecl, diags: List<Diagnostic>) -> List<Diagnostic> {
+    let signed = self.signature(decl.name, decl.params, decl.pos, diags)
+    match decl.body {
+      Some(let body) => self.function(decl.name, body, signed)
+      None => signed
+    }
+  }
+
+  func member(one: ImplMember, diags: List<Diagnostic>) -> List<Diagnostic> {
+    match one {
+      MInit(let params, let body, let pos) => self.function("init", body, self.signature("init", params, pos, diags))
+      MFunc(let decl) => self.optFunction(decl, diags)
+      MStatic(let decl) => self.optFunction(decl, diags)
+    }
+  }
+
+  func item(one: Item, diags: List<Diagnostic>) -> List<Diagnostic> {
+    match one {
+      IFunc(_, let decl) => self.optFunction(decl, diags)
+      IImpl(let decl) => {
+        let! all = diags
+        for let m in decl.members { all = self.member(m, all) }
+        all
+      }
+      ITrait(_, let decl) => {
+        let! all = diags
+        for let sig in decl.sigs { all = self.optFunction(sig, all) }
+        for let sig in decl.statics { all = self.optFunction(sig, all) }
+        all
+      }
+      _ => diags
+    }
+  }
+}
+
+// Form rule violations in one module, at the given thresholds.
+pub func formProblems(items: Array<Item>, file: String, limits: Limits, diags: List<Diagnostic>) -> List<Diagnostic> {
+  let site = Site(file, limits)
+  let! all = diags
+  for let one in items { all = site.item(one, all) }
+  all
+}
+
+// Warnings: a form rule does not stop the build (M338).
+pub func checkForm(program: Program) -> Array<Diagnostic> {
+  let! found: List<Diagnostic> = Empty
+  for let source in program.sources { found = formProblems(source.ast.items, source.file, standardLimits, found) }
+  Array.fromList(found)
+}

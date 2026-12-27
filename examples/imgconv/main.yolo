@@ -1,0 +1,57 @@
+// Image format converter.
+//
+//   imgconv input output.{png,qoi,bmp,ppm}
+//
+// Detects the input format from the file contents; the output format follows from
+// the name's extension. Error: a message on the output and exit code 1.
+import std/fs.{FsError, NotFound, Denied, Failed}
+import std/env.{args}
+import std/process.{exit}
+import imgconv/convert.{convert}
+
+// File name extension in lowercase: "image.PNG" -> "png".
+func extension(path: String) -> String {
+  let parts = path.split(".")
+  if parts.size() < 2 { "" } else { parts.get(parts.size() - 1).lower() }
+}
+
+// Why the conversion failed: the file or its contents.
+enum Failure {
+  File(FsError)
+  Format(String)
+}
+
+// Message for the user.
+func message(failure: Failure) -> String {
+  match failure {
+    File(let e) => match e.kind {
+      NotFound => "no file ${e.path}"
+      Denied => "no access to file ${e.path}"
+      Failed => "${e.path}: ${e.reason}"
+    }
+    Format(let text) => text
+  }
+}
+
+// File errors and content errors have different types; ? wraps them in Failure variants.
+async func run(from: String, to: String) -> Result<Unit, Failure> {
+  let input = await fs.read(from)?
+  let output = convert(input, extension(to))?
+  Ok(await fs.write(to, output)?)
+}
+
+pub async func main() -> Unit {
+  match args().at(0), args().at(1) {
+    Some(let from), Some(let to) when args().size() == 2 => match await run(from, to) {
+      Ok(_) => {}
+      Err(let failure) => {
+        print(message(failure))
+        exit(1)
+      }
+    }
+    _, _ => {
+      print("usage: imgconv input output.{png,qoi,bmp,ppm}")
+      exit(2)
+    }
+  }
+}

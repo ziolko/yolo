@@ -1,0 +1,184 @@
+// compiler/kept: values as data, for std/json's encode and decode (M613, M614).
+//
+// A value can be written out as JSON and read back into its type, also a later version of
+// it: a struct by its fields' names, an enum by its variant's name. Nothing is declared for
+// it: in a program that calls them, three methods are written here as source text for
+// every struct and enum, at the end of the type's module, and compiled with it. Only those
+// of the types a program encodes or decodes become code: a method is made where it is
+// called.
+//
+//   func __kept() -> __Kept                         // the value as data
+//   static func __from(k: __Kept) -> Option<Self>   // the data as a value; None when it does not fit
+//   func __over(k: __Kept) -> Self                  // the data over this value: what can be read of it
+//
+// They reach a field's or an item's value with the built-in functions __kept, __keptFrom
+// and __keptOver, which lowering turns into the type's method when it has one and into
+// "nothing" when it has none (compiler/lower). So a field that holds something alive (an
+// actor, a future, a function) is written as nothing, and read as its default.
+//
+// Reading is all or nothing. A field that was not written has its default; one that was
+// written and does not fit its type, or was not written and has no default, leaves None
+// for the whole value.
+//
+// Without the methods, and so nothing as a whole (not written, not read):
+// - a struct with a field without pub (M615): what its fields are to one another is its
+//   module's to keep, so a value of it is not made from text behind the module's back.
+//   What stands for something open in the process (a folder, a connection, a panel) is
+//   such a struct. A module that wants its struct written writes the methods itself;
+// - a fast struct (it lives in one place) and a struct with an init (its fields are not
+//   what it is made of);
+// - a type whose module writes `__kept` itself. The standard library does so for the
+//   few types with public fields that name something of one run (a mesh on a stage, a
+//   started program, the keys held): `pub func __kept() -> __Kept { __keptNot() }`.
+
+import compiler/ast.{TypeExpr, TName, TFunc, NamedType, TypeParam, Field, StructDecl, Variant, EnumDecl, ImplMember, MInit, MFunc, MStatic, ImplDecl, Item, IStruct, IEnum, IImpl, Module}
+import compiler/lexer.{tokenize}
+import compiler/parser.{parseAll}
+
+// Whether a module calls std/json's encode or decode: by the module's name, or by a name
+// taken in its import of std/json. (A module named json of the program's own makes this
+// say yes too, which costs time and nothing else.)
+func calls(text: String) -> Bool {
+  // Not written out here, or this module would be one that calls them.
+  let module = "json"
+  text.contains("${module}.encode") || text.contains("${module}.decode") ||
+    text.lines().any(line => line.startsWith("import std/json.{") && (line.contains("encode") || line.contains("decode")))
+}
+
+// The sources with the methods of their types written. A program that does not call
+// std/json's encode or decode has nothing that would reach them, and is left as it is:
+// checking the methods of every type takes time (the browser: 1.6 s instead of 1.0 s).
+pub func derived(sources: Map<String, String>) -> Map<String, String> {
+  let! out = sources
+  // A standard library from before M613 has nothing these methods could be made of.
+  if !(sources.find("std/prelude").map(p => p.contains("pub enum __Kept")) ?? false) { return out }
+  if !sources.entries().any(e => e.key != "std/json" && calls(e.value)) { return out }
+  for let entry in sources.entries() {
+    let more = methodsFor(entry.value, "${entry.key}.yolo")
+    if more != "" { out.set!(entry.key, "${entry.value}\n${more}") }
+  }
+  out
+}
+
+func methodsFor(text: String, file: String) -> String {
+  let module = match tokenize(text, file) {
+    Ok(let tokens) => {
+      let parsed = parseAll(tokens, file)
+      // What does not parse is told of by the compiler itself.
+      if parsed.diags.size() > 0 { return "" }
+      parsed.module
+    }
+    Err(_) => { return "" }
+  }
+  // Types the module wrote the methods for, or that are made by an init.
+  let! own: Set<String> = setOf([])
+  for let item in module.items {
+    match item {
+      IImpl(let decl) => {
+        let closed = decl.members.any(m => match m {
+          MInit(_, _, _) => true
+          MFunc(let f) => f.name == "__kept"
+          MStatic(_) => false
+        })
+        if closed { own.add!(decl.target.name) }
+      }
+      _ => {}
+    }
+  }
+  let! parts: Array<String> = []
+  for let item in module.items {
+    match item {
+      // A struct with a private field is its module's to write out (M615).
+      IStruct(_, let decl) when !decl.isFast && !own.contains(decl.name) && decl.fields.all(f => f.isPub) => parts.append!(structMethods(decl))
+      IEnum(_, let decl) when !own.contains(decl.name) => parts.append!(enumMethods(decl))
+      _ => {}
+    }
+  }
+  parts.join("\n")
+}
+
+func typeText(t: TypeExpr) -> String {
+  match t {
+    TName(let named) => namedText(named)
+    TFunc(_, _, _) => "Unit"
+  }
+}
+
+func namedText(named: NamedType) -> String {
+  let name = match named.qualifier {
+    Some(let module) => "${module}.${named.name}"
+    None => named.name
+  }
+  if named.args.size() == 0 { name } else { "${name}<${named.args.map(a => typeText(a)).join(", ")}>" }
+}
+
+func isFunc(t: TypeExpr) -> Bool {
+  match t {
+    TFunc(_, _, _) => true
+    TName(_) => false
+  }
+}
+
+// "impl<A: Ord, B> Name<A, B>" and "Name<A, B>".
+struct Heads {
+  head: String
+  type: String
+}
+
+func headsOf(name: String, params: Array<TypeParam>) -> Heads {
+  if params.size() == 0 { return Heads("impl ${name}", name) }
+  let bound: (TypeParam) -> String = p => if p.bounds.size() == 0 { p.name } else { "${p.name}: ${p.bounds.map(b => namedText(b)).join(" + ")}" }
+  let type = "${name}<${params.map(p => p.name).join(", ")}>"
+  Heads("impl<${params.map(p => bound(p)).join(", ")}> ${type}", type)
+}
+
+func structMethods(decl: StructDecl) -> String {
+  let heads = headsOf(decl.name, decl.typeParams)
+  let fields = decl.fields.enumerate().filter(f => !isFunc(f.item.type))
+  let made = decl.fields.all(f => f.default != None || !isFunc(f.type))
+  let kept = fields.map(f => "__keptField(\"${f.item.name}\", __kept(self.${f.item.name}))").join(", ")
+  let needed = fields.filter(f => f.item.default == None).map(f => "\"${f.item.name}\"").join(", ")
+  // A field that was written and cannot be read leaves nothing of the whole; one that
+  // was not written has its default, and without a default there is nothing either.
+  let read: (Indexed<Field>) -> String = f => {
+    let got = "    let __f${f.index}: Option<${typeText(f.item.type)}> = __keptFrom(__keptAt(__k, \"${f.item.name}\"))\n"
+    if f.item.default == None { got } else { "${got}    if __keptLost(__keptAt(__k, \"${f.item.name}\"), __f${f.index}) { return None }\n" }
+  }
+  let reads = fields.map(read).join("")
+  let required = fields.filter(f => f.item.default == None).map(f => "${f.item.name}: __f${f.index}?").join(", ")
+  let defaulted = fields.filter(f => f.item.default != None)
+  let whole = if defaulted.size() == 0 {
+    "    Some(${decl.name}(${required}))\n"
+  } else {
+    "    let __whole: ${heads.type} = ${decl.name}(${required})\n    Some(${decl.name}(...__whole, ${defaulted.map(f => "${f.item.name}: __f${f.index} ?? __whole.${f.item.name}").join(", ")}))\n"
+  }
+  let from = if made { "    if !__keptHas(__k) { return None }\n${reads}${whole}" } else { "    None\n" }
+  // Laid over a value: each field that was written and can be read, the others as they are.
+  let over = if fields.size() == 0 {
+    "self"
+  } else {
+    "if !__keptHas(__k) { return self }\n    ${decl.name}(...self, ${fields.map(f => "${f.item.name}: __keptOver(__keptAt(__k, \"${f.item.name}\"), self.${f.item.name})").join(", ")})"
+  }
+  "${heads.head} {\n  pub func __kept() -> __Kept { ${if made { "__keptFields([${kept}], [${needed}])" } else { "__keptNot()" }} }\n  pub func __over(__k: __Kept) -> ${heads.type} {\n    ${over}\n  }\n  pub static func __from(__k: __Kept) -> Option<${heads.type}> {\n${from}  }\n}\n"
+}
+
+func enumMethods(decl: EnumDecl) -> String {
+  let heads = headsOf(decl.name, decl.typeParams)
+  let plain: (Variant) -> Bool = v => v.types.all(t => !isFunc(t))
+  let names: (Variant) -> Array<String> = v => v.types.enumerate().map(t => "__f${t.index}")
+  let keptArm: (Variant) -> String = v => match {
+    when v.types.size() == 0 => "      ${v.name} => __keptCase(\"${v.name}\", [])\n"
+    when !plain(v) => "      ${v.name}(${v.types.map(_ => "_").join(", ")}) => __keptNot()\n"
+    _ => "      ${v.name}(${names(v).map(n => "let ${n}").join(", ")}) => __keptCase(\"${v.name}\", [${names(v).map(n => "__kept(${n})").join(", ")}])\n"
+  }
+  let fromArm: (Variant) -> String = v => match {
+    when v.types.size() == 0 => "      \"${v.name}\" => Some(${v.name})\n"
+    _ => {
+      let reads = v.types.enumerate().map(t => "        let __f${t.index}: Option<${typeText(t.item)}> = __keptFrom(__keptItem(__k, ${t.index}))\n").join("")
+      "      \"${v.name}\" => {\n${reads}        Some(${v.name}(${names(v).map(n => "${n}?").join(", ")}))\n      }\n"
+    }
+  }
+  let kept = decl.variants.map(v => keptArm(v)).join("")
+  let from = decl.variants.filter(v => plain(v)).map(v => fromArm(v)).join("")
+  "${heads.head} {\n  pub func __kept() -> __Kept {\n    match self {\n${kept}    }\n  }\n  pub static func __from(__k: __Kept) -> Option<${heads.type}> {\n    match __keptName(__k) {\n${from}      _ => None\n    }\n  }\n  pub func __over(__k: __Kept) -> ${heads.type} {\n    let __got: Option<${heads.type}> = ${decl.name}.__from(__k)\n    __got ?? self\n  }\n}\n"
+}

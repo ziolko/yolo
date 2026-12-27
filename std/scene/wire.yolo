@@ -1,0 +1,347 @@
+// What a tool's stage and the 3D helper tell each other (M607): numbers as bytes. A question
+// is its length in 4 bytes, its kind in 4, and the rest; the answer its length, 1 or 0 for
+// whether it was done, and what came of it, or why not as text. Numbers are 32 bits, the
+// lowest byte first.
+import std/scene.{World, Object, Thing, Many, Look, Place, Mesh, Lamp, Fog}
+import std/space.{Vec3}
+import std/image.{Image}
+
+// The kinds of questions.
+pub let hello = 0
+pub let mesh = 1
+pub let texture = 2
+pub let crowd = 3
+pub let crowdAgain = 4
+pub let drop = 5
+pub let draw = 6
+pub let meshAgain = 9           // other triangles for a mesh there is
+pub let textureAgain = 10       // another picture for a texture there is
+pub let rest = 8                // a view is shown no more: what its frames took is free
+pub let read = 7                // the last frame's pixels: for tests, without a window only
+
+// How many bytes a corner and a place take, as the graphics card is given them too.
+pub let cornerSize = 36
+pub let placeSize = 44
+
+// The most a question may be: a mesh of the largest size, or a texture.
+pub let most = 100000000
+
+// Bytes put together from numbers.
+pub struct Packed { pub bytes: Array<Byte> = [] }
+
+impl Packed {
+  pub func int!(n: Int) -> Unit {
+    self.bytes.append!((n & 255).toByte())
+    self.bytes.append!(((n >> 8) & 255).toByte())
+    self.bytes.append!(((n >> 16) & 255).toByte())
+    self.bytes.append!(((n >> 24) & 255).toByte())
+  }
+
+  pub func float!(x: Float) -> Unit { self.int!(bitsOf(x)) }
+
+  pub func vec!(v: Vec3) -> Unit {
+    self.float!(v.x)
+    self.float!(v.y)
+    self.float!(v.z)
+  }
+
+  // A colour, red first.
+  pub func color!(c: Int) -> Unit { self.int!(((c >> 24) & 255) | ((c >> 8) & 0xFF00) | ((c << 8) & 0xFF0000) | ((c & 255) << 24)) }
+
+  pub func place!(p: Place) -> Unit {
+    self.vec!(p.at)
+    self.float!(p.turn.x)
+    self.float!(p.turn.y)
+    self.float!(p.turn.z)
+    self.float!(p.turn.w)
+    self.vec!(p.size)
+    self.color!(p.color)
+  }
+
+  pub func done() -> Bytes { Bytes.fromArray(self.bytes) }
+}
+
+// A Float as the nearest one of 32 bits, its bits; too small ones are 0, too large infinite.
+pub func bitsOf(x: Float) -> Int {
+  let bits = x.toBits()
+  let sign = (bits >> 32) & 0x80000000
+  let power = ((bits >> 52) & 0x7FF) - 896
+  let rest = bits & 0xFFFFFFFFFFFFF
+  match {
+    when power == 1151 && rest != 0 => 0x7FC00000
+    when power >= 255 => sign | 0x7F800000
+    when power <= 0 => sign
+    _ => sign | ((power << 23) | (rest >> 29)) + ((rest >> 28) & 1)
+  }
+}
+
+// The Float of 32 bits.
+pub func floatOf(bits: Int) -> Float {
+  let sign = (bits & 0x80000000) << 32
+  let power = (bits >> 23) & 255
+  let rest = (bits & 0x7FFFFF) << 29
+  match power {
+    0 => 0.0
+    255 => Float.fromBits(sign | 0x7FF0000000000000 | rest)
+    _ => Float.fromBits(sign | ((power + 896) << 52) | rest)
+  }
+}
+
+pub func intAt(data: Bytes, at: Int) -> Int { data.get(at).toInt() | (data.get(at + 1).toInt() << 8) | (data.get(at + 2).toInt() << 16) | (data.get(at + 3).toInt() << 24) }
+
+pub func floatAt(data: Bytes, at: Int) -> Float { floatOf(intAt(data, at)) }
+
+pub func vecAt(data: Bytes, at: Int) -> Vec3 { Vec3(floatAt(data, at), floatAt(data, at + 4), floatAt(data, at + 8)) }
+
+// --- the questions ---
+
+// A mesh: how many corners, how many indices, then both. Err for lists that do not go
+// together, which could not be sent.
+pub func meshOf(m: Mesh) -> Result<Bytes, String> {
+  let count = m.corners()
+  ensure(m.positions.size() == count * 3, "a mesh has three positions for every corner")?
+  ensure(m.normals.size() == 0 || m.normals.size() == count * 3, "a mesh has ${m.normals.size()} normals for ${count} corners: three for each, or none")?
+  ensure(m.uvs.size() == 0 || m.uvs.size() == count * 2, "a mesh has ${m.uvs.size()} uvs for ${count} corners: two for each, or none")?
+  ensure(m.colors.size() == 0 || m.colors.size() == count, "a mesh has ${m.colors.size()} colors for ${count} corners: one for each, or none")?
+  ensure(m.indices.size() % 3 == 0, "a mesh has three indices for every triangle, not ${m.indices.size()}")?
+  // smooth reads corners by these.
+  ensure(m.indices.all(i => i >= 0 && i < count), "a mesh has an index outside its ${count} corners")?
+  let normals = m.smooth()
+  let! out = Packed()
+  out.int!(count)
+  out.int!(m.indices.size())
+  for let k in 0..count {
+    for let j in 0..3 { out.float!(m.positions.get(k * 3 + j)) }
+    for let j in 0..3 { out.float!(normals.get(k * 3 + j)) }
+    for let j in 0..2 { out.float!(if m.uvs.size() > 0 { m.uvs.get(k * 2 + j) } else { 0.0 }) }
+    out.color!(if m.colors.size() > 0 { m.colors.get(k) } else { 0xFFFFFFFF })
+  }
+  for let i in m.indices { out.int!(i) }
+  Ok(out.done())
+}
+
+// A texture: its width, its height, how it is sampled, its pixels.
+pub func textureOf(image: Image, smooth: Bool, repeat: Bool) -> Bytes {
+  let! out = Packed()
+  out.int!(image.width)
+  out.int!(image.height)
+  out.int!((if smooth { 1 } else { 0 }) | (if repeat { 2 } else { 0 }))
+  for let p in image.pixels { out.color!(p) }
+  out.done()
+}
+
+pub func placesOf(places: Array<Place>) -> Bytes {
+  let! out = Packed()
+  for let p in places { out.place!(p) }
+  out.done()
+}
+
+// A frame: the view's number, its width and height in pixels, the world, and its things by
+// kind: those of one mesh and one look together, as the graphics card draws them at once.
+// Things seen through come last, the farthest first, also those of a crowd whose places are
+// known here (crowds, by the crowd's number).
+pub func frameOf(view: Int, width: Int, height: Int, w: World, crowds: Map<Int, Array<Place>> = mapOf([])) -> Bytes {
+  let! out = Packed()
+  out.int!(view)
+  out.int!(width)
+  out.int!(height)
+  out.vec!(w.camera.at)
+  out.vec!(w.camera.target)
+  out.vec!(w.camera.up)
+  out.float!(w.camera.fov)
+  out.float!(w.camera.near)
+  out.float!(w.camera.far)
+  out.vec!(w.sun.map(s => s.toward) ?? Vec3(0.0, 0.0, 0.0))
+  out.int!(w.sun.map(s => s.color) ?? 0)
+  out.int!(w.ambient)
+  out.int!(w.background)
+  let fog = w.fog ?? Fog(0, 0.0, 0.0)
+  out.int!(fog.color)
+  out.float!(fog.near)
+  out.float!(fog.far)
+  out.float!(w.sun.map(s => if s.shadows { s.reach } else { 0.0 }) ?? 0.0)
+  out.int!(w.lamps.size())
+  for let l in w.lamps {
+    out.vec!(l.at)
+    out.float!(l.reach)
+    out.int!(l.color)
+  }
+  let! sorting = Sorting()
+  sorting.sort!(w, crowds)
+  sorting.pack(out!, w.things)
+  out.done()
+}
+
+// What things drawn at once have in common.
+struct Kind {
+  mesh: Int
+  crowd: Int                    // above 0: all of a crowd, at its own places
+  look: Look
+}
+
+// A thing seen through, and how far from the camera it is.
+struct Pane {
+  kind: Int
+  place: Place
+  away: Float
+}
+
+// The things of a world put in the order they are sent in.
+struct Sorting {
+  kinds: Array<Kind> = []
+  counts: Array<Int> = []       // how many things of each kind are not seen through
+  known: Map<String, Int> = mapOf([])
+  last: Int = -1                // the kind found last: the next thing is often of the same
+  of: Array<Int> = []           // each thing's kind; -1 for those seen through, which are in
+  panes: Array<Pane> = []
+}
+
+impl Sorting {
+  func kind!(mesh: Int, crowd: Int, look: Look) -> Int {
+    let kind = Kind(mesh, crowd, look)
+    if self.last >= 0 && self.kinds.get(self.last) == kind { return self.last }
+    let p = look.part
+    let name = "${mesh} ${crowd} ${look.color} ${look.texture.map(t => t.id) ?? 0} ${look.unlit} ${look.seeThrough} ${look.bothSides} ${look.shine} ${look.glow} ${p.u} ${p.v} ${p.width} ${p.height} ${look.faceCamera}"
+    self.last = match self.known.find(name) {
+      Some(let found) => found
+      None => {
+        self.kinds.append!(kind)
+        self.counts.append!(0)
+        self.known.set!(name, self.kinds.size() - 1)
+        self.kinds.size() - 1
+      }
+    }
+    self.last
+  }
+
+  func sort!(w: World, crowds: Map<Int, Array<Place>>) -> Unit {
+    let eye = w.camera.at
+    let away: (Place) -> Float = p => p.at.minus(eye).dot(p.at.minus(eye))
+    for let o in w.things {
+      match o {
+        Thing(let m, let place, let look) when look.seeThrough => {
+          self.panes.append!(Pane(self.kind!(m.id, 0, look), place, away(place)))
+          self.of.append!(-1)
+        }
+        Thing(let m, _, let look) => {
+          let kind = self.kind!(m.id, 0, look)
+          self.counts.set!(kind, self.counts.get(kind) + 1)
+          self.of.append!(kind)
+        }
+        Many(let m, let c, let look) => {
+          match crowds.find(c.id) {
+            Some(let places) when look.seeThrough => {
+              let kind = self.kind!(m.id, 0, look)
+              for let place in places { self.panes.append!(Pane(kind, place, away(place))) }
+              self.of.append!(-1)
+            }
+            _ => {
+              let kind = self.kind!(m.id, c.id, look)
+              self.counts.set!(kind, 1)
+              self.of.append!(kind)
+            }
+          }
+        }
+      }
+    }
+    self.panes = self.panes.sortedBy(p => -p.away)
+  }
+
+  func pack(out!: Packed, things: Array<Object>) -> Unit {
+    // The things of each kind one after another: where each kind's start, then each thing's turn.
+    let! next: Array<Int> = []
+    let! all = 0
+    for let n in self.counts {
+      next.append!(all)
+      all += n
+    }
+    let starts = next
+    let! order: Array<Int> = Array.filled(all, 0)
+    for let k in 0..self.of.size() {
+      let kind = self.of.get(k)
+      if kind >= 0 {
+        order.set!(next.get(kind), k)
+        next.set!(kind, next.get(kind) + 1)
+      }
+    }
+    // Panes of the same kind that follow each other are one run.
+    let! runs = 0
+    for let k in 0..self.panes.size() { if k == 0 || self.panes.get(k).kind != self.panes.get(k - 1).kind { runs += 1 } }
+    out.int!(self.counts.filter(n => n > 0).size() + runs)
+    for let kind in 0..self.kinds.size() {
+      let count = self.counts.get(kind)
+      if count > 0 {
+        let k = self.kinds.get(kind)
+        out.run!(k, if k.crowd > 0 { 0 } else { count })
+        if k.crowd == 0 {
+          for let j in starts.get(kind)..starts.get(kind) + count {
+            match things.get(order.get(j)) {
+              Thing(_, let place, _) => out.place!(place)
+              Many(_, _, _) => {}
+            }
+          }
+        }
+      }
+    }
+    let! at = 0
+    while at < self.panes.size() {
+      let kind = self.panes.get(at).kind
+      let! end = at + 1
+      while end < self.panes.size() && self.panes.get(end).kind == kind { end += 1 }
+      out.run!(self.kinds.get(kind), end - at)
+      for let j in at..end { out.place!(self.panes.get(j).place) }
+      at = end
+    }
+  }
+}
+
+// How many bytes say a kind of things, before their places.
+pub let runSize = 48
+
+impl Packed {
+  func run!(kind: Kind, count: Int) -> Unit {
+    let look = kind.look
+    self.int!(kind.mesh)
+    self.int!(kind.crowd)
+    self.int!(look.color)
+    self.int!(look.texture.map(t => t.id) ?? 0)
+    self.int!((if look.bothSides { 1 } else { 0 }) | (if look.seeThrough { 2 } else { 0 }) | (if look.unlit { 4 } else { 0 }) | (if look.faceCamera { 8 } else { 0 }))
+    self.float!(look.shine)
+    self.int!(look.glow)
+    self.float!(look.part.u)
+    self.float!(look.part.v)
+    self.float!(look.part.width)
+    self.float!(look.part.height)
+    self.int!(count)
+  }
+}
+
+pub func question(kind: Int, body: Bytes) -> Bytes {
+  let! head = Packed()
+  head.int!(body.size() + 4)
+  head.int!(kind)
+  Bytes.concat([head.done(), body])
+}
+
+pub func answer(said: Result<Bytes, String>) -> Bytes {
+  let! head = Packed()
+  match said {
+    Ok(let bytes) => {
+      head.int!(bytes.size() + 4)
+      head.int!(1)
+      Bytes.concat([head.done(), bytes])
+    }
+    Err(let why) => {
+      head.int!(why.byteSize() + 4)
+      head.int!(0)
+      Bytes.concat([head.done(), why.utf8()])
+    }
+  }
+}
+
+// Numbers alone, as a short question or answer has them.
+pub func ints(numbers: Array<Int>) -> Bytes {
+  let! out = Packed()
+  for let n in numbers { out.int!(n) }
+  out.done()
+}

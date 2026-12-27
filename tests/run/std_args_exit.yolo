@@ -1,0 +1,12 @@
+// M117: on a bad command line parseOrExit writes the error and a hint to stderr
+// and ends the program with exit code 2 (std_args_exit.exit).
+import std/args.{Flag}
+
+let verbose: Flag = args.flag("verbose", short: Some('v'))
+
+pub func main() -> Unit {
+  let cli = args.command("tool", [verbose])
+  print("before")
+  let options = cli.parseOrExit(["-v", "--bad"])
+  print("never gets here ${options.flag(verbose)}")
+}

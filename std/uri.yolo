@@ -1,0 +1,307 @@
+// URIs (RFC 3986): parts of an address, resolving a reference against a base, %XX
+// encoding, query pairs and file addresses (file://).
+//
+// There is one encoding: percentEncode keeps only letters, digits and the characters
+// - . _ ~, so the result can go into any part of an address. The character + is an
+// ordinary character; it means a space only in a query read by parseQuery.
+
+import std/scan.{Scanner}
+import std/charset.{decode, Utf8}
+
+let hexDigits: Array<Char> = "0123456789ABCDEF".chars()
+
+func isUnreserved(c: Char) -> Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+func isHex(c: Char) -> Bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+// The value of a hex digit.
+func hexValue(c: Char) -> Int {
+  match {
+    when c <= '9' => c.toInt() - '0'.toInt()
+    when c >= 'a' => c.toInt() - 'a'.toInt() + 10
+    _ => c.toInt() - 'A'.toInt() + 10
+  }
+}
+
+// Text in which every UTF-8 byte other than letters, digits and - . _ ~ is written as %XX.
+// Already encoded text must not be encoded again: % would become %25.
+pub func percentEncode(text: String) -> String {
+  let! out: Array<Char> = []
+  for let b in text.utf8() {
+    let code = b.toInt()
+    match Char.fromInt(code) {
+      Some(let c) when isUnreserved(c) => out.append!(c)
+      _ => { out = out.concat(['%', hexDigits.get(code / 16), hexDigits.get(code % 16)]) }
+    }
+  }
+  String.fromChars(out)
+}
+
+// Inverse of percentEncode. None if % is not followed by two hex digits or the
+// result is not valid UTF-8.
+pub func percentDecode(text: String) -> Option<String> {
+  let! scan = Scanner.of(text)
+  let! out: Array<Byte> = []
+  let! ok = true
+  while ok && !scan.done() {
+    for let b in scan.eatUntil!(c => c == '%').utf8() { out.append!(b) }
+    if scan.eatChar!('%') {
+      match scan.eatIf!(isHex), scan.eatIf!(isHex) {
+        Some(let high), Some(let low) => out.append!((hexValue(high) * 16 + hexValue(low)).toByte())
+        _, _ => { ok = false }
+      }
+    }
+  }
+  if ok { utf8Decode(Bytes.fromArray(out)) } else { None }
+}
+
+// Percent-decoding as the URL Standard does it: a % not followed by two hex digits
+// stays as it is, and bytes that are not UTF-8 become U+FFFD; it never fails (what a
+// browser does with a path or a fragment).
+pub func percentDecodeLoose(text: String) -> String { decode(percentBytes(text), Utf8) }
+
+// The bytes percent-decoding gives as the URL Standard does it (a % not followed by
+// two hex digits stays as it is): the body of a data: URL.
+pub func percentBytes(text: String) -> Bytes {
+  let! scan = Scanner.of(text)
+  let! out: Array<Byte> = []
+  while !scan.done() {
+    for let b in scan.eatUntil!(c => c == '%').utf8() { out.append!(b) }
+    if scan.eatChar!('%') {
+      match scan.peek(), scan.peekAt(1) {
+        Some(let high), Some(let low) when isHex(high) && isHex(low) => {
+          scan.eatChar!(high)
+          scan.eatChar!(low)
+          out.append!((hexValue(high) * 16 + hexValue(low)).toByte())
+        }
+        _, _ => out.append!(0x25.toByte())
+      }
+    }
+  }
+  Bytes.fromArray(out)
+}
+
+// file:// address for a full file path.
+pub func fileUri(path: String) -> String {
+  "file://${path.split("/").map(part => percentEncode(part)).join("/")}"
+}
+
+// File path from a file:// address; None if the address has another scheme or bad encoding.
+// The host name between file:// and the path is ignored.
+pub func filePath(uri: String) -> Option<String> {
+  match {
+    when uri.startsWith("file://") => {
+      let rest = uri.chars().slice(7, uri.chars().size())
+      match rest.indexWhere(c => c == '/') {
+        Some(let at) => percentDecode(String.fromChars(rest.slice(at, rest.size())))
+        None => None
+      }
+    }
+    _ => None
+  }
+}
+
+// An address or a relative reference, in parts (M153). "http://ala@example.com:8080/a/b?x=1#top"
+// has every part; "../c?y" has only a path and a query.
+// - The parts are kept as written, with their %XX: a decoded path could not tell "/"
+//   from "%2F". Only scheme and host are lower-cased. A reader of path segments or query
+//   values decodes them itself (percentDecode, parseQuery).
+// - query and fragment are None when absent and Some("") when empty: "/a?" is not "/a".
+// - host is Some when the address has "//", also when empty ("file:///etc" has Some("")).
+//   An IPv6 address keeps its brackets.
+// - As text (toString) it is the address again.
+pub struct Uri {
+  pub scheme: Option<String>
+  pub userinfo: Option<String>
+  pub host: Option<String>
+  pub port: Option<Int>
+  pub path: String
+  pub query: Option<String>
+  pub fragment: Option<String>
+}
+
+// The text before the first separator and what follows it, when the separator is there.
+struct Cut {
+  before: String
+  after: Option<String>
+}
+
+func cut(text: String, separator: String) -> Cut {
+  match text.splitOnce(separator) {
+    Some(Split(let before, let after)) => Cut(before, Some(after))
+    None => Cut(text, None)
+  }
+}
+
+func isSchemeChar(c: Char) -> Bool { c.isAsciiLetter() || c.isAsciiDigit() || c == '+' || c == '-' || c == '.' }
+
+// "//" userinfo "@" host ":" port, without the slashes.
+struct Authority {
+  userinfo: Option<String>
+  host: String
+  port: Option<Int>
+}
+
+// A port is digits up to 65535; an empty one ("host:") is no port.
+func portOf(text: String) -> Option<Option<Int>> {
+  match {
+    when text == "" => Some(None)
+    when text.chars().any(c => !c.isAsciiDigit()) || text.chars().size() > 5 => None
+    _ => match text.toInt() {
+      Some(let port) when port <= 65535 => Some(Some(port))
+      _ => None
+    }
+  }
+}
+
+func authorityOf(text: String) -> Option<Authority> {
+  let chars = text.chars()
+  let at = chars.lastIndexWhere(c => c == '@')
+  let userinfo = at.map(i => String.fromChars(chars.slice(0, i)))
+  let rest = chars.slice(at.map(i => i + 1) ?? 0, chars.size())
+  // The port follows the last ":" outside the brackets of an IPv6 address.
+  let bracket = rest.lastIndexWhere(c => c == ']')
+  let colon = rest.lastIndexWhere(c => c == ':')
+  let split = match colon, bracket {
+    Some(let i), Some(let b) when i < b => rest.size()
+    Some(let i), _ => i
+    None, _ => rest.size()
+  }
+  let host = String.fromChars(rest.slice(0, split)).lower()
+  let port = portOf(String.fromChars(rest.slice((split + 1).min(rest.size()), rest.size())))?
+  if (rest.at(0) == Some('[')) != (bracket != None) { None } else { Some(Authority(userinfo, host, port)) }
+}
+
+// The parts of an address or relative reference. None when the text has a space or a
+// control character anywhere (a browser trims and encodes before it parses; accepting
+// them made Python's parser and its users disagree on what the host is), or a port that
+// is not a number. Nothing is checked per scheme and nothing is rewritten: an empty path
+// stays empty and a default port stays written.
+// An address as a browser reads one that a page or a person writes (the WHATWG URL
+// Standard, against RFC 3986's strict grammar): blanks and control characters at its
+// ends go, tabs and line breaks in it go, and a space, a control character, " < > `
+// { } and every character past ASCII are written as %XX of their UTF-8 bytes before it
+// is read with parse. A % stays as it is.
+pub func parseLoose(text: String) -> Option<Uri> {
+  let kept = text.chars().filter(c => c != '\t' && c != '\n' && c != '\r')
+  let! from = 0
+  let! to = kept.size()
+  while from < to && kept.get(from).toInt() <= 32 { from += 1 }
+  while to > from && kept.get(to - 1).toInt() <= 32 { to -= 1 }
+  let! out: Array<Char> = []
+  for let c in kept.slice(from, to) {
+    let code = c.toInt()
+    if code <= 32 || code >= 127 || c == '"' || c == '<' || c == '>' || c == '`' || c == '{' || c == '}' {
+      for let b in String.fromChars([c]).utf8() { out = out.concat(['%', hexDigits.get(b.toInt() / 16), hexDigits.get(b.toInt() % 16)]) }
+    } else {
+      out.append!(c)
+    }
+  }
+  parse(String.fromChars(out))
+}
+
+pub func parse(text: String) -> Option<Uri> {
+  let hash = cut(text, "#")
+  let question = cut(hash.before, "?")
+  let named = match question.before.splitOnce(":") {
+    Some(Split(let before, let after)) when before.chars().at(0).map(c => c.isAsciiLetter()) == Some(true) && !before.chars().any(c => !isSchemeChar(c)) => Cut(after, Some(before.lower()))
+    _ => Cut(question.before, None)
+  }
+  let base = Uri(scheme: named.after, userinfo: None, host: None, port: None, path: named.before, query: question.after, fragment: hash.after)
+  match {
+    when text.chars().any(c => c.toInt() <= 32 || c.toInt() == 127) => None
+    when named.before.startsWith("//") => {
+      let rest = named.before.chars()
+      let end = rest.slice(2, rest.size()).indexWhere(c => c == '/').map(i => i + 2) ?? rest.size()
+      let authority = authorityOf(String.fromChars(rest.slice(2, end)))?
+      Some(Uri(...base, userinfo: authority.userinfo, host: Some(authority.host), port: authority.port, path: String.fromChars(rest.slice(end, rest.size()))))
+    }
+    _ => Some(base)
+  }
+}
+
+impl ToString for Uri {
+  func toString() -> String {
+    let! out: Array<String> = []
+    if self.scheme == Some(let scheme) { out.append!("${scheme}:") }
+    if self.host == Some(let host) {
+      out.append!("//")
+      if self.userinfo == Some(let userinfo) { out.append!("${userinfo}@") }
+      out.append!(host)
+      if self.port == Some(let port) { out.append!(":${port}") }
+    }
+    out.append!(self.path)
+    if self.query == Some(let query) { out.append!("?${query}") }
+    if self.fragment == Some(let fragment) { out.append!("#${fragment}") }
+    out.join("")
+  }
+}
+
+// A path without its "." and ".." segments (RFC 3986, 5.2.4): "/a/b/../c/./d" is "/a/c/d".
+// ".." above the top is dropped.
+func removeDots(path: String) -> String {
+  let absolute = path.startsWith("/")
+  let all = path.split("/")
+  let segments = if absolute { all.slice(1, all.size()) } else { all }
+  let! kept: Array<String> = []
+  for Indexed(let index, let segment) in segments.enumerate() {
+    let last = index == segments.size() - 1
+    match segment {
+      "." => { if last { kept.append!("") } }
+      ".." => {
+        kept.dropLast!()
+        if last { kept.append!("") }
+      }
+      _ => kept.append!(segment)
+    }
+  }
+  "${if absolute { "/" } else { "" }}${kept.join("/")}"
+}
+
+impl Uri {
+  // The address a reference means on a page at this address (RFC 3986, 5.2): what a
+  // browser opens for a link. This address should be a full one (with a scheme).
+  //   parse("http://a/b/c/d?q")?.resolve(parse("../g")?)   is http://a/b/g
+  //   parse("http://a/b/c")?.resolve(parse("g")?)          is http://a/b/g: the last
+  //     segment of the base is replaced unless the base path ends with "/"
+  // A reference with a scheme is the result itself, one starting with "//" keeps only
+  // this scheme, one starting with "/" replaces the path, "?x" the query, "#x" the fragment.
+  pub func resolve(reference: Uri) -> Uri {
+    let basePath = self.path.chars()
+    let folder = String.fromChars(basePath.slice(0, basePath.lastIndexWhere(c => c == '/').map(i => i + 1) ?? 0))
+    match {
+      when reference.scheme != None => Uri(...reference, path: removeDots(reference.path))
+      when reference.host != None => Uri(...reference, scheme: self.scheme, path: removeDots(reference.path))
+      when reference.path == "" => Uri(...self, query: if reference.query == None { self.query } else { reference.query }, fragment: reference.fragment)
+      when reference.path.startsWith("/") => Uri(...self, path: removeDots(reference.path), query: reference.query, fragment: reference.fragment)
+      when self.host != None && self.path == "" => Uri(...self, path: removeDots("/${reference.path}"), query: reference.query, fragment: reference.fragment)
+      _ => Uri(...self, path: removeDots("${folder}${reference.path}"), query: reference.query, fragment: reference.fragment)
+    }
+  }
+}
+
+// %XX decoding that keeps what it cannot decode, with "+" as a space.
+func formDecode(text: String) -> String {
+  let spaced = text.replace("+", " ")
+  percentDecode(spaced) ?? spaced
+}
+
+// The name and value pairs of a query ("a=1&b=x+y") or of form data, decoded: %XX and
+// "+" as a space. Pairs are split on "&" only (";" as a second separator let two parsers
+// disagree: CVE-2022-2880). A part without "=" has an empty value, empty parts are
+// skipped, and a part that does not decode is kept as written. The result is an array
+// because names repeat and order matters.
+pub func parseQuery(query: String) -> Array<Entry<String, String>> {
+  query.split("&").filter(part => part != "").map(part => {
+    let pair = cut(part, "=")
+    Entry(formDecode(pair.before), formDecode(pair.after ?? ""))
+  })
+}
+
+// Inverse of parseQuery: "name=value" pairs joined with "&", a space written as "+" and
+// everything outside letters, digits and - . _ ~ as %XX.
+pub func queryString(pairs: Array<Entry<String, String>>) -> String {
+  pairs.map(pair => "${percentEncode(pair.key).replace("%20", "+")}=${percentEncode(pair.value).replace("%20", "+")}").join("&")
+}

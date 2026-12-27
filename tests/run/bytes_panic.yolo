@@ -1,0 +1,6 @@
+// toByte outside the range 0..255 is a panic
+pub func main() -> Unit {
+  print(255.toByte())
+  print(256.toByte())
+  print("unreachable")
+}

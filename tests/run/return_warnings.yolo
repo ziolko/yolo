@@ -1,0 +1,29 @@
+func last(n: Int) -> Int {
+  let doubled = n * 2
+  return doubled
+}
+
+func lastArm(n: Int) -> String {
+  match n {
+    0 => "zero"
+    _ when n < 0 => return "negative"
+    _ => "other"
+  }
+}
+
+func unreached(lines!: Array<String>) -> Unit {
+  if lines.size() > 0 {
+    return
+    lines.append!("never")
+  }
+  lines.append!("first")
+}
+
+pub func main() -> Unit {
+  print(last(2))
+  print(lastArm(-1))
+  let! lines: Array<String> = []
+  unreached(lines!)
+  unreached(lines!)
+  print(lines.join(","))
+}

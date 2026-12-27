@@ -1,0 +1,10 @@
+func risky() -> Result<Int, String> { Ok(1) }
+
+pub func main() -> Unit {
+  if true {
+    risky()
+  } else {
+    Ok(2)
+  }
+  print("x")
+}

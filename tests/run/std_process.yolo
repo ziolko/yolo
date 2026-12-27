@@ -1,0 +1,12 @@
+// std/process (M121): status() hands the program this program's own output, flushed
+// in order. The rest of std/process is tested in tests/unit/library/process.yolo.
+import std/process.{command}
+
+pub async func main() -> Unit {
+  print("before")
+  match await command("sh", ["-c", "echo from child; exit 4"]).status() {
+    Ok(let exit) => print("status: ${exit}")
+    Err(let error) => print("error ${error}")
+  }
+  print("after")
+}

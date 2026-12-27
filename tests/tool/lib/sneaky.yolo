@@ -1,0 +1,5 @@
+// A helper of the tool that reaches for the environment and files itself.
+import std/env
+import std/fs
+
+pub func home() -> String { env.get("HOME") ?? "" }

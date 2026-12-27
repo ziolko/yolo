@@ -1,0 +1,354 @@
+// The client side of the Agent Client Protocol (M467; agentclientprotocol.com,
+// protocol version 1): what a program that talks to a coding agent (Claude Code
+// through claude-agent-acp, `gemini --acp`, `opencode acp`, codex-acp) sends, and
+// what it gets back, as values. The messages travel as std/jsonrpc lines over the
+// agent's standard input and output (std/process Child).
+//
+//   let agent = (await process.command("claude-agent-acp", []).start())?
+//   let! peer = jsonrpc.peer()
+//   await agent.stream.write(peer.request!("initialize", acp.initialize("app", "0.1")).line)
+//   ...                                       // its answer: acp.agentInfo(result)
+//   await agent.stream.write(peer.request!("session/new", acp.newSession(cwd, [])).line)
+//   ...                                       // acp.sessionOf(result).id
+//   await agent.stream.write(peer.request!("session/prompt", acp.prompt(id, "Hello")).line)
+//   // then Told("session/update", params): acp.updateOf(params) until the answer to
+//   // the prompt comes with its stopReason.
+//
+// - The client offers no file system and no terminal: the agent reads, writes and
+//   runs commands itself, asking first through session/request_permission
+//   (acp.permissionOf, acp.choose).
+// - Parts of a message this module does not know are kept as Other with their
+//   kind, so a newer agent never breaks an older client.
+
+import std/json.{Json, JNull, JBool, JInt, JText, JList, JObject, Member}
+import std/base64
+
+// What the agent says about itself in its answer to initialize.
+pub struct AgentInfo {
+  pub name: String
+  pub version: String
+  pub protocol: Int
+  pub loads: Bool                   // can load a past session (session/load)
+  pub lists: Bool                   // can list past sessions (session/list)
+  pub resumes: Bool                 // can resume one without replaying it (session/resume)
+  pub forks: Bool                   // can fork one (session/fork)
+  pub images: Bool                  // takes images in a prompt
+  pub auth: Array<String>           // ids of ways to log in, when it needs one
+}
+
+// A mode the agent can work in: ask before edits, plan only, and so on.
+pub struct Mode {
+  pub id: String
+  pub name: String
+  pub description: String
+}
+
+// A session as session/new, session/load or session/fork gives it.
+pub struct Session {
+  pub id: String
+  pub mode: String
+  pub modes: Array<Mode>
+}
+
+// A past session, as session/list gives it.
+pub struct PastSession {
+  pub id: String
+  pub cwd: String
+  pub title: String
+  pub updated: String
+}
+
+// A changed file of a tool call.
+pub struct Diff {
+  pub path: String
+  pub old: String
+  pub new: String
+}
+
+// A tool call: reading a file, editing one, running a command, searching. A
+// tool_call_update gives only what changed; merge it into the call with `with`.
+pub struct ToolCall {
+  pub id: String
+  pub title: String
+  pub kind: String                  // read, edit, delete, move, search, execute, think, fetch, other
+  pub status: String                // pending, in_progress, completed, failed
+  pub text: String                  // what it said or printed, as text
+  pub diffs: Array<Diff>
+  pub paths: Array<String>          // the files it works on
+  pub input: String                 // its raw input as JSON text, "" when not given
+}
+
+impl ToolCall {
+  // The call with what an update gave: fields the update has replace this call's.
+  pub func with(update: ToolCall) -> ToolCall {
+    ToolCall(
+      self.id,
+      if update.title == "" { self.title } else { update.title },
+      if update.kind == "" { self.kind } else { update.kind },
+      if update.status == "" { self.status } else { update.status },
+      if update.text == "" { self.text } else { update.text },
+      if update.diffs.size() == 0 { self.diffs } else { update.diffs },
+      if update.paths.size() == 0 { self.paths } else { update.paths },
+      if update.input == "" { self.input } else { update.input }
+    )
+  }
+}
+
+// A step of the agent's plan.
+pub struct Step {
+  pub text: String
+  pub status: String                // pending, in_progress, completed
+  pub priority: String              // high, medium, low
+}
+
+// A slash command the agent offers.
+pub struct Command {
+  pub name: String
+  pub description: String
+}
+
+// What a session/update notification says.
+pub enum Update {
+  AgentText(String)             // a piece of the agent's answer (Markdown)
+  AgentThought(String)          // a piece of its reasoning
+  UserText(String)              // a piece of a past prompt, when a session is loaded
+  ToolStarted(ToolCall)
+  ToolChanged(ToolCall)         // only the fields that changed are not empty
+  PlanShown(Array<Step>)        // the whole plan, every time
+  ModeChanged(String)
+  Commands(Array<Command>)
+  TitleChanged(String)
+  Usage(Int, Int)               // tokens in the context, and how many fit
+  Other(String)                 // a kind this module does not know
+}
+
+// A choice of a permission request.
+pub struct Choice {
+  pub id: String
+  pub name: String
+  pub kind: String                  // allow_once, allow_always, reject_once, reject_always
+}
+
+// The agent asks before a tool call.
+pub struct Permission {
+  pub session: String
+  pub tool: ToolCall
+  pub choices: Array<Choice>
+}
+
+func obj(members: Array<Member>) -> Json { JObject(members) }
+func text(value: String) -> Json { JText(value) }
+
+// The params of initialize: protocol version 1, no file system, no terminal.
+pub func initialize(name: String, version: String) -> Json {
+  obj([
+    Member("protocolVersion", JInt(1)),
+    Member("clientCapabilities", obj([
+      Member("fs", obj([Member("readTextFile", JBool(false)), Member("writeTextFile", JBool(false))])),
+      Member("terminal", JBool(false))
+    ])),
+    Member("clientInfo", obj([Member("name", text(name)), Member("version", text(version))]))
+  ])
+}
+
+// An MCP server the agent starts for the session: a program with arguments and
+// environment entries ("NAME=value").
+pub struct McpServer {
+  pub name: String
+  pub command: String
+  pub args: Array<String>
+  pub env: Array<String> = []
+}
+
+func serversOf(servers: Array<McpServer>) -> Json {
+  JList(servers.map(one => obj([
+    Member("name", text(one.name)),
+    Member("command", text(one.command)),
+    Member("args", JList(one.args.map(arg => text(arg)))),
+    Member("env", JList(one.env.map(entry => {
+      let parts = entry.splitOnce("=")
+      obj([Member("name", text(parts.map(p => p.before) ?? entry)), Member("value", text(parts.map(p => p.after) ?? ""))])
+    })))
+  ])))
+}
+
+// The params of session/new: the working directory (absolute) and MCP servers.
+pub func newSession(cwd: String, servers: Array<McpServer>) -> Json {
+  obj([Member("cwd", text(cwd)), Member("mcpServers", serversOf(servers))])
+}
+
+// The params of session/load (the agent replays the session as updates) and of
+// session/resume (it does not).
+pub func loadSession(id: String, cwd: String, servers: Array<McpServer>) -> Json {
+  obj([Member("sessionId", text(id)), Member("cwd", text(cwd)), Member("mcpServers", serversOf(servers))])
+}
+
+// The params of session/fork: a new session that starts with this one's history.
+pub func forkSession(id: String, cwd: String, servers: Array<McpServer>) -> Json {
+  loadSession(id, cwd, servers)
+}
+
+// The params of session/list for sessions in a directory.
+pub func listSessions(cwd: String) -> Json { obj([Member("cwd", text(cwd))]) }
+
+// The params of session/prompt with one text.
+pub func prompt(session: String, message: String) -> Json {
+  obj([
+    Member("sessionId", text(session)),
+    Member("prompt", JList([obj([Member("type", text("text")), Member("text", text(message))])]))
+  ])
+}
+
+// The params of session/prompt with pictures (PNG files) before the text, for an
+// agent whose answer to initialize says it takes images (AgentInfo.images).
+// A picture's media type from its first bytes: PNG, JPEG, GIF or WebP; PNG when it is
+// none of them.
+pub func pictureType(data: Bytes) -> String {
+  match {
+    when signed(data, [0xFF, 0xD8], 0) => "image/jpeg"
+    when signed(data, [0x47, 0x49, 0x46, 0x38], 0) => "image/gif"
+    when signed(data, [0x52, 0x49, 0x46, 0x46], 0) && signed(data, [0x57, 0x45, 0x42, 0x50], 8) => "image/webp"
+    _ => "image/png"
+  }
+}
+
+// The bytes of data at from are sign.
+func signed(data: Bytes, sign: Array<Int>, from: Int) -> Bool {
+  from + sign.size() <= data.size() && sign.enumerate().all(e => data.get(from + e.index).toInt() == e.item)
+}
+
+pub func promptWithPictures(session: String, message: String, pictures: Array<Bytes>) -> Json {
+  let images = pictures.map(p => obj([Member("type", text("image")), Member("mimeType", text(pictureType(p))), Member("data", text(base64.encode(p)))]))
+  obj([
+    Member("sessionId", text(session)),
+    Member("prompt", JList(images.concat([obj([Member("type", text("text")), Member("text", text(message))])])))
+  ])
+}
+
+// The params of session/cancel, a notification: the agent stops the turn, and its
+// answer to the prompt comes with stopReason "cancelled".
+pub func cancel(session: String) -> Json { obj([Member("sessionId", text(session))]) }
+
+// The params of session/set_mode.
+pub func setMode(session: String, mode: String) -> Json {
+  obj([Member("sessionId", text(session)), Member("modeId", text(mode))])
+}
+
+// The answer to a permission request: the choice picked, or None to cancel.
+pub func choose(choice: Option<String>) -> Json {
+  match choice {
+    Some(let id) => obj([Member("outcome", obj([Member("outcome", text("selected")), Member("optionId", text(id))]))])
+    None => obj([Member("outcome", obj([Member("outcome", text("cancelled"))]))])
+  }
+}
+
+func flag(value: Json) -> Bool { value.bool() ?? (value != JNull) }
+
+// What the answer to initialize says about the agent.
+pub func agentInfo(result: Json) -> AgentInfo {
+  let caps = result.field("agentCapabilities")
+  let sessions = caps.field("sessionCapabilities")
+  let about = result.field("agentInfo")
+  AgentInfo(
+    about.field("title").text() ?? about.field("name").text() ?? "agent",
+    about.field("version").text() ?? "",
+    result.field("protocolVersion").int() ?? 0,
+    flag(caps.field("loadSession")),
+    flag(sessions.field("list")),
+    flag(sessions.field("resume")),
+    flag(sessions.field("fork")),
+    flag(caps.field("promptCapabilities").field("image")),
+    result.field("authMethods").items().filterMap(one => one.field("id").text())
+  )
+}
+
+// The session in an answer to session/new, load or fork; id is used when the
+// answer does not repeat it (load does not).
+pub func sessionOf(result: Json, id: String) -> Session {
+  let modes = result.field("modes")
+  Session(
+    result.field("sessionId").text() ?? id,
+    modes.field("currentModeId").text() ?? "",
+    modes.field("availableModes").items().map(one => Mode(one.field("id").text() ?? "", one.field("name").text() ?? "", one.field("description").text() ?? ""))
+  )
+}
+
+// The sessions in an answer to session/list.
+pub func pastSessions(result: Json) -> Array<PastSession> {
+  result.field("sessions").items().map(one => PastSession(
+    one.field("sessionId").text() ?? "",
+    one.field("cwd").text() ?? "",
+    one.field("title").text() ?? "",
+    one.field("updatedAt").text() ?? ""
+  ))
+}
+
+// The text of a content block: text as it is, other kinds as a short mark.
+func contentText(block: Json) -> String {
+  match block.field("type").text() ?? "" {
+    "text" => block.field("text").text() ?? ""
+    "image" => "[image]"
+    "resource_link" => block.field("uri").text() ?? "[link]"
+    "resource" => block.field("resource").field("text").text() ?? "[resource]"
+    let other => "[${other}]"
+  }
+}
+
+// A tool call from the fields of tool_call or tool_call_update.
+func toolOf(update: Json) -> ToolCall {
+  let content = update.field("content").items()
+  let texts = content.filterMap(one => match one.field("type").text() ?? "" {
+    "content" => Some(contentText(one.field("content")))
+    _ => None
+  })
+  let diffs = content.filterMap(one => match one.field("type").text() ?? "" {
+    "diff" => Some(Diff(one.field("path").text() ?? "", one.field("oldText").text() ?? "", one.field("newText").text() ?? ""))
+    _ => None
+  })
+  let input = update.field("rawInput")
+  ToolCall(
+    update.field("toolCallId").text() ?? "",
+    update.field("title").text() ?? "",
+    update.field("kind").text() ?? "",
+    update.field("status").text() ?? "",
+    texts.join("\n"),
+    diffs,
+    update.field("locations").items().filterMap(one => one.field("path").text()),
+    if input == JNull { "" } else { input.toString() }
+  )
+}
+
+// The session and update of a session/update notification's params.
+pub struct SessionUpdate {
+  pub session: String
+  pub update: Update
+}
+
+// What a session/update notification says.
+pub func updateOf(params: Json) -> SessionUpdate {
+  let update = params.field("update")
+  let kind = update.field("sessionUpdate").text() ?? ""
+  let said = match kind {
+    "agent_message_chunk" => AgentText(contentText(update.field("content")))
+    "agent_thought_chunk" => AgentThought(contentText(update.field("content")))
+    "user_message_chunk" => UserText(contentText(update.field("content")))
+    "tool_call" => ToolStarted(toolOf(update))
+    "tool_call_update" => ToolChanged(toolOf(update))
+    "plan" => PlanShown(update.field("entries").items().map(one => Step(one.field("content").text() ?? "", one.field("status").text() ?? "", one.field("priority").text() ?? "")))
+    "current_mode_update" => ModeChanged(update.field("currentModeId").text() ?? "")
+    "available_commands_update" => Commands(update.field("availableCommands").items().map(one => Command(one.field("name").text() ?? "", one.field("description").text() ?? "")))
+    "session_info_update" => TitleChanged(update.field("title").text() ?? "")
+    "usage_update" => Usage(update.field("used").int() ?? 0, update.field("size").int() ?? 0)
+    _ => Other(kind)
+  }
+  SessionUpdate(params.field("sessionId").text() ?? "", said)
+}
+
+// What a session/request_permission request asks.
+pub func permissionOf(params: Json) -> Permission {
+  Permission(
+    params.field("sessionId").text() ?? "",
+    toolOf(params.field("toolCall")),
+    params.field("options").items().map(one => Choice(one.field("optionId").text() ?? "", one.field("name").text() ?? "", one.field("kind").text() ?? ""))
+  )
+}

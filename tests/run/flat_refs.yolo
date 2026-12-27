@@ -1,0 +1,235 @@
+// A small struct with references in fields is stored in place (M88, stage B).
+// Behavior must be the same as with an object: a copy of the value does not see later
+// changes, and objects from fields are freed exactly once.
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+struct Tag { name: String, weight: Int }
+struct Bag { items: Array<Int>, label: String }            // array in a field: in-place update
+struct Big { a: Int, b: Int, c: Int, d: Int, e: Array<Int> } // object
+struct Holder { big: Big, note: String }                   // in-place value with an object in a field
+struct Shelf { bag: Bag, tag: Tag }                        // in-place value inside an in-place value
+struct Tree { kids: Array<Tree>, value: Int }              // array of the same inside
+struct Pair<A, B> { first: A, second: B }
+struct Store { bags: Array<Bag>, byName: Map<String, Tag>, last: Option<Bag>, count: Int, total: Int }
+
+let fixed: Bag = Bag([1, 2, 3], "constant")
+let fixedPair: Pair<String, Array<String>> = Pair("p", ["x", "y"])
+
+impl Bag {
+  func add!(x: Int) -> Unit { self.items.append!(x) }
+  func rename!(to: String) -> Unit { self.label = to }
+  func sum() -> Int {
+    let! total = 0
+    for let x in self.items { total += x }
+    total
+  }
+  func show() -> String { "${self.label}:${self.items.map<String>(x => "${x}").join(",")}" }
+}
+
+impl Big {
+  func push!(x: Int) -> Unit {
+    self.e.append!(x)
+    self.a += 1
+  }
+}
+
+impl Holder {
+  func push!(x: Int) -> Unit { self.big.push!(x) }
+  func show() -> String { "${self.note}/${self.big.a}/${self.big.e.size()}" }
+}
+
+impl Shelf {
+  func add!(x: Int) -> Unit {
+    self.bag.add!(x)
+    self.tag = Tag(self.tag.name, self.tag.weight + x)
+  }
+  func show() -> String { "${self.bag.show()} ${self.tag.name}=${self.tag.weight}" }
+}
+
+impl Tree {
+  func grow!(v: Int) -> Unit { self.kids.append!(Tree([], v)) }
+  func total() -> Int {
+    let! sum = self.value
+    for let kid in self.kids { sum += kid.total() }
+    sum
+  }
+}
+
+impl Store {
+  func put!(bag: Bag) -> Unit {
+    self.bags.append!(bag)
+    self.byName.set!(bag.label, Tag(bag.label, bag.sum()))
+    self.last = Some(bag)
+    self.count += 1
+    self.total += bag.sum()
+  }
+  func touch!(i: Int, x: Int) -> Unit {
+    let! bag = self.bags.get(i)
+    bag.add!(x)
+    self.bags.set!(i, bag)
+  }
+  func show() -> String {
+    let last = match self.last {
+      Some(let bag) => bag.show()
+      None => "-"
+    }
+    "${self.bags.map<String>(b => b.show()).join(" | ")} last=${last} n=${self.count} sum=${self.total}"
+  }
+}
+
+struct Keeper { bag: Bag = Bag([], "actor"), seen: Int = 0 }
+
+impl Keeper {
+  func take!(tag: Tag, extra: Bag) -> Bag {
+    self.bag.add!(tag.weight)
+    self.bag.add!(extra.sum())
+    self.seen += 1
+    self.bag
+  }
+  func state() -> String { "${self.bag.show()} seen=${self.seen}" }
+}
+
+func longer(a: Tag, b: Tag) -> Tag { if a.name.utf8().size() >= b.name.utf8().size() { a } else { b } }
+
+func refill(bag!: Bag, n: Int) -> Unit {
+  for let i in 0..n { bag.add!(i) }
+  bag.rename!("${bag.label}+${n}")
+}
+
+func build(n: Int) -> Array<Tag> {
+  let! out: Array<Tag> = []
+  for let i in 0..n { out.append!(Tag("t${i}", i * i)) }
+  out
+}
+
+func risky(tag: Tag, n: Int) -> Result<Tag, String> {
+  if n > 2 { Err("too much: ${tag.name}") } else { Ok(Tag("${tag.name}!", tag.weight + n)) }
+}
+
+func chain(tag: Tag) -> Result<Int, String> {
+  let one = risky(tag, 1)?
+  let two = risky(one, 2)?
+  let three = risky(two, 3)?
+  Ok(three.weight)
+}
+
+async func later(bag: Bag) -> Bag {
+  let! mine = bag
+  mine.add!(100)
+  mine
+}
+
+func boom(tag: Tag, bag: Bag) -> Int { panic("failure with ${tag.name} and ${bag.label}") }
+
+async func guarded(n: Int) -> Int {
+  let tag = Tag("in task ${n}", n)
+  let bag = Bag([n, n], "sack ${n}")
+  boom(tag, bag) + bag.sum()
+}
+
+pub async func main() -> Unit {
+  // a copy does not see changes: array in a field
+  let! a = Bag([1, 2], "a")
+  let b = a
+  a.add!(3)
+  a.rename!("a2")
+  print("${a.show()} ${b.show()} ${a == b} ${b == Bag([1, 2], "a")}")
+  refill(a!, 3)
+  print("${a.show()} ${b.show()}")
+  let c = Bag(...a, label: "c")
+  a.add!(9)
+  print("${a.show()} ${c.show()}")
+
+  // an object in a field of an in-place value
+  let! h = Holder(Big(0, 0, 0, 0, []), "h")
+  let kept = h
+  h.push!(1)
+  h.push!(2)
+  let again = h
+  h.push!(3)
+  print("${h.show()} ${kept.show()} ${again.show()}")
+
+  // in-place value inside an in-place value
+  let! s = Shelf(Bag([], "shelf"), Tag("weight", 0))
+  let before = s
+  s.add!(5)
+  s.add!(7)
+  print("${s.show()} | ${before.show()}")
+
+  // tree: an array of values of the same type
+  let! tree = Tree([], 1)
+  tree.grow!(2)
+  tree.grow!(3)
+  let small = tree
+  tree.grow!(4)
+  print("${tree.total()} ${small.total()} ${tree.kids.size()} ${small.kids.size()}")
+
+  // arrays, maps and options of values with references
+  let! tags = build(5)
+  let copy = tags
+  tags.set!(1, Tag("changed", 99))
+  tags.append!(longer(tags.get(0), tags.get(1)))
+  print(tags.map<String>(t => "${t.name}:${t.weight}").join(" "))
+  print(copy.map<String>(t => "${t.name}:${t.weight}").join(" "))
+  print(tags.filter(t => t.weight > 3).map<String>(t => t.name).join(" "))
+  let! store = Store([], mapOf([]), None, 0, 0)
+  store.put!(a)
+  store.put!(b)
+  store.put!(Bag([10], "new"))
+  let frozen = store
+  store.touch!(1, 50)
+  print(store.show())
+  print(frozen.show())
+  print("${store.byName.get("new", default: Tag("?", -1)).weight} ${store.byName.find("missing") != None} ${a.show()} ${b.show()}")
+  let! many: Array<Bag> = []
+  for let i in 0..2000 { many.append!(Bag([i], "b${i}")) }
+  let! grand = 0
+  for let bag in many { grand += bag.sum() + bag.label.utf8().size() }
+  print("${many.size()} ${grand} ${many.get(1999).show()}")
+
+  // generics, closures, results with an error
+  let pair = Pair("left", [1, 2, 3])
+  let swapped = Pair(pair.second, pair.first)
+  let names: Pair<Tag, Tag> = Pair(Tag("x", 1), Tag("yy", 2))
+  print("${pair.first} ${swapped.first.size()} ${swapped.second} ${longer(names.first, names.second).name}")
+  let prefix = Tag("pre", 3)
+  let label: (Tag) -> String = t => "${prefix.name}-${t.name}-${prefix.weight + t.weight}"
+  print("${label(Tag("a", 1))} ${label(prefix)}")
+  match chain(Tag("start", 0)) {
+    Ok(let weight) => print(weight)
+    Err(let text) => print(text)
+  }
+  match risky(Tag("small", 1), 1) {
+    Ok(let tag) => print("${tag.name} ${tag.weight}")
+    Err(let text) => print(text)
+  }
+
+  // module constants
+  let! mine = fixed
+  mine.add!(4)
+  print("${fixed.show()} ${mine.show()} ${fixedPair.first} ${fixedPair.second.join("")}")
+
+  // tasks and actors
+  let done = await later(a)
+  print("${done.show()} ${a.show()}")
+  let keeper = spawn Keeper()
+  let! first: Bag = await keeper->take!(Tag("first", 7), a)
+  let second: Bag = await keeper->take!(Tag("second", 8), Bag([1, 1], "temporary"))
+  first.add!(-1)
+  print("${first.show()} ${second.show()}")
+  print(await keeper->state())
+
+  // a failure frees what the interrupted functions held
+  let! failed = 0
+  for let i in 0..3 {
+    let got: Result<Int, String> = await guarded(i).recover()
+    if isFailure(got) { failed += 1 }
+  }
+  print(failed)
+}

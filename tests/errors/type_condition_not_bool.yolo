@@ -1,0 +1,3 @@
+pub func main() -> Unit {
+  if 1 { print("a") }
+}

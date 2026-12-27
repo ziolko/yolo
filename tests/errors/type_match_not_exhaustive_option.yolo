@@ -1,0 +1,6 @@
+pub func main() -> Unit {
+  let o: Option<Int> = Some(1)
+  match o {
+    Some(let v) => print(v)
+  }
+}

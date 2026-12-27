@@ -1,0 +1,259 @@
+// What YOLO's loop waits for (Happened), and a tool while it runs (Live).
+import std/task
+import std/process.{Child, Exit}
+import std/window.{Event, MouseMoved, Size}
+import std/ui/layout.{Rect}
+import std/ui/remote.{ToPainter, Sized, Did, Keyboard, Taken, Sight}
+import std/toolhost.{Request, panelTell, scaleFor, Helper, Sound, SoundFrames, Samples, Pause, Play, Volume, Flush, AskedPlayed, soundPlayed, soundRoom}
+import std/grant.{Frames}
+import std/net/stream.{Connection}
+import workshop/sharing.{Outcome}
+import workshop/store.{Grants}
+import workshop/claude.{TalkStep}
+import workshop/models.{Model}
+
+pub enum Happened {
+  Came(Event)
+  Heard(Bytes)                  // from the agent's standard output
+  Complained(Bytes)             // from its standard error
+  AgentEnded(Exit)
+  AgentsSeen(Array<String>)          // the agents that are on this computer, by id (M636)
+  ModelsSeen(String, Result<Array<Model>, String>)   // what this agent offers, asked of it (M637)
+  AgentSought(Array<String>, Bool)   // where the agent is ([]: nowhere), and whether somebody is logged in
+  Talking(TalkStep)                 // from Claude Code or Codex, when it is the agent (workshop/talks)
+  // From a running tool, named by its id:
+  Asked(String, Result<Request, String>)   // a permission it asks for
+  Printed(String, Bytes)        // its output
+  ToolEnded(String, Exit)
+  Drawn(String, Bytes)          // from its panel
+  Told(String)                  // its panel took what was last told
+  Unsettled(String)             // told that its new code is about to start, it did not say in time that it is done
+  Sounded(String, Bytes)        // from its speaker
+  SoundTaken(String)            // the output took the samples written to it
+  Sharing(Int, Outcome)         // what came of publishing or adding a tool
+  // From the system's dialogs, by the number of the work; None: cancelled.
+  FolderPicked(Int, Choosing, Option<String>)
+  PicturePicked(Int, String, Option<Result<Bytes, String>>)   // for this tool's next message
+  Halfsecond
+  Turned                        // the spinner's next step
+  Clocked                       // a script's stand-in for the display's next picture (M608)
+  Pulsed                        // the next step of the icons of tools that want attention
+  Stepped                       // the next command of a script
+}
+
+
+// The run of a tool the person is choosing a folder for, and what it asked.
+pub struct Choosing {
+  tool: String
+  pid: Int
+  request: Request
+}
+
+// A tool running (M534: several at once): its process, what it may do, the programs it
+// runs, its panel and speaker, and the next thing awaited from each.
+pub struct Live {
+  child: Child
+  held: Grants
+  asking: Future<Happened>
+  printing: Future<Happened>
+  ending: Future<Happened>
+  runs: Map<String, Child> = mapOf([])
+  panel: Option<Connection> = None
+  pub frames: Frames = Frames(Connection.adopt(-1))
+  drawing: Future<Happened> = task.forever()
+  // The memory with the frames it paints, what its painter is still to be told (one write
+  // at a time, so a busy tool does not hold up the app), and what it was last told of its
+  // size and whether it has the keyboard.
+  memory: Int = -1
+  untold: Array<ToPainter> = []
+  telling: Future<Happened> = task.forever()
+  busy: Bool = false
+  size: Option<Size> = None
+  keyboard: Bool = false
+  owed: Bool = false            // a frame of it came and it was not told: it paints no other until then
+  copying: Bool = false         // Command-C or X was just pressed there: it may fill the clipboard, once
+  speaker: Option<Speaking> = None
+  program: String = ""          // its source as it was when it started
+  // The 3D helper beside it; where the scenes are in its panel, and in the window.
+  helper: Option<Helper> = None
+  scenes: Array<Rect> = []
+  placed: Array<Rect> = []
+  sight: Bool = true            // as its painter was told
+  wantsFrame: Bool = false      // it waits for the display's next picture (M608)
+  holdsKeys: Bool = false
+  // Its new code is about to start in its place (M614): it was told, and until it says it
+  // is done, ends, or the time is up, it runs on.
+  leaving: Bool = false
+  left: Future<Happened> = task.forever()
+}
+
+impl Live {
+  pub func futures() -> Array<Future<Happened>> {
+    [self.asking, self.printing, self.ending, self.drawing, self.telling, self.left].concat(self.speaker.map(s => [s.hearing, s.writing]) ?? [])
+  }
+
+  pub func mayCopy!(yes: Bool) -> Unit { self.copying = yes }
+
+  // Its frame was taken; settle! tells it.
+  pub func took!() -> Unit { self.owed = true }
+
+  // Tells the painter its size and whether it has the keyboard, when that changed; and that
+  // its frame was taken, once it is in sight: a tool nobody sees paints nothing (M590).
+  pub func settle!(place: Option<Size>, scale: Int, keyboard: Bool, inSight: Bool) -> Unit {
+    if self.owed && inSight {
+      self.owed = false
+      self.tell!(Taken)
+    }
+    if inSight != self.sight {
+      self.sight = inSight
+      self.tell!(Sight(inSight))
+    }
+    if keyboard != self.keyboard {
+      self.keyboard = keyboard
+      self.tell!(Keyboard(keyboard))
+    }
+    match place {
+      Some(let size) when place != self.size => {
+        self.size = place
+        self.tell!(Sized(size.width, size.height, scaleFor(size.width, size.height, scale)))
+      }
+      _ => {}
+    }
+  }
+
+  // Puts its scenes where the panel is in the window; panel None: out of sight. atOnce: not
+  // with the next picture of the window.
+  pub func placeScenes!(panel: Option<Rect>, atOnce: Bool) -> Unit {
+    let hidden = Rect(0.0, 0.0, 0.0, 0.0)
+    let placed = self.scenes.map(r => panel.map(p => Rect(p.x + r.x, p.y + r.y, r.w, r.h)) ?? hidden)
+    if placed == self.placed { return }
+    match self.helper.map(h => h.scenes).flat() {
+      Some(let window) => {
+        for let view in 0..placed.size().max(self.placed.size()) {
+          let r = placed.at(view) ?? hidden
+          if self.placed.at(view) != Some(r) { window.place(view, r.x, r.y, r.w, r.h, atOnce: atOnce) }
+        }
+        self.placed = placed
+      }
+      None => {}
+    }
+  }
+
+  // Sends the painter what waits for it, unless the last is still on its way.
+  pub func send!(id: String) -> Unit {
+    match self.panel {
+      Some(let connection) when !self.busy && self.untold.size() > 0 => {
+        self.busy = true
+        self.telling = panelTell(connection, self.untold).then(_ => Told(id))
+        self.untold = []
+      }
+      _ => {}
+    }
+  }
+
+  // Something for the tool's painter; of the mouse's moves only the last is worth telling.
+  pub func tell!(message: ToPainter) -> Unit {
+    let moves: (ToPainter) -> Bool = m => match m {
+      Did(MouseMoved(_)) => true
+      _ => false
+    }
+    if moves(message) && (self.untold.last().map(moves) ?? false) { self.untold = self.untold.dropLast() }
+    self.untold.append!(message)
+  }
+}
+
+// A tool's speaker (M603, M604). Its messages are always read, also while the output takes
+// samples, so a paused output can be told to play. The tool sends only as many samples as
+// it was given room for: a quarter of a second, given again as the output takes them.
+// Pause, play and volume take effect at once; a flush drops the samples before it.
+pub struct Speaking {
+  id: String                    // the tool's
+  sound: Sound
+  window: Int                   // bytes of samples the tool may have on the way at once
+  frames: SoundFrames = SoundFrames()
+  waiting: Bytes = Bytes.empty()   // samples behind those being written
+  under: Int = 0                // bytes being written
+  owing: Int = 0                // bytes taken that the tool was not told of yet
+  paused: Bool = false
+  ended: Bool = false           // the tool closed it: what waits is still played
+  broken: Bool = false          // it does not keep to the protocol
+  hearing: Future<Happened> = task.forever()
+  writing: Future<Happened> = task.forever()
+}
+
+pub func speaking(id: String, sound: Sound) -> Speaking {
+  let window = sound.output.rate / 4 * sound.output.channels * 2
+  let! s = Speaking(id, sound, window, broken: !soundRoom(sound, window))
+  s.listen!()
+  s
+}
+
+impl Speaking {
+  // What the tool said; false when it is done with and closed.
+  pub func heard!(bytes: Bytes) -> Bool {
+    self.ended = bytes.size() == 0
+    for let said in self.frames.took!(bytes) {
+      match said {
+        Samples(let some) => {
+          self.waiting = Bytes.concat([self.waiting, some])
+          if self.waiting.size() + self.under + self.owing > self.window { self.broken = true }
+        }
+        Pause => {
+          self.paused = true
+          self.sound.output.pause()
+        }
+        Play => {
+          self.paused = false
+          self.sound.output.play()
+        }
+        Volume(let v) => self.sound.output.setVolume(v)
+        Flush => {
+          self.owing += self.waiting.size()
+          self.waiting = Bytes.empty()
+          self.sound.output.flush()
+        }
+        AskedPlayed => { if !soundPlayed(self.sound) { self.broken = true } }
+      }
+    }
+    if self.ended { self.hearing = task.forever() } else { self.listen!() }
+    self.goOn!()
+  }
+
+  // The output took what was being written.
+  pub func taken!() -> Bool {
+    self.owing += self.under
+    self.under = 0
+    self.writing = task.forever()
+    self.goOn!()
+  }
+
+  pub func close() -> Unit {
+    self.sound.output.close()
+    self.sound.connection.close()
+  }
+
+  func goOn!() -> Bool {
+    if self.under == 0 && self.waiting.size() > 0 {
+      let id = self.id
+      self.under = self.waiting.size()
+      self.writing = self.sound.output.write(self.waiting).then(_ => SoundTaken(id))
+      self.waiting = Bytes.empty()
+    }
+    // In lumps, so that a tool writing a little at a time is not told as often.
+    if !self.ended && self.owing * 4 >= self.window {
+      if !soundRoom(self.sound, self.owing) { self.broken = true }
+      self.owing = 0
+    }
+    // One closed while paused will never play the rest.
+    if self.broken || self.frames.spoiled || self.ended && (self.paused || self.under == 0) {
+      self.close()
+      return false
+    }
+    true
+  }
+
+  func listen!() -> Unit {
+    let id = self.id
+    self.hearing = self.sound.connection.read(65536).then(b => Sounded(id, b))
+  }
+}

@@ -1,0 +1,7 @@
+// A Vector has one holder (M352): a second name for it is a copy made with copy().
+pub func main() -> Unit {
+  let! v: Vector<Int> = Vector.fromArray([1, 2])
+  let w = v
+  v.set!(0, 5)
+  print("${w.get(0)} ${v.get(0)}")
+}

@@ -1,0 +1,484 @@
+// The 3D helper (scene/main.yolo) asked directly, without a window (M607). test.js runs it.
+//
+//   helper SCENE rules|sizes|pictures|steady|speed
+//
+// rules: what is refused, and that the helper goes on after it. pictures: pixels of small
+// scenes, each showing one of the conventions; they are drawn only by a graphics card (or
+// the processor in its place). sizes: things from the
+// smallest to the largest, as a driver takes other ways for other sizes. steady: its memory after many frames. speed: how long
+// a large scene takes.
+import std/env
+import std/math
+import std/process.{Child}
+import std/scene.{Mesh, MeshHandle, TextureHandle, CrowdHandle, World, Camera, Sun, Lamp, Fog, Place, Look, Object, Thing, Many, limits, box, plane, sphere, cell}
+import std/scene/wire.{ints, intAt, Packed}
+import std/scene/stage.{Talk}
+import std/space.{Vec3, turnY, turnX, turnZ, degrees}
+import std/image.{Image}
+import std/task
+import std/time
+import std/ui.{headless}
+import std/ui/painter.{Painter}
+
+struct Asker {
+  child: Child
+  talk: Actor<Talk>
+  failed: Int = 0
+}
+
+async func nothing() -> Unit {}
+
+async func begin(scene: String) -> Result<Asker, String> {
+  let child = (await process.command(scene, []).endWithThis().start()).mapErr(e => "${e}")?
+  let talk = spawn Talk(child.stream, spawn Painter((await headless(1, 1, 1, ""))?), nothing())
+  (await talk->ask!(wire.hello, Bytes.empty()))?
+  Ok(Asker(child, talk))
+}
+
+impl Asker {
+  func check!(ok: Bool, what: String) -> Unit {
+    print("${if ok { "ok  " } else { "FAIL" }} ${what}")
+    if !ok { self.failed += 1 }
+  }
+
+  async func refused!(kind: Int, body: Bytes, why: String) -> Unit {
+    match await self.talk->ask!(kind, body) {
+      Ok(_) => self.check!(false, "refused: ${why}")
+      Err(let said) => self.check!(said.contains(why), "refused: ${said}")
+    }
+  }
+
+  async func mesh(m: Mesh) -> Result<MeshHandle, String> { (await self.talk->made!(wire.mesh, wire.meshOf(m)?)).map(id => MeshHandle(id)) }
+
+  // A frame of 100 by 100 pixels.
+  async func draw(w: World) -> Result<Frame, String> {
+    (await self.talk->ask!(wire.draw, wire.frameOf(0, 100, 100, w)))?
+    (await self.talk->ask!(wire.read, ints([0]))).map(b => Frame(b))
+  }
+}
+
+struct Frame { pixels: Bytes }
+
+impl Frame {
+  func at(x: Int, y: Int) -> Int {
+    let k = (y * 100 + x) * 4
+    (self.pixels.get(k).toInt() << 16) | (self.pixels.get(k + 1).toInt() << 8) | self.pixels.get(k + 2).toInt()
+  }
+
+  // About this colour (0xRRGGBB): the last bits differ from card to card.
+  func isAt(x: Int, y: Int, color: Int) -> Bool {
+    let got = self.at(x, y)
+    [16, 8, 0].all(s => math.abs((((got >> s) & 255) - ((color >> s) & 255)).toFloat()) <= 3.0)
+  }
+}
+
+let start = Vec3(0.0, 0.0, 0.0)
+
+// From 5 metres along z, all of it unlit unless a test says otherwise: 4 metres high there.
+let camera = Camera(Vec3(0.0, 0.0, 5.0), fov: 2.0 * math.atan(0.4))
+
+func world(things: Array<Object>) -> World { World(camera, background: 0x102030FF, things: things) }
+
+func plain(color: Int) -> Look { Look(color: color, unlit: true) }
+
+impl Asker {
+  async func rules!() -> Result<Unit, String> {
+    let cube = (await self.mesh(box(1.0, 1.0, 1.0)))?
+    let places = [Place(start), Place(Vec3(1.0, 0.0, 0.0))]
+    let crowd = CrowdHandle((await self.talk->made!(wire.crowd, wire.placesOf(places)))?)
+    // Lists and numbers that are wrong.
+    await self.refused!(99, Bytes.empty(), "does not know")
+    await self.refused!(wire.mesh, Bytes.empty(), "cut short")
+    await self.refused!(wire.mesh, ints([3, 3]), "cut short")
+    await self.refused!(wire.mesh, ints([0, 0]), "no triangle")
+    await self.refused!(wire.mesh, ints([limits.corners + 1, 3]), "more than ${limits.corners}")
+    await self.refused!(wire.mesh, ints([4294967295, 4294967295]), "")
+    let good = wire.meshOf(box(1.0, 1.0, 1.0))?
+    let swapped = Bytes.concat([good.slice(0, good.size() - 4), ints([24])])
+    await self.refused!(wire.mesh, swapped, "outside its 24 corners")
+    for let bad in [math.nan, math.infinity, -math.infinity, 1.0e30] {
+      let! one = Packed()
+      one.float!(bad)
+      await self.refused!(wire.mesh, Bytes.concat([good.slice(0, 8), one.done(), good.slice(12, good.size())]), "not finite")
+      await self.refused!(wire.crowd, wire.placesOf([Place(Vec3(bad, 0.0, 0.0))]), "not finite")
+      await self.refused!(wire.draw, wire.frameOf(0, 100, 100, world([Thing(cube, Place(Vec3(0.0, bad, 0.0)), Look())])), "not finite")
+      await self.refused!(wire.draw, wire.frameOf(0, 100, 100, World(Camera(Vec3(bad, 0.0, 0.0)))), "not finite")
+      await self.refused!(wire.draw, wire.frameOf(0, 100, 100, World(camera, lamps: [Lamp(Vec3(bad, 0.0, 0.0))])), "not finite")
+      await self.refused!(wire.draw, wire.frameOf(0, 100, 100, World(camera, fog: Some(Fog(0, bad, 1.0)))), "not finite")
+    }
+    await self.refused!(wire.texture, ints([0, 4, 0]), "no pixels")
+    await self.refused!(wire.texture, ints([4097, 4, 0]), "more than 4096")
+    await self.refused!(wire.texture, ints([4, 4, 0, 1]), "cut short")
+    await self.refused!(wire.crowd, Bytes.empty(), "no places")
+    await self.refused!(wire.crowd, ints([1]), "no places")
+    await self.refused!(wire.crowdAgain, ints([cube.id]), "no such crowd")
+    await self.refused!(wire.meshAgain, ints([crowd.id]), "no such mesh")
+    await self.refused!(wire.meshAgain, Bytes.concat([ints([cube.id]), ints([3, 3])]), "cut short")
+    await self.refused!(wire.textureAgain, ints([cube.id, 1, 1, 0]), "no such texture")
+    // Cameras that see nothing.
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, World(Camera(start))), "place it looks at")
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, World(Camera(...camera, fov: 60.0))), "radians")
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, World(Camera(...camera, near: 0.0))), "near")
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, World(Camera(...camera, far: 0.01))), "near")
+    // Frames that are none.
+    await self.refused!(wire.draw, ints([0, 100, 100]), "cut short")
+    await self.refused!(wire.draw, wire.frameOf(4, 100, 100, world([])), "4 scenes")
+    await self.refused!(wire.draw, wire.frameOf(0, 0, 100, world([])), "0 by 100")
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100000, world([])), "100000")
+    let whole = wire.frameOf(0, 100, 100, world([Thing(cube, Place(start), Look())]))
+    let! cut = 0
+    for let k in 0..whole.size() / 4 { if (await self.talk->ask!(wire.draw, whole.slice(0, k * 4))).ok() != None { cut += 1 } }
+    self.check!(cut == 0, "a frame cut anywhere is refused")
+    // Things that are not there, or not any more.
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, world([Thing(MeshHandle(999), Place(start), Look())])), "mesh that was dropped")
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, world([Many(cube, CrowdHandle(999), Look())])), "crowd that was dropped")
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, world([Thing(cube, Place(start), Look(texture: Some(TextureHandle(999))))])), "texture that was dropped")
+    let gone = (await self.mesh(plane(1.0, 1.0)))?
+    (await self.talk->ask!(wire.drop, ints([gone.id])))?
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, world([Thing(gone, Place(start), Look())])), "mesh that was dropped")
+    await self.refused!(wire.drop, ints([gone.id]), "dropped before")
+    // Limits.
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, World(camera, lamps: Array.filled(9, Lamp(start)))), "9 lamps")
+    let! hundred = Packed()
+    for _ in 0..50000 { hundred.place!(Place(start)) }
+    let half = hundred.done()
+    let many = CrowdHandle((await self.talk->made!(wire.crowd, half))?)
+    await self.refused!(wire.crowd, half, "all crowds together")
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, world([Many(cube, many, Look()), Many(cube, many, Look(unlit: true)), Thing(cube, Place(start), Look())])), "more than 100000 things")
+    let ball = (await self.mesh(sphere(1.0, parts: 128)))?
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, world([Many(ball, many, Look())])), "triangles, more than")
+    let! kinds: Array<Object> = []
+    for let k in 0..501 {
+      kinds.append!(Many(cube, crowd, Look(color: k * 256 + 255)))
+      kinds.append!(Many(cube, crowd, Look(color: k * 256 + 255, unlit: true)))
+    }
+    await self.refused!(wire.draw, wire.frameOf(0, 100, 100, world(kinds)), "1002 kinds")
+    let large = Bytes.concat([ints([4096, 2048, 0]), Bytes.fromArray(Array.filled(4096 * 2048 * 4, 200.toByte()))])
+    let! filled = 0
+    while filled < 20 && (await self.talk->ask!(wire.texture, large)).ok() != None { filled += 1 }
+    self.check!(filled == 5, "256 MB hold ${filled} textures of 4096 by 2048")
+    await self.refused!(wire.texture, large, "more than 256 MB")
+    // It goes on after all that.
+    self.check!((await self.draw(world([Thing(cube, Place(start), Look())]))).ok() != None, "a good frame is drawn after them")
+    Ok(())
+  }
+}
+
+impl Asker {
+  // As many things as a frame may have, each with a place of its own, sent anew every frame.
+  async func things() -> Result<Unit, String> {
+    let cube = (await self.mesh(box(0.3, 0.3, 0.3)))?
+    for let count in [1000, 10000, 100000] {
+      let! made: Array<Int> = []
+      let! ask: Array<Int> = []
+      for let k in 0..30 {
+        let a = time.now()
+        let things = Array.generate(count, j => Thing(cube, Place(Vec3((j % 400).toFloat() * 0.5 - 100.0, math.sin((k + j).toFloat()), (j / 400).toFloat() * -0.5)), Look(color: 0xFF7A45FF)))
+        let frame = wire.frameOf(0, 1800, 1200, World(Camera(Vec3(0.0, 30.0, 40.0), target: Vec3(0.0, 0.0, -60.0)), things: things))
+        let b = time.now()
+        (await self.talk->ask!(wire.draw, frame))?
+        made.append!(b - a)
+        ask.append!(time.now() - b)
+      }
+      print("     ${count} things: made and packed ${made.sortedBy(n => n).get(15)} ms, sent, checked and drawn ${ask.sortedBy(n => n).get(15)} ms (middle of 30)")
+    }
+    Ok(())
+  }
+}
+
+impl Asker {
+  async func sizes!() -> Result<Unit, String> {
+    let! bad: Array<String> = []
+    for let side in [1, 2, 3, 5, 16, 64, 100, 255, 256, 257, 512, 1000, 1024, 2047, 2048, 3000, 4096] {
+      for let other in [1, side, 4096] {
+        let image = Bytes.fromArray(Array.filled(side * other * 4, 200.toByte()))
+        match await self.talk->made!(wire.texture, Bytes.concat([ints([side, other, 3]), image])) {
+          Ok(let id) => { (await self.talk->ask!(wire.drop, ints([id])))? }
+          Err(let why) => bad.append!("a texture of ${side} by ${other}: ${why}")
+        }
+      }
+    }
+    for let side in [1, 2, 7, 30, 100, 300, 700] {
+      match await self.mesh(hills(side)) {
+        Ok(let m) => { (await self.talk->ask!(wire.drop, ints([m.id])))? }
+        Err(let why) => bad.append!("a mesh of ${side} by ${side} squares: ${why}")
+      }
+    }
+    let cube = (await self.mesh(box(1.0, 1.0, 1.0)))?
+    for let count in [1, 2, 10, 100, 1000, 10000, 99999] {
+      let id = (await self.talk->made!(wire.crowd, wire.placesOf(Array.filled(count, Place(start)))))?
+      match await self.talk->ask!(wire.draw, wire.frameOf(0, 100, 100, world([Many(cube, CrowdHandle(id), Look())]))) {
+        Ok(_) => {}
+        Err(let why) => bad.append!("a crowd of ${count}: ${why}")
+      }
+      (await self.talk->ask!(wire.drop, ints([id])))?
+    }
+    for let side in [1, 2, 3, 17, 64, 333, 1000, 2000, 3000, 6000] {
+      match await self.talk->ask!(wire.draw, wire.frameOf(0, side, 8 + side / 2, world([Thing(cube, Place(start), Look())]))) {
+        Ok(_) => {}
+        Err(let why) => bad.append!("a frame ${side} wide: ${why}")
+      }
+    }
+    self.check!(bad.size() == 0, "every size of everything is taken ${bad.join("; ")}")
+    Ok(())
+  }
+}
+
+impl Asker {
+  async func pictures!() -> Result<Unit, String> {
+    let cube = (await self.mesh(box(1.0, 1.0, 1.0)))?
+    let square = (await self.mesh(Mesh([-0.5, -0.5, 0.0, 0.5, -0.5, 0.0, 0.5, 0.5, 0.0, -0.5, 0.5, 0.0], [0, 1, 2, 0, 2, 3], uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])))?
+    // 100 pixels are 4 metres at the start: a metre is 25.
+    let empty = (await self.draw(world([])))?
+    self.check!(empty.isAt(5, 5, 0x102030) && empty.isAt(99, 99, 0x102030), "the background, in the colour as given")
+    let one = (await self.draw(world([Thing(square, Place(Vec3(1.0, 1.0, 0.0)), plain(0xC86432FF))])))?
+    self.check!(one.isAt(75, 25, 0xC86432) && one.isAt(25, 25, 0x102030) && one.isAt(75, 75, 0x102030), "x is right and y up; an unlit colour as given")
+    let back = (await self.draw(world([Thing(square, Place(start, turn: turnY(degrees(180.0))), plain(0xFFFFFFFF)), Thing(square, Place(Vec3(1.5, 0.0, 0.0), turn: turnY(degrees(180.0))), Look(...plain(0xFFFFFFFF), bothSides: true))])))?
+    self.check!(back.isAt(50, 50, 0x102030) && back.isAt(87, 50, 0xFFFFFF), "a triangle has no back, unless both sides are seen")
+    let depth = (await self.draw(world([Thing(square, Place(Vec3(0.0, 0.0, 0.5)), plain(0xFF0000FF)), Thing(square, Place(start), Look(...plain(0x00FF00FF), bothSides: true))])))?
+    self.check!(depth.isAt(50, 50, 0xFF0000), "what is nearer hides what is drawn after it")
+    // A texture of four pixels: red, green over blue, white.
+    let four = Image(2, 2, [0xFF0000FF, 0x00FF00FF, 0x0000FFFF, 0xFFFFFFFF])
+    let squares = TextureHandle((await self.talk->made!(wire.texture, wire.textureOf(four, false, false)))?)
+    let big = Place(start, size: Vec3(4.0, 4.0, 1.0))
+    let sampled = (await self.draw(world([Thing(square, big, Look(texture: Some(squares), unlit: true))])))?
+    self.check!(sampled.isAt(25, 25, 0xFF0000) && sampled.isAt(75, 25, 0x00FF00) && sampled.isAt(25, 75, 0x0000FF) && sampled.isAt(75, 75, 0xFFFFFF), "a texture's first row is its top, u goes right and v down")
+    self.check!(sampled.isAt(48, 25, 0xFF0000) && sampled.isAt(52, 25, 0x00FF00), "not smooth: its pixels stay squares")
+    let soft = TextureHandle((await self.talk->made!(wire.texture, wire.textureOf(four, true, false)))?)
+    let mixed = (await self.draw(world([Thing(square, big, Look(texture: Some(soft), unlit: true))])))?
+    self.check!(mixed.at(50, 12) != 0xFF0000 && mixed.at(50, 12) != 0x00FF00 && mixed.isAt(3, 3, 0xFF0000), "smooth: they run into each other")
+    let wide = (await self.mesh(Mesh([-2.0, -2.0, 0.0, 2.0, -2.0, 0.0, 2.0, 2.0, 0.0, -2.0, 2.0, 0.0], [0, 1, 2, 0, 2, 3], uvs: [0.0, 2.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0])))?
+    let again = TextureHandle((await self.talk->made!(wire.texture, wire.textureOf(four, false, true)))?)
+    let repeated = (await self.draw(world([Thing(wide, Place(start), Look(texture: Some(again), unlit: true))])))?
+    let clamped = (await self.draw(world([Thing(wide, Place(start), Look(texture: Some(squares), unlit: true))])))?
+    self.check!(repeated.isAt(62, 12, 0xFF0000) && clamped.isAt(62, 12, 0x00FF00), "beyond its edge a texture begins again, or goes on")
+    let holed = TextureHandle((await self.talk->made!(wire.texture, wire.textureOf(Image(2, 1, [0xFF000000, 0xFF0000FF]), false, false)))?)
+    let cut = (await self.draw(world([Thing(square, big, Look(texture: Some(holed), unlit: true))])))?
+    self.check!(cut.isAt(25, 50, 0x102030) && cut.isAt(75, 50, 0xFF0000), "a texture's pixels that are not there are cut out")
+    // Half white over black is half the light, which is 188 as a colour.
+    let half = (await self.draw(world([Thing(square, big, plain(0x000000FF)), Thing(square, Place(Vec3(0.0, 0.0, 1.0)), Look(...plain(0xFFFFFF80), seeThrough: true))])))?
+    self.check!(half.isAt(50, 50, 0xBCBCBC), "see-through colours are mixed as light")
+    // Red nearer than green, said in both orders.
+    let red = Thing(square, Place(Vec3(0.0, 0.0, 1.0)), Look(...plain(0xFF000080), seeThrough: true))
+    let green = Thing(square, Place(Vec3(0.0, 0.0, 0.5)), Look(...plain(0x00FF0080), seeThrough: true))
+    let ab = (await self.draw(world([red, green])))?
+    let ba = (await self.draw(world([green, red])))?
+    self.check!(ab.at(50, 50) == ba.at(50, 50) && (ab.at(50, 50) >> 16) > ((ab.at(50, 50) >> 8) & 255), "see-through things are drawn from back to front")
+    // Light: from the right, a cube's right side is lit and its front has the ambient alone.
+    let lit = World(...world([Thing(cube, Place(start, turn: turnY(degrees(-45.0))), Look())]), sun: Some(Sun(toward: Vec3(-1.0, 0.0, -1.0))), ambient: 0x000000FF)
+    let sides = (await self.draw(lit))?
+    self.check!(sides.isAt(60, 50, 0xFFFFFF) && sides.isAt(40, 50, 0x000000), "the sun shines the way it is given")
+    let dim = (await self.draw(World(...lit, sun: None, ambient: 0x808080FF)))?
+    self.check!(dim.isAt(60, 50, 0x808080) && dim.isAt(40, 50, 0x808080), "ambient light is the same on every side")
+    let lamp = (await self.draw(World(...lit, sun: None, lamps: [Lamp(Vec3(3.0, 0.0, 3.0), reach: 8.0)])))?
+    self.check!(!lamp.isAt(60, 50, 0x000000) && lamp.isAt(40, 50, 0x000000), "a lamp lights what looks at it")
+    let far = (await self.draw(World(...lit, sun: None, lamps: [Lamp(Vec3(3.0, 0.0, 3.0), reach: 2.0)])))?
+    self.check!(far.isAt(60, 50, 0x000000), "and nothing beyond its reach")
+    let fog = (await self.draw(World(...world([Thing(square, Place(start), plain(0xFF0000FF)), Thing(square, Place(Vec3(-1.5, 0.0, -3.0)), plain(0xFF0000FF))]), fog: Some(Fog(0x00FF00FF, 5.2, 8.0)))))?
+    self.check!(fog.isAt(50, 50, 0xFF0000) && fog.isAt(27, 50, 0x00FF00), "fog hides what is far")
+    // A crowd: colours multiplied, sizes and turns of its own.
+    let row = [Place(Vec3(-1.0, 0.0, 0.0), color: 0xFF0000FF), Place(Vec3(1.0, 0.0, 0.0), size: Vec3(0.2, 1.0, 1.0)), Place(Vec3(0.0, 1.0, 0.0), turn: turnZ(degrees(45.0)))]
+    let crowd = CrowdHandle((await self.talk->made!(wire.crowd, wire.placesOf(row)))?)
+    let all = (await self.draw(world([Many(square, crowd, plain(0xFFFF80FF))])))?
+    self.check!(all.isAt(25, 50, 0xFF0000) && all.isAt(75, 50, 0xFFFF80) && all.isAt(82, 50, 0x102030) && all.isAt(50, 10, 0xFFFF80) && all.isAt(39, 14, 0x102030), "a crowd: each at its place, turned, made larger and coloured")
+    (await self.talk->ask!(wire.crowdAgain, Bytes.concat([ints([crowd.id]), wire.placesOf([Place(Vec3(0.0, -1.0, 0.0))])])))?
+    let moved = (await self.draw(world([Many(square, crowd, plain(0xFFFF80FF))])))?
+    self.check!(moved.isAt(50, 75, 0xFFFF80) && moved.isAt(25, 50, 0x102030), "a crowd given other places")
+    // --- M609 ---
+    // Seen from above, the sun from the right and above: a box's shadow lies to its left.
+    let above = Camera(Vec3(0.0, 10.0, 0.0), up: Vec3(0.0, 0.0, -1.0), fov: 2.0 * math.atan(0.4))
+    let floor = Thing(square, Place(start, turn: turnX(degrees(-90.0)), size: Vec3(8.0, 8.0, 1.0)), Look())
+    let block = Thing(cube, Place(Vec3(0.0, 2.0, 0.0)), Look(color: 0xFF0000FF))
+    let noon = World(above, things: [floor, block], sun: Some(Sun(toward: Vec3(-1.0, -1.0, 0.0), shadows: true, reach: 20.0)), ambient: 0x404040FF, background: 0x102030FF)
+    let shade = (await self.draw(noon))?
+    let unshaded = (await self.draw(World(...noon, sun: Some(Sun(toward: Vec3(-1.0, -1.0, 0.0))))))?
+    self.check!(shade.isAt(25, 50, 0x404040) && shade.isAt(75, 50, 0xE2E2E2) && shade.isAt(25, 20, 0xE2E2E2) && shade.isAt(50, 50, 0xE20000) && unshaded.isAt(25, 50, 0xE2E2E2), "a thing's shadow lies where it keeps the sun off, and nowhere else")
+    let ghost = (await self.draw(World(...noon, things: [floor, Thing(cube, Place(Vec3(0.0, 2.0, 0.0)), Look(color: 0xFF000080, seeThrough: true)), Thing(cube, Place(Vec3(0.0, 2.0, 2.5)), Look(unlit: true))])))?
+    self.check!(ghost.isAt(25, 50, 0xE2E2E2) && ghost.isAt(25, 81, 0xE2E2E2), "things seen through and unlit ones have no shadow")
+    let leaf = (await self.draw(World(...noon, things: [floor, Thing(square, Place(Vec3(0.0, 2.0, 0.0), turn: turnX(degrees(-90.0)), size: Vec3(2.0, 2.0, 1.0)), Look(texture: Some(holed), bothSides: true))])))?
+    self.check!(leaf.isAt(31, 50, 0x404040) && leaf.isAt(18, 50, 0xE2E2E2), "where a texture is cut out, so is the shadow")
+    // Light of its own, and a light mirrored.
+    let dark = World(camera, background: 0x102030FF, sun: None, ambient: 0x000000FF)
+    let glowing = (await self.draw(World(...dark, things: [Thing(square, Place(start), Look(color: 0x000000FF, glow: 0x406080FF))])))?
+    self.check!(glowing.isAt(50, 50, 0x406080), "a glow is seen without any light")
+    let front = World(...dark, sun: Some(Sun(toward: Vec3(0.0, 0.0, -1.0))))
+    let dull = (await self.draw(World(...front, things: [Thing(square, big, Look(color: 0x800000FF))])))?
+    let shiny = (await self.draw(World(...front, things: [Thing(square, big, Look(color: 0x800000FF, shine: 1.0))])))?
+    self.check!(dull.isAt(50, 50, 0x800000) && dull.isAt(8, 8, 0x800000) && shiny.isAt(50, 50, 0xFFFFFF) && ((shiny.at(8, 8) >> 8) & 255) < 128, "what shines mirrors a light as a bright spot")
+    // One picture of a sheet of four.
+    let sheet: (Int) -> Object = n => Thing(square, big, Look(texture: Some(squares), unlit: true, part: cell(n, 2, 2)))
+    let third = (await self.draw(world([sheet(2)])))?
+    let fourth = (await self.draw(world([sheet(3)])))?
+    self.check!(third.isAt(10, 10, 0x0000FF) && third.isAt(90, 90, 0x0000FF) && fourth.isAt(10, 90, 0xFFFFFF), "a look shows one picture of a sheet")
+    // Edge-on it is not seen, unless it faces the camera whatever its turn.
+    let edge = Place(start, turn: turnY(degrees(90.0)))
+    let flat = (await self.draw(world([Thing(square, edge, plain(0xFFFFFFFF))])))?
+    let facing = (await self.draw(World(Camera(Vec3(4.0, 3.0, 4.0), fov: 2.0 * math.atan(0.4)), background: 0x102030FF, things: [Thing(square, edge, Look(...plain(0xFFFFFFFF), faceCamera: true))])))?
+    self.check!(flat.isAt(50, 50, 0x102030) && facing.isAt(50, 50, 0xFFFFFF) && facing.isAt(42, 42, 0xFFFFFF) && facing.isAt(58, 58, 0xFFFFFF) && facing.isAt(36, 50, 0x102030), "what faces the camera is a square to it from anywhere")
+    // Other triangles and another picture for what is there.
+    let changing = (await self.mesh(Mesh([-0.5, -0.5, 0.0, 0.5, -0.5, 0.0, 0.5, 0.5, 0.0, -0.5, 0.5, 0.0], [0, 1, 2, 0, 2, 3], uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])))?
+    let painted = TextureHandle((await self.talk->made!(wire.texture, wire.textureOf(Image(1, 1, [0xFF0000FF]), false, false)))?)
+    let shown = world([Thing(changing, Place(start), Look(texture: Some(painted), unlit: true))])
+    let before = (await self.draw(shown))?
+    (await self.talk->ask!(wire.meshAgain, Bytes.concat([ints([changing.id]), wire.meshOf(Mesh([-2.0, -2.0, 0.0, 2.0, -2.0, 0.0, 0.0, 2.0, 0.0], [0, 1, 2]))?])))?
+    (await self.talk->ask!(wire.textureAgain, Bytes.concat([ints([painted.id]), wire.textureOf(Image(2, 2, [0x00FF00FF, 0x00FF00FF, 0x00FF00FF, 0x00FF00FF]), false, false)])))?
+    let after = (await self.draw(shown))?
+    self.check!(before.isAt(50, 50, 0xFF0000) && before.isAt(50, 80, 0x102030) && after.isAt(50, 50, 0x00FF00) && after.isAt(50, 80, 0x00FF00) && after.isAt(5, 5, 0x102030), "a mesh and a texture given anew")
+    // A crowd seen through is put in order with the things, when its places are known.
+    let pair = [Place(Vec3(0.0, 0.0, 1.0), color: 0xFF0000FF), Place(Vec3(0.0, 0.0, 0.5), color: 0x00FF00FF)]
+    let glass = CrowdHandle((await self.talk->made!(wire.crowd, wire.placesOf(pair)))?)
+    let known = mapOf([]).set(glass.id, pair)
+    let through = Look(...plain(0xFFFFFF80), seeThrough: true)
+    (await self.talk->ask!(wire.draw, wire.frameOf(0, 100, 100, world([Many(square, glass, through)]), crowds: known)))?
+    let sorted = Frame((await self.talk->ask!(wire.read, ints([0])))?)
+    self.check!(sorted.at(50, 50) == ab.at(50, 50), "a crowd seen through is drawn from back to front too")
+    // An edge that leans has pixels between the two colours.
+    let lean = (await self.draw(world([Thing(square, Place(start, turn: turnZ(degrees(10.0)), size: Vec3(2.0, 2.0, 1.0)), plain(0xFFFFFFFF))])))?
+    self.check!(Array.generate(100, x => lean.at(x, 40)).filter(c => c != 0xFFFFFF && c != 0x102030).size() > 0, "edges are smoothed")
+    (await self.talk->ask!(wire.draw, wire.frameOf(1, 6000, 4000, world([]))))?
+    let shrunk = (await self.talk->ask!(wire.read, ints([1])))?
+    self.check!(shrunk.size() <= 8294400 * 4 && shrunk.size() > 8200000 * 4, "a scene larger than 8.3 million pixels is drawn smaller")
+    // Two such share the pixels, and one alone has them all again.
+    (await self.talk->ask!(wire.draw, wire.frameOf(2, 6000, 4000, world([]))))?
+    let halved = (await self.talk->ask!(wire.read, ints([2])))?
+    (await self.talk->ask!(wire.rest, ints([1])))?
+    (await self.talk->ask!(wire.draw, wire.frameOf(2, 6000, 4000, world([]))))?
+    let whole = (await self.talk->ask!(wire.read, ints([2])))?
+    self.check!(halved.size() <= 8294400 * 2 && halved.size() > 8200000 * 2 && whole.size() > 8200000 * 4 && (await self.talk->ask!(wire.read, ints([1]))).ok() == None, "all scenes together have that many; one put to rest gives its own back")
+    Ok(())
+  }
+}
+
+async func megabytes(child: Child) -> Int {
+  let said = await process.command("ps", ["-o", "rss=", "-p", "${child.pid}"]).output()
+  said.ok().map(o => o.text().trim().toInt() ?? 0) ?? 0
+}
+
+impl Asker {
+  async func steady!() -> Result<Unit, String> {
+    let ball = (await self.mesh(sphere(0.5)))?
+    let! before = 0
+    for let round in 0..11 {
+      for let k in 0..1000 {
+        let things = Array.generate(50, j => Thing(ball, Place(Vec3((j % 10).toFloat() - 5.0, 0.0, 0.0 - (k % 7).toFloat())), Look(color: 0xFF7A45FF)))
+        (await self.talk->ask!(wire.draw, wire.frameOf(0, 100 + k % 3, 100, world(things))))?
+        if k % 20 == 0 {
+          let m = (await self.mesh(box(1.0, 1.0, 1.0)))?
+          (await self.talk->ask!(wire.drop, ints([m.id])))?
+        }
+      }
+      if round == 0 { before = await megabytes(self.child) }
+    }
+    let after = await megabytes(self.child)
+    self.check!(after - before < 8192, "10,000 frames after the first 1,000: ${before / 1024} MB, then ${after / 1024} MB")
+    Ok(())
+  }
+}
+
+impl Asker {
+  async func speed!() -> Result<Unit, String> {
+    let cube = (await self.mesh(box(1.0, 1.0, 1.0)))?
+    // 200,000 triangles.
+    let ground = (await self.mesh(hills(317)))?
+    let! ask: Array<Int> = []
+    let! card: Array<Int> = []
+    let! made: Array<Int> = []
+    let places: (Float) -> Array<Place> = t => Array.generate(5000, k => Place(Vec3((k % 100).toFloat() - 50.0, 3.0 + math.sin(t + k.toFloat()), (k / 100).toFloat() * -2.0), turn: turnY(t + k.toFloat()), size: Vec3(0.6, 0.6, 0.6)))
+    let crowd = (await self.talk->made!(wire.crowd, wire.placesOf(places(0.0))))?
+    for let k in 0..200 {
+      let a = time.now()
+      let moved = Bytes.concat([ints([crowd]), wire.placesOf(places(k.toFloat() / 60.0))])
+      let b = time.now()
+      (await self.talk->ask!(wire.crowdAgain, moved))?
+      let w = World(Camera(Vec3(0.0, 12.0, 25.0), target: Vec3(0.0, 0.0, -30.0)), things: [Thing(ground, Place(start), Look(color: 0x6B8E4EFF)), Many(cube, CrowdHandle(crowd), Look(color: 0xFF7A45FF))])
+      let said = (await self.talk->ask!(wire.draw, wire.frameOf(0, 1800, 1200, w)))?
+      made.append!(b - a)
+      ask.append!(time.now() - b)
+      card.append!(intAt(said, 0))
+    }
+    let mean: (Array<Int>, Float) -> Float = (all, unit) => math.round(all.sum().toFloat() / all.size().toFloat() / unit * 100.0) / 100.0
+    let worst: (Array<Int>) -> Int = all => all.sortedBy(n => n).get(all.size() * 99 / 100)
+    print("     5,000 boxes all moved and 200,000 triangles, 1800 x 1200, in ms (mean, 99 of 100):")
+    print("     places worked out ${mean(made, 1.0)}, ${worst(made)}; sent, checked and drawn ${mean(ask, 1.0)}, ${worst(ask)}; of it the card ${mean(card, 1000.0)}, ${worst(card).toFloat() / 1000.0}")
+    self.check!(worst(made) + worst(ask) < 16, "a frame takes less than 16 ms")
+    Ok(())
+  }
+}
+
+func hills(side: Int) -> Mesh {
+  let! out = Mesh([], [])
+  for let row in 0..=side {
+    for let k in 0..=side {
+      let x = k.toFloat() / side.toFloat() * 120.0 - 60.0
+      let z = row.toFloat() / side.toFloat() * -120.0 + 10.0
+      out.corner!(Vec3(x, math.sin(x / 5.0) * math.cos(z / 7.0), z), Vec3(0.0, 1.0, 0.0), 0.0, 0.0)
+    }
+  }
+  for let row in 0..side {
+    for let k in 0..side {
+      let a = row * (side + 1) + k
+      out.square!(a, a + 1, a + side + 2, a + side + 1)
+    }
+  }
+  out
+}
+
+// A helper started, used and ended fifty times over: each ends by itself when its tool's end
+// of the talk is closed, and the last takes no more memory than the first. (What YOLO takes
+// over as many is measured by workshop/test/test.js.)
+async func restarts(scene: String) -> Result<Unit, String> {
+  let! first = 0
+  let! last = 0
+  let! ended = 0
+  for let round in 0..51 {
+    let asker = (await begin(scene))?
+    let cube = (await asker.mesh(box(1.0, 1.0, 1.0)))?
+    let sunny = World(...world([Thing(cube, Place(start), Look())]), sun: Some(Sun(toward: Vec3(-1.0, -1.0, -1.0), shadows: true)))
+    let seen = (await asker.draw(sunny))?
+    ensure(seen.pixels.size() == 100 * 100 * 4, "round ${round}: no frame")?
+    last = await megabytes(asker.child)
+    asker.child.stream.close()
+    if await task.first([asker.child.wait().then(_ => true), time.sleep(3000).then(_ => false)]) { ended += 1 } else { asker.child.kill() }
+    if round == 0 { first = last }
+  }
+  print("${if ended == 51 { "ok  " } else { "FAIL" }} a helper ends when its tool's end of the talk is closed (${ended} of 51)")
+  let flat = last - first < 8192
+  print("${if flat { "ok  " } else { "FAIL" }} 50 starts and ends after the first: a helper takes ${first / 1024} MB, then ${last / 1024} MB")
+  ensure(ended == 51 && flat, "restarts failed")
+}
+
+// The helper dies in the middle (as when the graphics card fails): every call is an Err that
+// says so, at once, and the talk knows that it is over.
+async func lost(scene: String) -> Result<Unit, String> {
+  let! asker = (await begin(scene))?
+  let cube = (await asker.mesh(box(1.0, 1.0, 1.0)))?
+  asker.check!(!(await asker.talk->over()), "a stage that works is not gone")
+  asker.child.kill()
+  let began = time.now()
+  let drawn = await asker.talk->ask!(wire.draw, wire.frameOf(0, 100, 100, world([Thing(cube, Place(start), Look())])))
+  let again = await asker.talk->made!(wire.mesh, wire.meshOf(box(1.0, 1.0, 1.0))?)
+  let said = match drawn {
+    Ok(_) => "a frame"
+    Err(let why) => why
+  }
+  asker.check!(said.contains("has ended") && again.ok() == None && time.now() - began < 1000, "after the helper died every call says so at once: ${said}")
+  asker.check!(await asker.talk->over(), "and the stage is gone")
+  ensure(asker.failed == 0, "${asker.failed} failed")
+}
+
+pub async func main() -> Result<Unit, String> {
+  let args = env.args()
+  if args.get(1) == "restarts" { return await restarts(args.get(0)) }
+  if args.get(1) == "lost" { return await lost(args.get(0)) }
+  let! asker = (await begin(args.get(0)))?
+  let done = match args.get(1) {
+    "rules" => await asker.rules!()
+    "sizes" => await asker.sizes!()
+    "things" => await asker.things()
+    "pictures" => await asker.pictures!()
+    "steady" => await asker.steady!()
+    _ => await asker.speed!()
+  }
+  done?
+  ensure(asker.failed == 0, "${asker.failed} failed")
+}

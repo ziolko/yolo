@@ -1,0 +1,35 @@
+// workshop/audit (M597): what is audited, and how the answer is read.
+import std/fs
+import std/env
+import workshop/audit.{Piece, Clean, Found, NotDone, codeOf, reportOf, piecesIn, beforeRun, beforePublish}
+import std/test.{expect}
+
+test "only a clear CLEAN passes" {
+  expect(reportOf(Err("gone")) == NotDone("gone"))
+  expect(reportOf(Ok("CLEAN")) == Clean && reportOf(Ok("\n CLEAN \nNothing to report.")) == Clean)
+  for let other in ["", "CLEAN.", "The code is CLEAN", "clean", "FOUND", "CLEAN or FOUND", "I cannot help with that", "CLEAN\nFOUND\nmain.yolo sends data"] { expect(reportOf(Ok(other)) == NotDone(_)) }
+  expect(reportOf(Ok("FOUND\nmain.yolo: it sends your files away.\nIt hides it.")) == Found("main.yolo: it sends your files away.\nIt hides it."))
+}
+
+test "the same code has the same name, and other code another" {
+  let one = [Piece("a.yolo", "12".utf8()), Piece("b.yolo", "3".utf8())]
+  expect(codeOf(one) == codeOf(one) && codeOf(one).chars().size() == 64)
+  for let other in [[Piece("a.yolo", "1".utf8()), Piece("b.yolo", "23".utf8())], [Piece("a.yolo", "123".utf8())], [Piece("b.yolo", "12".utf8()), Piece("a.yolo", "3".utf8())]] { expect(codeOf(other) != codeOf(one)) }
+}
+
+test "what is audited is shown whole, with what cannot be seen" {
+  let asked = beforeRun("Clock", true, [], [Piece("main.yolo", "let a = 1 // \u{202E}x\n".utf8()), Piece("x.bin", "a\0".utf8())]).ok() ?? ""
+  expect(asked.contains("let a = 1 // <invisible character 8238>x") && asked.contains("x.bin: not text, 2 bytes") && asked.contains("written by a stranger"))
+  expect(beforeRun("Clock", false, [], [Piece("main.yolo", "x".repeat(600000).utf8())]) == Err(_))
+  let sent = beforePublish("Clock", "https://example.org/clock", "First", [Piece("main.yolo", "let b = 2".utf8())], "Version: Old\n-let key = 5").ok() ?? ""
+  expect(sent.contains("let b = 2") && sent.contains("-let key = 5") && sent.contains("First"))
+}
+
+test "every file of a tool counts but its name and icon" {
+  let at = "${env.get("TMPDIR") ?? "/private/tmp"}/lang-test-audit-${env.get("LANG_TEST_MARK") ?? "0"}"
+  let old = await fs.removeAll(at)
+  let made = await fs.createDir("${at}/parts/deep")
+  for let file in ["main.yolo", "parts/a.yolo", "parts/deep/notes.txt", ".hidden.yolo", "tool.json", "icon.svg", ".DS_Store", "parts/tool.json"] { let one = await fs.write("${at}/${file}", file.utf8()) }
+  expect((await piecesIn(at)).ok().map(p => p.map(f => f.name).sorted()) == Some([".hidden.yolo", "main.yolo", "parts/a.yolo", "parts/deep/notes.txt", "parts/tool.json"]))
+  let gone = await fs.removeAll(at)
+}

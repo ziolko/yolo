@@ -1,0 +1,24 @@
+// M116: std/env. get tells an empty variable from an unset one; all has them all;
+// homeDir takes HOME; currentDir is the directory the program was started in.
+// The variables are set by the std_env.env file.
+import std/env
+import std/fs
+
+pub async func main() -> Unit {
+  print(env.get("YOLO_TEST_SET") ?? "none")
+  print("[${env.get("YOLO_TEST_EMPTY") ?? "none"}]")
+  print(env.get("YOLO_TEST_UNSET") ?? "none")
+  print(env.get("YOLO_TEST_UNSET") == None)
+  // An = character in the value stays; Polish letters pass through unchanged.
+  print(env.all().get("YOLO_TEST_EQ", default: "?"))
+  print(env.all().contains("YOLO_TEST_EMPTY"))
+  print(env.homeDir() ?? "none")
+  // Tests run in the repository directory.
+  match env.currentDir() {
+    Ok(let dir) => match await fs.kind("${dir}/README.md") {
+      Ok(_) => print("repository directory")
+      Err(let e) => print(e)
+    }
+    Err(let e) => print(e)
+  }
+}

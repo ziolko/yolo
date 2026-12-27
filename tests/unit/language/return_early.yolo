@@ -1,0 +1,118 @@
+// return from loops, match arms, Unit functions, methods with defer, let initializers
+// and async functions.
+import std/test.{expect}
+import std/time.{sleep}
+
+func firstOver(xs: Array<Int>, limit: Int) -> Option<Int> {
+  for let x in xs {
+    if x > limit { return Some(x) }
+  }
+  None
+}
+
+func classify(n: Int) -> String {
+  if n < 0 { return "negative" }
+  match n {
+    0 => return "zero"
+    _ when n > 100 => return "big"
+    _ => {}
+  }
+  "small"
+}
+
+func log(lines!: Array<String>, n: Int) -> Unit {
+  if n == 0 { return }
+  lines.append!("got ${n}")
+}
+
+struct Log {
+  lines: Array<String> = []
+}
+
+impl Log {
+  func add!(line: String) -> Unit { self.lines.append!(line) }
+
+  func step!(n: Int) -> Result<Int, String> {
+    self.add!("open ${n}")
+    defer { self.add!("close ${n}") }
+    if n == 0 { return Err("zero") }
+    if n == 1 { return Ok(100) }
+    self.add!("work ${n}")
+    Ok(n * 2)
+  }
+}
+
+func names(n: Int) -> Array<String> {
+  let! out: Array<String> = []
+  for let i in 0..n {
+    out.append!("n${i}")
+    if i == 2 { return out }
+  }
+  out.append!("end")
+  out
+}
+
+func pick(n: Int) -> Int {
+  let x = if n > 5 { 10 } else { return 0 }
+  x + n
+}
+
+async func slow(n: Int) -> Int {
+  await sleep(1)
+  if n > 3 { return n * 100 }
+  await sleep(1)
+  n
+}
+
+// return in a branch, with a defer: the way out reaches the defer (the Never form of ?
+// used to jump one level too far, M440).
+func step(closed!: Array<String>, n: Int) -> Result<Int, String> {
+  defer { closed.append!("close ${n}") }
+  if n == 0 { return Err("zero") }
+  Ok(n * 2)
+}
+
+test "return in a branch runs the defer" {
+  let! closed: Array<String> = []
+  expect(step(closed!, 0).getOr(-1) == -1)
+  expect(closed == ["close 0"])
+  expect(step(closed!, 5).getOr(-1) == 10)
+  expect(closed == ["close 0", "close 5"])
+}
+
+test "return from a loop and a match" {
+  expect((firstOver([1, 5, 9, 12], 6) ?? -1) == 9)
+  expect((firstOver([1, 2], 6) ?? -1) == -1)
+  expect([classify(-4), classify(500), classify(7), classify(0)] == ["negative", "big", "small", "zero"])
+}
+
+test "return from a unit function" {
+  let! lines: Array<String> = []
+  log(lines!, 0)
+  log(lines!, 3)
+  expect(lines == ["got 3"])
+}
+
+test "return from a method runs its defer" {
+  let! l = Log()
+  let a = l.step!(0)
+  let b = l.step!(1)
+  let c = l.step!(5)
+  expect([a.getOr(-1), b.getOr(-1), c.getOr(-1)] == [-1, 100, 10])
+  expect(l.lines.join(" ") == "open 0 close 0 open 1 close 1 open 5 work 5 close 5")
+}
+
+test "return a local from inside a loop" {
+  expect(names(10) == ["n0", "n1", "n2"])
+  expect(names(2) == ["n0", "n1", "end"])
+}
+
+test "return from a let initializer" {
+  expect(pick(7) == 17)
+  expect(pick(1) == 0)
+}
+
+test "return from an async function" {
+  expect(await slow(5) == 500)
+  expect(await slow(2) == 2)
+}

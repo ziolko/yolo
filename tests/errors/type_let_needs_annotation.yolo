@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let xs = []
+  print(xs.size())
+}

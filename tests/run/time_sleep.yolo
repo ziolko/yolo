@@ -1,0 +1,88 @@
+// std/time: clock, sleep, timeout; std/task.first.
+import std/time.{now, sleep, timeout}
+import std/task.{first}
+
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+struct Slow { calls: Int = 0 }
+
+impl Slow {
+  async func after!(ms: Int, value: Int) -> Int {
+    self.calls += 1
+    await sleep(ms)
+    value
+  }
+  async func broken(ms: Int) -> Int {
+    await sleep(ms)
+    panic("failure after a delay")
+  }
+  func count() -> Int { self.calls }
+}
+
+async func later(ms: Int, text: String) -> String {
+  await sleep(ms)
+  text
+}
+
+async func tick(order: Actor<Order>, ms: Int, name: String) -> Unit {
+  await sleep(ms)
+  await order->add!(name)
+}
+
+struct Order { names: Array<String> = [] }
+
+impl Order {
+  func add!(name: String) -> Unit { self.names.append!(name) }
+  func all() -> Array<String> { self.names }
+}
+
+pub async func main() -> Unit {
+  // sleep: waits at least as long as given, and tasks wake up in time order.
+  let start = now()
+  await sleep(30)
+  let waited = now() - start
+  print(waited >= 30 && waited < 2000)
+  let order = spawn Order()
+  let ticks = [tick(order, 60, "c"), tick(order, 20, "a"), tick(order, 40, "b")]
+  let done = await Future.all(ticks)
+  let names = await order->all()
+  print(names.join(""))
+
+  // timeout: a result in time, no result, a result from an actor.
+  let slow = spawn Slow()
+  print((await timeout(later(10, "in time"), 500)) ?? "too late")
+  print((await timeout(later(300, "in time"), 20)) ?? "too late")
+  print((await timeout(slow->after!(5, 7), 500)) ?? -1)
+  print((await timeout(slow->after!(300, 7), 20)) ?? -1)
+  // A ready future and a zero limit.
+  let ready = later(0, "ready")
+  await sleep(5)
+  print((await timeout(ready, 0)) ?? "empty")
+
+  // A failure before the deadline passes on; after it, no longer. A failure fails its
+  // actor (M323), so each has its own.
+  let quick = spawn Slow()
+  let second = spawn Slow()
+  let crashed = await timeout(quick->broken(5), 500).recover()
+  print(isFailure(crashed))
+  let late = await timeout(second->broken(60), 10).recover()
+  match late {
+    Ok(let inner) => print(inner == None)
+    Err(_) => print("failure passed")
+  }
+  await sleep(150)
+
+  // first: the fastest wins; the rest keep running.
+  print(await first([later(200, "slow"), later(10, "fast"), later(100, "medium")]))
+  print(await first([slow->after!(150, 1), slow->after!(10, 2)]))
+  print(await slow->count())
+  // A timer whose future already has a result does not keep the program alive: after this timeout
+  // the program ends at once, not after a minute.
+  print((await timeout(later(1, "end"), 60000)) ?? "too late")
+}

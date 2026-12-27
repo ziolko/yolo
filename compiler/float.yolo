@@ -1,0 +1,8 @@
+// Float literal -> IEEE 754 bits. The parsing itself is in std/prelude.yolo
+// (String.toFloat), written in the language (decision M3, point 6a).
+pub func floatBits(text: String) -> Int {
+  match text.toFloat() {
+    Some(let value) => value.toBits()
+    None => 0
+  }
+}

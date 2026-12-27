@@ -1,0 +1,60 @@
+// Threads: module constants and literals are shared by all threads. Each actor
+// reads them and changes its own copy; the constant stays the same.
+struct Config {
+  name: String
+  limits: Array<Int>
+  words: Array<String>
+}
+
+let base = Config("pattern", [1, 2, 3, 4, 5, 6, 7, 8], ["the", "cat", "sat"])
+let primes: Array<Int> = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
+
+struct Reader {
+  mine: Config = base
+  rounds: Int = 0
+}
+
+impl Reader {
+  func work!(n: Int) -> Int {
+    self.rounds += 1
+    // A copy of the constant updated in place: the constant must not see it.
+    let! own: Config = base
+    own.limits.append!(n)
+    own.words.append!("word ${n}")
+    let! numbers: Array<Int> = primes
+    numbers.append!(n)
+    self.mine.limits.append!(n)
+    let! sum: Int = 0
+    for let x: Int in own.limits { sum += x }
+    for let x: Int in numbers { sum += x }
+    for let x: Int in base.limits { sum += x }
+    for let x: Int in primes { sum += x }
+    sum + own.words.size() + base.words.size() + base.name.chars().size()
+  }
+  func kept() -> Int { self.mine.limits.size() }
+  func echo(c: Config) -> Config { c }
+}
+
+pub async func main() -> Unit {
+  let! readers: Array<Actor<Reader>> = []
+  for let i: Int in 0..12 { readers.append!(spawn Reader()) }
+  let! pending: Array<Future<Int>> = []
+  for let round: Int in 0..1500 {
+    for let r: Actor<Reader> in readers { pending.append!(r->work!(round)) }
+  }
+  let! sum: Int = 0
+  for let f: Future<Int> in pending {
+    let got: Int = await f
+    sum += got
+  }
+  print("sum: ${sum}")
+  let! kept: Int = 0
+  for let r: Actor<Reader> in readers {
+    let k: Int = await r->kept()
+    kept += k
+    let back: Config = await r->echo(base)
+    if back.limits.size() != 8 || back.words.size() != 3 { print("constant changed in transit") }
+  }
+  print("kept: ${kept}")
+  print("constant: ${base.limits.size()} ${base.words.size()} ${primes.size()}")
+}

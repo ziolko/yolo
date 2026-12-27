@@ -1,0 +1,105 @@
+// Static functions in traits (M74): a trait says that a type can be created.
+// The type can be created from a value of type T.
+import std/test.{expect}
+
+trait From<T> {
+  static func from(value: T) -> Self
+}
+
+trait Default {
+  static func default() -> Self
+}
+
+trait Parse {
+  static func parse(text: String) -> Option<Self>
+  func toString() -> String
+}
+
+struct Point {
+  x: Int
+  y: Int
+}
+struct Celsius { degrees: Int }
+struct Fahrenheit { degrees: Int }
+struct Wrapper<T> { inner: T }
+
+impl Default for Point {
+  static func default() -> Point { Point(0, 0) }
+}
+impl Default for Int {
+  static func default() -> Int { 0 }
+}
+impl<T: Default> Default for Wrapper<T> {
+  static func default() -> Wrapper<T> { Wrapper(T.default()) }
+}
+
+impl Parse for Point {
+  static func parse(text: String) -> Option<Point> {
+    let parts = text.split(",")
+    match parts.size() { 2 => Some(Point(parts.get(0).chars().size(), parts.get(1).chars().size())), _ => None }
+  }
+  func toString() -> String { "(${self.x}, ${self.y})" }
+}
+impl Parse for Celsius {
+  static func parse(text: String) -> Option<Celsius> { Some(Celsius(text.chars().size())) }
+  func toString() -> String { "${self.degrees} C" }
+}
+
+// Several impls of the same trait for one type: the argument type selects one.
+impl From<Fahrenheit> for Celsius {
+  static func from(value: Fahrenheit) -> Celsius { Celsius((value.degrees - 32) * 5 / 9) }
+}
+impl From<Int> for Celsius {
+  static func from(value: Int) -> Celsius { Celsius(value) }
+}
+impl From<Celsius> for Fahrenheit {
+  static func from(value: Celsius) -> Fahrenheit { Fahrenheit(value.degrees * 9 / 5 + 32) }
+}
+
+// Generic code calls a static function through a type parameter.
+func fresh<T: Default>() -> T { T.default() }
+
+func filled<T: Default>(count: Int) -> Array<T> {
+  let! out: Array<T> = []
+  for _ in 0..count { out.append!(T.default()) }
+  out
+}
+
+func read<T: Parse>(text: String) -> String {
+  match T.parse(text) {
+    Some(let value) => value.toString()
+    None => "cannot be read"
+  }
+}
+
+func convert<A, B: From<A>>(value: A) -> B { B.from(value) }
+
+test "a static function through the type and a type parameter" {
+  expect(Point.default() == Point(0, 0))
+  let n: Int = fresh()
+  let q: Point = fresh()
+  expect(n == 0)
+  expect(q.x == 0)
+  let w: Wrapper<Point> = fresh()
+  let deep: Wrapper<Wrapper<Int>> = Wrapper.default()
+  expect(w.inner.y == 0)
+  expect(deep.inner.inner == 0)
+  let many: Array<Point> = filled(3)
+  expect(many.size() == 3)
+}
+
+test "a static function that may fail" {
+  expect(read<Point>("ab,cde") == "(2, 3)")
+  expect(read<Point>("abc") == "cannot be read")
+  expect(read<Celsius>("abcd") == "4 C")
+}
+
+test "the argument type selects one of several impls" {
+  expect(Celsius.from(Fahrenheit(212)).degrees == 100)
+  expect(Celsius.from(21).degrees == 21)
+  expect(Fahrenheit.from(Celsius(100)).degrees == 212)
+  let back: Fahrenheit = convert(Celsius(0))
+  let c: Celsius = convert(Fahrenheit(50))
+  expect(back.degrees == 32)
+  expect(c.degrees == 10)
+}

@@ -1,0 +1,34 @@
+// trait, impl Trait for Type, a generic function with a bound
+import std/test.{expect}
+
+trait Shape {
+  func area() -> Float
+  func name() -> String
+}
+
+struct Circle { r: Float }
+struct Square { side: Float }
+
+impl Shape for Circle {
+  func area() -> Float { 3.0 * self.r * self.r }
+  func name() -> String { "circle" }
+}
+
+impl Shape for Square {
+  func area() -> Float { self.side * self.side }
+  func name() -> String { "square" }
+}
+
+func describe<S: Shape>(s: S) -> String {
+  "${s.name()} with area ${s.area()}"
+}
+
+test "a generic function with a bound calls the trait's methods" {
+  expect(describe(Circle(2.0)) == "circle with area 12.0")
+  expect(describe(Square(1.5)) == "square with area 2.25")
+}
+
+test "a trait method called directly" {
+  let c = Circle(1.0)
+  expect("${c.area()}" == "3.0")
+}

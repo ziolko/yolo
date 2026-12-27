@@ -1,0 +1,64 @@
+// Vector<T> (M336): one object with its elements in it. It has one holder (M352): a
+// change writes in place, and a second holder is a copy made with copy().
+import std/test.{expect}
+
+fast struct Holder { items: Vector<String> }
+
+func total(v: Vector<Int>) -> Int {
+  let! sum = 0
+  for let i in 0..v.size() { sum += v.get(i) }
+  sum
+}
+
+func grow(v!: Vector<Int>) -> Unit { v.append!(99) }
+
+test "a copy keeps the old elements after a change" {
+  let! v: Vector<Int> = Vector.empty()
+  for let i in 0..10 { v.append!(i) }
+  expect(v.size() == 10)
+  expect(total(v) == 45)
+  let kept = v.copy()
+  v.set!(0, 100)
+  expect(v.get(0) == 100)
+  expect(kept.get(0) == 0)
+  v.dropLast!()
+  expect(v.size() == 9)
+  expect(kept.size() == 10)
+  let w = v.append(5)
+  expect(w.size() == 10)
+  expect(v.size() == 9)
+  grow(v!)
+  expect(v.size() == 10)
+  expect(v.get(v.size() - 1) == 99)
+}
+
+// In a field of a struct, and the struct copied with its own vector.
+test "a vector in a field of a fast struct" {
+  let! h = Holder(Vector.filled(3, "a"))
+  let copy = Holder(h.items.copy())
+  h.items.set!(1, "b")
+  h.items.append!("c")
+  expect(h.items.toArray() == ["a", "b", "a", "c"])
+  expect(copy.items.toArray() == ["a", "a", "a"])
+}
+
+test "growing past its room and shrinking back" {
+  let! big: Vector<String> = Vector.empty()
+  for let i in 0..100000 { big.append!("s${i}") }
+  for let i in 0..50000 { big.dropLast!() }
+  expect(big.size() == 50000)
+  expect(big.get(49999) == "s49999")
+}
+
+test "empty, from an array and of bytes" {
+  let! empty: Vector<Int> = Vector.empty()
+  empty.dropLast!()
+  let f = Vector.fromArray([1.5, 2.5])
+  expect(f.size() == 2)
+  expect(f.get(1) == 2.5)
+  expect(empty.isEmpty())
+  expect(Vector.filled(0, 1).isEmpty())
+  let bytes = Vector.fromArray([1.toByte(), 255.toByte()])
+  expect(bytes.get(0).toInt() == 1)
+  expect(bytes.get(1).toInt() == 255)
+}

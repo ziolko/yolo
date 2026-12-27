@@ -1,0 +1,35 @@
+// struct: positional and named constructor, fields, methods, structural equality
+import std/test.{expect}
+
+struct Point {
+  x: Float
+  y: Float
+}
+
+impl Point {
+  func lengthSquared() -> Float { self.x * self.x + self.y * self.y }
+  func scaled(k: Float) -> Point { Point(self.x * k, self.y * k) }
+}
+
+struct Order { id: Int, item: String, qty: Int }
+
+test "named constructor fields and methods" {
+  let p = Point(x: 3.0, y: 4.0)
+  expect(p.x == 3.0)
+  expect(p.lengthSquared() == 25.0)
+  let q: Point = p.scaled(2.0)
+  expect(q.y == 8.0)
+}
+
+test "positional constructor" {
+  let o = Order(1, "cable", 4)
+  expect(o.id == 1)
+  expect(o.item == "cable")
+  expect(o.qty == 4)
+}
+
+test "structural equality" {
+  let p = Point(x: 3.0, y: 4.0)
+  expect(p == Point(3.0, 4.0))
+  expect(p != p.scaled(2.0))
+}

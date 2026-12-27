@@ -1,0 +1,15 @@
+struct P { x: Int }
+
+impl ToString for P {
+  func toString() -> String { "p" }
+}
+
+func show<T: ToString + Ord>(a: T) -> String { "${a}" }
+
+func both<T: Eq + Ord>(a: T) -> Bool { a == a }
+
+pub func main() -> Unit {
+  print(show(1))
+  print(show(P(1)))
+  print(both(["x": 1]))
+}

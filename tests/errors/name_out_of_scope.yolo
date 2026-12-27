@@ -1,0 +1,7 @@
+pub func main() -> Unit {
+  let a: Int = {
+    let inner = 5
+    inner + 1
+  }
+  print(inner)
+}

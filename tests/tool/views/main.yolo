@@ -1,0 +1,23 @@
+// What `jit check` warns of in a tool's views (compiler/views, M641): a class and a CSS
+// property std/ui would skip, each where it is written. tests/tool/test.js names the lines.
+import std/grant.{panel, Closed}
+import std/ui/item.{Item, el, span}
+
+func view(tone: String) -> Item {
+  el("div.grid.grid-cols-3.masonry ${tone}", [
+    span("b.text-lg.bg-${tone}-100", "x").css("float: left; width: 3px").cls("ring-1 px-2"),
+    el(tone, [])
+  ])
+}
+
+pub async func main() -> Result<Unit, String> {
+  let! shown = (await panel())?
+  await shown.show(view("sky"))
+  while true {
+    match await shown.next!() {
+      Closed => return Ok(())
+      _ => {}
+    }
+  }
+  Ok(())
+}

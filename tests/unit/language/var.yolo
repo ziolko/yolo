@@ -1,0 +1,26 @@
+// Var<T>: a variable that has to be replaced
+import std/test.{expect}
+
+test "update and set" {
+  let! total = Var<Int>(0)
+  let xs: Array<Int> = [1, 2, 3, 4]
+  for let x: Int in xs { total.update!(t => t + x) }
+  expect(total.get() == 10)
+  total.set!(100)
+  expect(total.get() == 100)
+  let! names = Var<Array<String>>([])
+  names.update!(a => a.append("Ala"))
+  names.update!(a => a.append("Ola"))
+  expect(names.get() == ["Ala", "Ola"])
+}
+
+test "a var in a loop condition" {
+  let xs: Array<Int> = [1, 2, 3, 4]
+  let! found = Var<Option<Int>>(None)
+  for let x: Int in xs while found.get() == None {
+    if x * x > 5 {
+      found.set!(Some(x))
+    }
+  }
+  expect(found.get() == Some(3))
+}

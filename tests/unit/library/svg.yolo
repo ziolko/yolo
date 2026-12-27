@@ -1,0 +1,90 @@
+// std/svg and std/color: pictures from SVG text, colours from CSS's.
+import std/svg
+import std/color
+import std/image.{Image}
+import std/ui.{el}
+import std/test.{expect}
+
+func drawn(inside: String) -> Image {
+  match svg.read("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\">${inside}</svg>") {
+    Some(let drawing) => drawing.render(20, 20)
+    None => panic("no drawing")
+  }
+}
+
+func at(image: Image, x: Int, y: Int) -> Int { image.pixels.get(y * image.width + x) }
+
+test "colours: hex, names, rgb and hsl, old and new ways of writing" {
+  expect(color.parse("#0f0") == Some(0x00FF00FF))
+  expect(color.parse("#0F08") == Some(0x00FF0088))
+  expect(color.parse(" #1a2b3c ") == Some(0x1A2B3CFF))
+  expect(color.parse("#1a2b3c4d") == Some(0x1A2B3C4D))
+  expect(color.parse("Tomato") == Some(0xFF6347FF))
+  expect(color.parse("transparent") == Some(0))
+  expect(color.parse("rgb(10, 20, 30)") == Some(0x0A141EFF))
+  expect(color.parse("rgba(10, 20, 30, .5)") == Some(0x0A141E80))
+  expect(color.parse("rgb(100% 0% 0% / 50%)") == Some(0xFF000080))
+  expect(color.parse("hsl(120, 100%, 25%)") == Some(0x008000FF))
+  expect(color.parse("hsl(0.5turn 100% 50%)") == Some(0x00FFFFFF))
+  for let wrong in ["", "#12", "#ggg", "rgb(1, 2)", "rgb(1, 50%, 2)", "currentcolor", "nonsense", "rgb(a b c)"] { expect(color.parse(wrong) == None) }
+}
+
+test "shapes, paths, strokes, groups and transforms" {
+  let square = drawn("<rect x=\"2\" y=\"2\" width=\"4\" height=\"4\" fill=\"#f00\"/>")
+  expect(at(square, 5, 5) == 0xFF0000FF)
+  expect(at(square, 13, 5) == 0)
+  let moved = drawn("<g transform=\"translate(4 4)\" fill=\"blue\"><path d=\"M0 0h4v4h-4z\"/></g>")
+  expect(at(moved, 6, 6) == 0)
+  expect(at(moved, 12, 12) == 0x0000FFFF)
+  let line = drawn("<line x1=\"0\" y1=\"5\" x2=\"10\" y2=\"5\" stroke=\"hsl(120, 100%, 25%)\" stroke-width=\"2\"/>")
+  expect(at(line, 10, 10) == 0x008000FF)
+  expect(at(line, 10, 4) == 0)
+  let ring = drawn("<circle cx=\"5\" cy=\"5\" r=\"4\" fill=\"none\" stroke=\"white\"/>")
+  expect(at(ring, 10, 10) == 0)
+  expect(at(ring, 10, 2) == 0xFFFFFFFF)
+}
+
+test "a text without an svg is no drawing; a broken path is drawn up to its mistake" {
+  expect(svg.read("hello").map(d => d.width) == None)
+  expect(svg.read("").map(d => d.width) == None)
+  expect(at(drawn("<path d=\"M0 0 H10 V10 H0 Z nonsense\"/>"), 10, 10) == 0x000000FF)
+}
+
+test "an svg in a view: at its size and scale, over the background, in the element's color" {
+  match await ui.headless(100, 60, 2, ".i { margin-left: 10px; color: #00f } .low { opacity: 0.5 }") {
+    Ok(let made) => {
+      let! screen = made
+      let full = "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"5\" fill=\"currentColor\"/></svg>"
+      screen.draw!(el("div", [ui.svg("div.i", 20.0, 20.0, full), ui.svg("div.i.low", 20.0, 20.0, full), ui.svg("div.i", 20.0, 20.0, "no picture")]))
+      let image = screen.image()
+      expect(at(image, 20, 0) == 0x0000FFFF)
+      expect(at(image, 59, 19) == 0x0000FFFF)
+      expect(at(image, 19, 0) == 0xFFFFFFFF)
+      expect(at(image, 60, 0) == 0xFFFFFFFF)
+      expect(at(image, 30, 30) == 0xFFFFFFFF)
+      expect(at(image, 30, 45) == 0x8080FFFF)
+      // Another picture in the same place is another picture.
+      screen.draw!(el("div", [ui.svg("div.i", 20.0, 20.0, full.replace("currentColor", "red"))]))
+      expect(at(screen.image(), 20, 0) == 0xFF0000FF)
+    }
+    Err(let problem) => panic(problem)
+  }
+}
+
+test "a drawing from anyone is drawn or not, but ends" {
+  let uses = Array.generate(6, i => "<g id=\"a${i + 1}\">${"<use href=\"#a${i}\"/>".repeat(40)}</g>").join("")
+  for let inside in [
+    "<defs><path id=\"a0\" d=\"M0 0L9 9\"/>${uses}</defs><use href=\"#a6\"/>",
+    "<path d=\"Z\"/><path d=\"ZZL5 5Z\" stroke=\"red\"/>",
+    "<path stroke=\"red\" d=\"M5 5A9 9 0 1 1 5 5\"/>",
+    "<path stroke=\"red\" stroke-width=\"1e300\" d=\"M-1e300 -1e300L1e300 1e300C1e999 1 1 1 1 1Z\"/>",
+    "<g transform=\"scale(1e200) scale(1e200)\"><circle r=\"1e200\" stroke=\"red\"/></g><g transform=\"scale(1e999) scale(0)\"><rect width=\"5\" height=\"5\" rx=\"1\"/></g>",
+    "<linearGradient id=\"g\"><stop stop-color=\"url(#g)\"/></linearGradient><path fill=\"url(#g)\" d=\"M0 0h5v5z\"/>"
+  ] {
+    expect(svg.read("<svg viewBox=\"0 0 10 10\">${inside}</svg>").map(d => d.render(20, 20).width) == Some(20))
+  }
+  for let size in ["viewBox=\"0 0 1e-300 1e300\"", "width=\"1e300\" height=\"1e300\"", "viewBox=\"0 0 1e300 1e-300\" width=\"5\""] {
+    let drawing = svg.read("<svg ${size}><path d=\"M0 0h5v5z\"/></svg>")
+    expect(drawing.map(d => d.render(20, 20).width) == Some(20) && drawing.map(d => d.size().width >= 1) == Some(true))
+  }
+}

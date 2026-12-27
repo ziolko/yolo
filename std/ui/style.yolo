@@ -1,0 +1,850 @@
+// std/ui/style: the subset of CSS std/ui understands (M468): a style sheet read into
+// rules, selectors matched against elements, and the computed style of an element.
+//
+// Selectors: a type (div), .class, #id, *, :hover, :active, :focus, :first-child,
+// :last-child, joined by a space (descendant) or > (child), in lists with commas.
+// Properties: see `apply` below; anything else is skipped, as a browser skips what it
+// does not know. Custom properties (--name) are inherited and read with var(--name)
+// or var(--name, fallback).
+
+import std/color
+import std/math
+import std/window.{Pointer, Arrow, Hand, TextBar}
+import std/ui/utility.{utility}
+import std/ui/grid.{Template, Track, Wanted, Area, Named, templateOf, tracksOf, lineOf, areasOf}
+
+// --- values ---
+
+pub enum Length {
+  Auto
+  Px(Float)
+  Pct(Float)                    // of the containing box's width (height for heights)
+}
+
+impl Length {
+  // The length in pixels for a box `of` pixels; `fallback` for Auto.
+  pub func px(of: Float, fallback: Float) -> Float {
+    match self {
+      Auto => fallback
+      Px(let value) => value
+      Pct(let value) => of * value / 100.0
+    }
+  }
+
+  pub func isAuto() -> Bool { self == Auto }
+}
+
+pub enum Display { Block, Flex, Grid, Inline, InlineBlock, NoDisplay }
+pub enum Align { Stretch, Start, Center, End, Baseline, AutoAlign }
+// How what is left along an axis is shared out (justify-content, align-content).
+// JustifyNormal, the usual: from the start in a flex container; in a grid, and for the lines
+// of a wrapping flex container, as JustifyStretch.
+pub enum Justify { JustifyNormal, JustifyStart, JustifyCenter, JustifyEnd, Between, Around, Evenly, JustifyStretch }
+
+// What a grid and its items say (std/ui/grid): the container's tracks and flow, and the
+// lines an item asks for.
+pub struct GridStyle {
+  pub columns: Template = Template()
+  pub rows: Template = Template()
+  pub autoColumns: Array<Track> = []
+  pub autoRows: Array<Track> = []
+  pub byColumn: Bool = false         // grid-auto-flow: column
+  pub dense: Bool = false
+  pub subColumns: Bool = false       // grid-template-columns: subgrid: the columns of the grid it is in
+  pub subRows: Bool = false
+  pub areas: Map<String, Area> = mapOf([])   // grid-template-areas: each name with its cells
+  pub place: Wanted = Wanted()
+}
+
+pub let plainGrid: GridStyle = GridStyle()
+pub enum Space { Normal, PreWrap, NoWrap }
+pub enum Overflow { Visible, Hidden, Scroll }
+pub enum Position { Static, Relative, Absolute, Fixed }
+
+pub struct Shadow {
+  pub x: Float
+  pub y: Float
+  pub blur: Float
+  pub spread: Float
+  pub color: Int                    // 0xRRGGBBAA
+}
+
+pub struct Sides {
+  pub top: Float
+  pub right: Float
+  pub bottom: Float
+  pub left: Float
+}
+
+pub func sides(all: Float) -> Sides { Sides(all, all, all, all) }
+
+// The families of a font-family value, as a style keeps them: lower case, without quotes,
+// separated by commas; the words that mean the usual faces (sans-serif, system-ui,
+// monospace) left out, and "serif" as the names of serif fonts. "": the usual face.
+pub func familyOf(value: String) -> String {
+  let usual = ["sans-serif", "system-ui", "ui-sans-serif", "-apple-system", "blinkmacsystemfont", "monospace", "ui-monospace", "inherit", "initial"]
+  let names = value.split(",").map(n => n.trim().lower().replace("\"", "").replace("'", "").trim()).filter(n => n != "" && !usual.contains(n))
+  names.flatMap(n => if n == "serif" || n == "ui-serif" { ["times new roman", "georgia", "dejavu serif"] } else { [n] }).join(",")
+}
+
+// The computed style of an element. Colours are 0xRRGGBBAA; 0 is transparent.
+pub struct Style {
+  pub display: Display = Block
+  pub inlined: Bool = false         // inline-flex, inline-grid: a box in the line, as an inline-block
+  pub row: Bool = true              // flex-direction: row (or column)
+  pub reverse: Bool = false         // row-reverse, column-reverse
+  pub wrap: Bool = false            // flex-wrap: wrap
+  pub wrapReverse: Bool = false     // flex-wrap: wrap-reverse: the lines from the bottom up
+  pub order: Int = 0
+  pub grow: Float = 0.0
+  pub shrink: Float = 1.0
+  pub basis: Length = Auto
+  pub alignItems: Align = Stretch
+  pub alignSelf: Align = AutoAlign
+  pub justify: Justify = JustifyNormal
+  pub alignContent: Justify = JustifyNormal
+  pub justifyItems: Align = Stretch   // in a grid: across each item's area
+  pub justifySelf: Align = AutoAlign
+  pub rowGap: Float = 0.0           // between rows: the lines of a wrapping row, a column's items
+  pub columnGap: Float = 0.0
+  pub grid: GridStyle = plainGrid
+  pub width: Length = Auto
+  pub height: Length = Auto
+  pub minWidth: Length = Auto
+  pub maxWidth: Length = Auto
+  pub minHeight: Length = Auto
+  pub maxHeight: Length = Auto
+  pub aspect: Float = 0.0           // aspect-ratio, width by height: the height of a box with none of its own; 0: none
+  pub marginTop: Length = Px(0.0)
+  pub marginRight: Length = Px(0.0)
+  pub marginBottom: Length = Px(0.0)
+  pub marginLeft: Length = Px(0.0)
+  pub padding: Sides = sides(0.0)
+  pub border: Sides = sides(0.0)
+  pub borderColor: Array<Int> = [0, 0, 0, 0]  // top, right, bottom, left
+  pub radius: Float = 0.0
+  pub background: Int = 0
+  pub shadow: Option<Shadow> = None
+  pub opacity: Float = 1.0
+  pub overflow: Overflow = Visible
+  pub position: Position = Static
+  pub top: Length = Auto
+  pub right: Length = Auto
+  pub bottom: Length = Auto
+  pub left: Length = Auto
+  // inherited
+  pub color: Int = 0x000000FF
+  pub fontSize: Float = 14.0
+  pub bold: Bool = false
+  pub italic: Bool = false
+  pub mono: Bool = false
+  pub family: String = ""           // the families named, as familyOf has them; "": the usual face
+  pub lineHeight: Float = 1.4       // a factor of the font size when below 5, else pixels
+  pub textAlign: Int = 0            // 0 left, 1 center, 2 right
+  pub space: Space = Normal
+  pub ellipsis: Bool = false
+  pub underline: Bool = false
+  pub strike: Bool = false
+  pub cursor: Pointer = Arrow
+  pub selectable: Bool = true       // user-select
+  pub caretColor: Option<Int> = None  // None: auto, the text's color
+  pub vars: Map<String, String> = mapOf([])
+}
+
+impl Style {
+  // The line height in pixels.
+  pub func lineHeightPx() -> Float {
+    if self.lineHeight < 5.0 { self.lineHeight * self.fontSize } else { self.lineHeight }
+  }
+
+  // What a child inherits: the inherited properties, the rest at their initial values.
+  pub func inherited() -> Style {
+    Style(
+      color: self.color, fontSize: self.fontSize, bold: self.bold, italic: self.italic, mono: self.mono, family: self.family,
+      lineHeight: self.lineHeight, textAlign: self.textAlign, space: self.space, cursor: self.cursor,
+      selectable: self.selectable, vars: self.vars, underline: self.underline, strike: self.strike,
+      caretColor: self.caretColor
+    )
+  }
+
+  pub func scrolls() -> Bool { self.overflow == Scroll }
+  pub func clips() -> Bool { self.overflow != Visible }
+}
+
+// --- selectors ---
+
+pub enum Combinator { Descendant, Child }
+
+// One compound selector: type, id, classes and states, all of which must hold.
+pub struct Compound {
+  pub tag: String                   // "" for any
+  pub id: String
+  pub classes: Array<String>
+  pub states: Array<String>         // hover, active, focus, first-child, last-child
+}
+
+// A selector read right to left: the subject's compound first, then each ancestor
+// step with how it joins the one before.
+pub struct Selector {
+  pub parts: Array<Compound>
+  pub joins: Array<Combinator>      // joins.get(i) joins parts i and i + 1
+  pub specificity: Int
+}
+
+pub struct Decl {
+  pub name: String
+  pub value: String
+  pub important: Bool
+}
+
+pub struct Rule {
+  pub selector: Selector
+  pub decls: Array<Decl>
+  pub order: Int
+}
+
+// What a selector needs to know about an element.
+// The names under which the window's size is handed down, in CSS pixels (std/ui sets them
+// on the root): what vw and vh are of.
+pub let windowWide = "--ui-window-width"
+pub let windowTall = "--ui-window-height"
+
+// A value with its lengths in vw and vh (dvh, svh, lvh too) as pixels of the window.
+func ofWindow(value: String, vars: Map<String, String>) -> String {
+  let wide = number(vars.find(windowWide) ?? "") ?? 0.0
+  let tall = number(vars.find(windowTall) ?? "") ?? 0.0
+  value.words().map(word => {
+    let unit = ["dvh", "svh", "lvh", "dvw", "svw", "lvw", "vh", "vw"].find(u => word.endsWith(u)) ?? ""
+    match number(word.stripSuffix(unit) ?? "") {
+      Some(let n) when unit != "" => "${n * (if unit.endsWith("w") { wide } else { tall }) / 100.0}px"
+      _ => word
+    }
+  }).join(" ")
+}
+
+pub struct Facts {
+  pub tag: String
+  pub id: String
+  pub classes: Array<String>
+  pub hover: Bool
+  pub active: Bool
+  pub focus: Bool
+  pub first: Bool
+  pub last: Bool
+}
+
+impl Facts {
+  func has(state: String) -> Bool {
+    match state {
+      "hover" => self.hover
+      "active" => self.active
+      "focus" | "focus-within" => self.focus
+      "first-child" => self.first
+      "not-first-child" => !self.first
+      "last-child" => self.last
+      _ => false
+    }
+  }
+
+  func fits(compound: Compound) -> Bool {
+    (compound.tag == "" || compound.tag == self.tag)
+      && (compound.id == "" || compound.id == self.id)
+      && compound.classes.all(c => self.classes.contains(c))
+      && compound.states.all(s => self.has(s))
+  }
+}
+
+// Rules by the key of their subject: "#id", ".class", a tag, or "*".
+pub struct Sheet {
+  pub rules: Map<String, Array<Rule>>
+  pub count: Int
+}
+
+pub func emptySheet() -> Sheet { Sheet(mapOf([]), 0) }
+
+// The key a selector's subject is filed under.
+func keyOf(compound: Compound) -> String {
+  match {
+    when compound.id != "" => "#${compound.id}"
+    when compound.classes.size() > 0 => ".${compound.classes.get(0)}"
+    when compound.tag != "" => compound.tag
+    _ => "*"
+  }
+}
+
+// A compound selector from its text: "div.a.b#c:hover".
+func compoundOf(text: String) -> Compound {
+  let! tag = ""
+  let! id = ""
+  let! classes: Array<String> = []
+  let! states: Array<String> = []
+  let! kind = 't'
+  let! word: Array<Char> = []
+  for let c in text.chars().append('.') {
+    if c == '.' || c == '#' || c == ':' {
+      let name = String.fromChars(word)
+      match kind {
+        't' => { tag = if name == "*" { "" } else { name.lower() } }
+        '#' => { id = name }
+        '.' => { if name != "" { classes.append!(name) } }
+        _ => { if name != "" { states.append!(name) } }
+      }
+      kind = c
+      word = []
+    } else {
+      word.append!(c)
+    }
+  }
+  Compound(tag, id, classes, states)
+}
+
+// A selector from its text: "nav > .item:hover span".
+func selectorOf(text: String) -> Selector {
+  let tokens = text.replace(">", " > ").words()
+  let! parts: Array<Compound> = []
+  let! joins: Array<Combinator> = []
+  let! join = Descendant
+  for let token in tokens.reversed() {
+    if token == ">" {
+      join = Child
+    } else {
+      if parts.size() > 0 { joins.append!(join) }
+      parts.append!(compoundOf(token))
+      join = Descendant
+    }
+  }
+  let ids = parts.filter(p => p.id != "").size()
+  let classes = parts.map(p => p.classes.size() + p.states.size()).sum()
+  let tags = parts.filter(p => p.tag != "").size()
+  Selector(parts, joins, ids * 10000 + classes * 100 + tags)
+}
+
+// Declarations from "a: b; c: d !important".
+pub func declsOf(text: String) -> Array<Decl> {
+  let! found: Array<Decl> = []
+  for let part in text.split(";") {
+    match part.splitOnce(":") {
+      Some(let split) => {
+        let name = split.before.trim().lower()
+        let raw = split.after.trim()
+        let important = raw.endsWith("!important")
+        let value = if important { (raw.stripSuffix("!important") ?? raw).trim() } else { raw }
+        if name != "" && value != "" { found.append!(Decl(name, value, important)) }
+      }
+      None => {}
+    }
+  }
+  found
+}
+
+// Text without /* comments */.
+func uncommented(text: String) -> String {
+  let! out = ""
+  for let piece in text.split("/*").enumerate() {
+    if piece.index == 0 {
+      out = piece.item
+    } else {
+      out = "${out}${piece.item.splitOnce("*/").map(s => s.after) ?? ""}"
+    }
+  }
+  out
+}
+
+impl Sheet {
+  // The sheet with the rules of a style sheet's text added after its own. At-rules
+  // are skipped.
+  pub func add(css: String) -> Sheet {
+    let! rules = self.rules
+    let! count = self.count
+    for let block in uncommented(css).split("}") {
+      match block.splitOnce("{") {
+        Some(let split) when !split.before.trim().startsWith("@") => {
+          let decls = declsOf(split.after)
+          for let text in split.before.split(",") {
+            if text.trim() != "" {
+              let selector = selectorOf(text.trim())
+              let key = keyOf(selector.parts.get(0))
+              rules.set!(key, rules.get(key, default: []).append(Rule(selector, decls, count)))
+              count += 1
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    Sheet(rules, count)
+  }
+
+  // The sheet with the rule of a utility class (std/ui/utility, M506) when the class
+  // names one and the sheet has no rule of its own for it: a program's .grow stays its own.
+  // Utilities come after the sheet's rules, as Tailwind's utilities layer does.
+  pub func withUtility(cls: String) -> Sheet {
+    if self.rules.find(".${cls}") != None { return self }
+    match utility(cls) {
+      Some(let u) => {
+        let order = 1000000 + u.rank * 100000 + self.count
+        let! rules = self.rules
+        if u.between {
+          // For the children but the first: `.cls > *:not(:first-child)`.
+          let selector = Selector([Compound("", "", [], ["not-first-child"]), Compound("", "", [cls], u.states)], [Child], 100 + 100 * u.states.size())
+          rules.set!("*", rules.get("*", default: []).append(Rule(selector, declsOf(u.decls), order)))
+        } else {
+          let selector = Selector([Compound("", "", [cls], u.states)], [], 100 + 100 * u.states.size())
+          rules.set!(".${cls}", [Rule(selector, declsOf(u.decls), order)])
+        }
+        Sheet(rules, self.count + 1)
+      }
+      None => self
+    }
+  }
+
+  // The rules whose selectors match an element, in cascade order: by specificity,
+  // then by place in the sheet. `path` holds the element's ancestors, nearest last.
+  pub func matching(element: Facts, path: Array<Facts>) -> Array<Rule> {
+    let! keys = ["*", element.tag]
+    if element.id != "" { keys.append!("#${element.id}") }
+    for let c in element.classes { keys.append!(".${c}") }
+    let! found: Array<Rule> = []
+    for let key in keys {
+      for let rule in self.rules.get(key, default: []) {
+        if matches(rule.selector, element, path) { found.append!(rule) }
+      }
+    }
+    found.sortedWith((a, b) => a.selector.specificity.compare(b.selector.specificity).then(a.order.compare(b.order)))
+  }
+}
+
+// Whether a selector matches an element with these ancestors.
+func matches(selector: Selector, element: Facts, path: Array<Facts>) -> Bool {
+  if !element.fits(selector.parts.get(0)) { return false }
+  steps(selector, 1, path, path.size())
+}
+
+// Whether parts from `part` on match among the first `up` ancestors.
+func steps(selector: Selector, part: Int, path: Array<Facts>, up: Int) -> Bool {
+  if part >= selector.parts.size() { return true }
+  let compound = selector.parts.get(part)
+  match selector.joins.get(part - 1) {
+    Child => up > 0 && path.get(up - 1).fits(compound) && steps(selector, part + 1, path, up - 1)
+    Descendant => {
+      let! at = up - 1
+      while at >= 0 {
+        if path.get(at).fits(compound) && steps(selector, part + 1, path, at) { return true }
+        at -= 1
+      }
+      false
+    }
+  }
+}
+
+// --- reading values ---
+
+// A colour as CSS writes it (std/color).
+pub func colorOf(text: String) -> Option<Int> { color.parse(text) }
+
+// A number from text, with or without a fraction.
+func number(text: String) -> Option<Float> { text.toFloat() ?? text.toInt().map(n => n.toFloat()) }
+
+// A length: 12px, 1.5em, 2rem, 50%, 0, auto. `em` is the font size it is measured in.
+pub func lengthOf(text: String, em: Float) -> Option<Length> {
+  let value = text.trim().lower()
+  match {
+    when value == "auto" || value == "none" => Some(Auto)
+    when value.endsWith("px") => number(value.stripSuffix("px") ?? "").map(n => Px(n))
+    when value.endsWith("rem") => number(value.stripSuffix("rem") ?? "").map(n => Px(n * 16.0))
+    when value.endsWith("em") => number(value.stripSuffix("em") ?? "").map(n => Px(n * em))
+    when value.endsWith("%") => number(value.stripSuffix("%") ?? "").map(n => Pct(n))
+    _ => number(value).map(n => Px(n))
+  }
+}
+
+func pixels(text: String, em: Float) -> Option<Float> {
+  match lengthOf(text, em) {
+    Some(Px(let n)) => Some(n)
+    _ => None
+  }
+}
+
+// Four sides from one to four values, as margin and padding take them.
+func fourOf(text: String, em: Float) -> Array<Length> {
+  let parts = text.words().filterMap(p => lengthOf(p, em))
+  match parts.size() {
+    1 => [parts.get(0), parts.get(0), parts.get(0), parts.get(0)]
+    2 => [parts.get(0), parts.get(1), parts.get(0), parts.get(1)]
+    3 => [parts.get(0), parts.get(1), parts.get(2), parts.get(1)]
+    4 => parts
+    _ => [Px(0.0), Px(0.0), Px(0.0), Px(0.0)]
+  }
+}
+
+func fourPx(text: String, em: Float) -> Sides {
+  let f = fourOf(text, em).map(l => l.px(0.0, 0.0))
+  Sides(f.get(0), f.get(1), f.get(2), f.get(3))
+}
+
+// A border: "1px solid #ddd": its width and colour (none: 0).
+struct Edge {
+  width: Float
+  color: Int
+}
+
+func edgeOf(text: String, em: Float, current: Int) -> Edge {
+  let! width = 0.0
+  let! color = current
+  let! none = false
+  for let part in text.words() {
+    match {
+      when part == "none" || part == "hidden" => { none = true }
+      when part == "solid" || part == "dashed" || part == "dotted" => {}
+      when pixels(part, em) != None => { width = pixels(part, em) ?? 0.0 }
+      _ => { color = colorOf(part) ?? color }
+    }
+  }
+  if none { Edge(0.0, 0) } else { Edge(width, color) }
+}
+
+func shadowOf(text: String, em: Float) -> Option<Shadow> {
+  if text.trim() == "none" { return None }
+  // The colour may hold spaces (rgba(0, 0, 0, 0.2)): it is taken out first.
+  let! color = 0x00000040
+  let! rest = text
+  match text.splitOnce("rgb") {
+    Some(let split) => {
+      let inner = split.after.splitOnce(")")
+      color = colorOf("rgb${inner.map(s => s.before) ?? ""})") ?? color
+      rest = "${split.before} ${inner.map(s => s.after) ?? ""}"
+    }
+    None => {}
+  }
+  let! lengths: Array<Float> = []
+  for let part in rest.words() {
+    match pixels(part, em) {
+      Some(let n) => lengths.append!(n)
+      None => { color = colorOf(part) ?? color }
+    }
+  }
+  if lengths.size() < 2 { return None }
+  Some(Shadow(lengths.get(0), lengths.get(1), lengths.at(2) ?? 0.0, lengths.at(3) ?? 0.0, color))
+}
+
+func alignOf(text: String) -> Align {
+  match text {
+    "flex-start" | "start" | "self-start" | "left" | "top" => Start
+    "baseline" | "first baseline" => Baseline
+    "center" => Center
+    "flex-end" | "end" | "self-end" | "right" | "bottom" | "last baseline" => End
+    "auto" => AutoAlign
+    _ => Stretch
+  }
+}
+
+func justifyOf(text: String) -> Justify {
+  match text {
+    "flex-start" | "start" | "left" => JustifyStart
+    "center" => JustifyCenter
+    "flex-end" | "end" | "right" => JustifyEnd
+    "space-between" => Between
+    "space-around" => Around
+    "space-evenly" => Evenly
+    "stretch" => JustifyStretch
+    _ => JustifyNormal
+  }
+}
+
+func cursorOf(text: String) -> Pointer {
+  match text {
+    "pointer" => Hand
+    "text" => TextBar
+    _ => Arrow
+  }
+}
+
+// var(--name) and var(--name, fallback) replaced by their values.
+func substituted(value: String, vars: Map<String, String>) -> String {
+  match value.splitOnce("var(") {
+    None => value
+    Some(let split) => {
+      // The reference ends at its closing parenthesis; a fallback may hold some.
+      let chars = split.after.chars()
+      let! depth = 1
+      let! at = 0
+      while at < chars.size() && depth > 0 {
+        if chars.get(at) == '(' { depth += 1 }
+        if chars.get(at) == ')' { depth -= 1 }
+        at += 1
+      }
+      let inner = String.fromChars(chars.slice(0, (at - 1).max(0)))
+      let after = String.fromChars(chars.slice(at, chars.size()))
+      let named = inner.splitOnce(",")
+      let name = (named.map(s => s.before) ?? inner).trim()
+      let fallback = named.map(s => s.after.trim()) ?? ""
+      let found = vars.find(name) ?? fallback
+      substituted("${split.before}${found}${after}", vars)
+    }
+  }
+}
+
+// The style with one declaration applied. `parent` is the parent's computed style,
+// for `inherit` and em of font-size.
+pub func apply(style: Style, decl: Decl, parent: Style) -> Style {
+  if decl.name.startsWith("--") {
+    return Style(...style, vars: style.vars.set(decl.name, decl.value))
+  }
+  let said = if decl.value.contains("var(") { substituted(decl.value, style.vars) } else { decl.value }
+  let value = if said.contains("vh") || said.contains("vw") { ofWindow(said, style.vars) } else { said }
+  let em = style.fontSize
+  applyLayout(style, decl.name, value.trim(), em) ?? applyPaint(style, decl.name, value.trim(), em, parent) ?? style
+}
+
+// Whether a property is one std/ui reads (whatever its value); the others are skipped.
+pub func understood(name: String) -> Bool {
+  let property = name.trim().lower()
+  let plain = Style()
+  // box-sizing: every box is a border-box here, as nearly every sheet asks.
+  property.startsWith("--") || property == "box-sizing" || ["0", "auto", "none", "red", "1px solid red"].any(v => applyLayout(plain, property, v, 14.0) != None || applyPaint(plain, property, v, 14.0, plain) != None)
+}
+
+func applyLayout(s: Style, name: String, v: String, em: Float) -> Option<Style> {
+  let length = lengthOf(v, em)
+  match name {
+    "display" => Some(Style(...s, display: match v {
+      "flex" | "inline-flex" => Flex
+      "grid" | "inline-grid" => Grid
+      "inline" => Inline
+      "inline-block" => InlineBlock
+      "none" => NoDisplay
+      _ => Block
+    }, inlined: v == "inline-flex" || v == "inline-grid"))
+    "flex-direction" => Some(Style(...s, row: !v.startsWith("column"), reverse: v.endsWith("-reverse")))
+    "flex-wrap" => Some(Style(...s, wrap: v.startsWith("wrap"), wrapReverse: v == "wrap-reverse"))
+    "flex-flow" => {
+      let! out = s
+      for let word in v.words() {
+        out = if word.startsWith("row") || word.startsWith("column") {
+          Style(...out, row: !word.startsWith("column"), reverse: word.endsWith("-reverse"))
+        } else {
+          Style(...out, wrap: word.startsWith("wrap"), wrapReverse: word == "wrap-reverse")
+        }
+      }
+      Some(out)
+    }
+    "order" => Some(Style(...s, order: v.toInt() ?? 0))
+    "flex-grow" => Some(Style(...s, grow: number(v) ?? 0.0))
+    "flex-shrink" => Some(Style(...s, shrink: number(v) ?? 1.0))
+    "flex-basis" => Some(Style(...s, basis: length ?? Auto))
+    "flex" => Some(flexOf(s, v, em))
+    "align-items" => Some(Style(...s, alignItems: alignOf(v)))
+    "align-self" => Some(Style(...s, alignSelf: alignOf(v)))
+    "justify-content" => Some(Style(...s, justify: justifyOf(v)))
+    "align-content" => Some(Style(...s, alignContent: justifyOf(v)))
+    "justify-items" => Some(Style(...s, justifyItems: alignOf(v)))
+    "justify-self" => Some(Style(...s, justifySelf: alignOf(v)))
+    // The place-* shorthands: the block axis (align), then the inline one (justify).
+    "place-content" => Some(Style(...s, alignContent: justifyOf(first(v)), justify: justifyOf(second(v))))
+    "place-items" => Some(Style(...s, alignItems: alignOf(first(v)), justifyItems: alignOf(second(v))))
+    "place-self" => Some(Style(...s, alignSelf: alignOf(first(v)), justifySelf: alignOf(second(v))))
+    "gap" | "grid-gap" => Some(Style(...s, rowGap: pixels(first(v), em) ?? 0.0, columnGap: pixels(second(v), em) ?? 0.0))
+    "row-gap" | "grid-row-gap" => Some(Style(...s, rowGap: pixels(v, em) ?? 0.0))
+    "column-gap" | "grid-column-gap" => Some(Style(...s, columnGap: pixels(v, em) ?? 0.0))
+    "grid-template-columns" => Some(Style(...s, grid: GridStyle(...s.grid, columns: templateOf(v, text => pixels(text, em)), subColumns: v.startsWith("subgrid"))))
+    "grid-template-rows" => Some(Style(...s, grid: GridStyle(...s.grid, rows: templateOf(v, text => pixels(text, em)), subRows: v.startsWith("subgrid"))))
+    "grid-template-areas" => Some(Style(...s, grid: GridStyle(...s.grid, areas: areasOf(v))))
+    // grid-template: rows / columns, or "areas" with each row's size after it / columns.
+    "grid-template" => {
+      let cut = v.splitOnce("/")
+      let rows = cut.map(t => t.before) ?? v
+      let columns = cut.map(t => templateOf(t.after, text => pixels(text, em))) ?? s.grid.columns
+      Some(Style(...s, grid: if rows.contains("\"") {
+        // The sizes stand between the rows' texts: the odd pieces are the texts.
+        let sizes = rows.split("\"").enumerate().filter(p => p.index % 2 == 0 && p.index > 0).map(p => if p.item.trim() == "" { "auto" } else { p.item })
+        GridStyle(...s.grid, areas: areasOf(rows), rows: templateOf(sizes.join(" "), text => pixels(text, em)), columns: columns)
+      } else {
+        GridStyle(...s.grid, rows: templateOf(rows, text => pixels(text, em)), columns: columns)
+      }))
+    }
+    "grid-auto-columns" => Some(Style(...s, grid: GridStyle(...s.grid, autoColumns: tracksOf(v, text => pixels(text, em)))))
+    "grid-auto-rows" => Some(Style(...s, grid: GridStyle(...s.grid, autoRows: tracksOf(v, text => pixels(text, em)))))
+    "grid-auto-flow" => Some(Style(...s, grid: GridStyle(...s.grid, byColumn: v.startsWith("column"), dense: v.endsWith("dense"))))
+    "grid-column-start" => Some(placedAt(s, Wanted(...s.grid.place, colStart: lineOf(v))))
+    "grid-column-end" => Some(placedAt(s, Wanted(...s.grid.place, colEnd: lineOf(v))))
+    "grid-row-start" => Some(placedAt(s, Wanted(...s.grid.place, rowStart: lineOf(v))))
+    "grid-row-end" => Some(placedAt(s, Wanted(...s.grid.place, rowEnd: lineOf(v))))
+    "grid-column" => Some(placedAt(s, Wanted(...s.grid.place, colStart: lineOf(part(v, 0)), colEnd: lineOf(sided(v, 1, 0)))))
+    "grid-row" => Some(placedAt(s, Wanted(...s.grid.place, rowStart: lineOf(part(v, 0)), rowEnd: lineOf(sided(v, 1, 0)))))
+    // grid-area: row-start / column-start / row-end / column-end, or the name of an area.
+    "grid-area" => Some(placedAt(s, Wanted(colStart: lineOf(sided(v, 1, 0)), colEnd: lineOf(sided(v, 3, 1)), rowStart: lineOf(part(v, 0)), rowEnd: lineOf(sided(v, 2, 0)))))
+    "width" => Some(Style(...s, width: length ?? Auto))
+    "height" => Some(Style(...s, height: length ?? Auto))
+    "min-width" => Some(Style(...s, minWidth: length ?? Auto))
+    "max-width" => Some(Style(...s, maxWidth: length ?? Auto))
+    "min-height" => Some(Style(...s, minHeight: length ?? Auto))
+    "max-height" => Some(Style(...s, maxHeight: length ?? Auto))
+    // aspect-ratio: 1, 16 / 9, auto.
+    "aspect-ratio" => {
+      let over = number(part(v, 0)) ?? 0.0
+      let under = if v.contains("/") { number(part(v, 1)) ?? 0.0 } else { 1.0 }
+      Some(Style(...s, aspect: if over > 0.0 && under > 0.0 { over / under } else { 0.0 }))
+    }
+    "margin" => {
+      let m = fourOf(v, em)
+      Some(Style(...s, marginTop: m.get(0), marginRight: m.get(1), marginBottom: m.get(2), marginLeft: m.get(3)))
+    }
+    "margin-top" => Some(Style(...s, marginTop: length ?? Px(0.0)))
+    "margin-right" => Some(Style(...s, marginRight: length ?? Px(0.0)))
+    "margin-bottom" => Some(Style(...s, marginBottom: length ?? Px(0.0)))
+    "margin-left" => Some(Style(...s, marginLeft: length ?? Px(0.0)))
+    "padding" => Some(Style(...s, padding: fourPx(v, em)))
+    "padding-top" => Some(Style(...s, padding: Sides(...s.padding, top: pixels(v, em) ?? 0.0)))
+    "padding-right" => Some(Style(...s, padding: Sides(...s.padding, right: pixels(v, em) ?? 0.0)))
+    "padding-bottom" => Some(Style(...s, padding: Sides(...s.padding, bottom: pixels(v, em) ?? 0.0)))
+    "padding-left" => Some(Style(...s, padding: Sides(...s.padding, left: pixels(v, em) ?? 0.0)))
+    "overflow" | "overflow-y" => Some(Style(...s, overflow: match v {
+      "auto" | "scroll" => Scroll
+      "hidden" | "clip" => Hidden
+      _ => Visible
+    }))
+    "position" => Some(Style(...s, position: match v {
+      "relative" => Relative
+      "absolute" => Absolute
+      "fixed" => Fixed
+      _ => Static
+    }))
+    "top" => Some(Style(...s, top: length ?? Auto))
+    "right" => Some(Style(...s, right: length ?? Auto))
+    "bottom" => Some(Style(...s, bottom: length ?? Auto))
+    "left" => Some(Style(...s, left: length ?? Auto))
+    "inset" => {
+      let m = fourOf(v, em)
+      Some(Style(...s, top: m.get(0), right: m.get(1), bottom: m.get(2), left: m.get(3)))
+    }
+    _ => None
+  }
+}
+
+func placedAt(s: Style, place: Wanted) -> Style { Style(...s, grid: GridStyle(...s.grid, place: place)) }
+
+// The first word of a value, and the second, which is the first when there is one only.
+func first(v: String) -> String { v.words().at(0) ?? "" }
+func second(v: String) -> String { v.words().at(1) ?? first(v) }
+
+// The nth part of "a / b / c"; "auto" when there are fewer.
+func part(v: String, n: Int) -> String { v.split("/").at(n).map(p => p.trim()) ?? "auto" }
+
+// The nth part of "a / b / c"; when it is left out, the part `like` when that is a name
+// (grid-column: main is from main to main), else "auto".
+func sided(v: String, n: Int, like: Int) -> String {
+  let parts = v.split("/").map(p => p.trim())
+  match parts.at(n) {
+    Some(let p) => p
+    None => {
+      let other = if like < n && like != 0 { sided(v, like, 0) } else { parts.at(like) ?? "auto" }
+      match lineOf(other) {
+        Named(_) => other
+        _ => "auto"
+      }
+    }
+  }
+}
+
+// flex: 1, flex: none, flex: 0 0 200px, flex: auto.
+func flexOf(s: Style, v: String, em: Float) -> Style {
+  let parts = v.words()
+  match {
+    when v == "none" => Style(...s, grow: 0.0, shrink: 0.0, basis: Auto)
+    when v == "auto" => Style(...s, grow: 1.0, shrink: 1.0, basis: Auto)
+    when parts.size() == 1 && number(v) != None => Style(...s, grow: number(v) ?? 0.0, shrink: 1.0, basis: Px(0.0))
+    _ => Style(
+      ...s,
+      grow: number(parts.at(0) ?? "") ?? 0.0,
+      shrink: number(parts.at(1) ?? "") ?? 1.0,
+      basis: lengthOf(parts.at(2) ?? "auto", em) ?? Auto
+    )
+  }
+}
+
+func applyPaint(s: Style, name: String, v: String, em: Float, parent: Style) -> Option<Style> {
+  match name {
+    "color" => Some(Style(...s, color: if v == "inherit" { parent.color } else { colorOf(v) ?? s.color }))
+    "caret-color" => Some(Style(...s, caretColor: match v {
+      "inherit" => parent.caretColor
+      "auto" => None
+      _ => match colorOf(v) {
+        Some(let c) => Some(c)
+        None => s.caretColor
+      }
+    }))
+    "background" | "background-color" => Some(Style(...s, background: colorOf(v) ?? 0))
+    "border" => {
+      let e = edgeOf(v, em, s.color)
+      Some(Style(...s, border: sides(e.width), borderColor: [e.color, e.color, e.color, e.color]))
+    }
+    "border-top" | "border-right" | "border-bottom" | "border-left" => Some(sideBorder(s, name, edgeOf(v, em, s.color)))
+    "border-color" => {
+      let c = colorOf(v) ?? 0
+      Some(Style(...s, borderColor: [c, c, c, c]))
+    }
+    "border-width" => Some(Style(...s, border: fourPx(v, em)))
+    "border-radius" => Some(Style(...s, radius: pixels(v.words().get(0), em) ?? 0.0))
+    "box-shadow" => Some(Style(...s, shadow: shadowOf(v, em)))
+    "opacity" => Some(Style(...s, opacity: number(v) ?? 1.0))
+    "font-size" => Some(Style(...s, fontSize: match lengthOf(v, parent.fontSize) {
+      Some(Px(let n)) => n
+      Some(Pct(let p)) => parent.fontSize * p / 100.0
+      _ => s.fontSize
+    }))
+    "font-weight" => Some(Style(...s, bold: v == "bold" || v == "bolder" || (v.toInt() ?? 400) >= 600))
+    "font-style" => Some(Style(...s, italic: v == "italic" || v == "oblique"))
+    "font-family" => Some(Style(...s, mono: v.contains("mono") || v.contains("Menlo") || v.contains("Courier"), family: familyOf(v)))
+    "font" => Some(fontOf(s, v, parent))
+    "line-height" => Some(Style(...s, lineHeight: match lengthOf(v, s.fontSize) {
+      Some(Px(let n)) => if v.endsWith("px") || v.endsWith("em") { math.max(n, 5.0) } else { n }
+      Some(Pct(let p)) => p / 100.0
+      _ => s.lineHeight
+    }))
+    "text-align" => Some(Style(...s, textAlign: match v {
+      "center" => 1
+      "right" | "end" => 2
+      _ => 0
+    }))
+    "white-space" => Some(Style(...s, space: match v {
+      "pre" | "pre-wrap" | "break-spaces" | "pre-line" => PreWrap
+      "nowrap" => NoWrap
+      _ => Normal
+    }))
+    "text-overflow" => Some(Style(...s, ellipsis: v == "ellipsis"))
+    "text-decoration" | "text-decoration-line" => Some(Style(...s, underline: v.contains("underline"), strike: v.contains("line-through")))
+    "cursor" => Some(Style(...s, cursor: cursorOf(v)))
+    "user-select" => Some(Style(...s, selectable: v != "none"))
+    _ => None
+  }
+}
+
+func sideBorder(s: Style, name: String, e: Edge) -> Style {
+  let b = s.border
+  let c = s.borderColor
+  match name {
+    "border-top" => Style(...s, border: Sides(...b, top: e.width), borderColor: c.set(0, e.color))
+    "border-right" => Style(...s, border: Sides(...b, right: e.width), borderColor: c.set(1, e.color))
+    "border-bottom" => Style(...s, border: Sides(...b, bottom: e.width), borderColor: c.set(2, e.color))
+    _ => Style(...s, border: Sides(...b, left: e.width), borderColor: c.set(3, e.color))
+  }
+}
+
+// font: [italic] [bold|600] size[/line-height] family.
+func fontOf(s: Style, v: String, parent: Style) -> Style {
+  let! out = s
+  for let part in v.words() {
+    match {
+      when part == "italic" => { out = Style(...out, italic: true) }
+      when part == "bold" || (part.toInt() ?? 0) >= 600 => { out = Style(...out, bold: true) }
+      when part.contains("px") || part.contains("em") => {
+        let pieces = part.split("/")
+        out = Style(...out, fontSize: pixels(pieces.get(0), parent.fontSize) ?? out.fontSize)
+        if pieces.size() > 1 { out = Style(...out, lineHeight: number(pieces.get(1)) ?? out.lineHeight) }
+      }
+      when part.contains("mono") => { out = Style(...out, mono: true) }
+      _ => {}
+    }
+  }
+  out
+}

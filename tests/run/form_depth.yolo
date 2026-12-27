@@ -1,0 +1,17 @@
+pub func main() -> Unit {
+  let rows: Array<Array<Int>> = [[1, 2], [3, 4]]
+  for let row: Array<Int> in rows {
+    if row.size() > 1 {
+      for let x: Int in row {
+        if x > 1 {
+          for let y: Int in row {
+            match y {
+              2 => print("two")
+              _ => print("other")
+            }
+          }
+        }
+      }
+    }
+  }
+}

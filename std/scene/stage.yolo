@@ -1,0 +1,103 @@
+// The talk with the 3D helper beside a tool (M607), which keeps what the tool's scenes are
+// made of and draws their frames. A tool has it as its Stage: std/grant.
+import std/image.{Image}
+import std/net/stream.{Connection}
+import std/scene.{Mesh, MeshHandle, TextureHandle, CrowdHandle, Place, World, Limits, limits}
+import std/scene/wire.{intAt, ints}
+import std/task
+import std/time
+import std/ui/painter.{Painter, InSight, OutOfSight, NotYet, NoScene, NoPanel}
+
+// The one connection to the helper, a question at a time.
+pub struct Talk {
+  pub helper: Connection
+  pub painter: Actor<Painter>
+  pub last: Future<Unit>
+  pub shown: Map<String, World> = mapOf([])   // by the element's id
+  pub crowds: Map<Int, Array<Place>> = mapOf([])   // their places, to put in order those seen through
+  pub ended: Bool = false
+}
+
+impl Talk {
+  // The answer to a question, after those asked before it.
+  pub async func ask!(kind: Int, body: Bytes) -> Result<Bytes, String> {
+    let answer = said(self.last, self.helper, wire.question(kind, body))
+    self.last = answer.then(_ => ())
+    let got = await answer
+    match got {
+      Err(let why) when why == gone => { self.ended = true }
+      _ => {}
+    }
+    got
+  }
+
+  pub func over() -> Bool { self.ended }
+
+  // A new crowd (again 0), or other places for one; its number.
+  pub async func crowd!(again: Int, places: Array<Place>) -> Result<Int, String> {
+    let packed = wire.placesOf(places)
+    let id = (await self.made!(if again > 0 { wire.crowdAgain } else { wire.crowd }, if again > 0 { Bytes.concat([ints([again]), packed]) } else { packed }))?
+    self.crowds.set!(id, places)
+    Ok(id)
+  }
+
+  pub func forget!(crowd: Int) -> Unit { if self.crowds.contains(crowd) { self.crowds.remove!(crowd) } }
+
+  // A view's element is in the view no more.
+  pub async func rest!(view: Int) -> Unit { let freed = await self.ask!(wire.rest, ints([view])) }
+
+  // The number of what was made.
+  pub async func made!(kind: Int, body: Bytes) -> Result<Int, String> { (await self.ask!(kind, body)).map(b => intAt(b, 0)) }
+
+  pub async func draw!(id: String, world: World) -> Result<Unit, String> {
+    self.shown.set!(id, world)
+    await self.again!(id)
+  }
+
+  // Draws what was shown last in the element, at the size it has now.
+  pub async func again!(id: String) -> Result<Unit, String> {
+    let world = self.shown.find(id) ?? return Ok(())
+    while true {
+      match await self.painter->scene!(id) {
+        InSight(let view, let width, let height) when width > 0 && height > 0 => {
+          return (await self.ask!(wire.draw, wire.frameOf(view, width, height, world, crowds: self.crowds))).map(_ => ())
+        }
+        InSight(_, _, _) => return Ok(())
+        // Not as fast as a loop goes round.
+        OutOfSight => {
+          await time.sleep(100)
+          return Ok(())
+        }
+        NotYet => await time.sleep(5)
+        NoScene => {
+          self.shown.remove!(id)
+          return Err("the view has no scene.view with the id ${id}")
+        }
+        NoPanel => return Err("the panel is gone")
+      }
+    }
+    Ok(())
+  }
+}
+
+let gone = "the 3D helper has ended: ask for a new stage"
+
+async func said(before: Future<Unit>, helper: Connection, question: Bytes) -> Result<Bytes, String> {
+  await before
+  ensure(await helper.write(question), gone)?
+  let head = (await exactly(helper, 8)).okOr(gone)?
+  let body = (await exactly(helper, intAt(head, 0) - 4)).okOr(gone)?
+  if intAt(head, 4) == 1 { Ok(body) } else { Err(String.fromUtf8(body) ?? "") }
+}
+
+async func exactly(from: Connection, count: Int) -> Option<Bytes> {
+  let! parts: Array<Bytes> = []
+  let! left = count
+  while left > 0 {
+    let got = await from.read(left)
+    if got.size() == 0 { return None }
+    parts.append!(got)
+    left -= got.size()
+  }
+  Some(Bytes.concat(parts))
+}

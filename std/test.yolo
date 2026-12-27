@@ -1,0 +1,70 @@
+// Tests (M455, M458). A test is a block of a source file:
+//
+//   import std/test.{expect}
+//
+//   test "split keeps empty parts" {
+//     expect("a,,b".split(",") == ["a", "", "b"])
+//   }
+//
+// `compiler test <files and directories>` finds the blocks, runs each and tells which
+// failed and why. A test sees everything in its module, private names too, and is
+// left out of a program built from the module. Its body may await, and ? in it takes
+// any error: Err or None fails the test with what it held and ends it.
+//
+// expect(condition) checks a condition and the test goes on either way. When the
+// condition is a comparison (==, !=, <, <=, >, >=), a failure shows the line, the place
+// and both sides: the compiler keeps the values it compared (a struct field by field,
+// what is in it two levels deep).
+//
+// The rest is what `compiler test` builds around the tests: a program that runs them
+// and says on its output, on lines of its own that start with \u{1}, where each test
+// starts and ends and what failed. The output of the tests goes in between.
+import std/env
+
+// Checks a condition: when it does not hold, the test fails and goes on. The compiler
+// fills in what failed (lowering of std/test:expect); called through a function value,
+// a failure says only that it failed.
+pub func expect(ok: Bool) -> Unit {
+  if !ok { failed("expect(...)", "", "", "") }
+}
+
+// A failed check: the source line, where it is, and the two sides compared (both
+// empty when it was not a comparison; only the left for a test against a pattern).
+pub func failed(said: String, at: String, left: String, right: String) -> Unit {
+  let sides = match left, right {
+    "", "" => ""
+    _, "" => "\n  value: ${left}"
+    _, _ => "\n  left:  ${left}\n  right: ${right}"
+  }
+  let where = if at == "" { "" } else { "   at ${at}" }
+  say("fail", "${said}${where}${sides}")
+}
+
+// A test to run: its name and itself (an async test waits in it, M457).
+pub struct Case {
+  pub name: String
+  pub run: async () -> Unit
+}
+
+// Runs the tests from the one whose number is the first argument (0 without it) up to the
+// one before the second (all without it: a program may hold the tests of many files): a
+// test that ends the program (a failed index, panic) is told by where it started, and
+// the runner starts this program again after it.
+pub async func run(cases: Array<Case>) -> Unit {
+  let from = env.args().at(0).map(given => given.toInt()).flat() ?? 0
+  let to = env.args().at(1).map(given => given.toInt()).flat() ?? cases.size()
+  for let one in cases.enumerate() {
+    if one.index >= from && one.index < to {
+      say("begin", "${one.index} ${one.item.name}")
+      let test = one.item.run
+      await test()
+      say("end", "${one.index}")
+    }
+  }
+  say("done", "${to}")
+}
+
+// A line for the runner: its kind and what it says, on one line.
+func say(kind: String, text: String) -> Unit {
+  print("\u{1}${kind} ${text.replace("\\", "\\\\").replace("\n", "\\n")}")
+}

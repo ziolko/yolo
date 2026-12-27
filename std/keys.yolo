@@ -1,0 +1,80 @@
+// Keys as they are held and let go, and the mouse while a program keeps it to itself: for
+// games and the like, where what counts is which keys are down now (M608). A tool gets these
+// from its panel (std/grant: Panel.holdKeys, captureMouse and input). Pure.
+//
+//   let! held = Held()
+//   match await panel.input() {
+//     let what => held.took!(what)
+//   }
+//   if held.has("KeyW") { z -= speed * seconds }
+
+pub enum Input {
+  KeyDown(Stroke)               // once, however long it is held
+  KeyUp(Stroke)                 // also when the keys go elsewhere while it is held
+  MovedBy(Float, Float)         // the captured mouse: right and down, in CSS pixels
+  MouseFreed                    // the mouse is the person's again: they pressed Esc, or went elsewhere
+}
+
+pub struct Stroke {
+  // What the key says on this keyboard: a character, or "Left", "Enter", "F5", "Shift". For
+  // text and for keys chosen by their letter.
+  pub name: String
+  // Which key it is, whatever it says: "KeyW" is the one above S on every keyboard. The names
+  // are those of the web (KeyboardEvent.code): "KeyA", "Digit1", "ArrowLeft", "Space",
+  // "ShiftLeft". For keys chosen by where they are.
+  pub place: String
+  pub shift: Bool = false
+  pub alt: Bool = false
+  pub ctrl: Bool = false            // the Ctrl key itself, on every system
+  pub command: Bool = false         // the system's key for shortcuts: Command on a Mac, Ctrl elsewhere
+}
+
+// Which keys are down.
+pub struct Held { pub places: Set<String> = setOf([]) }
+
+impl Held {
+  // Which keys are down now, in this process: not written out (compiler/kept).
+  pub func __kept() -> __Kept { __keptNot() }
+  pub func took!(input: Input) -> Unit {
+    match input {
+      KeyDown(let key) => self.places.add!(key.place)
+      KeyUp(let key) => { self.places.remove!(key.place) }
+      _ => {}
+    }
+  }
+
+  pub func has(place: String) -> Bool { self.places.contains(place) }
+}
+
+let signs: Array<String> = ["Enter", "Escape", "Backspace", "Tab", "Space", "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "IntlHash", "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash", "CapsLock"]
+let middle: Array<String> = ["PrintScreen", "ScrollLock", "Pause", "Insert", "Home", "PageUp", "Delete", "End", "PageDown", "ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp", "NumLock", "NumpadDivide", "NumpadMultiply", "NumpadSubtract", "NumpadAdd", "NumpadEnter"]
+let beside: Array<String> = ["ControlLeft", "ShiftLeft", "AltLeft", "MetaLeft", "ControlRight", "ShiftRight", "AltRight", "MetaRight"]
+
+// The place of a key by its number in the USB standard for keyboards, which every system
+// knows its keys by. None: a key of no name.
+pub func placeOf(usage: Int) -> Option<String> {
+  if usage >= 4 && usage < 30 { return Some("Key${"ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().get(usage - 4)}") }
+  if usage >= 30 && usage < 40 { return Some("Digit${(usage - 29) % 10}") }
+  if usage >= 58 && usage < 70 { return Some("F${usage - 57}") }
+  if usage >= 89 && usage < 99 { return Some("Numpad${(usage - 88) % 10}") }
+  if usage >= 224 { return beside.at(usage - 224) }
+  match usage {
+    99 => Some("NumpadDecimal")
+    100 => Some("IntlBackslash")
+    103 => Some("NumpadEqual")
+    _ when usage >= 70 => middle.at(usage - 70)
+    _ when usage >= 40 => signs.at(usage - 40)
+    _ => None
+  }
+}
+
+// What a key that types nothing and has no other name is called.
+pub func nameOf(place: String) -> String {
+  match place {
+    "ControlLeft" | "ControlRight" => "Ctrl"
+    "ShiftLeft" | "ShiftRight" => "Shift"
+    "AltLeft" | "AltRight" => "Alt"
+    "MetaLeft" | "MetaRight" => "Command"
+    _ => place
+  }
+}

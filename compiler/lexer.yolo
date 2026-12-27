@@ -1,0 +1,708 @@
+// Lexer. Tests: tools/test-lexer.js.
+import std/scan.{Scanner}
+import compiler/diagnostic.{Diagnostic}
+import compiler/token.{Token, TokenKind, StrPart, IntLit, FloatLit, CharLit, StrLit, Lower, Upper, Keyword, Op, Newline, Eof, Text, Interp}
+
+func isDigit(c: Char) -> Bool { c >= '0' && c <= '9' }
+
+func isHex(c: Char) -> Bool {
+  isDigit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func isLower(c: Char) -> Bool { c >= 'a' && c <= 'z' || c == '_' }
+
+func isUpper(c: Char) -> Bool { c >= 'A' && c <= 'Z' }
+
+func isIdentPart(c: Char) -> Bool { isLower(c) || isUpper(c) || isDigit(c) }
+
+func isSpace(c: Char) -> Bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+func isBlank(c: Char) -> Bool { c == ' ' || c == '\t' }
+
+func hexValue(c: Char) -> Int {
+  match {
+    when isDigit(c) => c.toInt() - '0'.toInt()
+    when c >= 'a' => c.toInt() - 'a'.toInt() + 10
+    _ => c.toInt() - 'A'.toInt() + 10
+  }
+}
+
+// The character an escape sequence \c stands for, other than \u{...}.
+func simpleEscape(c: Char) -> Option<Char> {
+  match c {
+    'n' => Some('\n')
+    't' => Some('\t')
+    'r' => Some('\r')
+    '0' => Some('\0')
+    '\\' | '"' | '`' | '\'' | '$' => Some(c)
+    _ => None
+  }
+}
+
+func isKeyword(text: String) -> Bool {
+  match text {
+    "let" => true
+    "func" => true
+    "struct" => true
+    "enum" => true
+    "impl" => true
+    "init" => true
+    "trait" => true
+    "for" => true
+    "in" => true
+    "while" => true
+    "match" => true
+    "if" => true
+    "when" => true
+    "defer" => true
+    "pub" => true
+    "import" => true
+    "self" => true
+    "Self" => true
+    "static" => true
+    "true" => true
+    "false" => true
+    "else" => true
+    "spawn" => true
+    "async" => true
+    "await" => true
+    "return" => true
+    _ => false
+  }
+}
+
+// Two-character operator starting with c, d, or an empty string.
+func twoCharOperator(c: Char, d: Option<Char>) -> String {
+  match c, d {
+    '.', Some('.') => ".."
+    '=', Some('>') => "=>"
+    '-', Some('>') => "->"
+    '=', Some('=') => "=="
+    '!', Some('=') => "!="
+    '<', Some('=') => "<="
+    '<', Some('<') => "<<"
+    '+', Some('=') => "+="
+    '-', Some('=') => "-="
+    '*', Some('=') => "*="
+    '/', Some('=') => "/="
+    '%', Some('=') => "%="
+    '&', Some('&') => "&&"
+    '|', Some('|') => "||"
+    '?', Some('?') => "??"
+    _, _ => ""
+  }
+}
+
+// ">" is always a separate token (C6): the parser joins ">>", ">>>", ">=".
+func isOperatorChar(c: Char) -> Bool {
+  match c {
+    '(' => true
+    ')' => true
+    '[' => true
+    ']' => true
+    '{' => true
+    '}' => true
+    ',' => true
+    ':' => true
+    '.' => true
+    '?' => true
+    '=' => true
+    '<' => true
+    '>' => true
+    '+' => true
+    '-' => true
+    '*' => true
+    '/' => true
+    '%' => true
+    '!' => true
+    '&' => true
+    '|' => true
+    '^' => true
+    _ => false
+  }
+}
+
+func dropLeadingZeros(digits: Array<Char>) -> Array<Char> {
+  let! start = 0
+  for let c in digits while c == '0' { start = start + 1 }
+  digits.slice(start, digits.size())
+}
+
+// Parts of a string with the collected text appended, if there is any.
+func withText(parts: List<StrPart>, text: List<Char>) -> List<StrPart> {
+  if text.isEmpty() {
+    parts
+  } else {
+    parts.append(Text(String.fromChars(Array.fromList(text))))
+  }
+}
+
+// String under construction: finished parts and the text collected since the last interpolation.
+struct StrAcc {
+  parts: List<StrPart>
+  text: List<Char>
+}
+
+impl StrAcc {
+  func add!(c: Char) -> Unit { self.text.append!(c) }
+
+  func interp!(tokens: Array<Token>) -> Unit {
+    self.parts = withText(self.parts, self.text).append(Interp(tokens))
+    self.text = Empty
+  }
+
+  func done() -> TokenKind {
+    let parts = withText(self.parts, self.text)
+    StrLit(Array.fromList(if parts.isEmpty() { parts.append(Text("")) } else { parts }))
+  }
+}
+
+// The line is counted where a line break is read (newline!); the column is the
+// distance from the start of the line.
+struct Lexer {
+  scan: Scanner
+  file: String
+  line: Int = 1
+  lineStart: Int = 0            // the position where the line starts
+}
+
+impl Lexer {
+  func column() -> Int { self.scan.pos() - self.lineStart + 1 }
+
+  // Reads a line break.
+  func newline!() -> Unit {
+    self.scan.eat!()
+    self.line += 1
+    self.lineStart = self.scan.pos()
+  }
+
+  func error(message: String) -> Diagnostic {
+    Diagnostic("E0001", message, self.file, self.line, self.column())
+  }
+
+  func fail(message: String) -> Result<Unit, Diagnostic> { Err(self.error(message)) }
+
+  // An error at an earlier position of the line.
+  func errorAt!(at: Int, message: String) -> Diagnostic {
+    self.scan.jump!(at)
+    self.error(message)
+  }
+
+  func failAt!(at: Int, message: String) -> Result<Unit, Diagnostic> { Err(self.errorAt!(at, message)) }
+
+  // Raw tokens together with Newline. When untilCloseBrace, stops at
+  // an unclosed "}" (end of interpolation) and does not consume it.
+  func rawTokens!(untilCloseBrace: Bool) -> Result<Array<Token>, Diagnostic> {
+    let! out: Array<Token> = []
+    let! depth = 0
+    let! done = false
+    while !done {
+      let column = self.column()
+      match self.scan.peek(), self.scan.peekAt(1) {
+        None, _ => {
+          if untilCloseBrace {
+            self.fail("unclosed interpolation \${")?
+          }
+          out.append!(Token(Eof, self.line, column, false))
+          done = true
+        }
+        Some(' '), _ | Some('\t'), _ | Some('\r'), _ => self.scan.eatWhile!(c => c == ' ' || c == '\t' || c == '\r')
+        Some('\n'), _ => {
+          out.append!(Token(Newline, self.line, column, false))
+          self.newline!()
+        }
+        Some('/'), Some('/') => self.scan.eatUntil!(c => c == '\n')
+        Some('}'), _ when untilCloseBrace && depth == 0 => {
+          out.append!(Token(Eof, self.line, column, false))
+          done = true
+        }
+        Some(let c), _ => {
+          match c {
+            '{' => { depth = depth + 1 }
+            '}' => { depth = depth - 1 }
+            _ => {}
+          }
+          let tok = self.token!()?
+          out.append!(tok)
+        }
+      }
+    }
+    Ok(out)
+  }
+
+  func token!() -> Result<Token, Diagnostic> {
+    let line = self.line
+    let column = self.column()
+    let space = match self.scan.peekAt(-1) {
+      Some(let before) => isSpace(before)
+      None => true
+    }
+    let kind = match self.scan.peek(), self.scan.peekAt(1) {
+      Some(let c), _ when isDigit(c) => self.number!()?
+      Some(let c), _ when isLower(c) || isUpper(c) => self.word!()
+      Some('"'), Some('"') when self.scan.peekAt(2) == Some('"') => self.tripleQuote()?
+      Some('"'), _ => self.string!('"')?
+      // String in backticks (M81): it may contain double quotes, and when
+      // the line ends right after the opening character, it is a multi-line string.
+      Some('`'), Some('\n') => self.multiline!()?
+      Some('`'), _ => self.string!('`')?
+      Some('\''), _ => self.char!()?
+      _, _ => self.operator!()?
+    }
+    Ok(Token(kind, line, column, space))
+  }
+
+  func word!() -> TokenKind {
+    let text = self.scan.eatWhile!(isIdentPart)
+    // A name of the compiler's own for a type (__Kept, M613) is a type's name too.
+    let upper = text.chars().at(if text.startsWith("__") { 2 } else { 0 }).map(c => isUpper(c)) ?? false
+    // name!( is the name of a method that changes its object: ! belongs to the name.
+    let bang = self.scan.sees('!') && self.scan.peekAt(1) == Some('(')
+    match text {
+      "_" => Op("_")
+      // let! declares a name that can be changed.
+      "let" when self.scan.sees('!') => {
+        self.scan.eat!()
+        Keyword("let!")
+      }
+      _ when isKeyword(text) => Keyword(text)
+      _ when upper => Upper(text)
+      _ when bang => {
+        self.scan.eat!()
+        Lower("${text}!")
+      }
+      _ => Lower(text)
+    }
+  }
+
+  func operator!() -> Result<TokenKind, Diagnostic> {
+    match self.scan.peek() {
+      None => Err(self.error("unexpected end of the source"))
+      Some(let c) => {
+        let two = twoCharOperator(c, self.scan.peekAt(1))
+        let text = match two {
+          ".." => match self.scan.peekAt(2) {
+            Some('=') => "..="
+            Some('.') => "..."
+            _ => ".."
+          }
+          "" => if isOperatorChar(c) {
+            String.fromChars([c])
+          } else {
+            ""
+          }
+          _ => two
+        }
+        match text {
+          "" => Err(self.error("unexpected character '${c}'"))
+          _ => {
+            self.scan.eatText!(text)
+            Ok(Op(text))
+          }
+        }
+      }
+    }
+  }
+
+  func number!() -> Result<TokenKind, Diagnostic> {
+    let kind = if self.scan.seesText("0x") {
+      self.hexNumber!()?
+    } else {
+      self.decimalNumber!()?
+    }
+    if self.scan.seesIf(isIdentPart) {
+      Err(self.error("letter directly after a number"))
+    } else {
+      Ok(kind)
+    }
+  }
+
+  func hexNumber!() -> Result<TokenKind, Diagnostic> {
+    let start = self.scan.pos()
+    self.scan.eatText!("0x")
+    let digits = self.scan.eatWhile!(isHex).chars()
+    let significant = dropLeadingZeros(digits)
+    match digits.size() == 0, significant.size() > 16 {
+      true, _ => Err(self.errorAt!(start, "0x must be followed by a hexadecimal digit"))
+      _, true => Err(self.errorAt!(start, "hexadecimal literal does not fit in 64 bits"))
+      _, _ => {
+        let! value = 0
+        for let c in significant { value = value << 4 | hexValue(c) }
+        Ok(IntLit(value))
+      }
+    }
+  }
+
+  func decimalNumber!() -> Result<TokenKind, Diagnostic> {
+    let start = self.scan.pos()
+    self.scan.eatWhile!(isDigit)
+    let fraction = self.scan.sees('.') && match self.scan.peekAt(1) {
+      Some(let d) => isDigit(d)
+      None => false
+    }
+    match {
+      when fraction => {
+        self.scan.eat!()
+        self.scan.eatWhile!(isDigit)
+        self.floatNumber!(start)
+      }
+      _ => {
+        let digits = self.scan.from(start)
+        let value = match digits.toInt() {
+          Some(let n) => n
+          None => match {
+            when String.fromChars(dropLeadingZeros(digits.chars())) == "9223372036854775808" => -9223372036854775808
+            _ => {
+              self.failAt!(start, "literal does not fit in Int")?
+              0
+            }
+          }
+        }
+        Ok(IntLit(value))
+      }
+    }
+  }
+
+  // The digits after the point are read; an exponent may follow.
+  func floatNumber!(start: Int) -> Result<TokenKind, Diagnostic> {
+    if self.scan.eatChar!('e') || self.scan.eatChar!('E') {
+      if !self.scan.eatChar!('+') { self.scan.eatChar!('-') }
+      if !self.scan.seesIf(isDigit) {
+        self.failAt!(start, "the exponent must be followed by a digit")?
+      }
+      self.scan.eatWhile!(isDigit)
+    }
+    Ok(FloatLit(self.scan.from(start)))
+  }
+
+  // Escape sequence after "\"; the position is at the character after "\".
+  func escape!() -> Result<Char, Diagnostic> {
+    match self.scan.peek(), self.scan.peekAt(1) {
+      Some('u'), Some('{') => self.unicodeEscape!()
+      Some(let c), _ => match simpleEscape(c) {
+        Some(let e) => {
+          self.scan.eat!()
+          Ok(e)
+        }
+        None => Err(self.error("unknown escape sequence \\${c}"))
+      }
+      None, _ => Err(self.error("unknown escape sequence \\"))
+    }
+  }
+
+  func unicodeEscape!() -> Result<Char, Diagnostic> {
+    let start = self.scan.pos()
+    self.scan.eatText!("u{")
+    let digits = self.scan.eatWhile!(isHex).chars()
+    if digits.size() == 0 || digits.size() > 6 || !self.scan.sees('}') {
+      self.failAt!(start, "invalid sequence \\u{...}")?
+    }
+    let! code = 0
+    for let c in digits { code = code << 4 | hexValue(c) }
+    match Char.fromInt(code) {
+      None => {
+        self.failAt!(start, "\\u{...} is not a Unicode scalar")?
+        Ok('\0')
+      }
+      Some(let ch) => {
+        self.scan.eat!()
+        Ok(ch)
+      }
+    }
+  }
+
+  func char!() -> Result<TokenKind, Diagnostic> {
+    self.scan.eat!()
+    let value = match self.scan.peek() {
+      None | Some('\n') | Some('\'') => Err(self.error("empty or unclosed character literal"))
+      Some('\\') => {
+        self.scan.eat!()
+        self.escape!()
+      }
+      Some(let c) => {
+        self.scan.eat!()
+        Ok(c)
+      }
+    }?
+    if self.scan.eatChar!('\'') {
+      Ok(CharLit(value))
+    } else {
+      Err(self.error("a character literal must contain exactly one character"))
+    }
+  }
+
+  // The old form of a multi-line string.
+  func tripleQuote() -> Result<TokenKind, Diagnostic> {
+    Err(self.error("a multi-line string or one with double quotes is written in backticks: `...`"))
+  }
+
+  // Single-line string; quote is the character that opens and closes it.
+  func string!(quote: Char) -> Result<TokenKind, Diagnostic> {
+    self.scan.eat!()
+    let! parts: List<StrPart> = Empty
+    let! text: List<Char> = Empty
+    let! done = false
+    while !done {
+      match self.scan.peek(), self.scan.peekAt(1) {
+        None, _ | Some('\n'), _ => self.fail("unclosed string literal")?
+        Some(let c), _ when c == quote => {
+          self.scan.eat!()
+          done = true
+        }
+        Some('\\'), _ => {
+          self.scan.eat!()
+          let escaped = self.escape!()?
+          text.append!(escaped)
+        }
+        Some('$'), Some('{') => {
+          self.scan.eatText!("\${")
+          parts = withText(parts, text)
+          text = Empty
+          let raw = self.rawTokens!(true)?
+          self.scan.eat!()
+          parts.append!(Interp(filterNewlines(raw, true)))
+        }
+        Some(let c), _ => {
+          self.scan.eat!()
+          text.append!(c)
+        }
+      }
+    }
+    if !text.isEmpty() || parts.isEmpty() {
+      let piece = Text(String.fromChars(Array.fromList(text)))
+      parts.append!(piece)
+    }
+    Ok(StrLit(Array.fromList(parts)))
+  }
+
+  // --- multi-line string ---
+
+  // The indentation of the closing line: the first line after this one that, after
+  // spaces and tabs, starts with a backtick. Read with a copy of the scanner.
+  func closingIndent() -> Option<Int> {
+    let! probe = self.scan
+    let! found: Option<Int> = None
+    while found == None && probe.eatChar!('\n') {
+      let indent = probe.eatWhile!(isBlank).chars().size()
+      if probe.sees('`') { found = Some(indent) }
+      if found == None { probe.eatUntil!(c => c == '\n') }
+    }
+    found
+  }
+
+  // Whether the next line is the closing one.
+  func closesNext() -> Bool {
+    let! probe = self.scan
+    let lineBreak = probe.eatChar!('\n')
+    probe.eatWhile!(isBlank)
+    lineBreak && probe.sees('`')
+  }
+
+  // Removes the indentation of the closing line from the start of a line. An empty line may lack it.
+  func lineIndent!(indent: Int) -> Result<Unit, Diagnostic> {
+    let! skipped = 0
+    while skipped < indent && self.scan.seesIf(isBlank) {
+      self.scan.eat!()
+      skipped += 1
+    }
+    if skipped < indent && !self.scan.sees('\n') {
+      self.fail("a string line has less indentation than the closing `")
+    } else {
+      Ok(())
+    }
+  }
+
+  // One character, an escape sequence after a backslash, or an interpolation ${...}.
+  func piece!(acc!: StrAcc) -> Result<Unit, Diagnostic> {
+    match self.scan.peek(), self.scan.peekAt(1) {
+      Some('\\'), _ => {
+        self.scan.eat!()
+        let escaped = self.escape!()?
+        acc.add!(escaped)
+      }
+      Some('$'), Some('{') => {
+        self.scan.eatText!("\${")
+        let raw = self.rawTokens!(true)?
+        self.scan.eat!()
+        acc.interp!(filterNewlines(raw, true))
+      }
+      Some(let c), _ => {
+        self.scan.eat!()
+        acc.add!(c)
+      }
+      None, _ => {}
+    }
+    Ok(())
+  }
+
+  // The content starts on the line after the opening ` and ends before the line that starts with `.
+  // The indentation of the closing line is removed from every line; the last line break
+  // does not belong to the string. Escape sequences and ${...} work as in a plain string.
+  func multiline!() -> Result<TokenKind, Diagnostic> {
+    self.scan.eat!()
+    let indent = match self.closingIndent() {
+      Some(let n) => n
+      None => {
+        self.fail("unclosed multi-line string: no line that starts with `")?
+        0
+      }
+    }
+    let! acc = StrAcc(Empty, Empty)
+    let! first = true
+    while !self.closesNext() {
+      self.newline!()
+      if !first { acc.add!('\n') }
+      first = false
+      self.lineIndent!(indent)?
+      while !self.scan.done() && !self.scan.sees('\n') { self.piece!(acc!)? }
+    }
+    self.newline!()
+    self.scan.eatWhile!(isBlank)
+    self.scan.eat!()
+    Ok(acc.done())
+  }
+}
+
+// Rule 2 of new lines: after these tokens the line does not end.
+func noEndAfter(op: String) -> Bool {
+  match op {
+    "(" => true
+    "[" => true
+    "{" => true
+    "," => true
+    ":" => true
+    "." => true
+    ".." => true
+    "..=" => true
+    "..." => true
+    "=>" => true
+    "->" => true
+    "=" => true
+    "+=" => true
+    "-=" => true
+    "*=" => true
+    "/=" => true
+    "%=" => true
+    "??" => true
+    "||" => true
+    "&&" => true
+    "==" => true
+    "!=" => true
+    "<" => true
+    "<=" => true
+    "|" => true
+    "^" => true
+    "&" => true
+    "<<" => true
+    "+" => true
+    "-" => true
+    "*" => true
+    "/" => true
+    "%" => true
+    "!" => true
+    _ => false
+  }
+}
+
+func keywordEndsLine(keyword: String) -> Bool {
+  match keyword {
+    "self" => true
+    "Self" => true
+    "true" => true
+    "false" => true
+    "return" => true
+    _ => false
+  }
+}
+
+// Rule 3: a line starting with these tokens is a continuation.
+func continuesBefore(op: String) -> Bool {
+  match op {
+    "." => true
+    "??" => true
+    "||" => true
+    "&&" => true
+    "==" => true
+    "!=" => true
+    "<" => true
+    "<=" => true
+    ">" => true
+    "|" => true
+    "^" => true
+    "&" => true
+    "<<" => true
+    "+" => true
+    "*" => true
+    "/" => true
+    "%" => true
+    _ => false
+  }
+}
+
+func endsLine(previous: Option<Token>) -> Bool {
+  match previous {
+    None => false
+    Some(let tok) => match tok.kind {
+      Newline => false
+      Op(let text) => !noEndAfter(text)
+      Keyword(let text) => keywordEndsLine(text)
+      _ => true
+    }
+  }
+}
+
+// Whether the first token after new lines from index from extends the line
+// or makes the new line separate nothing ("}" and end of file).
+func nextContinues(raw: Array<Token>, from: Int) -> Bool {
+  let! at = from
+  while raw.get(at).kind == Newline { at = at + 1 }
+  match raw.get(at).kind {
+    Op(let text) => continuesBefore(text) || text == "}"
+    Eof => true
+    _ => false
+  }
+}
+
+// Whether the nearest open bracket is "(" or "[" (rule 1).
+func insideParens(stack: List<Char>) -> Bool {
+  match stack {
+    Empty => false
+    Snoc(_, let top) => top != '{'
+  }
+}
+
+// Stack of open brackets after reading a token.
+func nesting(stack: List<Char>, kind: TokenKind) -> List<Char> {
+  match kind, stack {
+    Op("("), _ => stack.append('(')
+    Op("["), _ => stack.append('[')
+    Op("{"), _ => stack.append('{')
+    Op(")"), Snoc(let rest, _) | Op("]"), Snoc(let rest, _) | Op("}"), Snoc(let rest, _) => rest
+    _, _ => stack
+  }
+}
+
+// Keeps only significant Newlines.
+pub func filterNewlines(raw: Array<Token>, insideInterpolation: Bool) -> Array<Token> {
+  let! out: Array<Token> = []
+  let! previous: Option<Token> = None
+  let! stack = if insideInterpolation { Snoc(Empty, '(') } else { Empty }
+  for let tok in raw.enumerate() {
+    let keep = match tok.item.kind {
+      Newline => !insideParens(stack) && endsLine(previous) && !nextContinues(raw, tok.index + 1)
+      _ => true
+    }
+    stack = nesting(stack, tok.item.kind)
+    if keep {
+      out.append!(tok.item)
+      previous = Some(tok.item)
+    }
+  }
+  out
+}
+
+pub func tokenize(source: String, file: String) -> Result<Array<Token>, Diagnostic> {
+  let! lexer = Lexer(scan: Scanner.of(source), file: file)
+  let raw = lexer.rawTokens!(false)?
+  Ok(filterNewlines(raw, false))
+}

@@ -1,0 +1,44 @@
+// std/ui/lint: what std/ui would skip in a view as it is written (M641): a class that is
+// neither a utility (std/ui/utility) nor one of the default sheet's, and a CSS property
+// std/ui/style does not read. A browser skips those without a word, and so does std/ui;
+// this is for whoever checks the code before it runs (the tool profile of the compiler).
+//
+// A text may have holes where the program puts something in (an interpolation): `hole`
+// stands for each, and a name with a hole in it is not judged.
+
+import std/ui/style.{emptySheet, understood}
+import std/ui/utility.{utility}
+import std/ui/defaults.{defaults, look}
+
+pub let hole: Char = '\u{1}'
+
+// The classes the default sheet and a panel's have rules for, wherever in a selector.
+let own: Set<String> = setOf(emptySheet().add(defaults).add(look).rules.entries().flatMap(e => e.value).flatMap(rule => rule.selector.parts).flatMap(part => part.classes))
+
+// Whether std/ui has a meaning for a class.
+pub func knownClass(cls: String) -> Bool { own.contains(cls) || utility(cls) != None }
+
+// The classes of an element's spec ("div#id.a.b c") that std/ui would skip.
+pub func skippedIn(spec: String) -> Array<String> {
+  let! classes: Array<String> = []
+  let! word: Array<Char> = []
+  let! kind = 't'
+  for let c in spec.chars().append('.') {
+    if c == '.' || c == '#' || c == ' ' {
+      if kind == '.' && word.size() > 0 { classes.append!(String.fromChars(word)) }
+      kind = if c == ' ' { '.' } else { c }
+      word = []
+    } else {
+      word.append!(c)
+    }
+  }
+  classes.filter(c => !c.contains(String.fromChars([hole])) && !knownClass(c))
+}
+
+// The classes of a list ("px-2 bg-white", as .cls takes them) that std/ui would skip.
+pub func skippedClasses(list: String) -> Array<String> { skippedIn(".${list}") }
+
+// The properties of inline CSS ("width: 10px; colour: red") that std/ui would skip.
+pub func skippedProperties(css: String) -> Array<String> {
+  css.split(";").filterMap(decl => decl.splitOnce(":").map(d => d.before.trim())).filter(name => name != "" && !name.contains(String.fromChars([hole])) && !understood(name))
+}

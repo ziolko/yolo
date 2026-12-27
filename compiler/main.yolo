@@ -1,0 +1,683 @@
+// Entry points of the compiler (R23): the check, emit and build commands.
+//
+//   compiler check <file.yolo>
+//   compiler emit <file.yolo> -o <file .ll>
+//   compiler build <file.yolo> [-o output file]
+//   compiler test <files and directories>
+//
+// emit writes the LLVM IR text. build writes it as <output file>.ll and calls
+// clang++, which assembles the program with the runtime. --root points to the directory from which
+// import paths are counted, when it is not the directory of the input file.
+// The compiler looks for the standard library (std/) and the runtime (runtime/runtime.cpp)
+// in the directory one level above its own file; --std and --runtime point to others.
+// --check: the program poisons freed memory (for tests). The standard library
+// is by default the std directory, and the runtime the file runtime/runtime.cpp, both relative to
+// the current directory; --runtime may point to an already compiled file (.o).
+// --copies: with LANG_COPIES=1 the program also tells where each copied value got its
+// second holder (M239); it costs about 2% without LANG_COPIES too, so it is not the default.
+// --counts: each count up the compiler writes also tells the runtime its function, and
+// with LANG_COUNTS=1 the program reports how many each function made (M255).
+import std/fs
+import std/env
+import std/process
+import std/random
+import compiler/diagnostic.{Diagnostic}
+import compiler/resolve.{resolve}
+import compiler/front.{check, gather, fileOf}
+import compiler/tool.{toolImports}
+import compiler/kept.{derived}
+import compiler/types.{collect, Decls}
+import compiler/check.{checkProgram, Notes}
+import compiler/form.{checkForm}
+import compiler/flow.{checkFlow}
+import compiler/fastrule.{checkFast}
+import compiler/lower.{lower}
+import compiler/parts.{emit}
+import compiler/ir.{Module}
+import compiler/lexer.{tokenize}
+import compiler/parser.{parseModule}
+import compiler/ast.{IFunc}
+
+// The whole compiler: a pure function from sources to LLVM IR text (R23, M48).
+// poison: freed memory is poisoned, so a use of a freed object shows up in tests.
+// copies: the program notes where values get the shared flag, for LANG_COPIES (M239).
+// Result: parts of the program (LLVM IR text); a small program has one.
+pub func compile(sources: Map<String, String>, entry: String, poison: Bool, copies: Bool = false, counts: Bool = false) -> Result<Compiled, Array<Diagnostic>> {
+  let lowered = lowerProgram(sources, entry, copies)?
+  Ok(Compiled(emit(lowered.module, poison, counts), lowered.warnings))
+}
+
+// The program checked and lowered, before emit.
+pub func lowerProgram(sources: Map<String, String>, entry: String, copies: Bool = false) -> Result<Lowered, Array<Diagnostic>> {
+  let program = resolve(sources, entry)?
+  let decls = collect(program)?
+  let notes = checkProgram(program, decls)?
+  checkFlow(program, notes)?
+  let fast = checkFast(program, decls, notes)
+  if fast.size() > 0 { return Err(fast) }
+  let form = checkForm(program)
+  let lowered = lower(program, decls, notes, entry, copies, sources)
+  if lowered.errors.size() > 0 { return Err(lowered.errors) }
+  Ok(Lowered(lowered.module, form.concat(lowered.warnings)))
+}
+
+pub struct Lowered {
+  module: Module
+  warnings: Array<Diagnostic>
+}
+
+pub struct Compiled {
+  pub parts: Array<Bytes>
+  warnings: Array<Diagnostic>   // W codes, printed before the program is written (M209)
+}
+
+func showDiagnostic(d: Diagnostic) -> String {
+  "${d.code} ${d.file}:${d.line}:${d.column} ${d.message}"
+}
+
+// --- commands ---
+
+struct Options {
+  plain: Array<String>          // arguments without flags
+  out: Option<String>           // -o
+  root: Option<String>          // --root
+  std: String
+  runtime: String
+  opt: String
+  check: Bool
+  copies: Bool = false          // --copies
+  counts: Bool = false          // --counts
+  tool: Bool = false            // --tool: the tool profile (compiler/tool, M524)
+  jobs: Option<Int> = None      // -j, --jobs: test files at once (M459)
+}
+
+// The options; a flag we do not know, or one missing its value, is an error.
+func options(args: Array<String>, home: String) -> Result<Options, String> {
+  let! found = Options([], None, None, "${home}/std", "${home}/runtime/runtime.cpp", "-O2", false)
+  let! at = 0
+  while at < args.size() {
+    let one = args.get(at)
+    let value = args.at(at + 1)
+    at += if one == "--check" || one == "--copies" || one == "--counts" || one == "--tool" || one.chars().at(0) != Some('-') { 1 } else { 2 }
+    found = match one, value {
+      "--check", _ => Options(...found, check: true)
+      "--copies", _ => Options(...found, copies: true)
+      "--counts", _ => Options(...found, counts: true)
+      "--tool", _ => Options(...found, tool: true)
+      "-o", Some(let given) => Options(...found, out: Some(given))
+      "--root", Some(let given) => Options(...found, root: Some(given))
+      "--std", Some(let given) => Options(...found, std: given)
+      "--runtime", Some(let given) => Options(...found, runtime: given)
+      "--opt", Some(let given) => Options(...found, opt: given)
+      "-j", Some(let given) | "--jobs", Some(let given) => match given.toInt() {
+        Some(let count) when count > 0 => Options(...found, jobs: Some(count))
+        _ => return Err("${one} needs a number above 0, found ${given}")
+      }
+      _, _ when one.chars().at(0) == Some('-') => return Err("unknown flag or missing value: ${one}")
+      _, _ => Options(...found, plain: found.plain.append(one))
+    }
+  }
+  Ok(found)
+}
+
+// What to compile: the directory from which import paths are counted, and the entry module.
+struct Job {
+  root: String
+  entry: String
+}
+
+// File name without the .yolo suffix.
+func stem(name: String) -> Option<String> {
+  let chars = name.chars()
+  let cut = chars.size() - 5
+  if cut > 0 && String.fromChars(chars.slice(cut, chars.size())) == ".yolo" {
+    Some(String.fromChars(chars.slice(0, cut)))
+  } else {
+    None
+  }
+}
+
+// Path parts without empty ones and without dots: a//b/./c -> a, b, c.
+func segments(path: String) -> Array<String> { path.split("/").filter(part => part != "" && part != ".") }
+
+func startsWith(whole: Array<String>, start: Array<String>) -> Bool {
+  whole.size() > start.size() && whole.slice(0, start.size()) == start
+}
+
+func isFull(path: String) -> Bool { path.chars().at(0) == Some('/') }
+
+// Input file -> job. Without --root the source directory is the file's directory.
+func locate(file: String, root: Option<String>) -> Result<Job, String> {
+  let parts = file.split("/")
+  let last = parts.size() - 1
+  match stem(parts.get(last)), root {
+    None, _ => Err("the input file must have the .yolo suffix: ${file}")
+    Some(let name), None => Ok(Job(match last { 0 => ".", _ => parts.slice(0, last).join("/") }, name))
+    Some(let name), Some(let given) => {
+      let inside = segments(file)
+      let outer = segments(given)
+      match {
+        when isFull(file) != isFull(given) => Err("the file and --root must be given the same way: both relative to the current directory or both as full paths")
+        when startsWith(inside, outer) => Ok(Job(given, inside.slice(outer.size(), inside.size() - 1).append(name).join("/")))
+        _ => Err("file ${file} does not lie in the directory ${given} given in --root")
+      }
+    }
+  }
+}
+
+// Why the compiler stops without its result. The functions below return it with ?;
+// only main prints it and turns it into the exit code (explain, M262).
+enum Failure {
+  Usage(String)                 // wrong arguments: the reason, then the usage text; exit 2
+  Found(Array<Diagnostic>)      // errors in the program being compiled; exit 1
+  Failed(String)                // a file or clang++ failed; exit 1
+}
+
+func printDiagnostics(found: Array<Diagnostic>) -> Unit {
+  for let d in found { print(showDiagnostic(d)) }
+}
+
+async func checkCommand(job: Job, found: Options) -> Result<Unit, Failure> {
+  check((await sourcesOf(job, found))?, job.entry).mapErr(Found)?
+  print("ok")
+  Ok(())
+}
+
+// The program's modules; under --tool, an import the profile closes stops it there.
+async func sourcesOf(job: Job, found: Options) -> Result<Map<String, String>, Failure> {
+  // In a tool every type of its own is kept (compiler/kept).
+  let sources = derived(await gather(job.root, found.std, job.entry, mapOf([])))
+  let closed = if found.tool { toolImports(sources) } else { [] }
+  ensure(closed.size() == 0, Found(closed))?
+  Ok(sources)
+}
+
+async func write(file: String, text: Bytes) -> Result<Unit, Failure> {
+  (await fs.write(file, text)).mapErr(reason => Failed("failed to write file ${reason}"))
+}
+
+// Line between program parts in one .ll file. Each part is a separate LLVM
+// module; a file with several parts is built by the build command or tools/compile.js.
+let partMark: String = "; --- next program part ---\n"
+
+// LLVM IR text to a file (parts one after another).
+async func emitTo(job: Job, found: Options, file: String) -> Result<Unit, Failure> {
+  let done = compile((await sourcesOf(job, found))?, job.entry, found.check, found.copies, found.counts).mapErr(Found)?
+  printDiagnostics(done.warnings)
+  await write(file, joined(done.parts))
+}
+
+func joined(parts: Array<Bytes>) -> Bytes {
+  let! all: Array<Bytes> = []
+  for let one in parts.enumerate() {
+    if one.index > 0 { all.append!(partMark.utf8()) }
+    all.append!(one.item)
+  }
+  Bytes.concat(all)
+}
+
+// clang++ prints its own errors; a failure here only says that it failed.
+async func clang(args: Array<String>) -> Result<Unit, Failure> {
+  let exit = (await process.command("clang++", args).status()).mapErr(error => Failed("failed to run ${error}"))?
+  ensure(exit.success(), Failed("clang++ failed"))
+}
+
+// One program part: clang++ makes a .o file from its text. The text stays next to it
+// (<file>.ll): when on the next build the part has the same text and the same optimization
+// level, its .o file is up to date and clang++ is not needed.
+async func buildPart(text: Bytes, file: String, opt: String) -> Result<Unit, Failure> {
+  let wanted = Bytes.concat(["; clang++ ${opt}\n".utf8(), text])
+  if (await fs.read("${file}.ll")).ok() == Some(wanted) { Ok(()) } else { await compilePart(wanted, file, opt) }
+}
+
+// While clang++ works, the saved text has a different first line, so an interrupted
+// build does not leave a part that looks finished.
+async func compilePart(wanted: Bytes, file: String, opt: String) -> Result<Unit, Failure> {
+  await write("${file}.ll", Bytes.concat(["; in progress\n".utf8(), wanted]))?
+  // -Wno-override-module: the text does not give a platform, clang++ inserts its own.
+  await clang([opt, "-Wno-override-module", "-c", "-o", "${file}.o", "${file}.ll"])?
+  await write("${file}.ll", wanted)
+}
+
+// The program's text stays next to it (<output file>.ll). A program in one part is
+// linked with the runtime at once; one in several parts goes through buildParts.
+async func buildCommand(job: Job, found: Options, out: String) -> Result<Unit, Failure> {
+  let done = compile((await sourcesOf(job, found))?, job.entry, found.check, found.copies, found.counts).mapErr(Found)?
+  printDiagnostics(done.warnings)
+  await write("${out}.ll", joined(done.parts))?
+  if done.parts.size() == 1 {
+    await clang([found.opt, "-std=c++17", "-Wno-override-module", "-o", out, "${out}.ll", found.runtime])
+  } else {
+    await buildParts(done.parts, found, out)
+  }
+}
+
+// clang++ builds the changed parts at once, then links all of them with the runtime.
+// The texts and .o files of the parts lie in the directory <output file>.parts. Every
+// part is waited for before a failure is reported, so no clang++ outlives the compiler.
+async func buildParts(parts: Array<Bytes>, found: Options, out: String) -> Result<Unit, Failure> {
+  let made = await fs.createDir("${out}.parts")
+  let files = parts.enumerate().map(one => "${out}.parts/${one.index}")
+  let running: Array<Future<Result<Unit, Failure>>> = parts.enumerate().map(one => buildPart(one.item, files.get(one.index), found.opt))
+  let! results: Array<Result<Unit, Failure>> = []
+  for let one in running { results.append!(await one) }
+  for let one in results { one? }
+  await clang([found.opt, "-std=c++17", "-o", out].concat(files.map(file => "${file}.o")).append(found.runtime))
+}
+
+// --- tests (M455, M458) ---
+
+// A test block of a file: the name the parser gave its function, and its own name.
+struct TestBlock {
+  function: String
+  name: String
+}
+
+// A file's test blocks.
+func testsOf(source: String, file: String) -> Result<Array<TestBlock>, Failure> {
+  let tokens = tokenize(source, file).mapErr(d => Found([d]))?
+  let module = parseModule(tokens, file).mapErr(d => Found([d]))?
+  let! tests: Array<TestBlock> = []
+  for let item in module.items {
+    match item {
+      IFunc(_, let decl) => match decl.testName {
+        Some(let name) => tests.append!(TestBlock(decl.name, name))
+        None => {}
+      }
+      _ => {}
+    }
+  }
+  Ok(tests)
+}
+
+// The program that runs a file's tests: an entry module next to it, importing the
+// functions of its test blocks.
+func runnerOf(entry: String, tests: Array<TestBlock>) -> String {
+  "${casesOf(entry, tests)}\npub async func main() -> Unit { await test.run(cases()) }\n"
+}
+
+// A module that gives a file's test blocks as cases.
+func casesOf(entry: String, tests: Array<TestBlock>) -> String {
+  let names = tests.map(one => one.function).join(", ")
+  let cases = tests.map(one => "test.Case(${quoted(one.name)}, async () => await ${one.function}())")
+  "import std/test\nimport ${entry}.{${names}}\n\npub func cases() -> Array<test.Case> {\n  [\n    ${cases.join(",\n    ")}\n  ]\n}\n"
+}
+
+// Text as a string literal of the language.
+func quoted(text: String) -> String {
+  "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")}\""
+}
+
+// The .yolo files of a path: the file itself, or those in a directory and below it.
+async func langFiles(path: String) -> Result<Array<String>, Failure> {
+  match (await fs.kind(path)).mapErr(reason => Failed("${reason}"))? {
+    fs.Directory => {
+      let! found: Array<String> = []
+      for let name in (await fs.list(path)).mapErr(reason => Failed("${reason}"))? {
+        if !name.startsWith(".") {
+          let inside = "${path}/${name}"
+          match await fs.kind(inside) {
+            Ok(fs.Directory) => { found = found.concat(await langFiles(inside)?) }
+            Ok(fs.File) when stem(name) != None => found.append!(inside)
+            _ => {}
+          }
+        }
+      }
+      Ok(found)
+    }
+    _ => Ok([path])
+  }
+}
+
+// A file to test: what to compile and its tests.
+struct Suite {
+  file: String
+  job: Job
+  tests: Array<TestBlock>
+}
+
+// compiler test <files and directories>: the test blocks of every file, each file
+// built into one program and run; files at once, as many as there are cores. Each test
+// is told ok or FAIL with what failed and what it printed. A test that ends the
+// program (panic, a failed index) is told so, and the program starts again from the
+// next one. Without --root a file's imports count from the directory given, or from
+// the file's own directory.
+async func testCommand(paths: Array<String>, found: Options) -> Result<Unit, Failure> {
+  let! suites: Array<Suite> = []
+  for let given in paths {
+    let directory = (await fs.kind(given)).ok() == Some(fs.Directory)
+    for let file in await langFiles(given)? {
+      let bytes = (await fs.read(file)).mapErr(reason => Failed("failed to read ${reason}"))?
+      let tests = testsOf(String.fromUtf8(bytes) ?? "", file)?
+      if tests.size() > 0 {
+        let root = found.root ?? (if directory { Some(given) } else { None })
+        suites.append!(Suite(file, locate(file, root).mapErr(Usage)?, tests))
+      }
+    }
+  }
+  ensure(suites.size() > 0, Failed("no tests in ${paths.join(" ")}: a test is a block test \"name\" { ... }"))?
+  // What is built goes to a directory of this run's own (several runs may test at
+  // once), removed at the end; the programs, with -o, where it says.
+  let own = "${env.get("TMPDIR") ?? "/tmp/"}lang-test-${random.bits()}"
+  (await fs.createDir(own)).mapErr(reason => Failed("${reason}"))?
+  // The runtime compiled once for all the suites: it takes longer than most of them.
+  let runtime = "${own}/runtime.o"
+  let shared = if suites.size() > 1 && found.runtime.endsWith(".cpp") { Options(...found, runtime: runtime) } else { found }
+  if shared.runtime == runtime { await clang([found.opt, "-std=c++17", "-c", "-o", runtime, found.runtime])? }
+  let reports = await eachSuite(suites, shared, found.out ?? "${own}/test")
+  (await fs.removeAll(own)).ok()
+  let many = suites.size() > 1
+  let! passed = 0
+  let! failed: Array<String> = []
+  for let one in reports.enumerate() {
+    let file = suites.get(one.index).file
+    let report = one.item
+    passed += report.passed
+    failed = failed.concat(report.failed.map(name => if many { "${file}: ${name}" } else { name }))
+    match many, report.failed.size() {
+      true, 0 => print("ok   ${file} (${report.passed} tests)")
+      true, _ => {
+        print("FAIL ${file}")
+        for let line in report.said { print("  ${line}") }
+      }
+      false, _ => { for let line in report.said { print(line) } }
+    }
+  }
+  ensure(failed.size() == 0, Failed("${passed} passed, ${failed.size()} failed: ${failed.join(", ")}"))?
+  print("${passed} passed")
+  Ok(())
+}
+
+// How many files' tests go into one program. macOS checks each new program on its first
+// run, about 0.3 s and one at a time, and the files share most of the library.
+let grouped: Int = 14
+
+// The suites in groups built into one program each, next to each other and of one root.
+func groupsOf(suites: Array<Suite>) -> Array<Array<Suite>> {
+  let! groups: Array<Array<Suite>> = []
+  let! group: Array<Suite> = []
+  for let one in suites {
+    if group.size() == grouped || (group.at(0).map(first => first.job.root != one.job.root) ?? false) {
+      groups.append!(group)
+      group = []
+    }
+    group.append!(one)
+  }
+  if group.size() > 0 { groups.append!(group) }
+  groups
+}
+
+// The suites built and run, as many groups at once as there are cores; reports in order.
+async func eachSuite(suites: Array<Suite>, found: Options, base: String) -> Array<Report> {
+  let groups = groupsOf(suites)
+  let lanes = (found.jobs ?? env.cores()).max(1).min(groups.size())
+  let! running: Array<Future<Array<Array<Report>>>> = []
+  for let lane in 0..lanes { running.append!(suiteLane(groups, lane, lanes, found, base)) }
+  let! done: Array<Array<Array<Report>>> = []
+  for let one in running { done.append!(await one) }
+  let! reports: Array<Report> = []
+  for let i in 0..groups.size() { reports = reports.concat(done.get(i % lanes).get(i / lanes)) }
+  reports
+}
+
+async func suiteLane(groups: Array<Array<Suite>>, lane: Int, lanes: Int, found: Options, base: String) -> Array<Array<Report>> {
+  let! reports: Array<Array<Report>> = []
+  let! at = lane
+  while at < groups.size() {
+    let group = groups.get(at)
+    let out = "${base}-${at}"
+    let together = if group.size() > 1 { await runGroup(group, found, out) } else { Err(Failed("")) }
+    reports.append!(match together {
+      Ok(let made) => made
+      Err(_) => await runAlone(group, found, out)
+    })
+    at += lanes
+  }
+  reports
+}
+
+// Each file in a program of its own: a single one, or a group that does not build, for
+// each to tell its own errors.
+async func runAlone(group: Array<Suite>, found: Options, out: String) -> Array<Report> {
+  let! reports: Array<Report> = []
+  for let one in group.enumerate() {
+    reports.append!(match await runSuite(one.item, found, "${out}-${one.index}") {
+      Ok(let made) => made
+      Err(let failure) => Report(...emptyReport(), failed: ["(build)"], said: failureLines(failure))
+    })
+  }
+  reports
+}
+
+// The tests of several files built into one program, a module of cases for each, and the
+// program run for each file.
+async func runGroup(group: Array<Suite>, found: Options, out: String) -> Result<Array<Report>, Failure> {
+  let root = group.get(0).job.root
+  let! open: Map<String, String> = mapOf([])
+  for let one in group.enumerate() { open.set!(fileOf(root, found.std, "suites/s${one.index}"), casesOf(one.item.job.entry, one.item.tests)) }
+  let modules = group.enumerate().map(one => "import suites/s${one.index}\n").join("")
+  let all = group.enumerate().map(one => ".concat(s${one.index}.cases())").join("")
+  open.set!(fileOf(root, found.std, "suites/all"), "import std/test\n${modules}\npub async func main() -> Unit {\n  let none: Array<test.Case> = []\n  await test.run(none${all})\n}\n")
+  await buildTests(root, "suites/all", open, found, out)?
+  let! reports: Array<Report> = []
+  let! from = 0
+  for let one in group {
+    reports.append!(await runTests(out, from, from + one.tests.size())?)
+    from += one.tests.size()
+  }
+  Ok(reports)
+}
+
+// Why a suite could not be built, as lines of its report.
+func failureLines(failure: Failure) -> Array<String> {
+  match failure {
+    Usage(let reason) | Failed(let reason) => [reason]
+    Found(let diags) => diags.map(showDiagnostic)
+  }
+}
+
+func emptyReport() -> Report { Report(0, 0, [], None, [], 0, []) }
+
+// One file's tests: its program built, then run until every test has run.
+async func runSuite(suite: Suite, found: Options, out: String) -> Result<Report, Failure> {
+  let runner = "${suite.job.entry}_tests"
+  await buildTests(suite.job.root, runner, [fileOf(suite.job.root, found.std, runner): runnerOf(suite.job.entry, suite.tests)], found, out)?
+  await runTests(out, 0, suite.tests.size())
+}
+
+// A program of tests built; open: the modules made for it.
+async func buildTests(root: String, entry: String, open: Map<String, String>, found: Options, out: String) -> Result<Unit, Failure> {
+  let done = compile(derived(await gather(root, found.std, entry, open)), entry, found.check, found.copies, found.counts).mapErr(Found)?
+  await write("${out}.ll", joined(done.parts))?
+  if done.parts.size() == 1 {
+    await clang([found.opt, "-std=c++17", "-Wno-override-module", "-o", out, "${out}.ll", found.runtime])
+  } else {
+    await buildParts(done.parts, found, out)
+  }
+}
+
+// The tests of a program from one number up to another, run until every one has run.
+async func runTests(program: String, from: Int, to: Int) -> Result<Report, Failure> {
+  let! report = Report(...emptyReport(), next: from)
+  while report.next < to {
+    // A test that hangs is stopped; the run goes on from the next one.
+    let ran = (await process.command(program, ["${report.next}", "${to}"]).timeout(runLimit).output()).mapErr(error => Failed("failed to run the tests: ${error}"))?
+    let why = if ran.exit == process.TimedOut { "the test did not end in ${runLimit / 1000} s" } else { "the test ended the program" }
+    report.read!(ran.text(), String.fromUtf8(ran.stderr) ?? "", why)
+  }
+  Ok(report)
+}
+
+// How long one run of a test program may take, in milliseconds.
+let runLimit = 60000
+
+// What the runs of a test program told so far.
+struct Report {
+  next: Int                     // the first test not run yet
+  passed: Int
+  failed: Array<String>
+  current: Option<String>       // the test begun and not ended
+  lines: Array<String>          // what it said: its output and its failures
+  fails: Int                    // its failures
+  said: Array<String>           // the report: a line for each test, and what failed
+}
+
+impl Report {
+  // One run's output: lines from std/test start with \u{1}. When the run ends inside a
+  // test, that test fails with what the program wrote on its error output.
+  func read!(output: String, errors: String, why: String) -> Unit {
+    let! ended = false
+    for let line in output.split("\n") {
+      match line.stripPrefix("\u{1}") {
+        Some(let said) => {
+          let kind = said.split(" ").get(0)
+          let rest = unescaped(said.stripPrefix("${kind} ") ?? "")
+          match kind {
+            "begin" => {
+              self.current = Some(rest.split(" ").slice(1, rest.split(" ").size()).join(" "))
+              self.lines = []
+              self.fails = 0
+            }
+            "fail" => {
+              self.lines = self.lines.append(rest)
+              self.fails += 1
+            }
+            "end" => {
+              self.close!()
+              self.next = rest.toInt().map(n => n + 1) ?? self.next + 1
+            }
+            "done" => {
+              ended = true
+              self.next = rest.toInt() ?? self.next
+            }
+            _ => {}
+          }
+        }
+        None => { if self.current != None { self.lines = self.lines.append(line) } }
+      }
+    }
+    if !ended {
+      match self.current {
+        Some(_) => {
+          // What the program said on its error output and not already on its output.
+          let printed = self.lines
+          let said = errors.trim().split("\n").filter(l => l != "" && !printed.contains(l))
+          self.lines = self.lines.append(why).concat(said.map(l => "  ${l}"))
+          self.fails += 1
+          self.close!()
+          self.next += 1
+        }
+        None => {
+          self.said = self.said.append("${why}, before a test began:").concat(errors.trim().split("\n"))
+          self.failed = self.failed.append("(start)")
+          self.next = 1 << 60
+        }
+      }
+    }
+  }
+
+  // The current test ends: ok, or FAIL with what it said.
+  func close!() -> Unit {
+    match self.current {
+      Some(let name) => {
+        if self.fails == 0 {
+          self.said = self.said.append("ok   ${name}")
+          self.passed += 1
+        } else {
+          self.said = self.said.append("FAIL ${name}").concat(self.lines.map(line => "  ${line}"))
+          self.failed = self.failed.append(name)
+        }
+      }
+      None => {}
+    }
+    self.current = None
+    self.lines = []
+    self.fails = 0
+  }
+}
+
+// A line from std/test with its \\ and \n written back.
+func unescaped(text: String) -> String {
+  let! out: Array<Char> = []
+  let! escaped = false
+  for let c in text.chars() {
+    match escaped, c {
+      true, 'n' => {
+        out.append!('\n')
+        escaped = false
+      }
+      true, _ => {
+        out.append!(c)
+        escaped = false
+      }
+      false, '\\' => { escaped = true }
+      false, _ => out.append!(c)
+    }
+  }
+  String.fromChars(out)
+}
+
+func usage() -> Unit {
+  print("usage:")
+  print("  check <file.yolo> [--root directory]")
+  print("  emit <file.yolo> -o <file .ll> [--root directory] [--check] [--copies] [--counts] [--tool]")
+  print("  build <file.yolo> [-o output file] [--root directory] [--check] [--copies] [--counts] [--tool] [--runtime file] [--opt -O2]")
+  print("  test <files and directories> [--root directory] [--check] [-j jobs]: runs the test blocks (test \"name\" { ... }) in them")
+  print("-j, --jobs: how many test files to build and run at once (default: the number of cores)")
+  print("--root: the directory from which import paths are counted (default: the file's directory)")
+  print("--std, --runtime: the standard library and the runtime, when they do not lie next to the compiler")
+}
+
+async func command(name: String, job: Job, found: Options) -> Result<Unit, Failure> {
+  // Result of build without -o: the name of the entry module in the current directory.
+  let parts = job.entry.split("/")
+  match name, found.out {
+    "check", _ => await checkCommand(job, found)
+    "emit", Some(let out) => await emitTo(job, found, out)
+    "emit", None => Err(Usage("emit needs -o <file .ll>"))
+    "build", Some(let out) => await buildCommand(job, found, out)
+    "build", None => await buildCommand(job, found, parts.get(parts.size() - 1))
+    _, _ => Err(Usage("unknown command: ${name}"))
+  }
+}
+
+// Compiler directory: the one where std/ and runtime/ lie. The compiler is in its
+// subdirectory (build/compiler), so this is the directory one level above the program file.
+func home() -> String {
+  let parts = env.executable().split("/")
+  if parts.size() > 2 { parts.slice(0, parts.size() - 2).join("/") } else { "." }
+}
+
+async func run(args: Array<String>) -> Result<Unit, Failure> {
+  let found = options(args, home()).mapErr(Usage)?
+  if found.plain.at(0) == Some("test") {
+    ensure(found.plain.size() >= 2, Usage("test needs files or directories"))?
+    return await testCommand(found.plain.slice(1, found.plain.size()), found)
+  }
+  ensure(found.plain.size() == 2, Usage("expected a command and a file"))?
+  let job = locate(found.plain.get(1), found.root).mapErr(Usage)?
+  await command(found.plain.get(0), job, found)
+}
+
+// Prints why the compiler stopped; the exit code.
+func explain(failure: Failure) -> Int {
+  match failure {
+    Usage(let reason) => {
+      print(reason)
+      usage()
+      2
+    }
+    Found(let diags) => {
+      printDiagnostics(diags)
+      1
+    }
+    Failed(let reason) => {
+      print(reason)
+      1
+    }
+  }
+}
+
+pub async func main() -> Result<Unit, Int> {
+  (await run(env.args())).mapErr(explain)
+}

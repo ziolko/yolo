@@ -1,0 +1,16 @@
+// Without pub a name, a method and a field are seen from their directory and below (M615).
+import std/test.{expect}
+import lib/side.{fromSide}
+import lib/sub/inner.{fromBelow, deep}
+
+test "the same directory sees what has no pub" {
+  expect(fromSide() == 5 + 4 + 7 + 3 + 1 + 1)
+}
+
+test "a directory below sees it too" {
+  expect(fromBelow() == 8 + 1 + 7 + 3)
+}
+
+test "a value of a type with fields without pub is passed and compared anywhere" {
+  expect(deep() == deep())
+}

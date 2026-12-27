@@ -1,0 +1,132 @@
+// Plays the tool app for tests/tool/test.js: starts the tool binary with a grant channel
+// and answers as a person would: readFolder "data" and folder "out" are given the folders
+// named on the command line, site "rates" is given when it is ORIGIN, connections only
+// to sites it gave, connection "echo" to ECHO (tcp://127.0.0.1:port), connection "self"
+// to any port of this machine, a server "server" on the port asked for, the program
+// "git" ("history") with two forms of arguments and "tail" ("follow") with one, in the
+// data folder; attention is given when it is wanted, and refused when it is not (so that
+// the test sees both arrive); everything else is refused.
+//
+// app TOOL DATA OUT ORIGIN ECHO
+import std/env
+import std/process.{Child, Exit, Code, Signal, TimedOut}
+import std/task
+import std/toolhost.{Request}
+
+enum Event {
+  Asked(Result<Request, String>)
+  Ended(Exit)
+}
+
+pub async func main() -> Result<Unit, String> {
+  let args = env.args()
+  ensure(args.size() == 5, "usage: app TOOL DATA OUT ORIGIN ECHO")?
+  let! sites: Set<String> = setOf([])
+  let! runs: Map<String, Child> = mapOf([])
+  let tool = (await toolhost.command(args.get(0), []).start()).mapErr(e => "${e}")?
+  let ending = tool.wait().then(exit => Ended(exit))
+  let! going = true
+  while going {
+    match await task.first([toolhost.next(tool.channel).then(r => Asked(r)), ending]) {
+      Asked(Ok(let request)) => {
+        let given = match request.kind, request.why {
+          "site", "rates" => request.origin == args.get(3)
+          "connection", "echo" => request.origin == args.get(4)
+          "connection", "self" => request.origin.startsWith("tcp://127.0.0.1:")
+          "program", "history" => request.origin == "git"
+          "program", "follow" => request.origin == "tail"
+          _, _ => false
+        }
+        if given { sites.add!(request.origin) }
+        let channel = tool.channel
+        match request.kind {
+          "run" => match await run(channel, request, sites.contains(request.origin), args.get(1)) {
+            Some(let child) => runs.set!("${child.pid}", child)
+            None => {}
+          }
+          "exit" => match runs.find(request.origin) {
+            Some(let child) => {
+              runs.remove!(request.origin)
+              (await toolhost.grantExit(channel, child))?
+            }
+            None => (await toolhost.refuse(channel, "no such run"))?
+          }
+          "stop" | "kill" => match runs.find(request.origin) {
+            Some(let child) => (await toolhost.grantStop(channel, request, child))?
+            None => (await toolhost.refuse(channel, "no such run"))?
+          }
+          _ => (await answer(channel, request, args.get(1), args.get(2), given, sites.contains(request.origin)))?
+        }
+      }
+      Asked(Err(_)) => { going = false }
+      Ended(let exit) => {
+        going = false
+        ensure(exit == Code(0), "the tool ended with ${shown(exit)}")?
+      }
+    }
+  }
+  Ok(())
+}
+
+async func answer(channel: Int, request: Request, data: String, out: String, site: Bool, held: Bool) -> Result<Unit, String> {
+  match request.kind, request.why {
+    "readFolder", "data" => await toolhost.grantFolder(channel, data, false)
+    "folder", "out" => await toolhost.grantFolder(channel, out, true)
+    "site", _ | "connection", _ when site => await toolhost.grantSite(channel, request.origin)
+    "program", _ when site => await toolhost.grantProgram(channel, request)
+    "listen", "server" => await toolhost.grantListener(channel, portOf(request.origin))
+    "open", _ when held => match await toolhost.openSite(request.origin) {
+      Ok(let connection) => await toolhost.grantConnection(channel, connection)
+      Err(let reason) => await toolhost.refuse(channel, reason)
+    }
+    "open", _ => await toolhost.refuse(channel, "${request.origin} was not granted")
+    "attention", _ => if request.on { await toolhost.grantAttention(channel) } else { await toolhost.refuse(channel, "it was asked to stop") }
+    _, _ when !request.prompt => await toolhost.refuse(channel, "not allowed before")
+    _, _ => await toolhost.refuse(channel, "the person said no")
+  }
+}
+
+// A run of a program the tool was given, in arguments of an allowed form, in the data
+// folder or the app's own; None when it was refused (the tool has been told).
+async func run(channel: Int, request: Request, held: Bool, data: String) -> Option<Child> {
+  let forms = [["--version"], ["log", "--format=%s", "-n", "*"], ["-n", "1", "-f", "*"]]
+  let folder = match request.at {
+    "" => Some("")
+    "data" => Some(data)
+    _ => None
+  }
+  let refusal = match {
+    when !held => Some("${request.origin} was not granted")
+    when !toolhost.allowedForm(forms, request.args) => Some("${request.origin} may not get these arguments")
+    when folder == None => Some("no folder ${request.at} was granted")
+    _ => None
+  }
+  match refusal {
+    Some(let reason) => {
+      let told = await toolhost.refuse(channel, reason)
+      None
+    }
+    None => match await toolhost.runProgram(channel, request, folder ?? "", toolhost.Reach(read: [data], temp: data)) {
+      Ok(let child) => Some(child)
+      Err(let reason) => {
+        let told = await toolhost.refuse(channel, reason)
+        None
+      }
+    }
+  }
+}
+
+func portOf(origin: String) -> Int {
+  match origin.splitOnceLast(":") {
+    Some(let split) => split.after.toInt() ?? -1
+    None => -1
+  }
+}
+
+func shown(exit: Exit) -> String {
+  match exit {
+    Code(let n) => "code ${n}"
+    Signal(let n) => "signal ${n}"
+    TimedOut => "a timeout"
+  }
+}

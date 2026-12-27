@@ -1,0 +1,33 @@
+// M110: the "never" state passes through tasks. A task that waits on a "never"
+// future itself yields such a future, so those who wait on it also disappear
+// from memory. 16 MB heap: if anything is left behind, the program runs out of memory.
+import std/task.{first, forever}
+import std/time.{timeout}
+import std/process
+
+async func stuck() -> Int { await forever() }
+
+async func deeper() -> Int { (await stuck()) + 1 }
+
+async func allNever() -> Int { await first([stuck(), forever()]) }
+
+async func ready(n: Int) -> Int { n }
+
+pub async func main() -> Unit {
+  let! sum = 0
+  for let i in 0..100000 {
+    // Chain: map waits on a task that waits on a task that waits on forever().
+    sum += await first([deeper().then(k => k + 1), ready(1)])
+    // recover on a "never" future is also "never", not None.
+    sum += await first([stuck().recover().then(found => found.getOr(100)), ready(1)])
+    // first where all futures are "never" is also "never".
+    sum += await first([allNever(), ready(1)])
+  }
+  print(sum)
+  let! none = 0
+  for let i in 0..20000 {
+    if (await timeout(deeper(), 0)) == None { none += 1 }
+  }
+  print(none)
+  process.exit(0)
+}

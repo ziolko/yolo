@@ -1,0 +1,93 @@
+// A cancel signal (M179): whoever starts a job hands it a signal and may cancel it;
+// the job asks between its pieces and ends by itself.
+import std/task.{CancelSignal, cancelSignal, first}
+import std/time
+import std/test.{expect}
+
+// A job of several pieces; gives how many it did.
+async func pieces(count: Int, signal: Actor<CancelSignal>) -> Int {
+  let! done = 0
+  while done < count && !(await signal->isCancelled()) {
+    await time.sleep(1)
+    done += 1
+  }
+  done
+}
+
+struct Helper {
+  seen: Int
+}
+
+impl Helper {
+  // Waits until the signal is cancelled.
+  async func waitFor(signal: Actor<CancelSignal>) -> Bool {
+    await signal->cancelled!()
+    true
+  }
+
+  // Work in another actor, with the signal passed on by hand.
+  async func work!(count: Int, signal: Actor<CancelSignal>) -> Int {
+    let done = await pieces(count, signal)
+    self.seen += done
+    done
+  }
+}
+
+test "a job nobody cancels runs to the end" {
+  let calm = cancelSignal()
+  expect(!(await calm->isCancelled()))
+  expect(await pieces(5, calm) == 5)
+}
+
+test "a job cancelled before the start does nothing" {
+  let early = cancelSignal()
+  early->cancel!()
+  expect(await pieces(5, early) == 0)
+}
+
+test "a job cancelled on the way stops early" {
+  let midway = cancelSignal()
+  let job = pieces(100000, midway)
+  await time.sleep(20)
+  midway->cancel!()
+  let did = await job
+  expect(did > 0)
+  expect(did < 100000)
+  // Cancelling again changes nothing.
+  midway->cancel!()
+  expect(await midway->isCancelled())
+}
+
+// One signal serves many jobs, also in other actors.
+test "two jobs on one signal" {
+  let shared = cancelSignal()
+  let helper = spawn Helper(0)
+  let far = helper->work!(100000, shared)
+  let near = pieces(100000, shared)
+  await time.sleep(20)
+  shared->cancel!()
+  let both = await Future.all([far, near])
+  expect(both.all(count => count > 0 && count < 100000))
+}
+
+// Waiting for the cancel itself (M446): a wait that races a job ends when the
+// signal is cancelled, in this actor or another; at once when it already is.
+test "waiting for the cancel" {
+  let helper = spawn Helper(0)
+  let raced = cancelSignal()
+  let racing = first([time.sleep(500).then(_ => "the job"), raced->cancelled!().then(_ => "the cancel")])
+  let alsoFar = helper->waitFor(raced)
+  await time.sleep(20)
+  raced->cancel!()
+  expect(await racing == "the cancel")
+  expect(await alsoFar)
+  let early = cancelSignal()
+  early->cancel!()
+  await early->cancelled!()
+}
+
+// A signal nobody cancels does not keep the program alive.
+test "an unused signal" {
+  let unused = cancelSignal()
+  expect(!(await unused->isCancelled()))
+}

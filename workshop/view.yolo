@@ -1,0 +1,966 @@
+// What YOLO shows: the person's tools on the left; in the middle the
+// conversation with the agent that builds the chosen tool; on the right the tool's
+// panel: Run, what it printed, the permission it waits for, and what it was allowed.
+
+import std/json.{JNull}
+import std/math
+import std/acp.{ToolCall, Permission}
+import std/ui.{el, text, span, field, local, surface, svg}
+import std/ui/item.{Item}
+import workshop/app.{Check, App, Run, Menu, News, Share, Used, Itself, Agents, OfTool}
+import workshop/agents
+import workshop/models
+import workshop/store
+import workshop/git.{Found}
+
+import workshop/serve.{question, runShown}
+import workshop/chat/chat.{Said, You, Agent, Thought, Tool, Plan, Ask, Notice}
+import workshop/chat/markdown.{copyable, markdownCss}
+
+pub func styles() -> String { "${css}${markdownCss}" }
+
+let css = `
+  .root { user-select: none; display: flex; height: 100%; background: #fbfaf8; color: #1c1917; font-size: 14px; line-height: 1.45 }
+  .side.narrow { width: 52px; padding: 14px 8px }
+  .side.narrow .fold { margin-left: 5px }
+  .fold { margin-left: 3px; flex-shrink: 0; width: 26px; height: 26px; border-radius: 7px; color: #78716c; cursor: pointer; display: flex; align-items: center; justify-content: center }
+  .fold.wide { width: auto; margin-left: 0; padding: 0 8px 0 7px; justify-content: start; gap: 10px; font-size: 13px }
+  .foot { flex-shrink: 0; display: flex; align-items: center; gap: 4px }
+  .foot .shield { flex: 1; min-width: 0 }
+  .foot .side-button { margin-left: 0; color: #a8a29e }
+  .foot .side-button:hover { color: #1c1917 }
+  .fold .fl { flex: 1; height: 18px; line-height: 18px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  .fold:hover { background: #ebe8e2; color: #1c1917 }
+  .ti { position: relative; width: 36px; height: 36px; padding: 8px; border-radius: 9px; margin-bottom: 2px; cursor: pointer }
+  .ti:hover { background: #ebe8e2 }
+  .ti.on { background: #e4e0d8 }
+  .ti .live { position: absolute; right: 3px; bottom: 3px; width: 10px; height: 10px; border-radius: 5px; border: 2px solid #f3f1ed }
+  .side { width: 220px; background: #f3f1ed; border-right: 1px solid #e6e2db; display: flex; flex-direction: column; padding: 14px 10px }
+  .label { color: #6f6a62; font-size: 11px; font-weight: bold; padding: 8px 8px 6px 8px; letter-spacing: 1px }
+  .tl { padding: 7px 8px; border-radius: 7px; margin-bottom: 1px; cursor: pointer; display: flex; align-items: center; gap: 8px }
+  .tl:hover { background: #ebe8e2 }
+  .tl.on { background: #e4e0d8; font-weight: bold }
+  .icon { border-radius: 5px }
+  .calling { width: 20px; height: 20px; flex-shrink: 0 }
+  .letter { width: 20px; height: 20px; flex-shrink: 0; border-radius: 5px; color: white; font-weight: bold; font-size: 12px; text-align: center; line-height: 20px }
+  .tl .t { flex: 1; white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
+  .live { width: 8px; height: 8px; border-radius: 4px; background: #22c55e }
+  .live.asks { background: #f59e0b }
+  .live.calls { background: #d6246e }
+  .live.work { width: 14px; height: 14px; border-radius: 7px; background: none; color: #2563eb }
+  .ti .live.work { right: 1px; bottom: 1px; width: 14px; height: 14px; border: none; border-radius: 7px; background: #f3f1ed }
+  .more { position: relative; width: 22px; height: 18px; border-radius: 5px; display: flex; align-items: center; justify-content: center }
+  .more .dots { position: absolute; left: 0; top: 0; width: 22px; height: 18px; border-radius: 5px; line-height: 16px; text-align: center; font-weight: bold; color: #00000000 }
+  .tl:hover .live, .more.open .live { display: none }
+  .tl:hover .dots, .more.open .dots { color: #57534e }
+  .more .dots:hover, .more.open .dots { background: #d6d1c8; color: #1c1917 }
+  .away { position: fixed; left: 0; top: 0; width: 100%; height: 100% }
+  .menu { position: fixed; width: 150px; background: white; border: 1px solid #ddd8d0; border-radius: 9px; padding: 4px; box-shadow: 0 6px 18px #00000026 }
+  .menu .mi { padding: 6px 10px; border-radius: 6px; font-size: 13px; cursor: pointer }
+  .menu .mi.bad { color: #b42318 }
+  .menu .sep { height: 1px; background: #ece9e4; margin: 4px 10px }
+  .menu.wide { width: 260px }
+  .sure { padding: 8px 10px; font-size: 13px; color: #57534e }
+  .sure .q { font-weight: bold; color: #1c1917; margin-bottom: 4px }
+  .menu .mi:hover { background: #f0ede7 }
+  .rule { height: 1px; flex-shrink: 0; background: #ddd8d0; margin: 7px 8px 8px 8px }
+  .side.narrow .rule { margin: 7px 6px 8px 6px }
+  .new { color: #57534e }
+  .new:hover { color: #1c1917 }
+  .plus { width: 20px; height: 20px; flex-shrink: 0; border-radius: 5px; background: #e0dbd2 }
+  .grow { flex: 1 }
+  .dot.ok { background: #22c55e }
+  .dot.busy { background: #f59e0b }
+  .dot.bad { background: #ef4444 }
+  .input { background: white; border: 1px solid #d6d1c8; border-radius: 8px; padding: 6px 9px; min-height: 20px; font-size: 13px }
+  .row { display: flex; gap: 8px; margin-top: 8px; justify-content: end }
+  .btn { user-select: none; padding: 6px 12px; border-radius: 7px; border: 1px solid #ddd8d0; background: white; font-size: 12.5px; cursor: pointer; color: #292524 }
+  .btn:hover { background: #f5f3ef }
+  .btn.primary { background: #1c1917; color: white; border: 1px solid #1c1917; font-weight: bold }
+  .btn.primary:hover { background: #3a3532 }
+  .btn.danger { background: #fff1f0; color: #b42318; border: 1px solid #f5c2bc }
+  .btn.small { padding: 3px 9px; font-size: 12px }
+
+  .center { flex: 1; display: flex; flex-direction: column; min-width: 0 }
+  .top { display: flex; align-items: center; gap: 12px; padding: 12px 24px; border-bottom: 1px solid #ece9e4 }
+  .title { font-size: 16px; font-weight: bold; flex: 1; white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
+  .where { color: #857f77; font-size: 12px }
+  .body { flex: 1; display: flex; min-height: 0 }
+  .build { width: 420px; display: flex; flex-direction: column; min-width: 0; border-left: 1px solid #ece9e4; background: #fbfaf8 }
+  .chat { user-select: text; flex: 1; overflow: auto; --stick: bottom }
+  .feed { padding: 16px 18px 12px 18px; display: flex; flex-direction: column; gap: 12px }
+  .you { display: flex; flex-direction: column; align-items: end }
+  .bubble { background: #ece7df; padding: 9px 14px; border-radius: 14px; max-width: 340px; white-space: pre-wrap }
+  .thought { color: #6f6a62; font-size: 12.5px; font-style: italic; cursor: pointer; white-space: pre-wrap }
+  .tool { border: 1px solid #ebe7e1; background: white; border-radius: 9px; padding: 6px 10px; cursor: pointer; font-size: 12.5px }
+  .toolhead { display: flex; align-items: center; gap: 8px }
+  .toolhead .t { flex: 1; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: #44403c }
+  .kind { color: #857f77; font-size: 11px }
+  .st { width: 7px; height: 7px; border-radius: 4px; background: #d6d3d1 }
+  .st.in_progress { background: #f59e0b }
+  .st.completed { background: #22c55e }
+  .st.failed { background: #ef4444 }
+  .toolbody { margin-top: 6px; background: #f8f7f4; border-radius: 6px; padding: 8px; font-family: monospace; font-size: 11.5px; white-space: pre-wrap; color: #44403c; max-height: 260px; overflow: auto }
+  .permit { border: 1px solid #f3d9a4; background: #fffbf0; border-radius: 10px; padding: 12px 14px }
+  .permit .q { font-weight: bold; margin-bottom: 4px }
+  .permit .cmd { font-family: monospace; font-size: 12.5px; background: #fdf3dc; border-radius: 6px; padding: 8px 10px; margin: 6px 0; white-space: pre-wrap; max-height: 160px; overflow: auto }
+  .choices { display: flex; gap: 8px; flex-wrap: wrap }
+  .permitted { font-size: 12.5px; color: #57534e; padding: 2px 4px }
+  .earlier { text-align: center; color: #6f6a62; font-size: 12px; cursor: pointer; padding: 4px }
+  .earlier:hover { color: #1c1a17 }
+  .notice { text-align: center; color: #6f6a62; font-size: 12px }
+  .working { color: #857f77; font-size: 13px }
+  .empty { margin: 48px auto 0 auto; max-width: 340px; text-align: center; color: #625d56 }
+  .empty .big { font-size: 20px; font-weight: bold; color: #1c1917; margin-bottom: 8px }
+  .composer { padding: 10px 16px 16px 16px; display: flex; flex-direction: column; gap: 8px }
+  .pics { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px }
+  .pic { display: flex; align-items: center; gap: 6px; background: #ebe8e2; border-radius: 7px; padding: 3px 4px 3px 9px }
+  .pic .k { color: #78716c }
+  .addpic { color: #78716c; padding: 3px 6px; border-radius: 7px; cursor: pointer }
+  .addpic:hover { background: #ebe8e2; color: #1c1917 }
+  .who { display: flex; margin-left: auto; background: #ebe8e2; border-radius: 7px; padding: 2px }
+  .who .w { padding: 2px 8px; border-radius: 5px; color: #78716c; cursor: pointer }
+  .who .w:hover { color: #1c1917 }
+  .who .w.on { background: white; color: #1c1917 }
+  .by { display: flex; align-items: baseline; gap: 6px; margin-top: 12px; font-size: 12.5px; color: #57534e }
+  .by .v { font-weight: bold; color: #1c1917 }
+  .by .link { margin-left: auto; color: #2563eb; cursor: pointer }
+  .by .link:hover { text-decoration: underline }
+  .perms .by { margin-top: 8px; padding: 9px 8px 1px; border-top: 1px solid #ece9e4 }
+  .agents { margin-top: 6px; max-height: 320px; overflow-y: auto }
+  .chip { display: flex; align-items: center; gap: 3px; color: #44403c; padding: 3px 6px; border-radius: 7px; cursor: pointer; white-space: nowrap }
+  .chip:hover, .chip.open { background: #ebe8e2; color: #1c1917 }
+  .chip.unset { color: #78716c }
+  .chip.off { opacity: 0.5; cursor: default }
+  .chip .cv { width: 8px; height: 8px }
+  .menu.pick { width: 260px; padding: 8px }
+  .menu.pick .head { font-size: 11px; color: #857f77; padding: 2px 8px 2px 8px }
+  .agents .hint { padding: 6px 8px; font-size: 12px; color: #857f77 }
+  .perms.only .by { border-top: none; margin-top: 0; padding-top: 2px }
+  .agent { display: flex; justify-content: space-between; padding: 6px 8px; border-radius: 7px; cursor: pointer; font-size: 12.5px }
+  .agent:hover { background: #f1efeb }
+  .agent .m { color: #a8a29e }
+  .agent.on .n { font-weight: bold }
+  .by .who { margin-left: 0 }
+  .box { display: flex; gap: 10px; align-items: end; background: white; border: 1px solid #ddd8d0; border-radius: 14px; padding: 8px 8px 8px 14px }
+  .prompt { flex: 1; min-height: 22px; max-height: 200px; overflow: auto; padding: 4px 0; --stick: bottom }
+  .send { background: #1c1917; color: white; border-radius: 9px; padding: 6px 14px; font-weight: bold; font-size: 13px; cursor: pointer }
+  .send.off { background: #d6d3d1; cursor: default }
+  .send.stop { background: white; color: #1c1917; border: 1px solid #1c1917 }
+
+  .panel { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #f3f1ed }
+  .phead { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid #ece9e4 }
+  .phead .name { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; color: #a8a29e; cursor: pointer }
+  .phead .name:hover { color: #1c1917 }
+  .phead .name .n { min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: #1c1917; font-size: 14px; font-weight: bold }
+  .phead .pen { flex-shrink: 0; width: 14px; height: 14px }
+  .phead .rename { flex: 1; min-width: 0; margin: -3px 0 -3px -8px; padding: 1px 7px; font-size: 14px; border-radius: 6px }
+  .phead .l { flex: 1; color: #6f6a62; font-size: 11px; font-weight: bold; letter-spacing: 1px }
+  .ask { flex-shrink: 0; border: 1px solid #f3d9a4; background: #fff7e0; border-radius: 9px; padding: 8px 10px; margin-bottom: 8px; font-size: 12.5px }
+  .sure .input { margin-top: 8px }
+  .page { position: relative; overflow: auto; align-items: center }
+  .page .leave { position: absolute; right: 16px; top: 12px; padding: 4px 8px; font-size: 14px }
+  .sheet { width: 100%; max-width: 620px; padding: 88px 24px 40px 24px }
+  .phead .usage { flex-shrink: 0; white-space: nowrap; color: #857f77; font-size: 12px; font-variant-numeric: tabular-nums; cursor: pointer }
+  .phead .usage:hover { color: #1c1917 }
+  .sheet.uses { max-width: 720px }
+  .table { margin-top: 10px; background: white; border: 1px solid #ddd8d0; border-radius: 12px; padding: 4px 0 }
+  .use { display: flex; align-items: center; gap: 10px; padding: 9px 14px; border-top: 1px solid #f0ede8 }
+  .use.head { padding: 7px 14px; border-top: none; color: #857f77; font-size: 11px; font-weight: bold; letter-spacing: 0.5px }
+  .use.head .n { padding-left: 30px }
+  .use.total { font-weight: bold; color: #1c1917 }
+  .use.total .n { padding-left: 30px }
+  .use .icon, .use .letter { flex-shrink: 0 }
+  .use .n { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #1c1917 }
+  .use .n.to { cursor: pointer }
+  .use .n.to:hover { text-decoration: underline }
+  .use .n.two { display: flex; align-items: baseline; gap: 8px }
+  .use .note { color: #857f77; font-size: 12px }
+  .use .c { flex-shrink: 0; width: 84px; text-align: right; font-variant-numeric: tabular-nums }
+  .use .do { flex-shrink: 0; width: 140px; display: flex; gap: 6px; justify-content: end }
+  .idle { margin-top: 14px }
+  .fold.open { background: #ebe8e2; color: #1c1917 }
+  .sheet .big { font-size: 24px; font-weight: bold; color: #1c1917 }
+  .sheet .lead { margin: 4px 0 14px 0; color: #6f6a62 }
+  .sheet .h { font-weight: bold; color: #1c1917 }
+  .idea { background: white; border: 1px solid #ddd8d0; border-radius: 14px; padding: 12px 12px 10px 16px }
+  .idea .write { min-height: 96px; max-height: 320px; overflow: auto; font-size: 15px; --stick: bottom }
+  .idea .go { margin-left: auto }
+  .or { display: flex; align-items: center; gap: 12px; margin: 32px 0 24px 0; color: #857f77 }
+  .or .l { flex: 1; height: 1px; background: #ddd8d0 }
+  .from { display: flex; gap: 8px; align-items: center }
+  .from .input { flex: 1; min-width: 0 }
+  .page .sure { background: white; border: 1px solid #ddd8d0; border-radius: 9px; padding: 12px 14px }
+  .setup { margin: 48px auto 0 auto; max-width: 400px; color: #625d56 }
+  .feed .setup { margin: 8px 0 }
+  .sheet .setup { margin: 0; max-width: none }
+  .setup .big { font-size: 20px; font-weight: bold; color: #1c1917; margin-bottom: 8px }
+  .setup .step { display: flex; gap: 8px; margin-top: 16px; color: #292524 }
+  .setup .no { font-weight: bold }
+  .setup .cmd { user-select: text; margin-top: 6px; padding: 8px 10px; border-radius: 7px; background: #f2efea; color: #1c1917; font-family: monospace; font-size: 12px }
+  .setup .row { margin-top: 20px }
+  .welcome .cards { display: flex; gap: 12px; margin: 24px 0 16px 0 }
+  .welcome .card { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 22px 8px 12px 8px; background: white; border: 1px solid #ddd8d0; border-radius: 12px; cursor: pointer }
+  .welcome .card:hover { border-color: #1c1917; background: #fffdf9 }
+  .welcome .mark { width: 40px; height: 40px; margin-bottom: 10px }
+  .welcome .card .n { font-weight: bold; color: #1c1917; font-size: 15px }
+  .welcome .card .m { color: #857f77; font-size: 12px }
+  .welcome .card .has { height: 14px; margin-top: 6px; color: #15803d; font-size: 11px }
+  .welcome .small { font-size: 12px; color: #857f77 }
+  .feed .welcome .cards { flex-direction: column; gap: 8px }
+  .feed .welcome .card { flex-direction: row; gap: 10px; padding: 10px 12px }
+  .feed .welcome .mark { width: 24px; height: 24px; margin-bottom: 0 }
+  .feed .welcome .card .has { margin: 0 0 0 auto; height: auto }
+  .btn.off { opacity: 0.4; cursor: default }
+  .nh { display: flex; gap: 6px }
+  .news { flex-shrink: 0; border: 1px solid #ddd8d0; background: white; border-radius: 9px; padding: 8px 8px 8px 10px; margin-bottom: 8px; font-size: 12.5px }
+  .news .nt { flex: 1; min-width: 0; max-height: 300px; overflow: auto; white-space: pre-wrap; user-select: text }
+  .news.bad { background: #fff1f0; border-color: #f5c2bc; color: #b42318 }
+  .callout .news { margin-bottom: 0 }
+  .files { margin: 8px 0 0 0; color: #78716c; font-size: 12px; max-height: 90px; overflow: auto }
+  .files.all { max-height: 150px; color: #44403c }
+  .sure .at { user-select: text; margin: 2px 0; color: #1c1917; overflow-wrap: anywhere }
+  .sure .k { margin-top: 8px; font-size: 12px; color: #78716c }
+  .sure .k.bad { color: #b42318 }
+  .sharing { flex: 1; overflow: auto; padding: 16px 18px }
+  .sharing .h { margin: 20px 0 4px 0; font-weight: bold; color: #1c1917 }
+  .state { display: flex; align-items: center; gap: 8px; color: #1c1917; font-size: 14px }
+  .wrong.said { white-space: pre-wrap; margin: 10px 0 0 0 }
+  .sharing .files.all { max-height: 220px }
+  .side.narrow .side-button { margin-bottom: 4px }
+  .shield.open { background: #e4e0d8; color: #1c1917 }
+  .shield.checks { color: #2563eb }
+  .shield.trouble { color: #b42318 }
+  .wrong { user-select: text; background: #fff1f0; color: #b42318; border: 1px solid #f5c2bc; border-radius: 9px; padding: 8px 10px; margin-bottom: 8px; font-size: 12.5px; max-height: 200px; overflow: auto }
+  .shield.asks { color: #b45309 }
+  .menu.perms { left: 10px; bottom: 52px; width: 280px; padding: 10px }
+  .callout { position: fixed; left: 58px; bottom: 10px; width: 270px; border-radius: 9px; box-shadow: 0 6px 18px #00000026 }
+  .callout .ask { margin-bottom: 0 }
+  .beak { position: fixed; left: 51px; bottom: 20px; width: 8px; height: 14px }
+  .perms .head { font-weight: bold; font-size: 13px; padding: 2px 8px 4px 8px }
+  .perms .setting { margin-top: 8px; border-top: 1px solid #ece9e4; border-radius: 0; padding: 9px 8px 1px 8px }
+  .perms .setting:hover { background: none }
+  .judge { color: #8a6d2b }
+  .setting { display: flex; justify-content: space-between; padding: 7px 8px; border-radius: 7px; cursor: pointer; font-size: 12.5px; color: #57534e }
+  .setting:hover { background: #ebe8e2 }
+  .setting .v { font-weight: bold; color: #1c1917 }
+  .over { flex: 1; min-height: 0; display: flex; flex-direction: column }
+  .over .row { padding: 10px 14px; align-items: center }
+  .over .row .s { flex: 1; color: #57534e }
+  .out { user-select: text; flex: 1; overflow: auto; --stick: bottom; background: #1f1d1b; color: #f5f5f4; padding: 12px 14px; font-family: monospace; font-size: 12px; white-space: pre-wrap }
+  .toolview { flex: 1; background: white; min-height: 0; display: flex; flex-direction: column }
+  .idle { flex: 1; margin: 16px; border: 1px dashed #d6d1c8; border-radius: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #6f6a62; gap: 6px }
+  .idle .big { font-size: 18px; font-weight: bold; color: #1c1917 }
+  .allowed { font-size: 12.5px; max-height: 240px; overflow: auto }
+  .allowed .none { padding: 0 8px; color: #857f77 }
+  .gl { display: flex; align-items: center; gap: 6px; padding: 3px 4px 3px 8px; color: #44403c }
+  .gl .g { flex: 1; min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
+  .x { color: #a8a29e; cursor: pointer; padding: 0 4px }
+  .phead .hb { flex-shrink: 0; width: 16px; height: 16px; color: #a8a29e; cursor: pointer }
+  .phead .hb:hover { color: #1c1917 }
+  .x:hover { color: #b42318 }
+  .none { color: #857f77 }
+`
+
+// tick: the step of the spinners; beat: of the icons of tools that want attention.
+pub func view(app: App, tick: Int, beat: Int) -> Item {
+  el("div.root#root", [side(app, tick, beat), center(app, tick)].concat(bubble(app)).concat(match app.menu {
+    Some(let m) => menu(app, m)
+    None => match {
+      when app.shield => permissions(app)
+      when app.picking == "model" || app.picking == "level" => picker(app)
+      _ => []
+    }
+  }))
+}
+
+// How publishing or adding a tool goes, or went.
+func newsCard(n: News) -> Item {
+  el("div.news", [el("div.nh", [span("div.nt", n.text)].concat(if n.busy { [] } else { [span("span.x", "✕").on("news").tip("Close")] }))]).cls("bad", n.bad)
+}
+
+// Beside the tool, in the place of the conversation: where it is shared, how it stands there
+// and what publishing would send (M576).
+func sharingPanel(app: App, t: store.Tool) -> Item {
+  let share = app.shareOf(t.id)
+  let state = standing(t, share)
+  let said = if share.trouble != "" { share.trouble } else { share.failed }
+  let parts = if t.from == "" { repository(t, share).concat(changes(app, share)) } else { origin(t, share) }
+  el("div.build", [
+    el("div.phead", [span("div.l", "SHARING"), svg("div.hb", 16.0, 16.0, chatIcon).on("tochat:${t.id}").tip("Edit app (F12)"), span("span.x", "✕").on("share:hide:${t.id}").tip("Close")]),
+    el("div.sure.sharing", [el("div.state", [el("div.st", []).cls(state.kind), span("div.w", state.text)])]
+      .concat(if said == "" { [] } else { [span("div.wrong.said", said)] }).concat(parts))
+  ])
+}
+
+struct Standing {
+  kind: String                  // the class of its dot
+  text: String
+}
+
+// How the tool stands, in one line. It is of this computer: what others sent to the repository
+// is not known here.
+func standing(t: store.Tool, share: Share) -> Standing {
+  match share.review {
+    _ when share.trouble != "" => Standing("failed", "Cannot tell what changed")
+    _ when t.from != "" => Standing("completed", "Added from Git${share.origin.map(o => " on ${o.added}") ?? ""}")
+    _ when t.shared == "" => Standing("none", "Not shared")
+    _ when share.sending => Standing("in_progress", "Publishing…")
+    _ when share.checking => Standing("in_progress", "The agent is looking for secrets and private things…")
+    _ when share.found != "" => Standing("failed", "Not published: this needs a look")
+    _ when share.failed != "" => Standing("failed", "The last publish failed")
+    None => Standing("none", "Looking at what changed…")
+    Some(let r) when r.changes.size() == 0 => Standing("completed", "Published, no changes since")
+    Some(let r) when r.first => Standing("in_progress", "Not published here yet")
+    Some(let r) => Standing("in_progress", "${counted(r.changes.size())} changed since you last published")
+  }
+}
+
+func counted(files: Int) -> String { if files == 1 { "1 file" } else { "${files} files" } }
+
+func repository(t: store.Tool, share: Share) -> Array<Item> {
+  let head = span("div.h", "Repository")
+  if t.shared != "" && !share.editing {
+    return [head, span("div.at", git.shown(t.shared)), el("div.row", [span("div.btn.small", "Clear").on("address-clear"), span("div.btn.small", "Change").on("address-change")])]
+  }
+  let keep = if share.editing { [span("div.btn.small", "Cancel").on("address-keep")] } else { [] }
+  [head, text("Make an empty Git repository, on any server, and paste its address. YOLO! uses it only when you publish."),
+    field("input.input#address-${t.id}", "https://github.com/you/${t.id}.git")]
+    .concat(if share.wrong { [span("div.k.bad", "That is not an address of a repository.")] } else { [] })
+    .concat([el("div.row", keep.concat([span("div.btn.small.primary", "Save").on("address-save")]))])
+}
+
+// What publishing would send, and the button that does it.
+func changes(app: App, share: Share) -> Array<Item> {
+  match share.review {
+    Some(let r) when r.changes.size() > 0 && !share.editing => [span("div.h", "To publish, on the branch main"),
+      files(r.changes),
+      span("div.wrong.said", r.secrets.map(s => "${s}. Take it out before you publish, unless it is meant for everybody.").join("\n")).css(if r.secrets.size() == 0 || share.found != "" { "display: none" } else { "" }),
+      span("div.k", "Signed as"), span("div.at", r.author),
+      span("div.k", if r.committed == "" { "Message" } else { "Message, committed before" }),
+      if r.committed == "" { field("input.input#message-${r.tool.id}", "What changed").css("margin-top: 2px") } else { span("div.at", r.committed) },
+      span("div.wrong.said", share.found).css(if share.found == "" { "display: none" } else { "" }),
+      el("div.row", (if share.found == "" { [] } else { [span("div.btn.small.danger", "Publish anyway").on("publish-anyway")] })
+        .append(span("div.btn.small.primary", match {
+          when share.checking => "Checking…"
+          when share.sending => "Publishing…"
+          when share.found != "" => "Check again"
+          _ => "Publish"
+        }).on("publish").cls("off", app.syncing() || share.looking || share.stale || share.checking)))]
+    _ => []
+  }
+}
+
+func origin(t: store.Tool, share: Share) -> Array<Item> {
+  [span("div.h", "Repository"), span("div.at", git.shown(t.from)), text("YOLO! takes it for somebody else's: it does not publish there, and in the chat you are asked before the agent changes files or runs commands."),
+    el("div.row", [span("div.btn.small", "This is mine").on("mine").tip("The repository is yours: publish to it from here")]), span("div.h", "Files")]
+    .concat(share.origin.map(o => [files(o.files)]) ?? [])
+}
+
+func files(names: Array<String>) -> Item { el("div.files.all", names.map(n => span("div", n))).css("margin-top: 2px") }
+
+// The tool at the address given, before it is added.
+func foundCard(app: App, f: Found) -> Item {
+  let mine = app.tools.find(t => t.from == f.address || t.shared == f.address)
+  let note: (Bool, String) -> Array<Item> = (is, words) => if is { [span("div.k", words)] } else { [] }
+  el("div.sure", [span("div.q", f.name), span("div.at", git.shown(f.address)), span("div.k", "Files"), files(f.files)]
+    .concat(note(mine != None, "You have this already: ${mine.map(t => t.name) ?? ""}. Adding makes another copy."))
+    .concat(note(f.made != "", "Published with YOLO! of ${f.made}."))
+    .concat([el("div.row", [span("div.btn.small", "Cancel").on("cancel"), span("div.btn.small.primary", "Add").on("add").cls("off", app.syncing())])]))
+}
+
+// The open menu of a tool, over everything; a click anywhere else closes it.
+func menu(app: App, m: Menu) -> Array<Item> {
+  let open = app.tools.find(t => t.id == m.tool).map(t => t.chat) ?? false
+  let name = app.tools.find(t => t.id == m.tool).map(t => t.name) ?? ""
+  let tool = app.tools.find(t => t.id == m.tool)
+  let items = match {
+    when m.removing =>
+    [el("div.sure", [span("div.q", "Remove ${name}?"),
+      text("It stops, and its folder goes to ${store.removedIn(app.home)}."),
+      el("div.row", [span("div.btn.small", "Cancel").on("menu"), span("div.btn.small.danger", "Remove").on("removed:${m.tool}")])])]
+    _ => {
+    let run = if app.isRunning(m.tool) {
+      [span("div.mi", "Restart").on("restart:${m.tool}"), span("div.mi", "Stop").on("halt:${m.tool}")]
+    } else {
+      [span("div.mi", "Run").on("run:${m.tool}")]
+    }
+    let edit = [if open { span("div.mi", "Hide chat").on("chat:hide:${m.tool}") } else { span("div.mi", "Edit app").on("chat:show:${m.tool}") },
+      if app.shareOf(m.tool).open { span("div.mi", "Hide sharing").on("share:hide:${m.tool}") } else { span("div.mi", "Sharing…").on("share:show:${m.tool}") }]
+    let line = [el("div.sep", [])]
+    edit.concat(line).concat(run).concat(line).concat([span("div.mi.bad", "Remove…").on("remove")])
+    }
+  }
+  [el("div.away", []).on("menu").onMenu("menu"), el("div.menu", items).cls("wide", m.removing).css("left: ${m.x}px; top: ${m.y}px")]
+}
+
+// The tool's own icon, or its first letter on a color that comes from its name.
+func icon(t: store.Tool) -> Item {
+  if t.icon != "" { return svg("div.icon", 20.0, 20.0, t.icon) }
+  let! sum = 0
+  for let c in t.name.chars() { sum = (sum * 31 + c.toInt()) % 1000003 }
+  span("div.letter", String.fromChars(t.name.upper().chars().slice(0, 1))).css("background: ${tiles.get(sum % tiles.size())}")
+}
+
+// The icon in the list: while the tool wants attention it pulses
+// (M601). One pulse is ten beats, a second; at beat 0 the icon is as always.
+func calledIcon(app: App, t: store.Tool, beat: Int) -> Item {
+  if !app.isCalling(t.id) { return icon(t) }
+  let shown = 0.6 + 0.4 * math.cos(2.0 * math.pi * (beat % 10).toFloat() / 10.0)
+  el("div.calling#${iconOf(t.id)}", [el("div", [icon(t)]).css("opacity: ${shown}")])
+}
+
+// The element with the icon of a tool that wants attention.
+pub func iconOf(tool: String) -> String { "icon-${tool}" }
+
+let tiles: Array<String> = ["#2563eb", "#7c3aed", "#db2777", "#dc2626", "#c2410c", "#a16207", "#4d7c0f", "#047857", "#0f766e", "#0369a1"]
+
+// The end of a tool's line: a dot while it runs or waits for an answer; under the
+// pointer, "…" for its menu.
+func more(app: App, t: store.Tool, tick: Int) -> Item {
+  el("div.more#more-${t.id}", dotOf(app, t, tick).concat([span("div.dots", "…").on("menu:${t.id}")]))
+    .cls("open", app.menu.map(m => m.tool == t.id) ?? false)
+}
+
+// --- the tools ---
+
+func side(app: App, tick: Int, beat: Int) -> Item {
+  if app.sideNarrow() { return narrowSide(app, tick, beat) }
+  let list = app.tools.map(t => {
+    let state = stateOf(app, t)
+    let row = el("div.tl", [calledIcon(app, t, beat), span("span.t", t.name), more(app, t, tick)]).on("tool:${t.id}").onMenu("menu:${t.id}")
+    (if state == "" { row } else { row.tip(state) }).cls("on", t.id == app.current && !app.away())
+  })
+  let adding = [el("div.tl.new", [plus(), text("New tool")]).cls("on", app.making()).on("new")]
+  el("div.side", list.concat(rule(app)).concat(adding).concat([el("div.grow", [])])
+    .concat(match app.asker() {
+      Some(let t) when !app.shield => [ask(app, t)]
+      _ => match app.questioned() {
+        Some(let t) => [codeCard(app, t)]
+        None => if app.making() { [] } else { app.news.map(n => [newsCard(n)]) ?? [] }
+      }
+    }).concat([el("div.foot", [shield(app, tick, true), watch(app), fold("Collapse the sidebar (⌘B)")])]))
+}
+
+// The line between the tools and the button for a new one, and that button's icon.
+func rule(app: App) -> Array<Item> { if app.tools.size() == 0 { [] } else { [el("div.rule", [])] } }
+
+func plus() -> Item { svg("div.plus", 20.0, 20.0, plusIcon) }
+
+let plusIcon = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M10 5v10M5 10h10"/></svg>`
+
+// The button that collapses the sidebar and opens it again.
+func fold(tip: String) -> Item { el("div.fold.side-button", [svg("div", 18.0, 18.0, foldIcon)]).on("side").tip(tip) }
+
+let foldIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>`
+
+// The button for the page of what runs and what it uses (M617).
+func watch(app: App) -> Item { el("div.fold.side-button", [svg("div", 18.0, 18.0, pulseIcon)]).cls("open", app.watching).on("activity").tip("Activity: what runs, and what it uses") }
+
+let pulseIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>`
+
+// The sidebar collapsed (M553): the tools' icons, each with its dot, the names as tooltips.
+func narrowSide(app: App, tick: Int, beat: Int) -> Item {
+  el("div.side.narrow", app.tools.map(t => {
+    let state = stateOf(app, t)
+    el("div.ti#more-${t.id}", [calledIcon(app, t, beat)].concat(dotOf(app, t, tick))).cls("on", t.id == app.current && !app.away()).on("tool:${t.id}").onMenu("menu:${t.id}")
+      .tip(if state == "" { t.name } else { "${t.name}: ${state}" })
+  }).concat(rule(app)).concat([el("div.ti.new", [plus()]).cls("on", app.making()).on("new").tip("New tool"), el("div.grow", []), watch(app), fold("Open the sidebar (⌘B)"), shield(app, tick, false)]))
+}
+
+// What a tool's dot means, in words; "" without a dot.
+func stateOf(app: App, t: store.Tool) -> String {
+  match {
+    when app.agentAsks(t.id) => "the agent asks in the chat"
+    when app.isAsking(t.id) => "asks for a permission"
+    when app.checkOf(t.id).map(c => c.busy) ?? false => "${app.agent.short} is checking its code"
+    when app.checkOf(t.id) != None => "its code needs your answer"
+    when app.isCalling(t.id) => "wants your attention"
+    when app.worksOn(t.id) => "the agent is working"
+    when app.isRunning(t.id) => "running"
+    _ => ""
+  }
+}
+
+// The elements a step of the spinners changes (M619): the ends of the lines of the tools
+// worked on, the shield while it checks, and, every fifth step, the line that says the
+// agent works. Each is painted by itself (M622): they lie far apart, and one part of the
+// frame that holds them all is most of the window.
+pub func turning(app: App, tick: Int) -> Array<String> {
+  app.tools.filter(t => app.worksOn(t.id) || app.checkOf(t.id) != None).map(t => "more-${t.id}")
+    .concat(if app.asker() == None && app.checked() != None { ["guard"] } else { [] })
+    .concat(if app.chatOpen() && app.busy() && tick % 5 == 0 { ["working"] } else { [] })
+}
+
+// The agent at work: an arc that goes round once in 12 ticks.
+func spinner(tick: Int) -> String {
+  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4"><circle cx="12" cy="12" r="9" stroke-opacity="0.2"/><path d="M12 3a9 9 0 0 1 9 9" transform="rotate(${tick % 12 * 30} 12 12)"/></svg>`
+}
+
+func dotOf(app: App, t: store.Tool, tick: Int) -> Array<Item> {
+  match {
+    when app.isAsking(t.id) || app.agentAsks(t.id) || (app.checkOf(t.id).map(c => !c.busy) ?? false) => [el("div.live.asks", [])]
+    when app.worksOn(t.id) || app.checkOf(t.id) != None => [svg("div.live.work", 14.0, 14.0, spinner(tick))]
+    // Where nothing may move, the dot says it.
+    when app.isCalling(t.id) && app.calm => [el("div.live.calls", [])]
+    when app.isRunning(t.id) => [el("div.live", [])]
+    _ => []
+  }
+}
+
+func center(app: App, tick: Int) -> Item {
+  match app.tool() {
+    _ when app.watching => activity(app)
+    None => page(app)
+    Some(_) when app.making() => page(app)
+    Some(let t) => el("div.center", [el("div.body", [panel(app, t)].concat(match {
+      when t.chat => [build(app, t, tick)]
+      when app.shareOpen() => [sharingPanel(app, t)]
+      _ => []
+    }))])
+  }
+}
+
+// What runs and what it uses (M617): YOLO, the agent, and each running tool, which can be
+// stopped or started again from here.
+func activity(app: App) -> Item {
+  let head = el("div.use.head", [span("div.n", "Name"), span("div.c", "CPU"), span("div.c", "Memory"), el("div.do", [])])
+  let lines = app.used.map(u => match u.who {
+    Itself => el("div.use", [svg("div.icon", 20.0, 20.0, selfIcon), span("div.n", "YOLO!")].concat(numbers(u)).concat([el("div.do", [])]))
+    Agents(let count) => el("div.use", [svg("div.icon", 20.0, 20.0, agentIcon), el("div.n.two", [text(if app.chosen { app.agent.name } else { "The agent" }), span("div.note", if count == 1 { "1 conversation" } else { "${count} conversations" })])]
+      .concat(numbers(u)).concat([el("div.do", [])]))
+    OfTool(let id) => match app.tools.find(t => t.id == id) {
+      Some(let t) => el("div.use", [icon(t), span("div.n.to", t.name).on("tool:${id}").tip("Show ${t.name}")].concat(numbers(u))
+        .concat([el("div.do", [span("div.btn.small", "Restart").on("restart:${id}"), span("div.btn.small", "Stop").on("halt:${id}")])]))
+      None => el("div", [])
+    }
+  })
+  let all = Used(Itself, if app.used.any(u => u.cpu != None) { Some(sumOf(app.used.map(u => u.cpu ?? 0.0))) } else { None }, app.used.map(u => u.memory).sum())
+  let total = el("div.use.total", [span("div.n", "Total")].concat(numbers(all)).concat([el("div.do", [])]))
+  let none = if app.used.any(u => u.who != Itself) { [] } else { [span("div.lead.idle", "No tool is running.")] }
+  el("div.center.page", [span("div.x.leave", "✕").on("activity-close").tip("Close (Esc)"), el("div.sheet.uses", [
+    span("div.big", "Activity"), span("div.lead", "What runs now, and what it uses. 100% CPU is one processor core fully busy."),
+    el("div.table", [head].concat(lines).concat([total]))].concat(none))])
+}
+
+// In the head of a running tool's conversation: its share of a processor core and its
+// memory; a click shows the page with all that runs.
+func usageOf(app: App, t: store.Tool) -> Array<Item> {
+  app.used.find(u => u.who == OfTool(t.id)).map(u => [span("div.usage#usage", "${u.cpu.map(share => "${tenths(share * 100.0)}% · ") ?? ""}${sizeOf(u.memory)}")
+    .on("activity").tip("CPU and memory of ${t.name}. Click for all that runs.")]) ?? []
+}
+
+func numbers(u: Used) -> Array<Item> { [span("div.c", u.cpu.map(share => "${tenths(share * 100.0)}%") ?? "…"), span("div.c", sizeOf(u.memory))] }
+
+func sumOf(all: Array<Float>) -> Float {
+  let! sum = 0.0
+  for let one in all { sum += one }
+  sum
+}
+
+// A number with one digit after the point.
+func tenths(x: Float) -> String {
+  let ten = math.round(x * 10.0).toInt()
+  "${ten / 10}.${ten % 10}"
+}
+
+// Memory in words: megabytes, and gigabytes from one up.
+func sizeOf(bytes: Int) -> String {
+  let mega = bytes.toFloat() / 1048576.0
+  if mega >= 1024.0 { "${tenths(mega / 1024.0)} GB" } else { "${math.round(mega).toInt()} MB" }
+}
+
+let selfIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/></svg>`
+let agentIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v11h-9l-4 4v-4H4z"/></svg>`
+
+// A new tool (M598): from an idea, which gets its name and icon by itself, or from Git.
+func page(app: App) -> Item {
+  let close = if app.tools.size() == 0 { [] } else { [span("div.x.leave", "✕").on("page").tip("Close (Esc)")] }
+  let able = !app.ended && app.setup == ""
+  let idea = if app.setup != "" { [setupCard(app)] } else { [
+    span("div.big", if app.tools.size() == 0 { "Make your first tool" } else { "What do you want to make?" }),
+    span("div.lead", "Describe it in your own words. ${app.agent.short} builds it, and gives it a name and an icon."),
+    el("div.idea", [field("div.write#idea", "A timer for my workouts, with a sound at the end of each round…"),
+      el("div.pics", pictures(app).concat(picks(app)).concat([span("div.btn.primary.go", "Create").on("create").cls("off", !able)]))])
+  ].concat(if app.ended && app.trouble != "" { [span("div.wrong.said", app.trouble)] } else { [] }) }
+  let there = match app.found {
+    Some(let f) => foundCard(app, f)
+    None => el("div.from", [field("div.input#link", "Address of a Git repository"), span("div.btn", "Fetch").on("fetch").cls("off", app.syncing())])
+  }
+  let elsewhere = [el("div.or", [el("div.l", []), text("or"), el("div.l", [])]), span("div.h", "Add a tool from Git").on("link"),
+    span("div.lead", "You see what is in it before it is added."), there].concat(app.news.map(n => [newsCard(n).css("margin-top: 10px")]) ?? [])
+  // The welcome is only about who writes the tools: a tool from Git comes after that.
+  el("div.center.page", close.concat([el("div.sheet", if app.setup == "choose" { idea } else { idea.concat(elsewhere) })]))
+}
+
+// The pictures that go with the next message, and a way to add one.
+func pictures(app: App) -> Array<Item> {
+  app.attached().enumerate().map(p => el("div.pic", [span("span.n", "Picture ${p.index + 1}"), span("span.k", sizeText(p.item.size())), span("span.x", "✕").on("picture:${p.index}").tip("Take it out")]))
+    .append(span("div.addpic", "+ Picture").on("picture:add").tip("Add a picture for the agent; or paste one with ⌘V"))
+}
+
+// What the person has to do before the agent can work (M584): get it, log in, or have another
+// one write the tools.
+func setupCard(app: App) -> Item {
+  if app.setup == "choose" { return welcome(app) }
+  let agent = app.agent
+  let missing = app.setup == "missing"
+  let step: (Int, String, String) -> Array<Item> = (n, words, command) => [el("div.step", [span("div.no", "${n}"), text(words)])]
+    .concat(if command == "" { [] } else { [span("div.cmd", command)] })
+  let first = if missing { step(1, "Open Terminal, paste this and press Enter:", agent.install) } else { [] }
+  let next = if missing { 2 } else { 1 }
+  let checking = app.checksSetup()
+  el("div.setup", [span("div.big", if missing { "YOLO! needs ${agent.name}" } else { "Log in to ${agent.name}" }),
+    text(if missing { "${agent.name}, by ${agent.maker}, writes the tools. YOLO! did not find it on this Mac." } else { "${agent.name} writes the tools. It is on this Mac, but nobody is logged in." })]
+    .concat(first)
+    .concat(step(next, "${if missing { "Then type" } else { "Open Terminal, type" }} this, press Enter and log in with ${agent.account}:", agent.login))
+    .concat(step(next + 1, "Come back here.", ""))
+    .append(el("div.row", [span("div.btn", "Open Terminal").on("setup:terminal"), span("div.btn.primary", if checking { "Checking…" } else { "Check again" }).on("setup:again").cls("off", checking)]))
+    .concat(agentChoice(app)))
+}
+
+// Nobody writes the tools yet (M636): the three agents to choose from, each with its maker's
+// mark, and whether it is on this Mac already. The choice can be changed later (agentChoice).
+func welcome(app: App) -> Item {
+  let card: (agents.Agent) -> Item = a => el("div.card", [svg("div.mark", 40.0, 40.0, markOf(a.id)), span("div.n", a.name), span("div.m", "by ${a.maker}"),
+    span("div.has", if app.present.contains(a.id) { "On this Mac" } else { "" })]).on("agent:${a.id}").tip("Have ${a.name} write your tools, with ${a.account}")
+  el("div.setup.welcome", [span("div.big", "Welcome to YOLO!"),
+    text("Small tools of your own, written for you by an AI agent. Which one do you use?"),
+    el("div.cards", agents.known().map(a => card(a))),
+    span("div.small", "YOLO! uses the one you choose with your own account. You can change it later.")])
+}
+
+// The marks of the agents' makers: theirs, shown to say which program is meant.
+func markOf(id: String) -> String {
+  match id {
+    "claude" => `<svg viewBox="0 0 24 24"><path fill="#D97757" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>`
+    "codex" => `<svg viewBox="0 0 24 24"><path fill="#1c1917" fill-rule="evenodd" d="M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z"/></svg>`
+    _ => `<svg viewBox="0 0 24 24"><path fill="#1c1917" fill-rule="evenodd" d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/></svg>`
+  }
+}
+
+// Who writes the tools (M633): the agent in use, and a link that shows the others to choose
+// from. Nothing when YOLO was started with the command of another.
+func agentChoice(app: App) -> Array<Item> {
+  if !app.chosen { return [] }
+  let busy = app.working()
+  let row: (agents.Agent) -> Item = a => el("div.item.agent", [span("span.n", a.name), span("span.m", if a.id == app.agent.id { "in use" } else { "by ${a.maker}" })])
+    .cls("on", a.id == app.agent.id).on("agent:${a.id}").tip(if a.id == app.agent.id { "${a.name} writes the tools now" } else { if app.agent.id == "" { "Have ${a.name} write your tools" } else { "Each tool's conversation starts anew with ${a.name}; the one with ${app.agent.name} is kept" } })
+  // Nobody yet: the ones to choose from, at once.
+  if app.agent.id == "" { return [el("div.by", [span("span.k", "Agent"), span("span.v", "not chosen yet")]), el("div.agents", agents.known().map(a => row(a)))] }
+  let now = el("div.by", [span("span.k", "Agent"), span("span.v", app.agent.name),
+    span("span.link", if app.picking == "agent" { "Back" } else { "Change" }).on("agent-pick").tip(if busy { "Wait until ${app.agent.short} is done" } else { "Have another agent write the tools" })])
+  if app.picking != "agent" || busy { return [now] }
+  [now, el("div.agents", agents.known().map(a => row(a)))]
+}
+
+// Which model the agent uses, and how hard it thinks (M637), in the chat box and on the page of
+// a new tool (M638): a button for each, which says what is chosen and opens the list of what
+// the agent offers. "Default" is what the agent takes by itself, and the button then only says
+// what it is for.
+func picks(app: App) -> Array<Item> {
+  if !app.chosen || app.agent.id == "" || app.setup != "" { return [] }
+  let busy = app.working()
+  let all = app.offered()
+  let levels = app.model().map(m => m.levels) ?? []
+  let model = if app.wish.model == "" { "Model" } else { all.find(m => m.id == app.wish.model).map(m => m.name) ?? app.wish.model }
+  let level = if app.wish.level == "" { "Thinking" } else { levels.find(l => l.id == app.wish.level).map(l => l.name) ?? models.levelName(app.wish.level) }
+  let chip: (String, String, Bool, String) -> Item = (what, label, unset, tip) => el("div.chip#pick-${what}", [text(label), svg("div.cv", 8.0, 8.0, chevronIcon)])
+    .cls("unset", unset).cls("open", app.picking == what).cls("off", busy).on("${what}-pick").tip(if busy { "Wait until ${app.agent.short} is done" } else { tip })
+  [chip("model", model, app.wish.model == "", if app.wish.model == "" { "The model: ${app.agent.name}'s own choice. Click to choose another" } else { "The model, from the next message on" }),
+    chip("level", level, app.wish.level == "", if app.wish.level == "" { "How hard it thinks: as ${app.agent.name} sees fit. Click to choose" } else { "How hard it thinks, from the next message on" })]
+}
+
+let chevronIcon = `<svg viewBox="0 0 8 8" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1.5 3L4 5.5L6.5 3"/></svg>`
+
+// The list one of those buttons opens, over it.
+func picker(app: App) -> Array<Item> {
+  // Claude Code lists its own choice as a model called "default": that is our first line.
+  let all = app.offered().filter(m => m.id != "default" && m.id != "")
+  let usual = app.offered().find(m => m.usual)
+  let levels = app.model().map(m => m.levels) ?? []
+  let row: (String, String, String, String, Bool) -> Item = (action, name, note, tip, on) => el("div.item.agent", [span("span.n", name), span("span.m", if on { "in use" } else { note })]).cls("on", on).on(action).tip(tip)
+  let unknown = match {
+    when app.asking => [span("div.hint", "Asking ${app.agent.name}…")]
+    when app.unasked != "" => [span("div.hint", "${app.unasked}.")]
+    when !app.agent.talks() && app.offered().size() == 0 => [span("div.hint", "${app.agent.name} says what it offers once a tool's chat is open.")]
+    _ => []
+  }
+  let rows = if app.picking == "model" {
+    [row("model:", "Default", usual.map(m => usualName(m)) ?? "", "What ${app.agent.name} takes by itself", app.wish.model == "")].concat(all.map(m => row("model:${m.id}", m.name, "", m.note, m.id == app.wish.model)))
+  } else {
+    [row("level:", "Default", "", "As hard as ${app.agent.name} sees fit", app.wish.level == "")].concat(levels.map(l => row("level:${l.id}", l.name, "", l.note, l.id == app.wish.level)))
+  }
+  [el("div.away", []).on("menu").onMenu("menu"), el("div.menu.pick", [span("div.head", if app.picking == "model" { "Model" } else { "Thinking" }), el("div.agents", rows.concat(unknown))])
+    .css("left: ${app.pickX}px; bottom: ${app.pickBottom}px")]
+}
+
+// The model an agent takes by itself, in a few words: Claude Code names it in what it says of
+// its "default" ("Opus 5.6 · For complex work…").
+func usualName(m: models.Model) -> String { if m.id == "default" { m.note.split(" · ").at(0) ?? "" } else { m.name } }
+
+// --- building: the conversation with the agent ---
+
+func build(app: App, t: store.Tool, tick: Int) -> Item {
+  let said = app.chat().map(c => c.said) ?? []
+  let busy = app.busy()
+  // Only the last entries: a long conversation drawn whole is slow to lay out, every time.
+  let hidden = (said.size() - app.shown).max(0)
+  let earlier = if hidden > 0 { [span("div.earlier", "Show earlier (${hidden})").on("earlier").tip("Show up to 200 earlier messages")] } else { [] }
+  let entries = match {
+    when app.loading() => [span("div.notice", "Loading the conversation…")]
+    when said.size() == 0 && app.setup != "" => []
+    when said.size() == 0 && !busy => [el("div.empty", [span("div.big", "What should ${t.name} do?"), text("Tell the agent. It writes the tool; it runs on the left.")])]
+    _ => earlier.concat(said.enumerate().slice(hidden, said.size()).map(s => entry(app, s.item, s.index))).concat(if busy { [span("div.working#working", "Working${".".repeat(1 + tick / 5 % 3)}")] } else { [] })
+  }
+  let button = if busy { span("div.send.stop", "Stop").on("stop") } else { span("div.send", "Send").cls("off", !app.ready).on("send") }
+  el("div.build", [
+    el("div.phead", [nameOf(app, t)].concat(usageOf(app, t)).concat([svg("div.hb", 16.0, 16.0, shareIcon).on("toshare:${t.id}").tip("Sharing"), span("span.x", "✕").on("chat:hide:${t.id}").tip("Close the chat (F12); F12 or … beside the tool's name opens it again")])),
+    el("div.chat#chat", [el("div.feed", entries.concat(if app.setup != "" && !busy { [setupCard(app)] } else { [] }))]),
+    el("div.composer", [el("div.pics", pictures(app).concat(picks(app)).append(decides(app, t))),
+      el("div.box", [field("div.prompt#prompt", match {
+        when app.ready => "Describe the tool, or what to change…"
+        when app.ended => "The agent is not available"
+        _ => "Waiting for the agent…"
+      }), button])])
+  ])
+}
+
+// Who decides what the agent does in the chats: the agent, within what keeps it safe, or the
+// person (M589).
+func decides(app: App, t: store.Tool) -> Item {
+  let who = app.agent.short
+  // Its files may tell the agent things: the person sees each step (M595).
+  if t.from != "" { return el("div.who", [span("div.w.on", "Manual").tip("Somebody else wrote this tool, so you are asked before ${who} changes files or runs commands")]) }
+  let auto = match app.agent.id {
+    "claude" => "Claude changes files and runs commands without asking, unless Claude Code's own check finds it risky"
+    "codex" => "Codex changes this tool's files and runs commands in its sandbox without asking: they reach nothing else on this Mac, and not the network. You are asked for anything beyond that"
+    "antigravity" => "Antigravity changes files and runs commands in its sandbox without asking, in its own auto mode"
+    _ => "The agent changes files and runs commands without asking, when it has a mode for that"
+  }
+  el("div.who", [
+    span("div.w", "Auto").cls("on", app.chatAuto).on("chat-auto:auto").tip(auto),
+    span("div.w", "Manual").cls("on", !app.chatAuto).on("chat-auto:manual").tip("You are asked before ${who} changes files or runs commands")
+  ])
+}
+
+// The tool's name over the conversation; a click makes it a field.
+func nameOf(app: App, t: store.Tool) -> Item {
+  if app.renaming == t.id { return field("input.input.rename#rename", "Name") }
+  el("div.name", [span("div.n", t.name), svg("div.pen", 14.0, 14.0, penIcon)]).on("rename:${t.id}").tip("Rename")
+}
+
+// In the head of the conversation and of sharing: to the other one.
+let shareIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 15V4M8 8L12 4L16 8M5 12V20H19V12"/></svg>`
+let chatIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5H20V16H11L7 19.5V16H4Z"/></svg>`
+
+let penIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20L5 15.5L16.5 4L20 7.5L8.5 19Z M14 6.5L17.5 10"/></svg>`
+
+func entry(app: App, said: Said, index: Int) -> Item {
+  match said {
+    You(let t) => el("div.you", [span("div.bubble", t)])
+    Agent(let md) => el("div", [copyable(md, app.copied)])
+    Thought(let t) => local("${app.current}#t${index}", s => span("div.thought", if s.flag("open") { t.trim() } else { "Thinking — ${firstLine(t)}" }).on(s.flip("open")))
+    Tool(let call) => toolCall(app, call)
+    Plan(let steps) => el("div.tool", steps.map(s => span("div", "${if s.status == "completed" { "✓" } else { "·" }} ${s.text}")))
+    Ask(_, let permission, let choice) => permit(permission, choice, index)
+    Notice(let t) => span("div.notice", t)
+  }
+}
+
+func toolCall(app: App, call: ToolCall) -> Item {
+  let head = el("div.toolhead", [el("div.st", []).cls(call.status), span("div.t", if call.title == "" { call.kind } else { call.title }), span("div.kind", call.kind)])
+  local("${app.current}#c${call.id}", s => el("div.tool", [head].concat(if s.flag("open") { [span("div.toolbody", clip(bodyOf(call), 4000))] } else { [] })).on(s.flip("open")))
+}
+
+func bodyOf(call: ToolCall) -> String {
+  let diffs = call.diffs.map(d => "${d.path}\n${d.new}").join("\n")
+  match {
+    when diffs != "" => diffs
+    when call.text.trim() != "" => call.text.trim()
+    _ => commandOf(call)
+  }
+}
+
+func commandOf(call: ToolCall) -> String {
+  let parsed = json.parse(call.input).ok() ?? JNull
+  let command = parsed.field("command").text() ?? ""
+  let file = parsed.field("file_path").text() ?? (parsed.field("path").text() ?? "")
+  match {
+    when command != "" => "$ ${command}"
+    when file != "" => file
+    _ => call.input
+  }
+}
+
+func permit(p: Permission, choice: String, index: Int) -> Item {
+  let what = if p.tool.title == "" { p.tool.kind } else { p.tool.title }
+  if choice != "" { return span("div.permitted", "${choice}: ${firstLine(what)}") }
+  let shown = commandOf(p.tool)
+  el("div.permit", [span("div.q", "The agent asks: ${what}"), span("div.cmd", clip(if shown != "" { shown } else { what }, 800)),
+    el("div.choices", p.choices.map(c => span("div.btn.small", c.name).cls("primary", c.kind == "allow_once").cls("danger", c.kind.startsWith("reject")).on("permit:${index}:${c.id}")))])
+}
+
+func firstLine(t: String) -> String {
+  let line = t.trim().lines().at(0) ?? ""
+  if line.chars().size() > 90 { "${String.fromChars(line.chars().slice(0, 90))}…" } else { line }
+}
+
+func clip(t: String, n: Int) -> String {
+  let chars = t.chars()
+  if chars.size() > n { "${String.fromChars(chars.slice(0, n))}\n…" } else { t }
+}
+
+// --- running: the tool's panel ---
+
+// The id of a tool's surface.
+pub func placeOf(tool: String) -> String { "t:${tool}" }
+
+// The tool has the whole area: what runs it, asks for it and stops it is in the sidebar.
+func panel(app: App, t: store.Tool) -> Item {
+  let run = app.runOf(t.id) ?? Run(running: false)
+  // A tool with a panel paints the area itself (M544). Without one, what it prints.
+  let starting = el("div.idle", [text("Starting ${t.name}…")])
+  // It ended: how, and a way to run it anew.
+  let again = span("div.btn.small", "Run again").on("run:${t.id}")
+  let check = app.checkOf(t.id)
+  let body = match {
+    when !run.running && check != None => el("div.idle", check.map(c => codeAsked(app, t, c)) ?? [])
+    when run.running && run.panel => surface("div.toolview#${placeOf(t.id)}", [starting])
+    when run.running && run.output != "" => span("div.out#out", run.output)
+    when run.running => starting
+    when run.output != "" => el("div.over", [span("div.out#out", run.output), el("div.row", [span("div.s", run.ended), again])])
+    when run.ended != "" => el("div.idle", [span("div.big", t.name), text(run.ended), again])
+    when app.worksOn(t.id) => el("div.idle", [span("div.big", t.name), text("${app.agent.short} is building it. It runs here when it is ready.")])
+    _ => el("div.idle", [span("div.big", t.name), text("Tell the agent what it should do: it writes the tool, and the tool runs here.")])
+  }
+  el("div.panel", [body])
+}
+
+// --- the audit of its code (M597) ---
+
+// In the tool's place, before it runs.
+func codeAsked(app: App, t: store.Tool, c: Check) -> Array<Item> {
+  if c.busy { return [span("div.big", t.name), text("${app.agent.short} is checking the code before it runs…")] }
+  [span("div.big", if c.found { "${app.agent.short} found something in the code of ${t.name}" } else { "The code of ${t.name} was not checked" }),
+    span("div.wrong.said", c.said).css("max-width: 520px"), el("div.row", codeAnswers(t, c))]
+}
+
+func codeAnswers(t: store.Tool, c: Check) -> Array<Item> {
+  let again = if c.found { [] } else { [span("div.btn.small", "Check again").on("audit:${t.id}")] }
+  again.concat(if c.code == "" { [] } else { [span("div.btn.small.danger", "Run anyway").on("trust:${t.id}")] })
+}
+
+// In the sidebar, while the tool goes on as it was before it changed.
+func codeCard(app: App, t: store.Tool) -> Item {
+  let c = app.checkOf(t.id) ?? Check("")
+  el("div.ask", [span("div.q", if c.found { "${app.agent.short} found something in the new code of ${t.name}. It goes on with the old." } else { "The new code of ${t.name} was not checked. It goes on with the old." }),
+    span("div.judge", c.said).css("white-space: pre-wrap; max-height: 240px; overflow: auto"), el("div.row", [span("div.btn.small", "Not now").on("distrust:${t.id}")].concat(codeAnswers(t, c)))])
+}
+
+// --- the permissions (M557) ---
+
+// The shield in the corner, by the button that collapses the sidebar: grey when nothing waits, pulsing
+// while auto mode checks a request, amber when the person has to answer.
+func shield(app: App, tick: Int, wide: Bool) -> Item {
+  let state = match app.asker(), app.checked() {
+    Some(let t), _ => Shield("asks", "Needs your answer", wish(app, t), shieldIcon("#fde68a", "1"))
+    None, Some(let t) => Shield("checks", "Checking…", "Checking: ${wish(app, t)}", shieldIcon("none", pulse.get(tick % pulse.size())))
+    None, None when app.trouble != "" => Shield("trouble", if app.ended { "Agent unavailable" } else { "Something went wrong" }, app.trouble, troubleIcon)
+    None, None => Shield("", "Permissions", app.tool().map(t => "What ${t.name} may do") ?? "Permissions", shieldIcon("none", "1"))
+  }
+  let button = el("div.fold.shield#guard", [svg("div", 18.0, 18.0, state.icon)].concat(if wide { [span("div.fl", state.label)] } else { [] })).cls("wide", wide).cls("open", app.shield).on("shield").tip(state.tip)
+  if state.name == "" { button } else { button.cls(state.name, true) }
+}
+
+struct Shield {
+  name: String                  // its class
+  label: String                 // beside it in the open sidebar
+  tip: String
+  icon: String
+}
+
+let troubleIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3.5L21.5 20H2.5Z" fill="#fee2e2"/><path d="M12 9.5V14.5M12 16V18"/></svg>`
+
+let pulse: Array<String> = ["1", "0.85", "0.7", "0.55", "0.4", "0.3", "0.3", "0.4", "0.55", "0.7", "0.85", "1"]
+
+func shieldIcon(fill: String, opacity: String) -> String {
+  `<svg viewBox="0 0 24 24" fill="${fill}" stroke="currentColor" stroke-width="2" stroke-opacity="${opacity}"><path d="M12 3L20 6V11.5C20 16.5 16.6 20 12 21.5C7.4 20 4 16.5 4 11.5V6Z"/></svg>`
+}
+
+// What a tool asks for, in words.
+func wish(app: App, t: store.Tool) -> String {
+  "${t.name} ${app.runOf(t.id).map(r => r.asking).flat().map(r => question(r)) ?? ""}"
+}
+
+// The question a tool waits with, and its answers.
+func ask(app: App, t: store.Tool) -> Item {
+  let run = app.runOf(t.id) ?? Run(running: false)
+  let folder = run.asking.map(r => r.kind == "readFolder" || r.kind == "folder") ?? false
+  let note = match {
+    when run.judging => "Auto mode is checking…"
+    when run.doubt != "" => run.doubt
+    when run.asking.map(r => r.kind == "program" || r.kind == "run") ?? false => "It reaches the internet and the folders you gave this tool, not your other files or apps."
+    _ => ""
+  }
+  el("div.ask", [span("div.q", wish(app, t))].concat(if note == "" { [] } else { [span("div.judge", note)] }).concat([el("div.row", [
+    span("div.btn.small", "Refuse").on("grant:refuse:${t.id}"),
+    if folder { span("div.btn.small.primary", "Choose…").on("grant:pick:${t.id}") } else { span("div.btn.small.primary", "Allow").on("grant:allow:${t.id}") }
+  ])]))
+}
+
+// With the sidebar collapsed, the question the person has to answer, in a bubble at the
+// shield (M559). It goes when it is answered; the tool beside it can be used meanwhile.
+func bubble(app: App) -> Array<Item> {
+  match app.asker() {
+    Some(let t) when app.sideNarrow() && !app.shield => [el("div.callout", [ask(app, t)]), svg("div.beak", 8.0, 14.0, beakIcon)]
+    None when app.sideNarrow() && !app.shield && app.questioned() != None => app.questioned().map(t => [el("div.callout", [codeCard(app, t)])]) ?? []
+    None when app.sideNarrow() && !app.shield && !app.making() => app.news.map(n => [el("div.callout", [newsCard(n)])]) ?? []
+    _ => []
+  }
+}
+
+let beakIcon = `<svg viewBox="0 0 8 14"><path d="M8 0L0 7L8 14Z" fill="#f3d9a4"/><path d="M8 1.6L1.6 7L8 12.4Z" fill="#fff7e0"/></svg>`
+
+// The panel the shield opens, over everything: the question that waits, if any, what the
+// shown tool may do, who decides, and which agent writes the tools (M632).
+func permissions(app: App) -> Array<Item> {
+  let waiting = match app.asker(), app.checked() {
+    Some(let t), _ => [ask(app, t)]
+    None, Some(let t) => [ask(app, t)]
+    None, None => []
+  }
+  let trouble = if app.trouble == "" { [] } else { [span("div.wrong#wrong", app.trouble)] }
+  let held = match app.tool() {
+    Some(let t) => [span("div.head", "What ${t.name} may do"), allowed(app.grants)]
+    None => []
+  }
+  let who = el("div.setting", [span("span.k", "What tools ask for"), span("span.v", if app.auto { "Auto" } else { "Ask me" })]).on("auto")
+    .tip(if app.auto { "Auto: the agent decides what a tool may do and asks you only when unsure. Click to be asked every time." } else { "You are asked every time a tool wants something new. Click for auto mode." })
+  // While another agent is chosen, the panel has only that (M635).
+  let choosing = app.picking == "agent" && app.chosen && !app.working()
+  [el("div.away", []).on("menu").onMenu("menu"), el("div.menu.perms", if choosing { agentChoice(app) } else { trouble.concat(waiting).concat(held).concat([who]).concat(agentChoice(app)) }).cls("only", choosing)]
+}
+
+// What the tool was allowed, each with a way to take it back.
+func allowed(g: store.Grants) -> Item {
+  let lines = g.folders.enumerate().map(f => line("${if f.item.writable { "Change" } else { "Read" }} ${f.item.path} (${f.item.why})", "revoke:folder:${f.index}"))
+    .concat(g.origins.enumerate().map(o => line("Reach ${o.item}", "revoke:origin:${o.index}")))
+    .concat(g.servers.enumerate().map(s => line("Run a server (${s.item})", "revoke:server:${s.index}")))
+    .concat(g.programs.enumerate().map(p => line("Run ${p.item}", "revoke:program:${p.index}")))
+    .concat(g.runs.enumerate().map(r => line("  ${runShown(r.item) ?? r.item}", "revoke:run:${r.index}")))
+    .concat(if g.sound { [line("Play sound", "revoke:sound:0")] } else { [] })
+  el("div.allowed#allowed", if lines.size() == 0 { [span("div.none", "Nothing yet: it asks when it needs something.")] } else { lines })
+}
+
+func line(what: String, action: String) -> Item {
+  el("div.gl", [span("div.g", what).tip(what), span("span.x", "✕").on(action).tip("Take this back")])
+}
+
+func sizeText(bytes: Int) -> String {
+  match {
+    when bytes >= 1000000 => "${bytes / 1000000}.${(bytes % 1000000) / 100000} MB"
+    when bytes >= 1000 => "${bytes / 1000} KB"
+    _ => "${bytes} B"
+  }
+}

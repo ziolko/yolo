@@ -1,0 +1,9 @@
+// A private field is not named in a copy outside its module; a pub one is (M615).
+import lib/hidden.{Account}
+
+pub func main() -> Unit {
+  let a = Account.open("o")
+  let b = Account(...a, owner: "p")
+  let c = Account(...a, balance: 5)
+  print(c.owner)
+}

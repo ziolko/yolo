@@ -1,0 +1,6 @@
+pub func main() -> Unit {
+  let xs: Array<Int> = [1, 2, 3]
+  let! big = Var<Int>(0)
+  xs.forEach(x => big.update!(n => n + x))
+  print(big.get())
+}

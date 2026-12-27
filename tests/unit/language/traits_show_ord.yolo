@@ -1,0 +1,53 @@
+// ToString in print and interpolation, Ord for a custom type and for built-in types
+import std/test.{expect}
+
+struct Version { major: Int, minor: Int }
+
+impl ToString for Version {
+  func toString() -> String { "v${self.major}.${self.minor}" }
+}
+
+impl Ord for Version {
+  func compare(other: Version) -> Ordering {
+    if self.major == other.major {
+      self.minor.compare(other.minor)
+    } else {
+      self.major.compare(other.major)
+    }
+  }
+}
+
+func max<T: Ord>(a: T, b: T) -> T {
+  match a.compare(b) {
+    Less => b
+    _ => a
+  }
+}
+
+enum Level { Low, High }
+
+impl ToString for Level {
+  func toString() -> String {
+    match self {
+      Low => "low"
+      High => "high"
+    }
+  }
+}
+
+test "tostring in interpolation" {
+  let a = Version(1, 2)
+  expect("${a}" == "v1.2")
+  expect(a.toString() == "v1.2")
+  let l: Level = High
+  expect("level ${l}" == "level high")
+}
+
+test "ord for a custom type and for built-in types" {
+  let a = Version(1, 2)
+  let b = Version(1, 10)
+  expect("larger: ${max(a, b)}" == "larger: v1.10")
+  expect(max(3, 7) == 7)
+  expect(max("b", "a") == "b")
+  expect(a.compare(a) == Equal)
+}

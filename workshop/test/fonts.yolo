@@ -1,0 +1,28 @@
+// A test tool for fonts by name and the spare fonts (M623): lines in families the machine
+// has, one in a family it has not, and words of other scripts.
+import std/grant.{PanelEvent, Clicked, Closed}
+import std/ui/item.{Item, el, span}
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  let line: (String, String) -> Item = (family, words) => span("div", words).css("font-family: ${family}; font-size: 22px; margin-bottom: 6px")
+  while true {
+    await panel.show(el("div.flex.flex-col", [
+      span("button", "Seen").on("seen"),
+      line("sans-serif", "The usual face: Handgloves 123"),
+      line("Georgia", "Georgia: Handgloves 123"),
+      span("div", "Georgia bold italic").css("font-family: Georgia; font-size: 22px; font-weight: bold; font-style: italic; margin-bottom: 6px"),
+      line("'Times New Roman', serif", "Times New Roman: Handgloves 123"),
+      line("'Courier New'", "Courier New: Handgloves 123"),
+      line("Verdana", "Verdana: Handgloves 123"),
+      line("'No Such Family'", "A family that is not there: Handgloves 123"),
+      line("sans-serif", "中文 日本語 かな 한국어 Ελληνικά Русский עברית ไทย မြန်မာ ខ្មែរ ქართული Հայերեն")
+    ]))
+    match await panel.next!() {
+      Clicked("seen") => print("seen")
+      Closed => return Ok(())
+      _ => {}
+    }
+  }
+  Ok(())
+}

@@ -1,0 +1,422 @@
+// jit/cache: the machine code made for a program, kept in a file (M546, --cache DIR).
+//
+// A pack holds a linked program: its code and data as they were in memory, and every place
+// in them that depends on where that memory was. It serves twice:
+//   the same program again (the same sources and the same jit): the code is put in memory
+//   and those places are written anew, with nothing compiled (load);
+//   a changed program, or another one: a function whose key is in the pack takes its code
+//   from there (codeOf), and only the others are generated.
+//
+// A function's key (keyOf) is a SHA-256 of all its code is made from: its own text, the text
+// of whatever may be inlined into it, however deep, the constants read in them, and which
+// names are C functions. A pack made by another build of the jit is not used.
+//
+// The file: numbers of 4 bytes, little-endian (what the words function writes), then the
+// text of the names, the data and the code.
+import std/fs
+import std/jit
+import std/sha.{Sha256, digest}
+import jit/arm64/enc
+import jit/arm64/gen.{Code, Fix}
+import jit/arm64/stub.{stub}
+
+let magic: Int = 0x4c4a4331
+
+// Where an address in the code or the data leads: into the code, into the data, or to a C
+// name of the process.
+pub enum Target {
+  InCode(Int)
+  InData(Int)
+  Outside(String)
+}
+
+// An address to be written: at this instruction of its function, or this byte of the data.
+pub struct Reloc {
+  at: Int
+  target: Target
+}
+
+// A function of a program being packed: its key, where it starts (in instructions), its
+// code, and where the addresses in it lead.
+pub struct Packed {
+  key: Bytes
+  start: Int
+  code: Code
+  relocs: Array<Reloc>
+}
+
+pub struct StubAt {
+  at: Int                       // in bytes, as the function's
+  function: Int
+  stack: Int
+}
+
+// A linked program.
+pub struct Program {
+  id: Bytes                     // what it was made of (idOf)
+  maker: Bytes                  // the jit that made it
+  functions: Array<Packed>
+  stubs: Array<StubAt>
+  names: Array<String>          // what the runtime looks up, and where it is
+  places: Array<Target>
+  dataRelocs: Array<Reloc>
+  data: Bytes
+  code: Bytes
+}
+
+struct Strings {
+  known: Map<String, Int> = mapOf([])
+  all: Array<String> = []
+}
+
+impl Strings {
+  func number!(s: String) -> Int {
+    match self.known.find(s) {
+      Some(let n) => n
+      None => {
+        let n = self.all.size()
+        self.known.set!(s, n)
+        self.all.append!(s)
+        n
+      }
+    }
+  }
+}
+
+pub func words(ws: Array<Int>) -> Bytes {
+  let! out = Array.filled(ws.size() * 4, 0.toByte())
+  for let w in ws.enumerate() {
+    let at = w.index * 4
+    let v = w.item
+    out.set!(at, (v & 255).toByte())
+    out.set!(at + 1, ((v >> 8) & 255).toByte())
+    out.set!(at + 2, ((v >> 16) & 255).toByte())
+    out.set!(at + 3, ((v >> 24) & 255).toByte())
+  }
+  Bytes.fromArray(out)
+}
+
+func word(b: Bytes, at: Int) -> Int {
+  b.get(at).toInt() | (b.get(at + 1).toInt() << 8) | (b.get(at + 2).toInt() << 16) | (b.get(at + 3).toInt() << 24)
+}
+
+func shortOf(b: Bytes, at: Int) -> Int { word(b, at) | (word(b, at + 4) << 32) }
+
+func put(out!: Array<Int>, strings!: Strings, target: Target) -> Unit {
+  match target {
+    InCode(let at) => {
+      out.append!(0)
+      out.append!(at)
+    }
+    InData(let at) => {
+      out.append!(1)
+      out.append!(at)
+    }
+    Outside(let name) => {
+      out.append!(2)
+      out.append!(strings.number!(name))
+    }
+  }
+}
+
+// The numbers before the sections: magic, how many functions, stubs, names, data
+// addresses and strings, the size of the text, data and code, and of the table of fixes.
+let head: Int = 10
+let hashWords: Int = 8
+let perFunction: Int = 14       // its key, start, size, stack, calls, addresses, the first of its fixes
+
+pub func pack(p: Program) -> Bytes {
+  let! strings = Strings()
+  let! table: Array<Int> = []
+  let! fixes: Array<Int> = []
+  for let f in p.functions {
+    for let i in 0..hashWords { table.append!(word(f.key, i * 4)) }
+    for let n in [f.start, f.code.words.size(), f.code.stack, f.code.calls.size(), f.code.addrs.size(), fixes.size()] { table.append!(n) }
+    for let c in f.code.calls {
+      fixes.append!(c.at)
+      fixes.append!(strings.number!(c.name))
+    }
+    for let a in f.code.addrs.enumerate() {
+      fixes.append!(a.item.at)
+      fixes.append!(strings.number!(a.item.name))
+      put(fixes!, strings!, f.relocs.get(a.index).target)
+    }
+  }
+  let! rest: Array<Int> = []
+  for let s in p.stubs { for let n in [s.at, s.function, s.stack] { rest.append!(n) } }
+  for let n in p.names.enumerate() {
+    rest.append!(strings.number!(n.item))
+    put(rest!, strings!, p.places.get(n.index))
+  }
+  for let r in p.dataRelocs {
+    rest.append!(r.at)
+    put(rest!, strings!, r.target)
+  }
+  let texts = strings.all.map(s => s.utf8())
+  let! sizes: Array<Int> = []
+  let! total = 0
+  for let t in texts {
+    sizes.append!(total)
+    total += t.size()
+  }
+  sizes.append!(total)
+  let first = [magic, p.functions.size(), p.stubs.size(), p.names.size(), p.dataRelocs.size(), texts.size(), total, p.data.size(), p.code.size(), fixes.size()]
+  Bytes.concat([words(first), p.id, p.maker, words(table), words(fixes), words(rest), words(sizes), Bytes.concat(texts), p.data, p.code])
+}
+
+// A pack read from its file; where its sections start, in bytes.
+pub struct Pack {
+  bytes: Bytes
+  functions: Int
+  stubs: Int
+  names: Int
+  dataRelocs: Int
+  strings: Int
+  table: Int
+  fixes: Int
+  rest: Int
+  sizes: Int
+  text: Int
+  data: Int
+  code: Int
+}
+
+// None: not a whole pack of this jit's.
+pub func open(bytes: Bytes, maker: Bytes) -> Option<Pack> {
+  let start = (head + 2 * hashWords) * 4
+  if bytes.size() < start || word(bytes, 0) != magic || bytes.slice((head + hashWords) * 4, start) != maker { return None }
+  let n: (Int) -> Int = i => word(bytes, i * 4)
+  let fixes = start + n(1) * perFunction * 4
+  let rest = fixes + n(9) * 4
+  let sizes = rest + (n(2) * 3 + n(3) * 3 + n(4) * 3) * 4
+  let text = sizes + (n(5) + 1) * 4
+  let data = text + n(6)
+  let code = data + n(7)
+  if code + n(8) != bytes.size() { return None }
+  Some(Pack(bytes, n(1), n(2), n(3), n(4), n(5), start, fixes, rest, sizes, text, data, code))
+}
+
+impl Pack {
+  func at(from: Int, i: Int) -> Int { word(self.bytes, from + i * 4) }
+
+  func string(n: Int) -> String {
+    let from = self.at(self.sizes, n)
+    String.fromUtf8(self.bytes.slice(self.text + from, self.text + self.at(self.sizes, n + 1))) ?? ""
+  }
+
+  // Whether it is this very program's.
+  pub func isOf(id: Bytes) -> Bool { self.bytes.slice(head * 4, (head + hashWords) * 4) == id }
+
+  // The functions by the start of their key, for find.
+  pub func index() -> Map<Int, Int> {
+    let! out: Map<Int, Int> = mapOf([])
+    for let f in 0..self.functions { out.set!(shortOf(self.bytes, self.table + f * perFunction * 4), f) }
+    out
+  }
+
+  // The function with this key.
+  pub func find(index: Map<Int, Int>, key: Bytes) -> Option<Int> {
+    let f = index.find(shortOf(key, 0))?
+    let from = self.table + f * perFunction * 4
+    if self.bytes.slice(from, from + hashWords * 4) == key { Some(f) } else { None }
+  }
+
+  // The code of function f, to be linked under this name.
+  pub func codeOf(f: Int, name: String) -> Code {
+    let row = self.table + (f * perFunction + hashWords) * 4
+    let start = self.at(row, 0)
+    let code = self.code + start * 4
+    let ws = Array.generate(self.at(row, 1), i => word(self.bytes, code + i * 4))
+    let calls = self.at(row, 3)
+    let from = self.at(row, 5)
+    let addrs = from + calls * 2
+    Code(name, ws,
+      Array.generate(calls, i => Fix(self.at(self.fixes, from + i * 2), self.string(self.at(self.fixes, from + i * 2 + 1)))),
+      Array.generate(self.at(row, 4), i => Fix(self.at(self.fixes, addrs + i * 4), self.string(self.at(self.fixes, addrs + i * 4 + 1)))),
+      stack: self.at(row, 2))
+  }
+
+  // The program put in memory: what the runtime looks up, and where it is.
+  pub func load() -> Result<Loaded, String> {
+    let codeSize = self.bytes.size() - self.code
+    let data = jit.memory((self.code - self.data + 16383) / 16384 * 16384 + 16384, false)
+    let code = jit.memory((codeSize + 16383) / 16384 * 16384 + 16384, true)
+    ensure(data != 0 && code != 0, "no memory for the program")?
+    // The C names, each found once.
+    let! known: Map<Int, Int> = mapOf([])
+    let! missing: Array<String> = []
+    // The code is patched as an array and written once: each write would clear the
+    // processor's instruction cache.
+    let! ws = Array.generate(codeSize / 4, i => word(self.bytes, self.code + i * 4))
+    let! patches: Array<Placed> = []
+    for let f in 0..self.functions {
+      let row = self.table + (f * perFunction + hashWords) * 4
+      let start = self.at(row, 0)
+      let addrs = self.at(row, 5) + self.at(row, 3) * 2
+      for let i in 0..self.at(row, 4) {
+        let k = addrs + i * 4
+        patches.append!(Placed(start + self.at(self.fixes, k), self.at(self.fixes, k + 2), self.at(self.fixes, k + 3)))
+      }
+    }
+    let! names: Array<String> = []
+    let! addresses: Array<Int> = []
+    let named = self.rest + self.stubs * 12
+    let relocs = named + self.names * 12
+    let! inData: Array<Placed> = []
+    for let i in 0..self.dataRelocs { inData.append!(Placed(self.at(relocs, i * 3), self.at(relocs, i * 3 + 1), self.at(relocs, i * 3 + 2))) }
+    let! places: Array<Placed> = []
+    for let i in 0..self.names {
+      names.append!(self.string(self.at(named, i * 3)))
+      places.append!(Placed(i, self.at(named, i * 3 + 1), self.at(named, i * 3 + 2)))
+    }
+    for let p in [patches, inData, places] {
+      for let one in p {
+        if one.kind == 2 && !known.contains(one.value) {
+          let name = self.string(one.value)
+          let a = jit.symbol(name)
+          if a == 0 { missing.append!(name) }
+          known.set!(one.value, a)
+        }
+      }
+    }
+    ensure(missing.size() == 0, "not found: ${missing.join(", ")}")?
+    let found = known
+    let where: (Placed) -> Int = p => match p.kind {
+      0 => code + p.value
+      1 => data + p.value
+      _ => found.find(p.value) ?? 0
+    }
+    for let p in patches {
+      let filled = enc.movAddr(ws.get(p.at) & 31, where(p))
+      for let i in 0..4 { ws.set!(p.at + i, filled.get(i)) }
+    }
+    let raise = jit.symbol("lang_jit_raise")
+    for let s in 0..self.stubs {
+      let at = self.at(self.rest, s * 3)
+      for let w in stub(code + at, code + self.at(self.rest, s * 3 + 1), self.at(self.rest, s * 3 + 2), raise).enumerate() { ws.set!(at / 4 + w.index, w.item) }
+    }
+    jit.write(words(ws), code)
+    jit.write(self.bytes.slice(self.data, self.code), data)
+    for let p in inData {
+      let a = where(p)
+      jit.write(Bytes.fromArray(Array.generate(8, i => ((a >> (8 * i)) & 255).toByte())), data + p.at)
+    }
+    for let p in places { addresses.append!(where(p)) }
+    Ok(Loaded(names, addresses))
+  }
+}
+
+struct Placed {
+  at: Int
+  kind: Int
+  value: Int
+}
+
+pub struct Loaded {
+  names: Array<String>
+  addresses: Array<Int>
+}
+
+// --- keys ---
+
+// What a key needs of a function that may be inlined: its text's hash and the names in it.
+pub struct Mark {
+  hash: Bytes
+  names: Array<String>
+}
+
+// The key of a function with this text's hash and names, where these may be inlined,
+// these constants read and these names are C functions.
+pub func keyOf(own: Mark, marks: Map<String, Mark>, constants: Map<String, String>, external: Set<String>) -> Bytes {
+  let! seen: Set<String> = setOf([])
+  let! waiting = own.names
+  let! facts: Array<String> = []
+  let! hashes: Map<String, Bytes> = mapOf([])
+  while waiting.size() > 0 {
+    let name = waiting.pop!() ?? ""
+    if !seen.contains(name) {
+      seen.add!(name)
+      if external.contains(name) { facts.append!("c ${name}") }
+      match constants.find(name) {
+        Some(let value) => facts.append!("v ${name} ${value}")
+        None => {}
+      }
+      match marks.find(name) {
+        Some(let m) => {
+          hashes.set!(name, m.hash)
+          for let n in m.names { waiting.append!(n) }
+        }
+        None => {}
+      }
+    }
+  }
+  let! all: Array<Bytes> = [own.hash, facts.sorted().join("\n").utf8()]
+  for let name in hashes.keys().sorted() {
+    all.append!("\n${name} ".utf8())
+    all.append!(hashes.find(name) ?? Bytes.empty())
+  }
+  digest(Sha256, Bytes.concat(all))
+}
+
+// What a program is made of: its modules.
+pub func idOf(sources: Map<String, String>) -> Bytes {
+  let! all: Array<Bytes> = []
+  for let path in sources.keys().sorted() {
+    let text = (sources.find(path) ?? "").utf8()
+    all.append!("${path} ${text.size()}\n".utf8())
+    all.append!(text)
+  }
+  digest(Sha256, Bytes.concat(all))
+}
+
+// --- files ---
+
+// How many packs a directory keeps: the ones used last.
+let kept: Int = 24
+
+pub func fileOf(dir: String, program: String) -> String { "${dir}/${hex(digest(Sha256, program.utf8()).slice(0, 12))}.code" }
+
+func hex(b: Bytes) -> String { Array.generate(b.size() * 2, i => "0123456789abcdef".chars().get((b.get(i / 2).toInt() >> (if i % 2 == 0 { 4 } else { 0 })) & 15).toString()).join("") }
+
+struct Dated {
+  path: String
+  at: Int
+}
+
+async func packsIn(dir: String) -> Array<Dated> {
+  let! out: Array<Dated> = []
+  for let name in (await fs.list(dir)).ok() ?? [] {
+    if name.endsWith(".code") {
+      match await fs.info("${dir}/${name}") {
+        Ok(let info) => out.append!(Dated("${dir}/${name}", info.modified))
+        Err(_) => {}
+      }
+    }
+  }
+  out.sortedBy(d => 0 - d.at)
+}
+
+// The program's pack, or for one never run here the newest there is: programs share most
+// of the standard library.
+pub async func read(dir: String, file: String, maker: Bytes) -> Option<Pack> {
+  match await fs.read(file) {
+    Ok(let bytes) => open(bytes, maker)
+    Err(_) => {
+      let newest = (await packsIn(dir)).at(0)?
+      open((await fs.read(newest.path)).ok()?, maker)
+    }
+  }
+}
+
+// Keeps a pack. A failure only means compiling again. mark tells this write from another
+// at the same time.
+pub async func write(dir: String, file: String, mark: Int, bytes: Bytes) -> Unit {
+  let made = await fs.createDir(dir)
+  let part = "${file}.${mark}"
+  if (await fs.write(part, bytes)).ok() == None || (await fs.rename(part, file)).ok() == None {
+    let gone = await fs.remove(part)
+    return
+  }
+  let packs = await packsIn(dir)
+  for let old in packs.slice(kept.min(packs.size()), packs.size()) { let gone = await fs.remove(old.path) }
+}

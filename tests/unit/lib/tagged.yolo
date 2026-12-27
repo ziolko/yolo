@@ -1,0 +1,12 @@
+// An enum with a variant with a field, for the variant_function test.
+pub enum Tagged {
+  Tag(Int)
+  Plain
+}
+
+pub func value(t: Tagged) -> Int {
+  match t {
+    Tag(let n) => n
+    Plain => 0
+  }
+}

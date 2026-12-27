@@ -1,0 +1,72 @@
+// match on several values at once (decision M10): an arm has as many patterns as there are values
+import std/test.{expect}
+
+enum Shape { Circle(Int), Square(Int), Dot }
+
+func same(a: Shape, b: Shape) -> Bool {
+  match a, b {
+    Circle(let r), Circle(let s) => r == s
+    Square(let x), Square(let y) => x == y
+    Dot, Dot => true
+    _, _ => false
+  }
+}
+
+func describe(n: Int, flag: Bool, text: String) -> String {
+  match n, flag, text {
+    0, _, _ => "zero"
+    _, true, "x" | _, false, "y" => "pair"
+    let k, _, let t when k > 10 => "large ${t}"
+    let k, _, _ => "number ${k}"
+  }
+}
+
+func first(a: Option<Int>, b: Option<Int>) -> Int {
+  match a, b {
+    Some(let x), _ | None, Some(let x) => x
+    None, None => -1
+  }
+}
+
+func order() -> Int {
+  let! log = Var<Int>(0)
+  let result: Int = match step(log!, 1), step(log!, 2) {
+    let a, let b => a * 10 + b
+  }
+  result * 100 + log.get()
+}
+
+func step(log!: Var<Int>, n: Int) -> Int {
+  log.set!(log.get() * 10 + n)
+  n
+}
+
+test "two enum values" {
+  expect(same(Circle(1), Circle(1)))
+  expect(!same(Circle(1), Circle(2)))
+  expect(same(Dot, Dot))
+  expect(!same(Dot, Square(3)))
+}
+
+test "three values with alternatives and a guard" {
+  expect(describe(0, true, "x") == "zero")
+  expect(describe(5, true, "x") == "pair")
+  expect(describe(5, false, "y") == "pair")
+  expect(describe(50, false, "z") == "large z")
+  expect(describe(7, true, "q") == "number 7")
+}
+
+test "alternatives bind the same name" {
+  expect(first(Some(1), Some(2)) == 1)
+  expect(first(None, Some(2)) == 2)
+  expect(first(None, None) == -1)
+}
+
+test "the values are computed once, left to right" {
+  expect(order() == 1212)
+}
+
+test "a match on several values on one line" {
+  let inline: String = match 1, 2 { 1, 2 => "a", _, _ => "b" }
+  expect(inline == "a")
+}

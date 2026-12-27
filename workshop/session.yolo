@@ -1,0 +1,1609 @@
+// YOLO at work: the loop that waits for the person, the agent and the running tools.
+import std/fs
+import std/path
+import std/time
+import std/task
+import std/math
+import std/process.{Child, Exit, Code, Signal, TimedOut}
+import std/window.{Event, Point, Pressed, Raw, Size, Ticked, Visible}
+import std/term.{Character}
+import std/ui.{Ui}
+import std/ui/remote.{ToPainter, Ending, Settled, Did, Blinked, Taken, Find, Frame, Shaped, Copied, WantsKeyboard, WantsFrame, HoldsKeys, WantsMouse, Shown, Mouse, Found, Scenes, pointers}
+import std/keys.{MouseFreed}
+import std/toolhost.{Request, panelSaid, pixelsOf}
+import std/grant.{Frames}
+import std/image
+import workshop/app.{Check, Front, Idea, Running, ToRun, ToSend, ToName, Runner, Used, Itself, Agents, OfTool}
+import workshop/audit
+import workshop/git
+import workshop/naming
+import workshop/sharing
+import workshop/store.{Checked, Grants, Settings}
+import workshop/serve.{decide, give, allowed, closed, forPerson, question, Give, AskPerson, Refuse}
+import workshop/judge.{Allowed, Refused, Unsure, promptOf, longest}
+import workshop/view.{view, placeOf, iconOf, turning}
+import workshop/scripted.{Step, Events, Click, Double, RightClick, Hover, Scroll, Wait, Idle, Question, Shot, Time, End, Bad}
+import workshop/talks.{Talks}
+import workshop/agents
+import workshop/models
+import workshop/claude.{TalkStep}
+import workshop/place.{Place}
+import workshop/live.{Happened, Live, Unsettled, speaking, Came, Heard, Complained, AgentEnded, AgentSought, AgentsSeen, ModelsSeen, Talking, Asked, Printed, ToolEnded, Drawn, Told, Sounded, SoundTaken, Sharing, Halfsecond, Turned, Pulsed, Stepped, Clocked, Choosing, FolderPicked, PicturePicked}
+import workshop/input.{Todo, act, takeName, Nothing, Leave, Create, Share, Choose, Run, Restart, Renew, Halt, Watch, Trust, Audit, Pick, Allow, RefuseIt, SaveSettings, Remove, OpenTerminal, ChooseAgent, SeeModels, ChooseModel, AddPicture, Revoke, Tell}
+
+pub struct Options {
+  home: String
+  agent: String                 // the command of an agent of the Agent Client Protocol; "": the one the person chose
+  script: Option<String> = None
+  pick: String = ""
+  picture: String = ""          // the file "Add picture…" takes, in tests
+}
+
+// How long a tool told that its new code is about to start may run on, in milliseconds.
+let settlingTime: Int = 2000
+
+// The longest message of a tool's panel: all but copied text are short.
+let panelMost: Int = 16777216
+
+// Finds an agent and asks whether somebody is logged in.
+async func sought(agent: agents.Agent) -> Happened {
+  let program = await agent.found()
+  if program.size() == 0 { return AgentSought([], false) }
+  AgentSought(program, await agent.loggedIn(program))
+}
+
+// A grant to give a tool: decided from what was allowed, or allowed by the person just now.
+pub struct Giving {
+  tool: String
+  request: Request
+}
+
+// A running YOLO: its state, and what is under way. Each thing that can happen, and each
+// thing an action asks for, has its method; turn! only hands them out (M573).
+pub struct Session {
+  options: Options
+  place: Place                  // what YOLO! comes with
+  home: String                  // where the tools are
+  script: Option<Array<String>>
+  front: Front
+  sharer: sharing.Sharer
+  agent: Option<Child> = None   // one of the Agent Client Protocol (Antigravity, or the command given), or
+  talks: Option<Talks> = None   // Claude Code or Codex itself
+  finding: Future<Happened> = task.forever()   // where the agent of that protocol is
+  finds: Bool = false
+  seeing: Future<Happened> = task.forever()    // which agents are here, for the one who chooses
+  modelling: Future<Happened> = task.forever() // which models the agent has (M637)
+  kept: String = ""            // the agent in the settings, while a command given takes its place
+  hearing: Future<Happened> = task.forever()
+  complaining: Future<Happened> = task.forever()
+  agentEnding: Future<Happened> = task.forever()
+  coming: Future<Happened> = task.forever()   // the person's next event, or the script's next step
+  blink: Future<Happened> = task.forever()
+  // The spinner's next step, waited for only while the agent works.
+  spin: Future<Happened> = task.forever()
+  spinning: Bool = false
+  tick: Int = 0
+  // The next step of the icons of tools that want attention (M601), waited for only while one
+  // does and can be seen; due: it is to be drawn.
+  pulse: Future<Happened> = task.forever()
+  pulsing: Bool = false
+  beat: Int = 0
+  due: Bool = false
+  visible: Bool = true          // some of the window can be seen
+  lives: Map<String, Live> = mapOf([])
+  giving: Array<Giving> = []
+  // What to do now, and in the next turn; restarting are the tools stopped to run anew once
+  // they ended.
+  todos: Array<Todo> = []
+  starting: Array<Todo> = []
+  restarting: Array<String> = []
+  // The work under way, by number: of sharing, and the system's dialogs that are open.
+  works: Map<Int, Future<Happened>> = mapOf([])
+  begun: Int = 0
+  picturing: Bool = false       // the dialog for a picture is open
+  // The script's commands, the one to come, and how long it has waited; what a step looks
+  // for in a tool's panel.
+  commands: Array<String> = []
+  line: Int = 0
+  idled: Int = 0
+  seeking: Step = End
+  area: Option<Size> = None     // the size of the tools' area, every tool's the same
+  // For the tool in sight (M608): the display's next picture is asked for (clock: a script's
+  // stand-in for it), the window tells of keys held, and whose the mouse is ("": the person's).
+  ticking: Bool = false
+  clock: Future<Happened> = task.forever()
+  keysHeld: Bool = false
+  mouseOf: String = ""
+  // For the page of what runs (M617): when it was last measured, how much processor time
+  // each had used by then, and the half seconds since.
+  measuredAt: Int = 0
+  measured: Map<String, Int> = mapOf([])
+  sinceMeasured: Int = 0
+  // The agent said something: the conversation is to be drawn, and all only when something
+  // else changed with it (M622).
+  chatDue: Bool = false
+  spinDue: Bool = false         // only what the spinner's step moves is to be drawn
+  usageDue: Bool = false        // only the numbers in the head of the conversation are to be drawn
+  redraw: Bool = true
+  going: Bool = true
+}
+
+impl Session {
+  // Starts the agent and what is waited for from the start.
+  pub async func begin!() -> Unit {
+    await self.startAgent!()
+    self.coming = if self.script == None { self.front.screen.event().then(e => Came(e)) } else { time.sleep(50).then(_ => Stepped) }
+    self.blink = time.sleep(530).then(_ => Halfsecond)
+  }
+
+  // Claude Code and Codex are started for each conversation; a command given at once; and
+  // Antigravity when it was found, with somebody logged in (send!, sought!).
+  async func startAgent!() -> Unit {
+    let agent = self.front.app.agent
+    // Nobody is chosen yet: the person sees which ones are here.
+    if agent.id == "" {
+      self.seeing = agents.present().then(ids => AgentsSeen(ids))
+      return
+    }
+    match {
+      when agent.talks() => {
+        self.talks = Some(Talks(self.home, self.place, agent, auto: self.front.app.chatAuto, model: self.front.app.wish.model, level: self.front.app.wish.level))
+        self.front.app.start!()
+      }
+      when agent.command != "" => await self.beginAgent!(process.splitWords(agent.command), true)
+      _ => self.front.app.start!()
+    }
+  }
+
+  async func sought!(program: Array<String>, loggedIn: Bool) -> Unit {
+    self.finds = false
+    self.finding = task.forever()
+    let agent = self.front.app.agent
+    match {
+      when program.size() == 0 => self.front.app.agentLacks!("missing", agent.missingWords())
+      when !loggedIn => self.front.app.agentLacks!("login", agent.loginWords())
+      _ => {
+        self.front.app.agentThere!()
+        await self.beginAgent!(program.concat(agent.serve), false)
+      }
+    }
+    self.redraw = true
+  }
+
+  // The agent's process ends, and nothing more is heard of it.
+  func dropAgent!() -> Unit {
+    match self.agent {
+      Some(let c) => c.stop()
+      None => {}
+    }
+    self.agent = None
+    self.hearing = task.forever()
+    self.complaining = task.forever()
+    self.agentEnding = task.forever()
+  }
+
+  // Another agent writes the tools from now on. Not while one is at work.
+  async func chooseAgent!(id: String) -> Unit {
+    if !self.front.app.chosen || self.front.app.working() || self.front.app.agent.id == id { return }
+    self.dropAgent!()
+    match self.talks {
+      Some(let t) => await t.stop()
+      None => {}
+    }
+    self.talks = None
+    self.finds = false
+    self.finding = task.forever()
+    self.front.app.agentSet!(agents.byId(id))
+    await self.startAgent!()
+    await self.saveSettings!()
+    self.redraw = true
+  }
+
+  // Another model, or another way of thinking, from the next message on. Not while the agent
+  // is at work: Claude Code's processes start anew for it.
+  async func chooseModel!(want: models.Want) -> Unit {
+    if self.front.app.working() { return }
+    self.front.app.wishSet!(want)
+    match self.talks {
+      Some(let t) => {
+        let! talks = t
+        talks.wishSet!(self.front.app.wish.model, self.front.app.wish.level)
+        self.talks = Some(talks)
+      }
+      None => {}
+    }
+    await self.saveSettings!()
+    self.redraw = true
+  }
+
+  // greet: the app has not said initialize yet.
+  async func beginAgent!(words: Array<String>, greet: Bool) -> Unit {
+    match await process.command(words.at(0) ?? "npx", words.slice(1, words.size())).dir(self.home).separateErrors().endWithThis().start() {
+      Ok(let c) => {
+        self.agent = Some(c)
+        self.hearing = c.stream.read(65536).then(b => Heard(b))
+        self.complaining = c.errors.map(e => e.read(65536).then(b => Complained(b))) ?? task.forever()
+        self.agentEnding = c.wait().then(x => AgentEnded(x))
+        if greet { self.front.app.start!() }
+      }
+      Err(let problem) when greet => self.front.app.notStarted!("YOLO! could not start the agent (${words.join(" ")}): ${problem}. Give another with --agent \"COMMAND\".")
+      Err(let problem) => self.front.app.agentLacks!("", "YOLO! could not start ${self.front.app.agent.name} (${words.join(" ")}): ${problem}.")
+    }
+  }
+
+  // Goes on until the person leaves, or the script ends.
+  pub async func serve!() -> Unit {
+    while self.going { await self.turn!() }
+    for let e in self.lives.entries() { e.value.child.stop() }
+    match self.agent {
+      Some(let c) => c.stop()
+      None => {}
+    }
+    match self.talks {
+      Some(let t) => await t.stop()
+      None => {}
+    }
+  }
+
+  // One turn: what waits is sent and drawn, the next thing happens, and what it asks for is done.
+  async func turn!() -> Unit {
+    await self.send!()
+    self.look!()
+    self.focus!()
+    self.draw!()
+    // Font families the app's own styles name (M623): looked for once, then drawn.
+    // Asked only when some are wanted: the call hands the screen to a task, which makes it
+    // a second holder, and the next part painted on its picture would copy all of it (M630).
+    if self.front.screen.wantedFonts().size() > 0 && await self.front.screen.loadFonts!() {
+      self.redraw = true
+      self.draw!()
+    }
+    self.todos = self.starting
+    self.starting = []
+    match await task.first(self.awaited!()) {
+      Came(let event) => self.came!(event)
+      Heard(let bytes) => self.heard!(bytes)
+      Complained(let bytes) => self.complained!(bytes)
+      AgentEnded(let exit) => self.agentEnded!(exit)
+      AgentSought(let program, let loggedIn) => await self.sought!(program, loggedIn)
+      ModelsSeen(let id, let said) => {
+        self.modelling = task.forever()
+        if id == self.front.app.agent.id { self.front.app.modelsSet!(said) }
+        self.redraw = true
+      }
+      AgentsSeen(let ids) => {
+        self.seeing = task.forever()
+        self.front.app.presentSet!(ids)
+        self.redraw = true
+      }
+      Talking(let step) => await self.talked!(step)
+      Asked(let id, Ok(let request)) => await self.asked!(id, request)
+      Asked(let id, Err(_)) => self.deaf!(id)
+      Sounded(let id, let bytes) => self.sounded!(id, bytes)
+      SoundTaken(let id) => self.soundTaken!(id)
+      Drawn(let id, let bytes) => await self.drawn!(id, bytes)
+      Told(let id) => self.told!(id)
+      Unsettled(let id) => self.unsettled!(id)
+      Printed(let id, let bytes) => self.printed!(id, bytes)
+      ToolEnded(let id, let exit) => await self.toolEnded!(id, exit)
+      Sharing(let number, let step) => self.sharingDone!(number, step)
+      FolderPicked(let number, let choosing, let folder) => await self.folderPicked!(number, choosing, folder)
+      PicturePicked(let number, let subject, let picture) => self.picturePicked!(number, subject, picture)
+      Halfsecond => self.halfsecond!()
+      Turned => self.turned!()
+      Pulsed => self.pulsed!()
+      Stepped => await self.stepped!()
+      Clocked => {
+        self.clock = task.forever()
+        self.ticked!(time.now() * 1000)
+      }
+    }
+    self.verdicts!()
+    await self.takeAsides!()
+    await self.takeChanged!()
+    // The I/O the person's actions asked for; a tool opened starts.
+    let work = self.todos.flatMap(t => match t {
+      Choose(let id) => [t, Run(id)]
+      _ => [t]
+    })
+    for let todo in work {
+      await self.do!(todo)
+      match todo {
+        Tell(_, _) => {}
+        _ => { self.redraw = true }
+      }
+    }
+    // The grants decided above, given: what they open is kept with the tool.
+    for let g in self.giving { await self.give!(g) }
+    self.giving = []
+    self.settle!()
+  }
+
+  // What waits for the agent and for the disk.
+  async func send!() -> Unit {
+    // An agent of the protocol that the person chose is looked for when the app greets it,
+    // again after "Check again"; what the app says waits until it runs.
+    let agent = self.front.app.agent
+    let greets = !agent.talks() && agent.command == "" && self.front.app.checksSetup()
+    if greets && self.front.app.setup != "" { self.dropAgent!() }
+    if greets && self.agent == None && !self.finds {
+      self.finds = true
+      self.finding = sought(agent)
+    }
+    match self.agent {
+      Some(let c) => {
+        for let line in self.front.app.outgoing!() { let sent = await c.stream.write(line) }
+      }
+      None => {}
+    }
+    match self.talks {
+      Some(let t) => {
+        let! talks = t
+        for let line in self.front.app.outgoing!() { await talks.told!(line) }
+        self.hearTalks!(talks)
+      }
+      None => {}
+    }
+    for let t in self.front.app.toSave!() {
+      match await store.saveTool(self.home, t) {
+        Ok(_) => {}
+        Err(let problem) => self.front.app.complain!("YOLO! could not save ${t.name}: ${problem}")
+      }
+    }
+  }
+
+  // The panel for sharing says how things are now.
+  func look!() -> Unit {
+    let! sharer = self.sharer
+    sharer.look!(self.front!)
+    self.sharer = sharer
+  }
+
+  func focus!() -> Unit {
+    // A name being changed is taken when the person goes on to something else.
+    if self.front.app.renaming != "" && self.front.screen.focus != "rename" { takeName(self.front!) }
+    // The page of what runs has no field, and no tool is in sight to have the keyboard.
+    if self.front.app.watching {
+      if self.front.screen.focus != "" { self.front.screen.focusOn!("") }
+      return
+    }
+    // The keyboard goes with the tool shown; without one it is the message field's.
+    if self.front.app.making() != ["idea", "link"].contains(self.front.screen.focus) { self.front.screen.focusOn!("") }
+    if self.front.screen.focus == "prompt" && self.front.app.current != "" && !self.front.app.chatOpen() { self.front.screen.focusOn!("") }
+    if self.front.screen.focus.startsWith("t:") && self.front.screen.focus != placeOf(self.front.app.current) { self.front.screen.focusOn!("") }
+    // The fields of the panel for sharing are those of the shown tool.
+    let sharing = self.front.screen.focus.stripPrefix("message-") ?? self.front.screen.focus.stripPrefix("address-")
+    if sharing != None && (sharing != Some(self.front.app.current) || !self.front.app.shareOpen()) { self.front.screen.focusOn!("") }
+    if self.front.screen.focus == "" { self.front.screen.focusOn!(match {
+      when self.front.app.making() => if self.front.app.setup == "" { "idea" } else { "link" }
+      when self.front.app.chatOpen() => "prompt"
+      _ => placeOf(self.front.app.current)
+    }) }
+  }
+
+  func draw!() -> Unit {
+    if !self.visible { return }
+    if self.redraw || self.due || self.spinDue || self.chatDue || self.usageDue || self.front.screen.dirty || self.front.screen.caretDue {
+      // Only the caret blinked, or icons pulse: only its field and they are painted.
+      let field = if self.front.screen.caretDue { [self.front.screen.focus] } else { [] }
+      let icons = if self.due { self.front.app.calling().map(iconOf) } else { [] }
+      let changing = if self.redraw { [] } else { field.concat(icons).concat(if self.usageDue { ["usage"] } else { [] }).concat(if self.spinDue { turning(self.front.app, self.tick) } else { [] }).concat(if self.chatDue { ["chat"] } else { [] }) }
+      let part = self.front.screen.redraw!(view(self.front.app, self.tick, self.beat), changing)
+      self.redraw = false
+      self.due = false
+      self.usageDue = false
+      self.spinDue = false
+      self.chatDue = false
+      match self.front.screen.place(placeOf(self.front.app.current)) {
+        Some(let r) => { self.area = Some(Size(r.w.toInt(), r.h.toInt())) }
+        None => {}
+      }
+      for let id in self.lives.keys() { self.placeScenes!(id, atOnce: true) }
+    }
+  }
+
+  // A tool's scenes lie under its panel, when that is the one in sight.
+  func placeScenes!(id: String, atOnce: Bool) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) when live.scenes.size() > 0 || live.placed.size() > 0 => {
+        let! now = live
+        let shown = id == self.front.app.current && !self.front.app.away()
+        now.placeScenes!(if shown { self.front.screen.place(placeOf(id)) } else { None }, atOnce)
+        self.lives.set!(id, now)
+      }
+      _ => {}
+    }
+  }
+
+  // What the loop waits for: the first to happen is taken.
+  func awaited!() -> Array<Future<Happened>> {
+    if !self.spinning {
+      self.spinning = self.front.app.working() || self.front.app.checked() != None
+      self.spin = if self.spinning { time.sleep(100).then(_ => Turned) } else { task.forever() }
+    }
+    if !self.pulsing {
+      self.pulsing = self.visible && !self.front.app.calm && self.front.app.calling().size() > 0
+      self.pulse = if self.pulsing { time.sleep(100).then(_ => Pulsed) } else { task.forever() }
+    }
+    for let work in self.sharer.take!() {
+      let number = self.numbered!()
+      self.works.set!(number, work.then(o => Sharing(number, o)))
+    }
+    let! out = [self.coming, self.hearing, self.complaining, self.agentEnding, self.finding, self.seeing, self.modelling, self.blink, self.spin, self.pulse, self.clock].concat(self.works.entries().map(w => w.value))
+    for let e in self.lives.entries() { out = out.concat(e.value.futures()) }
+    out.concat(self.talks.map(t => t.futures()) ?? [])
+  }
+
+  func numbered!() -> Int {
+    self.begun += 1
+    self.begun
+  }
+
+  // --- what happens ---
+
+  // What the person did in the window.
+  // What changes on the screen draws by itself (Ui.dirty), and what an action asks for in turn!:
+  // the mouse moving over a tool draws nothing of YOLO's.
+  func came!(event: Event) -> Unit {
+    self.coming = self.front.screen.event().then(e => Came(e))
+    match event {
+      Visible(let now) => {
+        self.visible = now
+        self.redraw = true
+      }
+      Ticked(let time) => self.ticked!(time)
+      Raw(MouseFreed) => { self.mouseOf = "" }
+      _ => {}
+    }
+    for let action in self.front.screen.handle!(event) { self.todos.append!(act(self.front!, action)) }
+  }
+
+  // The display is about to show a picture: the tool in sight hears of it, if it waits.
+  func ticked!(time: Int) -> Unit {
+    self.ticking = false
+    match self.lives.find(self.front.app.current) {
+      Some(let live) when live.wantsFrame && self.inSight(self.front.app.current) => {
+        let! now = Live(...live, wantsFrame: false)
+        now.tell!(Shown(time))
+        self.lives.set!(self.front.app.current, now)
+      }
+      _ => {}
+    }
+  }
+
+  // Whether the tool is the one in the middle of the window, seen or covered.
+  func shows(id: String) -> Bool { id == self.front.app.current && !self.front.app.away() }
+
+  func inSight(id: String) -> Bool { self.visible && id == self.front.app.current && !self.front.app.away() }
+
+  // From the agent.
+  func heard!(bytes: Bytes) -> Unit {
+    match self.agent {
+      Some(let c) when bytes.size() > 0 => {
+        for let message in self.front.app.peer.feed!(bytes) { self.front.app.heard!(message) }
+        self.hearing = c.stream.read(65536).then(b => Heard(b))
+        // A past conversation is drawn once, when it has all come (M566).
+        if !self.front.app.loading() { self.redraw = true }
+      }
+      _ => { self.hearing = task.forever() }
+    }
+  }
+
+  async func talked!(step: TalkStep) -> Unit {
+    match self.talks {
+      Some(let t) => {
+        let! talks = t
+        await talks.heard!(step)
+        self.hearTalks!(talks)
+      }
+      None => {}
+    }
+  }
+
+  // What the conversations have to say to the app; what it answers goes in the next turn.
+  func hearTalks!(talks: Talks) -> Unit {
+    let! now = talks
+    for let line in now.take!() {
+      for let message in self.front.app.peer.feed!(line) { self.front.app.heard!(message) }
+      self.chatDue = true
+    }
+    self.talks = Some(now)
+  }
+
+  func complained!(bytes: Bytes) -> Unit {
+    match self.agent {
+      Some(let c) when bytes.size() > 0 => {
+        self.front.app.errorsSaid!(String.fromUtf8(bytes) ?? "")
+        self.complaining = c.errors.map(e => e.read(65536).then(b => Complained(b))) ?? task.forever()
+      }
+      _ => { self.complaining = task.forever() }
+    }
+  }
+
+  func agentEnded!(exit: Exit) -> Unit {
+    self.agentEnding = task.forever()
+    self.front.app.stopped!(exit.toString())
+    self.redraw = true
+  }
+
+  // A tool asks for something.
+  async func asked!(id: String, request: Request) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => {
+        let channel = live.child.channel
+        let! runs = live.runs
+        match request.kind {
+          // The panel is always given: it shows only here.
+          "panel" | "pixels" | "scene" => self.giving.append!(Giving(id, request))
+          // Nor is this asked about: it reaches nothing, and shows only in the list of tools.
+          "attention" => {
+            self.front.app.called!(id, request.on)
+            self.calm!()
+            let told = await toolhost.grantAttention(channel)
+          }
+          "exit" => match runs.find(request.origin) {
+            Some(let ran) => {
+              runs.remove!(request.origin)
+              let told = await toolhost.grantExit(channel, ran)
+            }
+            None => { let told = await toolhost.refuse(channel, "no such run") }
+          }
+          // Its own runs only: runs are this tool's.
+          "stop" | "kill" => match runs.find(request.origin) {
+            Some(let ran) => { let told = await toolhost.grantStop(channel, request, ran) }
+            None => { let told = await toolhost.refuse(channel, "no such run") }
+          }
+          _ => match decide(live.held, request, self.home) {
+            Give => self.giving.append!(Giving(id, request))
+            AskPerson => {
+              self.front.app.wait!(id, Some(request))
+              // Auto mode judges it first; a folder the person picks anyway.
+              if self.front.app.auto && request.kind != "readFolder" && request.kind != "folder" {
+                // The program as it started, not as its files are now.
+                let name = self.front.app.tools.find(t => t.id == id).map(t => t.name) ?? id
+                let long = if live.program.chars().size() > longest { Some("The tool is too long for auto mode to check.") } else { None }
+                // Somebody else's code that the person let run although it did not pass its audit (M599).
+                let foreign = self.front.app.originOf(id) != ""
+                let unpassed = if foreign && (await store.checkedOf(self.home, id)).said != "" { Some("The code of this tool did not pass its check, so auto mode leaves this to you.") } else { None }
+                match forPerson(request) ?? long ?? unpassed {
+                  Some(let doubt) => self.front.app.doubted!(id, doubt)
+                  None => self.front.app.judge!(id, request, promptOf(name, foreign, self.front.app.askedFor(id), live.program, request))
+                }
+              }
+            }
+            Refuse(let reason) => { let told = await toolhost.refuse(channel, reason) }
+          }
+        }
+        self.lives.set!(id, Live(...live, runs: runs, asking: toolhost.next(channel).then(r => Asked(id, r))))
+        self.redraw = true
+      }
+      None => {}
+    }
+  }
+
+  func deaf!(id: String) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => self.lives.set!(id, Live(...live, asking: task.forever()))
+      None => {}
+    }
+  }
+
+  // From a tool's speaker.
+  func sounded!(id: String, bytes: Bytes) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => match live.speaker {
+        Some(let was) => {
+          let! speaker = was
+          let open = speaker.heard!(bytes)
+          self.lives.set!(id, Live(...live, speaker: if open { Some(speaker) } else { None }))
+        }
+        None => {}
+      }
+      None => {}
+    }
+  }
+
+  func soundTaken!(id: String) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => match live.speaker {
+        Some(let was) => {
+          let! speaker = was
+          let open = speaker.taken!()
+          self.lives.set!(id, Live(...live, speaker: if open { Some(speaker) } else { None }))
+        }
+        None => {}
+      }
+      None => {}
+    }
+  }
+
+  // From a tool's panel.
+  async func drawn!(id: String, bytes: Bytes) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => match live.panel {
+        Some(let connection) when bytes.size() > 0 => {
+          let! frames = live.frames
+          let! now = live
+          for let message in frames.took!(bytes) {
+            now = await self.panelSays!(id, now, message)
+          }
+          // It sends what no painter does: it is not listened to any more.
+          if frames.spoiled {
+            connection.close()
+            self.front.app.printed!(id, "[YOLO: the panel sent a message that is too long, and was closed]\n")
+            self.front.app.shown!(id, false, false)
+          }
+          let next = if frames.spoiled { task.forever() } else { connection.read(65536).then(b => Drawn(id, b)) }
+          self.lives.set!(id, Live(...now, panel: if frames.spoiled { None } else { now.panel }, frames: frames, drawing: next))
+        }
+        _ => {
+          self.lives.set!(id, Live(...live, panel: None, drawing: task.forever()))
+          self.front.app.shown!(id, false, false)
+          self.redraw = true
+        }
+      }
+      None => {}
+    }
+  }
+
+  // One message of a panel's; the tool as it is after it.
+  async func panelSays!(id: String, live: Live, message: String) -> Live {
+    let! now = live
+    match panelSaid(message) {
+      Some(Frame(let of, let part)) => {
+        match await pixelsOf(now.memory, of, part) {
+          // Only the shown tool's picture is kept (M621): one of each running tool was
+          // tens of megabytes each. A tool that comes into sight sends its own again.
+          Some(_) when !self.shows(id) => {}
+          Some(let picture) when part.width == of.width && part.height == of.height => self.front.screen.setPicture!(placeOf(id), picture)
+          Some(let picture) => self.front.screen.setPart!(placeOf(id), picture, part.x, part.y, of)
+          None => {}
+        }
+        if !(self.front.app.runOf(id).map(r => r.drawn) ?? false) { self.front.app.shown!(id, true, true) }
+        now.took!()
+      }
+      Some(Shaped(let shape)) => self.front.screen.setPointerOver!(placeOf(id), pointers.at(shape) ?? window.Arrow)
+      // Before the frame with the holes for them, and seen with it.
+      Some(Scenes(let spots)) => {
+        self.lives.set!(id, Live(...now, scenes: spots.slice(0, spots.size().min(4))))
+        self.placeScenes!(id, atOnce: false)
+        now = self.lives.find(id) ?? now
+      }
+      // Only what the person just asked to copy there.
+      Some(Copied(let words)) => {
+        if now.copying { window.setClipboard(words) }
+        now.mayCopy!(false)
+      }
+      // Not from under the person's hands: when they write to the agent, or name
+      // a tool, the keys stay there.
+      Some(WantsKeyboard) => {
+        if self.front.app.current == id && self.front.screen.focus == "prompt" && self.front.screen.text("prompt") == "" { self.front.screen.focusOn!(placeOf(id)) }
+      }
+      Some(WantsFrame) => { now = Live(...now, wantsFrame: true) }
+      // Told that its new code is about to start, it is done with what it wanted to do.
+      Some(Settled) => {
+        if now.leaving {
+          now = Live(...now, leaving: false, left: task.forever())
+          self.restart!(id)
+        }
+      }
+      Some(HoldsKeys(let on)) => { now = Live(...now, holdsKeys: on) }
+      Some(WantsMouse(let on)) => {
+        let has = on && self.inSight(id) && self.front.screen.focus == placeOf(id) && (self.front.screen.window.map(w => w.captureMouse(true)) ?? false)
+        if has { self.mouseOf = id }
+        if on { now.tell!(Mouse(has)) }
+        if !on && self.mouseOf == id { self.freeMouse!() }
+      }
+      Some(Found(let action, let spot)) => {
+        self.coming = time.sleep(30).then(_ => Stepped)
+        let corner = self.front.screen.place(placeOf(id))
+        match spot, corner {
+          Some(let p), Some(let c) => {
+            let at = Point(p.x + c.x.toInt(), p.y + c.y.toInt())
+            let events = match self.seeking {
+              Scroll(_, let by) => scripted.scrollAt(at, by)
+              Double(_) => scripted.clickAt(at).concat(scripted.clickAt(at))
+              _ => scripted.clickAt(at)
+            }
+            for let event in events {
+              for let done in self.front.screen.handle!(event) { self.todos.append!(act(self.front!, done)) }
+            }
+          }
+          _, _ => print("script: nothing to click for t.${id}.${action} (the run: ${self.front.app.runOf(id).map(r => r.output) ?? ""})")
+        }
+      }
+      None => {}
+    }
+    now
+  }
+
+  func told!(id: String) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => self.lives.set!(id, Live(...live, busy: false, telling: task.forever()))
+      None => {}
+    }
+  }
+
+  func printed!(id: String, bytes: Bytes) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => {
+        if bytes.size() > 0 {
+          self.front.app.printed!(id, String.fromUtf8(bytes) ?? "")
+          self.lives.set!(id, Live(...live, printing: live.child.stream.read(65536).then(b => Printed(id, b))))
+          self.redraw = true
+        } else {
+          self.lives.set!(id, Live(...live, printing: task.forever()))
+        }
+      }
+      None => {}
+    }
+  }
+
+  async func toolEnded!(id: String, exit: Exit) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => {
+        // What it printed last may still be on its way.
+        let! rest = await live.child.stream.read(65536)
+        while rest.size() > 0 {
+          self.front.app.printed!(id, String.fromUtf8(rest) ?? "")
+          rest = await live.child.stream.read(65536)
+        }
+        live.child.stream.close()
+        match live.panel {
+          Some(let connection) => connection.close()
+          None => {}
+        }
+        match live.speaker {
+          Some(let speaker) => speaker.close()
+          None => {}
+        }
+        endHelper(live.helper)
+        if live.memory >= 0 { await toolhost.closePixels(live.memory) }
+        self.front.screen.forget!(placeOf(id))
+        for let entry in live.runs.entries() { entry.value.kill() }
+        self.lives.remove!(id)
+        // Stopped to run anew, or ended by itself when told that its new code is to start.
+        if self.restarting.contains(id) || live.leaving {
+          self.restarting = self.restarting.filter(r => r != id)
+          self.todos.append!(Run(id))
+        }
+        self.front.app.finished!(id, match exit {
+          Code(0) => "Finished."
+          Code(let n) => "Ended with code ${n}."
+          Signal(9) | Signal(15) => "Stopped."
+          Signal(let n) => "Ended by signal ${n}."
+          TimedOut => "Timed out."
+        })
+        self.redraw = true
+      }
+      None => {}
+    }
+  }
+
+  // What came of publishing or adding a tool.
+  func sharingDone!(number: Int, step: sharing.Outcome) -> Unit {
+    self.works.remove!(number)
+    match sharing.done(step, self.front!) {
+      Some(let id) => self.todos.append!(Choose(id))
+      None => {}
+    }
+    self.redraw = true
+  }
+
+  // Carets blink, and tooltips show: in the tool with the keyboard and the one under the mouse.
+  func halfsecond!() -> Unit {
+    self.blink = time.sleep(530).then(_ => Halfsecond)
+    self.front.screen.blink!(alone: true)
+    self.sinceMeasured += 1
+    if (self.front.app.watching || self.front.app.chatOpen()) && self.sinceMeasured >= 2 { self.measure!() }
+    match self.talks {
+      Some(let t) => {
+        let! talks = t
+        talks.rest!()
+        self.talks = Some(talks)
+      }
+      None => {}
+    }
+    for let e in self.lives.entries() {
+      if e.value.keyboard || self.front.screen.over == placeOf(e.key) {
+        let! live = e.value
+        live.tell!(Blinked)
+        self.lives.set!(e.key, live)
+      }
+    }
+  }
+
+  // What runs and what it uses, for the page that shows it: YOLO itself, Claude Code, and
+  // each running tool with the programs it runs and its 3D helper. The processor's share is
+  // that since the reading before; who was not there then has none yet.
+  func measure!() -> Unit {
+    let now = time.now()
+    let passed = (now - self.measuredAt).toFloat() * 1000000.0
+    let agents = (self.talks.map(t => t.children()) ?? []).concat(self.agent.map(a => [a]) ?? [])
+    let lives = self.lives
+    let tools = self.front.app.tools.flatMap(t => lives.find(t.id).map(live => [Group(OfTool(t.id), [live.child].concat(live.runs.entries().map(e => e.value)).concat(live.helper.map(h => [h.child]) ?? []))]) ?? [])
+    let running = (if agents.size() == 0 { [] } else { [Group(Agents(agents.size()), agents)] }).concat(tools)
+    let! used = (process.usage().map(u => [Reading("", Itself, u.cpu, u.memory)]) ?? [])
+    for let r in running {
+      let parts = r.parts.flatMap(c => c.usage().map(u => [u]) ?? [])
+      if parts.size() > 0 { used.append!(Reading(keyOf(r.who), r.who, parts.map(u => u.cpu).sum(), parts.map(u => u.memory).sum())) }
+    }
+    // A reading long ago is none to compare with: the page and the conversation were closed.
+    let before = if now - self.measuredAt > 3000 { mapOf([]) } else { self.measured }
+    // On the page all is drawn; in the head of a conversation only its numbers, unless they
+    // come or go.
+    let same = self.front.app.used.map(u => keyOf(u.who)) == used.map(r => r.key)
+    if self.front.app.watching || !same { self.redraw = true } else { self.usageDue = true }
+    self.front.app.usedSet!(used.map(r => Used(r.who, before.find(r.key).map(was => if passed > 0.0 { math.max((r.cpu - was).toFloat() / passed, 0.0) } else { 0.0 }), r.memory)))
+    self.measured = mapOf(used.map(r => Entry(r.key, r.cpu)))
+    self.measuredAt = now
+    self.sinceMeasured = 0
+  }
+
+  func turned!() -> Unit {
+    self.spinning = false
+    self.tick += 1
+    self.spinDue = true
+  }
+
+  func pulsed!() -> Unit {
+    self.pulsing = false
+    self.beat += 1
+    self.due = true
+  }
+
+  // Whether the icons may move, as the person has the system set now.
+  func calm!() -> Unit {
+    let calm = self.front.screen.lessMotion()
+    if calm != self.front.app.calm {
+      self.beat = 0
+      self.redraw = true
+    }
+    self.front.app.calmSet!(calm)
+  }
+
+  // --- a script ---
+
+  // The next command of the script (--script, workshop/scripted).
+  async func stepped!() -> Unit {
+    self.coming = time.sleep(30).then(_ => Stepped)
+    self.redraw = true
+    match scripted.stepOf(self.commands.at(self.line) ?? "quit") {
+      Events(let events) => self.happen!(events)
+      Click(let action) | Double(let action) | Scroll(let action, _) when toolOf(action) != None => self.clickInTool!(action)
+      Click(let action) | Double(let action) | RightClick(let action) | Hover(let action) => self.clickAt!(action)
+      Scroll(let action, let by) => self.scrollAt!(action, by)
+      Wait(let ms) => {
+        self.coming = time.sleep(ms).then(_ => Stepped)
+        self.line += 1
+      }
+      Idle => self.idle!()
+      Question => self.question!()
+      Shot(let file) => await self.shot!(file)
+      Time(_) => { self.line += 1 }
+      End => self.end!()
+      Bad(let problem) => {
+        print("script: line ${self.line + 1}: ${problem}")
+        self.line += 1
+      }
+    }
+  }
+
+  func happen!(events: Array<Event>) -> Unit {
+    for let event in events {
+      for let action in self.front.screen.handle!(event) { self.todos.append!(act(self.front!, action)) }
+    }
+    self.line += 1
+  }
+
+  // On a tool's panel the tool knows where: the answer goes on (Found).
+  func clickInTool!(action: String) -> Unit {
+    let what = toolOf(action) ?? Within("", "")
+    self.seeking = scripted.stepOf(self.commands.at(self.line) ?? "quit")
+    match self.lives.find(what.tool) {
+      Some(let live) when live.panel != None => {
+        let! now = live
+        now.tell!(Find(what.action))
+        self.lives.set!(what.tool, now)
+        self.coming = task.forever()
+      }
+      _ => print("script: nothing to click for ${action} (${what.tool} has no panel)")
+    }
+    self.line += 1
+  }
+
+  func clickAt!(action: String) -> Unit {
+    let eventsAt = match scripted.stepOf(self.commands.at(self.line) ?? "quit") {
+      RightClick(_) => scripted.rightClickAt
+      Hover(_) => scripted.hoverAt
+      _ => scripted.clickAt
+    }
+    match self.front.screen.spot(action) {
+      Some(let spot) => {
+        for let event in eventsAt(spot) {
+          for let done in self.front.screen.handle!(event) { self.todos.append!(act(self.front!, done)) }
+        }
+      }
+      None => {
+        let run = self.front.app.runOf(self.front.app.current).map(r => "${r.ended} ${r.output}") ?? ""
+        print("script: nothing to click for ${action} (the run: ${run})")
+      }
+    }
+    self.line += 1
+  }
+
+  func scrollAt!(action: String, by: Int) -> Unit {
+    match self.front.screen.spot(action) {
+      Some(let spot) => {
+        for let event in scripted.scrollAt(spot, by) { let none = self.front.screen.handle!(event) }
+      }
+      None => print("script: nothing to scroll for ${action}")
+    }
+    self.line += 1
+  }
+
+  // Waits until neither the agent nor a tool is at work, at most 30 seconds.
+  func idle!() -> Unit {
+    let agentBusy = !self.front.app.ended && (!self.front.app.ready && self.front.app.info == None || self.front.app.busy() || self.front.app.pending.size() > 0) || self.front.app.asksAside() || self.todos.size() > 0 || self.works.entries().size() > 0
+    let toolBusy = self.front.app.runs.entries().any(e => e.value.running && (e.value.judging || e.value.asking == None && !e.value.drawn))
+    if (agentBusy || toolBusy) && self.idled < 300 {
+      self.coming = time.sleep(100).then(_ => Stepped)
+      self.idled += 1
+    } else {
+      if self.idled >= 300 { print("script: still working after 30 s") }
+      self.idled = 0
+      self.line += 1
+    }
+  }
+
+  func question!() -> Unit {
+    if self.front.app.asker() == None && self.idled < 300 {
+      self.coming = time.sleep(100).then(_ => Stepped)
+      self.idled += 1
+    } else {
+      if self.idled >= 300 { print("script: no tool asked in 30 s") }
+      self.idled = 0
+      self.line += 1
+    }
+  }
+
+  async func shot!(file: String) -> Unit {
+    self.front.screen.draw!(view(self.front.app, self.tick, self.beat))
+    match await fs.write(file, image.encodePng(self.front.screen.image())) {
+      Ok(_) => print("script: ${file}")
+      Err(let problem) => print("script: ${file}: ${problem}")
+    }
+    self.line += 1
+  }
+
+  func end!() -> Unit {
+    // What the tools printed, for the tests (the panel's text is not in a shot's file).
+    for let e in self.front.app.runs.entries() {
+      if e.value.output != "" { print("script: output of ${e.key}:\n${e.value.output}") }
+    }
+    self.going = false
+  }
+
+  // --- after an event ---
+
+  // Auto mode's verdicts, on requests still waiting, answer them as the person would.
+  func verdicts!() -> Unit {
+    for let v in self.front.app.takeVerdicts!() {
+      if self.front.app.runOf(v.tool).map(r => r.asking) == Some(Some(v.request)) {
+        let what = question(v.request)
+        match v.judged {
+          Allowed(let reason) => {
+            self.front.app.printed!(v.tool, "[auto mode allowed: ${what}. ${reason}]\n")
+            self.todos.append!(Allow(v.tool))
+          }
+          Refused(let reason) => {
+            self.front.app.printed!(v.tool, "[auto mode refused: ${what}. ${reason}]\n")
+            self.todos.append!(RefuseIt(v.tool, "auto mode refused: ${reason}"))
+          }
+          Unsure(let doubt) => self.front.app.doubted!(v.tool, doubt)
+        }
+        self.redraw = true
+      }
+    }
+  }
+
+  // A tool the agent changed runs anew.
+  async func takeChanged!() -> Unit {
+    for let id in self.front.app.takeChanged!() {
+      self.front.app.iconSet!(id, await store.iconOf(self.home, id))
+      match await store.newName(self.home, id) {
+        Some(let name) => self.front.app.rename!(id, name)
+        None => {}
+      }
+      self.front.app.touched!(id)
+      match self.lives.find(id) {
+        Some(let live) => { if live.program != await store.programOf(store.folderOf(id, self.home)) { if await self.mayRun!(id) { self.todos.append!(Renew(id)) } } }
+        None => self.todos.append!(Run(id))
+      }
+      self.redraw = true
+    }
+  }
+
+  // Whether the tool's code, as it is now, passed the agent's audit or the person let it run
+  // (M597). If not, the audit is begun, unless it is under way or its answer waits.
+  async func mayRun!(id: String) -> Bool {
+    let pieces = match await audit.piecesIn(store.folderOf(id, self.home)) {
+      Ok(let p) => p
+      Err(let problem) => {
+        self.front.app.checkSet!(id, Some(Check("", said: problem)))
+        return false
+      }
+    }
+    let code = audit.codeOf(pieces)
+    let known = await store.checkedOf(self.home, id)
+    if known.code == code {
+      let put = self.front.app.checkOf(id).map(c => c.code == code && c.later) ?? false
+      self.front.app.dropAsides!(id, [Running])
+      self.front.app.checkSet!(id, if known.passed { None } else { Some(Check(code, found: true, said: known.said, later: put)) })
+      return known.passed
+    }
+    if self.front.app.checkOf(id).map(c => c.code) == Some(code) { return false }
+    let tool = self.front.app.tools.find(t => t.id == id)
+    match audit.beforeRun(tool.map(t => t.name) ?? id, tool.map(t => t.from != "") ?? true, self.front.app.askedFor(id), pieces) {
+      Ok(let prompt) => {
+        self.front.app.checkSet!(id, Some(Check(code, busy: true)))
+        self.front.app.ask!(id, ToRun(code), prompt, time.now())
+      }
+      Err(let problem) => self.front.app.checkSet!(id, Some(Check(code, said: problem)))
+    }
+    false
+  }
+
+  // A new tool gets the name and the icon the agent gave it, unless the person was faster.
+  async func named!(id: String, before: String, look: naming.Look) -> Unit {
+    match look.name {
+      Some(let name) when self.front.app.tools.any(t => t.id == id && t.name == before) => self.front.app.rename!(id, name)
+      _ => {}
+    }
+    if await store.iconOf(self.home, id) != "" || !(await store.drawable(look.icon)) { return }
+    match await fs.write(path.join(store.folderOf(id, self.home), "icon.svg"), "${look.icon}\n".utf8()) {
+      Ok(_) => self.front.app.iconSet!(id, look.icon)
+      Err(_) => {}
+    }
+    self.front.app.touched!(id)
+  }
+
+  // What the agent answered to the questions aside.
+  async func takeAsides!() -> Unit {
+    for let done in self.front.app.takeAsides!(time.now()) {
+      self.redraw = true
+      match done.goal {
+        ToSend(let review, let message) => match sharing.checked(self.front!, review, message, audit.reportOf(done.said)) {
+          Some(let wish) => self.share!(wish)
+          None => {}
+        }
+        ToRun(let code) => await self.auditedToRun!(done.tool, code, audit.reportOf(done.said))
+        ToName(let before) => await self.named!(done.tool, before, naming.lookOf(done.said.ok() ?? ""))
+      }
+    }
+  }
+
+  async func auditedToRun!(id: String, code: String, report: audit.Report) -> Unit {
+    match report {
+      audit.Clean => {
+        await self.passed!(id, code, "")
+        self.todos.append!(self.anew(id))
+      }
+      audit.Found(let what) => {
+        await self.keepChecked!(id, Checked(code, false, said: what))
+        self.front.app.checkSet!(id, Some(Check(code, found: true, said: what)))
+      }
+      audit.NotDone(let why) => self.front.app.checkSet!(id, Some(Check(code, said: why)))
+    }
+  }
+
+  // The person lets the code run that they were asked about. If it is another by now, that one
+  // is audited.
+  async func trust!(id: String) -> Unit {
+    match self.front.app.checkOf(id) {
+      Some(let c) when !c.busy && c.code != "" => {
+        await self.passed!(id, c.code, c.said)
+        self.starting.append!(self.anew(id))
+      }
+      _ => {}
+    }
+  }
+
+  // said: what the person let pass.
+  async func passed!(id: String, code: String, said: String) -> Unit {
+    await self.keepChecked!(id, Checked(code, true, said: said))
+    self.front.app.checkSet!(id, None)
+  }
+
+  async func keepChecked!(id: String, checked: Checked) -> Unit {
+    match await store.saveChecked(self.home, id, checked) {
+      Ok(_) => {}
+      Err(let problem) => self.front.app.complain!("YOLO! could not note that the code was checked: ${problem}")
+    }
+  }
+
+  // The tool runs with the code it has now.
+  func anew(id: String) -> Todo { if self.lives.contains(id) { Renew(id) } else { Run(id) } }
+
+  // Gives a tool what was decided.
+  async func give!(g: Giving) -> Unit {
+    match self.lives.find(g.tool) {
+      Some(let live) => {
+        let id = g.tool
+        let request = g.request
+        let channel = live.child.channel
+        match request.kind {
+          "panel" => match await toolhost.grantPanel(channel) {
+            Ok(let connection) => self.lives.set!(id, Live(...live, panel: Some(connection), frames: Frames(connection, most: panelMost), drawing: connection.read(65536).then(b => Drawn(id, b))))
+            Err(let problem) => self.front.app.printed!(id, "[YOLO: no panel: ${problem}]\n")
+          }
+          "pixels" => match await toolhost.grantPixels(channel) {
+            Ok(let memory) => {
+              self.lives.set!(id, Live(...live, memory: memory))
+              self.front.app.shown!(id, true, false)
+            }
+            Err(let problem) => { let told = await toolhost.refuse(channel, problem) }
+          }
+          "scene" => {
+            endHelper(live.helper)
+            match await toolhost.grantScene(channel, self.place.scene) {
+              Ok(let helper) => self.lives.set!(id, Live(...live, helper: Some(helper), placed: []))
+              Err(let problem) => {
+                self.lives.set!(id, Live(...live, helper: None, placed: []))
+                let told = await toolhost.refuse(channel, problem)
+              }
+            }
+            self.placeScenes!(id, atOnce: true)
+          }
+          "speaker" => match await toolhost.grantSpeaker(channel, request) {
+            Ok(let s) => {
+              // A tool has one speaker: a new one takes the place of the last.
+              match live.speaker {
+                Some(let last) => last.close()
+                None => {}
+              }
+              self.lives.set!(id, Live(...live, speaker: Some(speaking(id, s))))
+            }
+            Err(let problem) => { let told = await toolhost.refuse(channel, problem) }
+          }
+          _ => match await give(channel, live.held, request, store.dataOf(id, self.home), self.home) {
+            Ok(Some(let ran)) => {
+              let! runs = live.runs
+              runs.set!("${ran.pid}", ran)
+              self.lives.set!(id, Live(...live, runs: runs))
+            }
+            Ok(None) => {}
+            Err(let problem) => self.front.app.printed!(id, "[YOLO: ${problem}]\n")
+          }
+        }
+        self.redraw = true
+      }
+      None => {}
+    }
+  }
+
+  // The tools' painters: their size, the keyboard, and what waits for them.
+  func settle!() -> Unit {
+    for let e in self.lives.entries() {
+      if e.value.memory >= 0 {
+        let id = e.key
+        let! live = e.value
+        live.settle!(self.area, self.front.screen.scale, self.front.screen.focus == placeOf(id), self.inSight(id))
+        if !self.shows(id) { self.front.screen.dropPicture!(placeOf(id)) }
+        live.send!(id)
+        self.lives.set!(id, live)
+      }
+    }
+    self.hold!()
+  }
+
+  // The window's clock, keys and mouse, as the tool in sight wants them (M608).
+  func hold!() -> Unit {
+    let id = self.front.app.current
+    let live = if self.inSight(id) { self.lives.find(id) } else { None }
+    let typing = self.front.screen.focus != placeOf(id)
+    if (live.map(l => l.wantsFrame) ?? false) && !self.ticking {
+      self.ticking = true
+      match self.front.screen.window {
+        Some(let w) => w.tick()
+        // A script's: about as often.
+        None => { self.clock = time.sleep(16).then(_ => Clocked) }
+      }
+    }
+    let keys = (live.map(l => l.holdsKeys) ?? false) && !typing
+    if keys != self.keysHeld {
+      self.keysHeld = keys
+      match self.front.screen.window {
+        Some(let w) => w.holdKeys(keys)
+        None => {}
+      }
+    }
+    if self.mouseOf != "" && (self.mouseOf != id || live == None || typing) {
+      self.tell!(self.mouseOf, Did(Raw(MouseFreed)))
+      self.freeMouse!()
+    }
+  }
+
+  func freeMouse!() -> Unit {
+    let done = self.front.screen.window.map(w => w.captureMouse(false))
+    self.mouseOf = ""
+  }
+
+  // --- what actions ask for ---
+
+  func share!(wish: sharing.Wish) -> Unit {
+    let! sharer = self.sharer
+    sharer.wish!(wish, self.front!)
+    self.sharer = sharer
+  }
+
+  // Does what an action asked for.
+  async func do!(todo: Todo) -> Unit {
+    match todo {
+      Nothing => {}
+      Leave => { self.going = false }
+      Create(let name) => await self.create!(name)
+      Share(let wish) => self.share!(wish)
+      Choose(let id) => await self.choose!(id)
+      Remove(let id) => await self.remove!(id)
+      ChooseAgent(let id) => await self.chooseAgent!(id)
+      SeeModels => {
+        let agent = self.front.app.agent
+        self.front.app.askingSet!(true)
+        self.modelling = models.asked(agent).then(said => ModelsSeen(agent.id, said))
+      }
+      ChooseModel(let want) => await self.chooseModel!(want)
+      OpenTerminal => { let opened = await process.command("/usr/bin/open", ["-a", "Terminal"]).status() }
+      Run(let id) => await self.run!(id)
+      Restart(let id) => self.restart!(id)
+      Renew(let id) => self.renew!(id)
+      Halt(let id) => self.halt!(id)
+      Watch => {
+        self.front.app.watchSet!(true)
+        self.measured = mapOf([])
+        self.measure!()
+      }
+      Trust(let id) => await self.trust!(id)
+      Audit(let id) => {
+        self.front.app.checkSet!(id, None)
+        if await self.mayRun!(id) { self.starting.append!(self.anew(id)) }
+      }
+      Pick(_) | Allow(_) | RefuseIt(_, _) => await self.answer!(todo)
+      AddPicture => self.addPicture!()
+      SaveSettings => await self.saveSettings!()
+      Tell(let id, let message) => self.tell!(id, message)
+      Revoke(let kind, let index) => await self.revoke!(kind, index)
+    }
+  }
+
+  // A tool from the idea on the page; the agent begins at once.
+  async func create!(idea: String) -> Unit {
+    let pictures = self.front.app.attached()
+    match await store.create(self.home, store.firstName(idea), self.front.app.tools) {
+      Ok(let made) => {
+        self.front.screen.setText!("idea", "")
+        self.front.app.begin!(made, Idea(idea, pictures: pictures), naming.promptOf(idea), time.now())
+        self.front.app.show!(Grants())
+        self.front.screen.focusOn!("prompt")
+      }
+      Err(let problem) => self.front.app.complain!("YOLO! could not make the tool: ${problem}")
+    }
+  }
+
+  async func choose!(id: String) -> Unit {
+    self.front.app.choose!(id)
+    match self.lives.find(id) {
+      Some(let live) => self.front.app.show!(live.held)
+      None => self.front.app.show!(await store.grantsOf(self.home, id))
+    }
+  }
+
+  async func remove!(id: String) -> Unit {
+    self.restarting = self.restarting.filter(r => r != id)
+    match self.lives.find(id) {
+      Some(let live) => live.child.stop()
+      None => {}
+    }
+    match await store.remove(self.home, id) {
+      Ok(_) => {
+        let next = self.front.app.remove!(id)
+        if next != self.front.app.current {
+          self.front.app.choose!(next)
+          self.front.app.show!(match self.lives.find(next) {
+            Some(let live) => live.held
+            None => await store.grantsOf(self.home, next)
+          })
+          self.starting.append!(Run(next))
+        }
+      }
+      Err(let problem) => self.front.app.complain!("YOLO! could not remove the tool: ${problem}")
+    }
+  }
+
+  async func run!(tid: String) -> Unit {
+    // Not before the agent wrote it.
+    let written = (await fs.read(path.join(store.folderOf(tid, self.home), "main.yolo"))).ok() != None
+    match self.front.app.tools.find(t => t.id == tid) {
+      Some(let t) when written && !self.lives.contains(t.id) => {
+        if !(await self.mayRun!(t.id)) { return }
+        let dir = store.folderOf(t.id, self.home)
+        let jit = self.place.jit
+        let command = toolhost.command(jit, [path.join(dir, "main.yolo"), "--root", dir, "--tool", "--cache", path.join(self.home, ".cache")]).dir(dir).mergeErrors().env("LANG_HEAP_MB", "2048")
+        let program = await store.programOf(dir)
+        self.front.app.started!(t.id)
+        match await command.start() {
+          Ok(let child) => {
+            let held = await store.grantsOf(self.home, t.id)
+            if self.front.app.current == t.id { self.front.app.show!(held) }
+            let id = t.id
+            self.lives.set!(id, Live(child, held, toolhost.next(child.channel).then(r => Asked(id, r)), child.stream.read(65536).then(b => Printed(id, b)), child.wait().then(x => ToolEnded(id, x)), program: program))
+          }
+          Err(let problem) => self.front.app.finished!(t.id, "Could not start: ${problem}")
+        }
+      }
+      _ => {}
+    }
+  }
+
+  func restart!(id: String) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => {
+        self.restarting.append!(id)
+        live.child.stop()
+      }
+      None => {}
+    }
+  }
+
+  // The tool starts again for its new code (M614). One with a panel is told first
+  // (Restarting, std/grant) and runs on until it says it is done, ends, or settlingTime is
+  // over: time to save what it wants to find again.
+  func renew!(id: String) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) when live.leaving => {}
+      Some(let live) when live.panel != None => {
+        let! next = Live(...live, leaving: true, left: time.sleep(settlingTime).then(_ => Unsettled(id)))
+        next.tell!(Ending)
+        next.send!(id)
+        self.lives.set!(id, next)
+      }
+      _ => self.restart!(id)
+    }
+  }
+
+  func unsettled!(id: String) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => {
+        self.lives.set!(id, Live(...live, leaving: false, left: task.forever()))
+        if live.leaving { self.restart!(id) }
+      }
+      None => {}
+    }
+  }
+
+  func halt!(id: String) -> Unit {
+    // Nor does it start once its new code is audited.
+    self.front.app.dropAsides!(id, [Running])
+    if self.front.app.checkOf(id).map(c => c.busy) ?? false { self.front.app.checkSet!(id, None) }
+    match self.lives.find(id) {
+      Some(let live) => {
+        self.restarting = self.restarting.filter(r => r != id)
+        self.lives.set!(id, Live(...live, leaving: false, left: task.forever()))
+        live.child.stop()
+      }
+      None => {}
+    }
+  }
+
+  // The answer to a tool's waiting request.
+  async func answer!(todo: Todo) -> Unit {
+    let id = match todo {
+      Pick(let t) => t
+      Allow(let t) => t
+      RefuseIt(let t, _) => t
+      _ => ""
+    }
+    let reason = match todo {
+      RefuseIt(_, let r) => r
+      _ => ""
+    }
+    match self.front.app.runOf(id).map(r => r.asking).flat() {
+      Some(let request) => match self.lives.find(id) {
+        Some(let live) => {
+          self.front.app.wait!(id, None)
+          match todo {
+            Pick(_) => self.pickFor!(Choosing(id, live.child.pid, request))
+            Allow(_) => await self.answered!(id, request, Some(""), "")
+            _ => await self.answered!(id, request, None, reason)
+          }
+        }
+        None => self.front.app.wait!(id, None)
+      }
+      None => {}
+    }
+  }
+
+  // Opens the system's dialog. YOLO goes on meanwhile (M606): tools play and draw.
+  func pickFor!(choosing: Choosing) -> Unit {
+    let number = self.numbered!()
+    self.works.set!(number, pickFolder(self.options.pick, choosing.request.why).then(f => FolderPicked(number, choosing, f)))
+  }
+
+  async func folderPicked!(number: Int, choosing: Choosing, folder: Option<String>) -> Unit {
+    self.works.remove!(number)
+    // The run that asked may have ended while the dialog was open.
+    if self.lives.find(choosing.tool).map(l => l.child.pid) == Some(choosing.pid) { await self.answered!(choosing.tool, choosing.request, folder, "") }
+    self.redraw = true
+  }
+
+  // Gives the tool what it asked for (folder: the one picked, "" for other things) or refuses.
+  async func answered!(id: String, request: Request, picked: Option<String>, reason: String) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => {
+        let home = self.home
+        let no = if request.kind == "folder" { picked.map(f => closed(f, home)).flat() } else { None }
+        match picked {
+          Some(_) when no != None => {
+            self.front.app.complain!(no ?? "")
+            let told = await toolhost.refuse(live.child.channel, no ?? "")
+          }
+          Some(let folder) => {
+            let held = allowed(live.held, request, folder)
+            self.lives.set!(id, Live(...live, held: held))
+            if self.front.app.current == id { self.front.app.show!(held) }
+            match await store.saveGrants(self.home, id, held) {
+              Ok(_) => {}
+              Err(let problem) => self.front.app.printed!(id, "[YOLO: ${problem}]\n")
+            }
+            self.giving.append!(Giving(id, request))
+          }
+          None => { let told = await toolhost.refuse(live.child.channel, reason) }
+        }
+      }
+      None => {}
+    }
+  }
+
+  func addPicture!() -> Unit {
+    if self.picturing { return }
+    self.picturing = true
+    let number = self.numbered!()
+    let subject = self.front.app.subject()
+    self.works.set!(number, pickPicture(self.options.picture).then(p => PicturePicked(number, subject, p)))
+  }
+
+  func picturePicked!(number: Int, subject: String, picture: Option<Result<Bytes, String>>) -> Unit {
+    self.works.remove!(number)
+    self.picturing = false
+    match picture {
+      Some(Ok(let bytes)) => self.front.app.attachTo!(subject, bytes)
+      Some(Err(let problem)) => self.front.app.complain!("YOLO! could not read the picture: ${problem}")
+      None => {}
+    }
+    self.redraw = true
+  }
+
+  async func saveSettings!() -> Unit {
+    match self.talks {
+      Some(let known) => {
+        let! talks = known
+        await talks.autoSet!(self.front.app.chatAuto)
+        self.talks = Some(talks)
+      }
+      None => {}
+    }
+    match await store.saveSettings(self.home, Settings(auto: self.front.app.auto, chatAuto: self.front.app.chatAuto, agent: if self.front.app.chosen { self.front.app.agent.id } else { self.kept }, narrow: self.front.app.narrow, wishes: self.front.app.wishes)) {
+      Ok(_) => {}
+      Err(let problem) => self.front.app.complain!("YOLO! could not save the setting: ${problem}")
+    }
+  }
+
+  // What the person did on a tool's surface.
+  func tell!(id: String, message: ToPainter) -> Unit {
+    match self.lives.find(id) {
+      Some(let live) => {
+        let! now = live
+        now.tell!(message)
+        match message {
+          Did(Pressed(let key)) => now.mayCopy!((key.command || key.ctrl) && (key.code == Character('c') || key.code == Character('x')))
+          _ => {}
+        }
+        self.lives.set!(id, now)
+      }
+      None => {}
+    }
+  }
+
+  async func revoke!(kind: String, index: Int) -> Unit {
+    let g = self.front.app.grants
+    let without = match kind {
+      "folder" => Grants(...g, folders: g.folders.enumerate().filter(e => e.index != index).map(e => e.item))
+      "origin" => Grants(...g, origins: g.origins.enumerate().filter(e => e.index != index).map(e => e.item))
+      "server" => Grants(...g, servers: g.servers.enumerate().filter(e => e.index != index).map(e => e.item))
+      "program" => Grants(...g, programs: g.programs.enumerate().filter(e => e.index != index).map(e => e.item))
+      "sound" => Grants(...g, sound: false)
+      _ => Grants(...g, runs: g.runs.enumerate().filter(e => e.index != index).map(e => e.item))
+    }
+    self.front.app.show!(without)
+    match self.lives.find(self.front.app.current) {
+      Some(let live) => self.lives.set!(self.front.app.current, Live(...live, held: without))
+      None => {}
+    }
+    match await store.saveGrants(self.home, self.front.app.current, without) {
+      Ok(_) => {}
+      Err(let problem) => self.front.app.complain!("YOLO! could not save what was taken back: ${problem}")
+    }
+  }
+}
+
+// A picture file the person picks: the system's file picker, or the --picture file in
+// tests.
+async func pickPicture(given: String) -> Option<Result<Bytes, String>> {
+  let file = if given != "" { given } else { (await pictureFile())? }
+  Some((await fs.read(file)).mapErr(e => "${e}"))
+}
+
+async func pictureFile() -> Option<String> { await dialog("POSIX path of (choose file of type {\"public.image\"} with prompt \"A picture for the agent\")") }
+
+// A folder the person picks: the system's folder picker, or the --pick folder in a
+// script. None: they cancelled.
+async func pickFolder(given: String, why: String) -> Option<String> {
+  if given != "" { return Some(given) }
+  let quoted = why.replace("\\", "\\\\").replace("\"", "\\\"")
+  let chosen = (await dialog("POSIX path of (choose folder with prompt \"A tool asks for a folder: ${quoted}\")"))?
+  Some(chosen.stripSuffix("/") ?? chosen)
+}
+
+// What the person chose in a dialog of the system's; None: they cancelled. It closes when YOLO
+// ends.
+async func dialog(script: String) -> Option<String> {
+  let child = (await process.command("osascript", ["-e", script]).endWithThis().start()).ok()?
+  let! said = Bytes.empty()
+  let! more = await child.stream.read(65536)
+  while more.size() > 0 {
+    said = Bytes.concat([said, more])
+    more = await child.stream.read(65536)
+  }
+  child.stream.close()
+  if (await child.wait()) != Code(0) { return None }
+  String.fromUtf8(said).map(t => t.trim())
+}
+
+// An action in a tool's panel as scripts name it: "t.TOOL.ACTION".
+struct Within {
+  tool: String
+  action: String
+}
+
+func toolOf(action: String) -> Option<Within> {
+  let rest = action.stripPrefix("t.")?
+  rest.splitOnce(".").map(s => Within(s.before, s.after))
+}
+
+func endHelper(helper: Option<toolhost.Helper>) -> Unit {
+  match helper {
+    Some(let h) => h.end()
+    None => {}
+  }
+}
+
+// Processes that are one line of the page of what runs, and what they were read to use.
+struct Group {
+  who: Runner
+  parts: Array<Child>
+}
+
+struct Reading {
+  key: String
+  who: Runner
+  cpu: Int
+  memory: Int
+}
+
+func keyOf(who: Runner) -> String {
+  match who {
+    Itself => ""
+    Agents(_) => "agents"
+    OfTool(let id) => "tool:${id}"
+  }
+}

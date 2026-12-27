@@ -1,0 +1,40 @@
+// jit/arm64/divide's magic numbers: known values (Hacker's Delight, table 10-2) and the
+// sequence gen makes, worked out here on Int, against division itself.
+import std/test.{expect}
+import jit/arm64/divide.{magicOf, powerOf}
+
+// hi(a * b): the upper 64 bits of the signed 128-bit product, from 32-bit halves.
+func high(a: Int, b: Int) -> Int {
+  let mask = 0xFFFFFFFF
+  let al = a & mask
+  let ah = a >> 32
+  let bl = b & mask
+  let bh = b >> 32
+  let low = al * bl
+  let mid1 = ah * bl + (low >>> 32)
+  let mid2 = al * bh + (mid1 & mask)
+  ah * bh + (mid1 >> 32) + (mid2 >> 32)
+}
+
+func quotient(n: Int, d: Int) -> Int {
+  let m = magicOf(d)
+  let! q = high(m.multiplier, n)
+  if m.addsDividend { q += n }
+  q = q >> m.shift
+  q + (n >>> 63)
+}
+
+test "magic numbers as Hacker's Delight lists them" {
+  expect(magicOf(3).multiplier == 0x5555555555555556 && magicOf(3).shift == 0)
+  expect(magicOf(7).multiplier == 0x4924924924924925 && magicOf(7).shift == 1)
+  expect(magicOf(5).multiplier == 0x6666666666666667 && magicOf(5).shift == 1)
+  expect(powerOf(8) == 3 && powerOf(12) == 0 - 1 && powerOf(1) == 0 - 1)
+}
+
+test "the multiply divides as division does" {
+  let ns = [0, 1, 2, 3, 7, 100, 254, 255, 256, 65280, 65535, 1000000007, 0 - 1, 0 - 7, 0 - 255, 0 - 256, 0 - 1000000007, 9223372036854775807, 0 - 9223372036854775807, 1 << 62, 0 - (1 << 62)]
+  let ds = [2, 3, 5, 6, 7, 10, 12, 60, 100, 255, 1000, 86400000, 1000000007, 4611686018427387903]
+  for let d in ds {
+    for let n in ns { expect(quotient(n, d) == n / d) }
+  }
+}

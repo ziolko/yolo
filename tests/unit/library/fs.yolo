@@ -1,0 +1,62 @@
+// std/fs: info and rename (M457), in a directory of its own under TMPDIR.
+import std/env
+import std/fs.{FileInfo, File, Directory, NotFound}
+import std/test.{expect}
+import std/time
+
+func place() -> String { "${env.get("TMPDIR") ?? "/tmp/"}lang-test-fs" }
+
+test "info gives the kind, size and time" {
+  let dir = "${place()}/info"
+  (await fs.createDir(dir))?
+  let before = time.now()
+  (await fs.write("${dir}/a.txt", "hello".utf8()))?
+  let found = (await fs.info("${dir}/a.txt"))?
+  expect(found.kind == File)
+  expect(found.size == 5)
+  // The file system keeps the time to a second or finer.
+  expect(found.modified >= before - 1000)
+  expect(found.modified <= time.now() + 1000)
+  expect((await fs.info(dir)).ok().map(one => one.kind) == Some(Directory))
+  expect((await fs.info("${dir}/missing")).mapErr(error => error.kind) == Err(NotFound))
+}
+
+test "rename replaces a file" {
+  let dir = "${place()}/rename"
+  (await fs.createDir(dir))?
+  (await fs.write("${dir}/old", "one".utf8()))?
+  (await fs.write("${dir}/new", "two".utf8()))?
+  // A file at the new path is replaced.
+  expect((await fs.rename("${dir}/old", "${dir}/new")).ok() == Some(()))
+  expect((await fs.read("${dir}/new")).ok() == Some("one".utf8()))
+  expect((await fs.info("${dir}/old")).mapErr(error => error.kind) == Err(NotFound))
+  // Nothing to move: the error names the path that is missing.
+  expect((await fs.rename("${dir}/old", "${dir}/x")).mapErr(error => error.kind) == Err(NotFound))
+}
+
+test "a mapped file is its bytes, the same ones each time, and passes between tasks" {
+  let dir = "${place()}/mapped"
+  (await fs.createDir(dir))?
+  let! all: Array<Byte> = []
+  for let i in 0..70000 { all.append!((i % 251).toByte()) }
+  (await fs.write("${dir}/big", Bytes.fromArray(all)))?
+  let data = (await fs.mapped("${dir}/big"))?
+  expect(data.size() == 70000)
+  expect(data.get(0).toInt() == 0 && data.get(69999).toInt() == 69999 % 251)
+  expect(data == Bytes.fromArray(all))
+  expect(data.slice(250, 253) == Bytes.fromArray([250.toByte(), 0.toByte(), 1.toByte()]))
+  let again = (await fs.mapped("${dir}/big"))?
+  expect(again == data)
+  // Changing a copy leaves the file's bytes as they are.
+  let! own = data.toArray()
+  own.set!(0, 9.toByte())
+  expect(data.get(0).toInt() == 0 && own.get(0).toInt() == 9)
+  match await fs.mapped("${dir}/none") {
+    Ok(_) => expect(false)
+    Err(let e) => expect(e.kind == NotFound)
+  }
+  match await fs.mapped(dir) {
+    Ok(_) => expect(false)
+    Err(_) => {}
+  }
+}

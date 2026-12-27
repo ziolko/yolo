@@ -1,0 +1,10 @@
+struct Point { x: Int }
+
+impl Point {
+  static func make() -> Point { Point(1) }
+}
+
+pub func main() -> Unit {
+  let p = Point(2)
+  print(p.make().x)
+}

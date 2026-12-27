@@ -1,0 +1,88 @@
+// std/jsonrpc and std/acp (M468): framing, requests and answers, ACP's values.
+import std/json.{Json, JNull, JInt, JText}
+import std/jsonrpc.{Answered, Refused, Asked, Told, Garbled}
+import std/acp.{AgentText, ToolStarted, ToolChanged, PlanShown, Other}
+import std/test.{expect}
+
+func parsed(text: String) -> Json { json.parse(text).getOr(JNull) }
+
+test "requests get numbers; answers name their method" {
+  let! peer = jsonrpc.peer()
+  let sent = peer.request!("initialize", parsed(`{"protocolVersion":1}`))
+  expect(sent.id == 1)
+  expect(String.fromUtf8(sent.line) == Some(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n`))
+  expect(peer.pending(1))
+  // An answer split across two reads, and a notification in the same bytes.
+  let first = peer.feed!(`{"jsonrpc":"2.0","id":1,"res`.utf8())
+  expect(first.size() == 0)
+  let rest = peer.feed!(`ult":{"ok":true}}\n{"jsonrpc":"2.0","method":"session/update","params":{"x":1}}\n`.utf8())
+  expect(rest == [Answered(1, "initialize", parsed(`{"ok":true}`)), Told("session/update", parsed(`{"x":1}`))])
+  expect(!peer.pending(1))
+}
+
+test "errors, requests from the other side and garbage" {
+  let! peer = jsonrpc.peer()
+  let sent = peer.request!("session/prompt", JNull)
+  let got = peer.feed!(`{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no"}}\n{"jsonrpc":"2.0","id":"a7","method":"session/request_permission","params":{}}\nnot json\n`.utf8())
+  expect(got.size() == 3)
+  match got.get(0) {
+    Refused(let id, let method, let error) => expect(id == 1 && method == "session/prompt" && error.code == -32601 && error.message == "no")
+    _ => expect(false)
+  }
+  expect(got.get(1) == Asked(JText("a7"), "session/request_permission", parsed("{}")))
+  expect(got.get(2) == Garbled("not json"))
+  expect(String.fromUtf8(jsonrpc.reply(JText("a7"), JInt(5))) == Some(`{"jsonrpc":"2.0","id":"a7","result":5}\n`))
+}
+
+test "what an agent says about itself and its sessions" {
+  let info = acp.agentInfo(parsed(`{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp","title":"Claude Agent","version":"0.18"},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"list":{},"fork":{}}},"authMethods":[]}`))
+  expect(info.name == "Claude Agent" && info.version == "0.18" && info.loads && info.lists && info.forks && !info.resumes && info.images)
+  let session = acp.sessionOf(parsed(`{"sessionId":"s1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan","description":"No edits"}]}}`), "")
+  expect(session.id == "s1" && session.mode == "default" && session.modes.size() == 2 && session.modes.get(1).description == "No edits")
+}
+
+test "session updates" {
+  let text = acp.updateOf(parsed(`{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hi"}}}`))
+  expect(text.session == "s1" && text.update == AgentText("Hi"))
+  let started = acp.updateOf(parsed(`{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Read main.yolo","kind":"read","status":"pending","locations":[{"path":"/a/main.yolo"}]}}`))
+  match started.update {
+    ToolStarted(let call) => {
+      expect(call.id == "t1" && call.kind == "read" && call.paths == ["/a/main.yolo"])
+      let changed = acp.updateOf(parsed(`{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"42 lines"}},{"type":"diff","path":"/a/b","oldText":"x","newText":"y"}]}}`))
+      match changed.update {
+        ToolChanged(let update) => {
+          let merged = call.with(update)
+          expect(merged.title == "Read main.yolo" && merged.status == "completed" && merged.text == "42 lines" && merged.diffs.size() == 1)
+        }
+        _ => expect(false)
+      }
+    }
+    _ => expect(false)
+  }
+  let plan = acp.updateOf(parsed(`{"sessionId":"s1","update":{"sessionUpdate":"plan","entries":[{"content":"Do it","status":"pending","priority":"high"}]}}`))
+  match plan.update {
+    PlanShown(let steps) => expect(steps.size() == 1 && steps.get(0).text == "Do it")
+    _ => expect(false)
+  }
+  expect(acp.updateOf(parsed(`{"sessionId":"s1","update":{"sessionUpdate":"something_new"}}`)).update == Other("something_new"))
+}
+
+test "permission requests and answers" {
+  let asked = acp.permissionOf(parsed(`{"sessionId":"s1","toolCall":{"toolCallId":"t2","title":"Run npm test","kind":"execute"},"options":[{"optionId":"a","name":"Allow","kind":"allow_once"},{"optionId":"r","name":"Reject","kind":"reject_once"}]}`))
+  expect(asked.tool.title == "Run npm test" && asked.choices.size() == 2 && asked.choices.get(1).kind == "reject_once")
+  expect(acp.choose(Some("a")).toString() == `{"outcome":{"outcome":"selected","optionId":"a"}}`)
+  expect(acp.choose(None).toString() == `{"outcome":{"outcome":"cancelled"}}`)
+}
+
+test "a prompt with pictures" {
+  let params = acp.promptWithPictures("s1", "what is this?", ["hi".utf8()])
+  expect(params.toString() == `{"sessionId":"s1","prompt":[{"type":"image","mimeType":"image/png","data":"aGk="},{"type":"text","text":"what is this?"}]}`)
+}
+
+test "a picture's type comes from its first bytes" {
+  expect(acp.pictureType(Bytes.fromArray([0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()])) == "image/jpeg")
+  expect(acp.pictureType("GIF89a".utf8()) == "image/gif")
+  expect(acp.pictureType("RIFF\u{0}\u{0}\u{0}\u{0}WEBPVP8 ".utf8()) == "image/webp")
+  expect(acp.pictureType(Bytes.fromArray([0x89.toByte(), 0x50.toByte(), 0x4E.toByte(), 0x47.toByte()])) == "image/png")
+  expect(acp.pictureType("".utf8()) == "image/png")
+}

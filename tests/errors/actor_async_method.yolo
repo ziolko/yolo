@@ -1,0 +1,22 @@
+struct Counter {
+  count: Int = 0
+}
+
+impl Counter {
+  func get() -> Int { self.count }
+  async func twice!(other: Actor<Counter>) -> Int {
+    self.count = await other->get()
+    self.count * 2
+  }
+}
+
+async func fill(buf!: Array<Int>, c: Actor<Counter>) -> Unit {
+  buf.append!(await c->get())
+}
+
+pub async func main() -> Unit {
+  let c = spawn Counter()
+  let! local = Counter()
+  let f: Future<Int> = local.twice!(c)
+  print(await local.twice!(c))
+}

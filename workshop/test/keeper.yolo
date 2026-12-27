@@ -1,0 +1,24 @@
+// A test tool for a tool's own folder (M561): it counts its runs there, and tries to get
+// out of it.
+import std/grant.{Closed}
+import std/ui/item.{span}
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  let store = (await grant.storage())?
+  let runs = ((await store.readText("runs.txt")).ok() ?? "0").toInt() ?? 0
+  (await store.writeText("runs.txt", "${runs + 1}"))?
+  print("run ${runs + 1}, ${(await store.list())?.size()} files")
+  print(match await store.readText("../../keeper/main.yolo") {
+    Ok(_) => "read its code"
+    Err(_) => "kept in"
+  })
+  while true {
+    await panel.show(span("div", "Run ${runs + 1}"))
+    match await panel.next!() {
+      Closed => return Ok(())
+      _ => {}
+    }
+  }
+  Ok(())
+}

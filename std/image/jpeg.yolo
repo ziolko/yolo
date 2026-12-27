@@ -1,0 +1,631 @@
+// JPEG, read: the inside of std/image for it.
+//
+// A file is segments that start with a marker (0xFF and a byte). The frame header
+// says the size and how each colour component is sampled; tables say how numbers are
+// coded; a scan holds the coded numbers: for every 8 x 8 block of a component its 64
+// frequency coefficients, all at once (baseline) or in several scans that each bring a
+// band of them or one more bit of precision (progressive). At the end every block
+// goes back from frequencies to samples and the components become colours.
+
+import std/image/base.{Pixels, Extent, Problem, Invalid, rgba, red, green, blue, check, unsupported, checkSize}
+
+// The order coefficients come in: from low frequencies to high.
+let zigzag: Array<Int> = [
+  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+
+struct Component {
+  id: Int
+  h: Int                        // samples for one of the most sampled component's, across
+  v: Int                        // and down
+  quant: Int                    // which quantization table
+  blocksWide: Int               // blocks in a row as stored: whole coding units
+  blocksHigh: Int
+  wide: Int                     // blocks that have some of the picture in them
+  high: Int
+  offset: Int                   // where its coefficients start
+}
+
+// Codes of up to 16 bits for byte values, shorter codes for the commoner ones.
+struct Huffman {
+  look: Array<Int>              // for every 9 bits: (length << 8) | value, or 0 for a longer code
+  maxCode: Array<Int>           // per length: the largest code, -1 when there is none
+  firstCode: Array<Int>
+  firstIndex: Array<Int>
+  values: Array<Int>
+}
+
+func huffmanOf(counts: Array<Int>, values: Array<Int>) -> Huffman {
+  let! look = Array.filled(512, 0)
+  let! maxCode = Array.filled(17, -1)
+  let! firstCode = Array.filled(17, 0)
+  let! firstIndex = Array.filled(17, 0)
+  let! code = 0
+  let! index = 0
+  for let length in 1..17 {
+    let count = counts.get(length - 1)
+    firstCode.set!(length, code)
+    firstIndex.set!(length, index)
+    for let i in 0..count {
+      if length <= 9 && index + i < values.size() {
+        let from = (code + i) << (9 - length)
+        for let fill in 0..(1 << (9 - length)) {
+          if from + fill < 512 { look.set!(from + fill, (length << 8) | values.get(index + i)) }
+        }
+      }
+    }
+    if count > 0 { maxCode.set!(length, code + count - 1) }
+    code = (code + count) << 1
+    index += count
+  }
+  Huffman(look, maxCode, firstCode, firstIndex, values)
+}
+
+struct JpegReader {
+  data: Bytes
+  maxPixels: Int
+  at: Int                       // where the next segment or coded byte is
+  width: Int
+  height: Int
+  progressive: Bool
+  components: Array<Component>
+  mcusWide: Int                 // coding units: the blocks of all components that go together
+  mcusHigh: Int
+  quants: Array<Array<Int>>     // four tables, in zigzag order
+  tables: Array<Option<Huffman>>   // 0-3 for the first coefficient, 4-7 for the rest
+  coefs: Array<Int>             // of all components, block after block
+  preds: Array<Int>             // per component: the last block's first coefficient
+  restartEvery: Int             // coding units between restart markers; 0: none
+  transform: Option<Int>        // Adobe's note on the colours: 0 as they are, 1 YCbCr, 2 YCCK
+  orientation: Int              // EXIF: 1 as stored .. 8
+  acc: Int                      // coded bits read ahead, the next one highest
+  count: Int                    // how many
+  eobRun: Int                   // blocks still to pass over with nothing new in this band
+  from: Int                     // the scan's band of coefficients
+  to: Int
+  high: Int                     // the scan's bits: precision before it and after
+  low: Int
+  dc: Int                       // the tables of the component being read
+  ac: Int
+}
+
+func jpegReader(data: Bytes, maxPixels: Int) -> JpegReader {
+  JpegReader(data, maxPixels, 0, 0, 0, false, [], 0, 0, Array.filled(4, Array.filled(64, 1)), Array.filled(8, None), [], [], 0, None, 1, 0, 0, 0, 0, 63, 0, 0, 0, 0)
+}
+
+impl JpegReader {
+  func byte(at: Int) -> Int { if at < self.data.size() { self.data.get(at).toInt() } else { 0 } }
+
+  func word(at: Int) -> Int { (self.byte(at) << 8) | self.byte(at + 1) }
+
+  // --- coded bits ---
+
+  // Reads ahead until there are at least 25 bits. A marker ends the coded data:
+  // zeros follow, so a file cut short still gives a picture.
+  func fill!() -> Unit {
+    while self.count <= 48 {
+      let b = self.byte(self.at)
+      let marker = b == 0xFF && self.byte(self.at + 1) != 0
+      let over = marker || self.at >= self.data.size()
+      if !over { self.at += if b == 0xFF { 2 } else { 1 } }
+      self.acc = (self.acc << 8) | (if over { 0 } else { b })
+      self.count += 8
+    }
+  }
+
+  func bits!(n: Int) -> Int {
+    if self.count < n { self.fill!() }
+    self.count -= n
+    (self.acc >> self.count) & ((1 << n) - 1)
+  }
+
+  func bit!() -> Bool { self.bits!(1) == 1 }
+
+  // The next value coded with the table; 0 when there is no such table or code.
+  func symbol!(table: Int) -> Int {
+    match self.tables.get(table) {
+      None => 0
+      Some(let codes) => {
+        if self.count < 16 { self.fill!() }
+        let ahead = (self.acc >> (self.count - 16)) & 0xFFFF
+        let quick = codes.look.get(ahead >> 7)
+        let! found = quick & 0xFF
+        let! length = if quick != 0 { 99 } else { 10 }
+        self.count -= quick >> 8
+        while length <= 16 {
+          let code = ahead >> (16 - length)
+          if code <= codes.maxCode.get(length) {
+            found = codes.values.at(codes.firstIndex.get(length) + code - codes.firstCode.get(length)) ?? 0
+            self.count -= length
+            length = 99
+          }
+          length += 1
+        }
+        if length == 17 { self.count -= 16 }
+        found
+      }
+    }
+  }
+
+  // A number of n bits where a leading 0 means negative.
+  func signed!(n: Int) -> Int {
+    let value = self.bits!(n)
+    if n > 0 && value < (1 << (n - 1)) { value - (1 << n) + 1 } else { value }
+  }
+
+  // --- blocks ---
+
+  // A whole block (baseline): its first coefficient as a difference from the block
+  // before, then runs of zeros and values.
+  func whole!(component: Int, at: Int) -> Unit {
+    let pred = self.preds.get(component) + self.signed!(self.symbol!(self.dc))
+    self.preds.set!(component, pred)
+    self.coefs.set!(at, pred)
+    let! k = 1
+    while k < 64 {
+      let coded = self.symbol!(self.ac)
+      let size = coded & 15
+      let run = coded >> 4
+      match {
+        when size == 0 && run < 15 => { k = 64 }
+        when size == 0 => { k += 16 }
+        _ => {
+          k += run
+          let value = self.signed!(size)
+          if k < 64 { self.coefs.set!(at + zigzag.get(k), value) }
+          k += 1
+        }
+      }
+    }
+  }
+
+  // The first coefficient in a progressive scan: its high bits first, then one more bit a scan.
+  func first!(component: Int, at: Int) -> Unit {
+    if self.high == 0 {
+      let pred = self.preds.get(component) + self.signed!(self.symbol!(self.dc))
+      self.preds.set!(component, pred)
+      self.coefs.set!(at, pred << self.low)
+    } else {
+      if self.bit!() { self.coefs.set!(at, self.coefs.get(at) | (1 << self.low)) }
+    }
+  }
+
+  // A band of the other coefficients, seen for the first time.
+  func band!(at: Int) -> Unit {
+    // With a run of blocks to pass over, this one has nothing.
+    let! k = if self.eobRun > 0 { 64 } else { self.from }
+    if self.eobRun > 0 { self.eobRun -= 1 }
+    while k <= self.to {
+      let coded = self.symbol!(self.ac)
+      let size = coded & 15
+      let run = coded >> 4
+      match {
+        when size == 0 && run < 15 => {
+          self.eobRun = (1 << run) - 1 + self.bits!(run)
+          k = 64
+        }
+        when size == 0 => { k += 16 }
+        _ => {
+          k += run
+          let value = self.signed!(size) << self.low
+          if k < 64 { self.coefs.set!(at + zigzag.get(k), value) }
+          k += 1
+        }
+      }
+    }
+  }
+
+  // One more bit for a coefficient already known not to be zero.
+  func refine!(place: Int) -> Unit {
+    let known = self.coefs.get(place)
+    let bit = 1 << self.low
+    if self.bit!() && (known & bit) == 0 { self.coefs.set!(place, if known > 0 { known + bit } else { known - bit }) }
+  }
+
+  // A band again: one more bit for what is known, and new coefficients among the zeros.
+  func again!(at: Int) -> Unit {
+    let bit = 1 << self.low
+    let! k = self.from
+    if self.eobRun > 0 {
+      self.eobRun -= 1
+      while k <= self.to {
+        if self.coefs.get(at + zigzag.get(k)) != 0 { self.refine!(at + zigzag.get(k)) }
+        k += 1
+      }
+    }
+    while k <= self.to {
+      let coded = self.symbol!(self.ac)
+      let size = coded & 15
+      let! run = coded >> 4
+      let! value = 0
+      match {
+        when size == 0 && run < 15 => {
+          self.eobRun = (1 << run) - 1 + self.bits!(run)
+          run = 64
+        }
+        when size == 0 => {}
+        _ => { value = if self.bit!() { bit } else { 0 - bit } }
+      }
+      // Past `run` zeros, giving the known ones their bit on the way; the new value
+      // goes into the zero after them.
+      let! placing = true
+      while placing && k <= self.to {
+        let place = at + zigzag.get(k)
+        k += 1
+        if self.coefs.get(place) != 0 {
+          self.refine!(place)
+        } else {
+          if run == 0 {
+            if value != 0 { self.coefs.set!(place, value) }
+            placing = false
+          }
+          run -= 1
+        }
+      }
+    }
+  }
+
+  func block!(component: Int, at: Int) -> Unit {
+    match {
+      when !self.progressive => self.whole!(component, at)
+      when self.from == 0 => self.first!(component, at)
+      when self.high == 0 => self.band!(at)
+      _ => self.again!(at)
+    }
+  }
+
+  // At a restart marker everything starts afresh: bits, differences, runs.
+  func restart!() -> Unit {
+    self.acc = 0
+    self.count = 0
+    self.eobRun = 0
+    self.preds = Array.filled(self.components.size(), 0)
+    while self.at < self.data.size() && !(self.byte(self.at) == 0xFF && self.byte(self.at + 1) >= 0xD0 && self.byte(self.at + 1) <= 0xD7) { self.at += 1 }
+    self.at += 2
+  }
+
+  // The coded data of a scan for these components (their numbers in the frame),
+  // each with its tables.
+  func scan!(parts: Array<Int>, dcs: Array<Int>, acs: Array<Int>) -> Unit {
+    self.acc = 0
+    self.count = 0
+    self.eobRun = 0
+    self.preds = Array.filled(self.components.size(), 0)
+    let! done = 0
+    // One component alone: its blocks row by row, without the padding of coding units.
+    if parts.size() == 1 {
+      let component = self.components.get(parts.get(0))
+      self.dc = dcs.get(0)
+      self.ac = 4 + acs.get(0)
+      for let row in 0..component.high {
+        for let column in 0..component.wide {
+          if self.restartEvery > 0 && done > 0 && done % self.restartEvery == 0 { self.restart!() }
+          self.block!(parts.get(0), component.offset + (row * component.blocksWide + column) * 64)
+          done += 1
+        }
+      }
+    } else {
+      for let unit in 0..self.mcusWide * self.mcusHigh {
+        if self.restartEvery > 0 && done > 0 && done % self.restartEvery == 0 { self.restart!() }
+        for let part in parts.enumerate() {
+          let component = self.components.get(part.item)
+          self.dc = dcs.get(part.index)
+          self.ac = 4 + acs.get(part.index)
+          let row = unit / self.mcusWide * component.v
+          let column = unit % self.mcusWide * component.h
+          for let v in 0..component.v {
+            for let h in 0..component.h { self.block!(part.item, component.offset + ((row + v) * component.blocksWide + column + h) * 64) }
+          }
+        }
+        done += 1
+      }
+    }
+  }
+
+  // --- segments ---
+
+  // The frame header: the picture's size and its components.
+  func frame!(at: Int, length: Int) -> Result<Unit, Problem> {
+    check(self.components.size() == 0, "JPEG: two frame headers")?
+    check(length >= 6 && length >= 6 + self.byte(at + 5) * 3, "JPEG: the frame header is cut short")?
+    if self.byte(at) != 8 { unsupported("JPEG: ${self.byte(at)} bits a sample (only 8 are read)")? }
+    self.height = self.word(at + 1)
+    self.width = self.word(at + 3)
+    checkSize(self.width, self.height, self.maxPixels)?
+    let count = self.byte(at + 5)
+    check(count == 1 || count == 3 || count == 4, "JPEG: ${count} colour components")?
+    let! hMost = 1
+    let! vMost = 1
+    for let i in 0..count {
+      hMost = hMost.max(self.byte(at + 7 + i * 3) >> 4)
+      vMost = vMost.max(self.byte(at + 7 + i * 3) & 15)
+    }
+    self.mcusWide = (self.width + 8 * hMost - 1) / (8 * hMost)
+    self.mcusHigh = (self.height + 8 * vMost - 1) / (8 * vMost)
+    let! offset = 0
+    for let i in 0..count {
+      let h = self.byte(at + 7 + i * 3) >> 4
+      let v = self.byte(at + 7 + i * 3) & 15
+      check(h >= 1 && h <= 4 && v >= 1 && v <= 4, "JPEG: sampling ${h} x ${v}")?
+      let wide = ((self.width * h + hMost - 1) / hMost + 7) / 8
+      let high = ((self.height * v + vMost - 1) / vMost + 7) / 8
+      self.components.append!(Component(self.byte(at + 6 + i * 3), h, v, self.byte(at + 8 + i * 3) & 3, self.mcusWide * h, self.mcusHigh * v, wide, high, offset))
+      offset += self.mcusWide * h * self.mcusHigh * v * 64
+    }
+    Ok(())
+  }
+
+  func quantTables!(at: Int, length: Int) -> Result<Unit, Problem> {
+    let! from = at
+    while from < at + length {
+      let wide = self.byte(from) >> 4 != 0
+      let! table: Array<Int> = []
+      for let i in 0..64 { table.append!(if wide { self.word(from + 1 + i * 2) } else { self.byte(from + 1 + i) }) }
+      self.quants.set!(self.byte(from) & 3, table)
+      from += 1 + (if wide { 128 } else { 64 })
+    }
+    check(from == at + length, "JPEG: a quantization table is cut short")
+  }
+
+  func huffmanTables!(at: Int, length: Int) -> Result<Unit, Problem> {
+    let! from = at
+    while from + 17 <= at + length {
+      let! counts: Array<Int> = []
+      for let i in 0..16 { counts.append!(self.byte(from + 1 + i)) }
+      let total = counts.sum()
+      check(total <= 256 && from + 17 + total <= at + length, "JPEG: a Huffman table is cut short")?
+      let! values: Array<Int> = []
+      for let i in 0..total { values.append!(self.byte(from + 17 + i)) }
+      let kind = self.byte(from)
+      self.tables.set!((if kind >> 4 == 0 { 0 } else { 4 }) + (kind & 3), Some(huffmanOf(counts, values)))
+      from += 17 + total
+    }
+    Ok(())
+  }
+
+  // The camera's note on which way up the picture is.
+  func exif!(at: Int, length: Int) -> Unit {
+    let tiff = at + 6
+    let little = self.byte(tiff) == 0x49
+    let isExif = length >= 14 && self.word(at) == 0x4578 && self.word(at + 2) == 0x6966
+    let entries = tiff + self.number(tiff + 4, 4, little)
+    for let i in 0..(if isExif { self.number(entries, 2, little) } else { 0 }) {
+      let entry = entries + 2 + i * 12
+      if entry + 12 <= at + length && self.number(entry, 2, little) == 0x0112 {
+        let value = self.number(entry + 8, 2, little)
+        if value >= 1 && value <= 8 { self.orientation = value }
+      }
+    }
+  }
+
+  func number(at: Int, size: Int, little: Bool) -> Int {
+    let! value = 0
+    for let i in 0..size { value = (value << 8) | self.byte(if little { at + size - 1 - i } else { at + i }) }
+    value
+  }
+
+  func scanHeader!(at: Int, length: Int) -> Result<Unit, Problem> {
+    let count = self.byte(at)
+    check(self.components.size() > 0, "JPEG: a scan before the frame header")?
+    check(count >= 1 && count <= 4 && length >= 4 + count * 2, "JPEG: a scan of ${count} components")?
+    let! parts: Array<Int> = []
+    let! dcs: Array<Int> = []
+    let! acs: Array<Int> = []
+    for let i in 0..count {
+      let id = self.byte(at + 1 + i * 2)
+      parts.append!(self.components.indexWhere(component => component.id == id).okOr(Invalid("JPEG: a scan of a component the frame does not have"))?)
+      dcs.append!((self.byte(at + 2 + i * 2) >> 4) & 3)
+      acs.append!(self.byte(at + 2 + i * 2) & 3)
+    }
+    let last = at + 1 + count * 2
+    self.from = if self.progressive { self.byte(last) } else { 0 }
+    self.to = if self.progressive { self.byte(last + 1).min(63) } else { 63 }
+    self.high = if self.progressive { self.byte(last + 2) >> 4 } else { 0 }
+    self.low = if self.progressive { self.byte(last + 2) & 15 } else { 0 }
+    check(self.from <= self.to && (self.from == 0 || count == 1), "JPEG: a scan of coefficients ${self.from} to ${self.to}")?
+    if self.coefs.size() == 0 {
+      let last = self.components.get(self.components.size() - 1)
+      self.coefs = Array.filled(last.offset + last.blocksWide * last.blocksHigh * 64, 0)
+    }
+    self.at = at + length
+    self.scan!(parts, dcs, acs)
+    Ok(())
+  }
+
+  // Reads the file's segments; with `headerOnly`, up to the frame header.
+  func read!(headerOnly: Bool) -> Result<Unit, Problem> {
+    check(self.word(0) == 0xFFD8, "JPEG: the file does not start as one")?
+    self.at = 2
+    let! reading = true
+    while reading && self.at < self.data.size() {
+      // To the next marker: whatever is between segments is passed over.
+      while self.at < self.data.size() && !(self.byte(self.at) == 0xFF && self.byte(self.at + 1) != 0 && self.byte(self.at + 1) != 0xFF) { self.at += 1 }
+      let marker = self.byte(self.at + 1)
+      let at = self.at + 4
+      let alone = marker == 0xD8 || marker == 0xD9 || (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01
+      let length = if alone { 0 } else { self.word(self.at + 2) - 2 }
+      check(self.at >= self.data.size() || alone || (length >= 0 && at + length <= self.data.size()), "JPEG: a segment is cut short")?
+      self.at = if alone { self.at + 2 } else { at + length }
+      match marker {
+        0xC0 | 0xC1 | 0xC2 => {
+          self.progressive = marker == 0xC2
+          self.frame!(at, length)?
+          reading = !headerOnly
+        }
+        0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF => unsupported("JPEG: a lossless or arithmetic-coded picture")?
+        0xC4 => self.huffmanTables!(at, length)?
+        0xDB => self.quantTables!(at, length)?
+        0xDD => { self.restartEvery = self.word(at) }
+        0xDA => self.scanHeader!(at, length)?
+        0xE1 => self.exif!(at, length)
+        0xEE => {
+          if length >= 12 && self.word(at) == 0x4164 && self.word(at + 2) == 0x6F62 { self.transform = Some(self.byte(at + 11)) }
+        }
+        0xD9 => { reading = false }
+        _ => {}
+      }
+    }
+    check(self.components.size() > 0, "JPEG: no frame header")
+  }
+
+  func turnedSize() -> Extent {
+    if self.orientation >= 5 { Extent(self.height, self.width) } else { Extent(self.width, self.height) }
+  }
+
+  // --- from coefficients to pixels ---
+
+  // A component's samples: every block back from frequencies, rows of blocksWide * 8.
+  func plane(component: Component) -> Array<Int> {
+    let wide = component.blocksWide * 8
+    let! out = Array.filled(wide * component.blocksHigh * 8, 0)
+    let quant = self.quants.get(component.quant)
+    let! block = Array.filled(64, 0)
+    for let row in 0..component.high {
+      for let column in 0..component.wide {
+        let from = component.offset + (row * component.blocksWide + column) * 64
+        for let k in 0..64 { block.set!(zigzag.get(k), self.coefs.get(from + zigzag.get(k)) * quant.get(k)) }
+        inverse!(block!, out!, row * 8 * wide + column * 8, wide)
+      }
+    }
+    out
+  }
+
+  func pixels() -> Pixels {
+    let! planes: Array<Array<Int>> = []
+    for let component in self.components { planes.append!(self.plane(component)) }
+    let hMost = self.components.map(component => component.h).max() ?? 1
+    let vMost = self.components.map(component => component.v).max() ?? 1
+    let count = self.components.size()
+    // Three components are YCbCr unless Adobe's note or the names R, G, B say otherwise.
+    let named = self.components.map(component => component.id) == [82, 71, 66]
+    let asStored = self.transform == Some(0) || (self.transform == None && named)
+    let! out: Array<Int> = []
+    let! values = Array.filled(4, 0)
+    for let y in 0..self.height {
+      for let x in 0..self.width {
+        for let c in 0..count {
+          let component = self.components.get(c)
+          values.set!(c, planes.get(c).get((y * component.v / vMost) * component.blocksWide * 8 + x * component.h / hMost))
+        }
+        let a = values.get(0)
+        out.append!(match count {
+          1 => rgba(a, a, a, 255)
+          3 => if asStored { rgba(a, values.get(1), values.get(2), 255) } else { fromYcc(a, values.get(1), values.get(2)) }
+          _ => {
+            // Four components are inks, stored inverted: the fourth darkens the others.
+            let k = values.get(3)
+            let inks = if self.transform == Some(2) { fromYcc(a, values.get(1), values.get(2)) ^ 0xFFFFFF00 } else { rgba(a, values.get(1), values.get(2), 255) }
+            rgba(red(inks) * k / 255, green(inks) * k / 255, blue(inks) * k / 255, 255)
+          }
+        })
+      }
+    }
+    turned(Pixels(self.width, self.height, out), self.orientation)
+  }
+}
+
+func byteOf(value: Int) -> Int { value.clamp(0, 255) }
+
+func fromYcc(y: Int, cb: Int, cr: Int) -> Int {
+  let r = y + ((91881 * (cr - 128) + 32768) >> 16)
+  let g = y - ((22554 * (cb - 128) + 46802 * (cr - 128) + 32768) >> 16)
+  let b = y + ((116130 * (cb - 128) + 32768) >> 16)
+  rgba(byteOf(r), byteOf(g), byteOf(b), 255)
+}
+
+// The picture turned the way EXIF's orientation says.
+func turned(image: Pixels, orientation: Int) -> Pixels {
+  let swapped = orientation >= 5 && orientation <= 8
+  let wide = if swapped { image.height } else { image.width }
+  let high = if swapped { image.width } else { image.height }
+  let! out: Array<Int> = []
+  for let y in 0..(if orientation <= 1 || orientation > 8 { 0 } else { high }) {
+    for let x in 0..wide {
+      // Where the new pixel comes from in the stored picture.
+      let fromX = match orientation {
+        2 | 3 => image.width - 1 - x
+        4 => x
+        5 | 6 => y
+        _ => image.width - 1 - y
+      }
+      let fromY = match orientation {
+        2 => y
+        3 | 4 => image.height - 1 - y
+        5 | 8 => x
+        _ => image.height - 1 - x
+      }
+      out.append!(image.pixels.get(fromY * image.width + fromX))
+    }
+  }
+  if orientation <= 1 || orientation > 8 { image } else { Pixels(wide, high, out) }
+}
+
+// The inverse cosine transform of one line of a block: the eight numbers at `from`,
+// `from + step`, ... are frequencies before and samples after. In whole numbers:
+// the result is scaled by 4096, then `round` is added and `shift` bits are dropped.
+// (The method of the Independent JPEG Group's slow integer transform: the even
+// frequencies and the odd ones are worked out apart and then added and subtracted.)
+func inverseLine!(values!: Array<Int>, from: Int, step: Int, round: Int, shift: Int) -> Unit {
+  let f0 = values.get(from)
+  let f1 = values.get(from + step)
+  let f2 = values.get(from + step * 2)
+  let f3 = values.get(from + step * 3)
+  let f4 = values.get(from + step * 4)
+  let f5 = values.get(from + step * 5)
+  let f6 = values.get(from + step * 6)
+  let f7 = values.get(from + step * 7)
+  // Even part, from frequencies 0, 2, 4, 6.
+  let turn = (f2 + f6) * 2217
+  let sum04 = (f0 + f4) * 4096 + round
+  let diff04 = (f0 - f4) * 4096 + round
+  let low26 = turn + f2 * 3135
+  let high26 = turn - f6 * 7568
+  let even0 = sum04 + low26
+  let even1 = diff04 + high26
+  let even2 = diff04 - high26
+  let even3 = sum04 - low26
+  // Odd part, from frequencies 1, 3, 5, 7.
+  let all = (f7 + f3 + f5 + f1) * 4816
+  let pair71 = all - (f7 + f1) * 3686
+  let pair53 = all - (f5 + f3) * 10498
+  let pair73 = 0 - (f7 + f3) * 8035
+  let pair51 = 0 - (f5 + f1) * 1598
+  let odd0 = f1 * 6149 + pair71 + pair51
+  let odd1 = f3 * 12586 + pair53 + pair73
+  let odd2 = f5 * 8410 + pair53 + pair51
+  let odd3 = f7 * 1223 + pair71 + pair73
+  values.set!(from, (even0 + odd0) >> shift)
+  values.set!(from + step, (even1 + odd1) >> shift)
+  values.set!(from + step * 2, (even2 + odd2) >> shift)
+  values.set!(from + step * 3, (even3 + odd3) >> shift)
+  values.set!(from + step * 4, (even3 - odd3) >> shift)
+  values.set!(from + step * 5, (even2 - odd2) >> shift)
+  values.set!(from + step * 6, (even1 - odd1) >> shift)
+  values.set!(from + step * 7, (even0 - odd0) >> shift)
+}
+
+// A block of 64 frequencies (changed along the way) to samples in `out` from `at`,
+// where a row of samples is `wide` long: its columns first, then its rows.
+func inverse!(block!: Array<Int>, out!: Array<Int>, at: Int, wide: Int) -> Unit {
+  for let column in 0..8 { inverseLine!(block!, column, 8, 512, 10) }
+  // Samples are stored around zero: 128 comes back with the rounding.
+  for let row in 0..8 { inverseLine!(block!, row * 8, 1, 65536 + (128 << 17), 17) }
+  for let row in 0..8 {
+    for let column in 0..8 { out.set!(at + row * wide + column, block.get(row * 8 + column).clamp(0, 255)) }
+  }
+}
+
+pub func decodeJpeg(data: Bytes, maxPixels: Int) -> Result<Pixels, Problem> {
+  let! reader = jpegReader(data, maxPixels)
+  reader.read!(false)?
+  check(reader.coefs.size() > 0, "JPEG: no picture data")?
+  Ok(reader.pixels())
+}
+
+// The size a JPEG file's headers say, turned the way its camera says.
+pub func jpegSize(data: Bytes) -> Result<Extent, Problem> {
+  let! reader = jpegReader(data, 1 << 60)
+  reader.read!(true)?
+  Ok(reader.turnedSize())
+}

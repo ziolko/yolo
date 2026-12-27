@@ -1,0 +1,120 @@
+// std/line: a line being edited, its caret and selection, by keys and by the mouse.
+import std/line.{LineEdit, Edit, Handled, Copy, Paste, Ignored}
+import std/term.{Key, KeyCode, Character, Left, Right, Home, End, Backspace, Delete, Enter}
+import std/test.{expect}
+
+func plain(code: KeyCode) -> Key { Key(code, false, false, false) }
+
+func shifted(code: KeyCode) -> Key { Key(code, false, false, true) }
+
+func alt(code: KeyCode) -> Key { Key(code, false, true, false) }
+
+func command(code: KeyCode, shift: Bool = false) -> Key { Key(...Key(code, false, false, shift), command: true) }
+
+// The text with [ ] around the selection, or | at the caret.
+func look(field: LineEdit) -> String {
+  let chars = field.text.chars()
+  let mid = if field.hasSelection() { "[${field.selection()}]" } else { "|" }
+  "${String.fromChars(chars.slice(0, field.start()))}${mid}${String.fromChars(chars.slice(field.end(), chars.size()))}"
+}
+
+func said(edit: Edit) -> String {
+  match edit {
+    Handled => "handled"
+    Copy(let text) => "copy ${text}"
+    Paste => "paste"
+    Ignored => "ignored"
+  }
+}
+
+test "editing by keys moves the caret and the selection" {
+  let! field = LineEdit.of("example.com/a/b")
+  expect(look(field) == "example.com/a/b|")
+  field.key!(plain(Left))
+  field.key!(plain(Left))
+  expect(look(field) == "example.com/a|/b")
+  field.key!(shifted(Left))
+  field.key!(shifted(Left))
+  expect(look(field) == "example.com[/a]/b")
+  expect(said(field.key!(command(Character('c')))) == "copy /a")
+  // Left without Shift puts the caret at the selection's start.
+  field.key!(plain(Left))
+  expect(look(field) == "example.com|/a/b")
+  field.key!(plain(Character('X')))
+  expect(look(field) == "example.comX|/a/b")
+  field.key!(alt(Left))
+  expect(look(field) == "example.|comX/a/b")
+  field.key!(alt(Left))
+  expect(look(field) == "|example.comX/a/b")
+  field.key!(alt(Right))
+  expect(look(field) == "example|.comX/a/b")
+  field.key!(plain(Home))
+  field.key!(command(Right, shift: true))
+  expect(look(field) == "[example.comX/a/b]")
+  expect(said(field.key!(command(Character('x')))) == "copy example.comX/a/b")
+  expect(look(field) == "|")
+  expect(said(field.key!(command(Character('v')))) == "paste")
+  field.insert!("one\ntwo\tthree")
+  expect(look(field) == "onetwo three|")
+  field.key!(alt(Backspace))
+  expect(look(field) == "onetwo |")
+  field.key!(plain(Backspace))
+  expect(look(field) == "onetwo|")
+  field.key!(plain(Home))
+  field.key!(plain(Delete))
+  expect(look(field) == "|netwo")
+  field.key!(command(Character('a')))
+  expect(look(field) == "[netwo]")
+  field.key!(plain(Character('z')))
+  expect(look(field) == "z|")
+  expect(said(field.key!(plain(Enter))) == "ignored")
+  expect(said(field.key!(command(Character('l')))) == "ignored")
+}
+
+// A whole address selected, as a browser's bar has it when clicked.
+test "words selected by the mouse" {
+  let! bar = LineEdit.selected("https://example.com/path?q=1")
+  expect(look(bar) == "[https://example.com/path?q=1]")
+  bar.key!(plain(Right))
+  expect(look(bar) == "https://example.com/path?q=1|")
+  bar.selectWord!(10)
+  expect(look(bar) == "https://[example].com/path?q=1")
+  bar.selectWord!(5)
+  expect(look(bar) == "https[://]example.com/path?q=1")
+  bar.moveTo!(8)
+  bar.moveTo!(19, extend: true)
+  expect(look(bar) == "https://[example.com]/path?q=1")
+  bar.key!(plain(End))
+  bar.key!(command(Backspace))
+  expect(look(bar) == "|")
+}
+
+// Keeping the caret in sight in 10 characters.
+test "the caret is kept in sight" {
+  let! long = LineEdit.of("abcdefghijklmnopqrstuvwxyz")
+  long.show!(10)
+  expect(long.from == 17)
+  expect(long.shown(10) == "rstuvwxyz")
+  long.moveTo!(3)
+  long.show!(10)
+  expect(long.from == 3)
+  expect(long.shown(10) == "defghijklm")
+  long.moveTo!(15)
+  long.show!(10)
+  expect(long.from == 6)
+  expect(long.shown(10) == "ghijklmnop")
+  // All of it selected shows its start.
+  long.selectAll!()
+  long.show!(10)
+  expect(long.from == 0)
+  expect(long.shown(10) == "abcdefghij")
+  let! short = LineEdit.of("abc")
+  short.show!(10)
+  expect(short.from == 0)
+  expect(short.shown(10) == "abc")
+  let! empty = LineEdit.of("")
+  empty.selectWord!(0)
+  empty.key!(plain(Backspace))
+  empty.key!(alt(Left))
+  expect(look(empty) == "|")
+}

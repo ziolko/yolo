@@ -1,0 +1,186 @@
+// BMP: file header, image header, optional palette, rows from the bottom
+// aligned to 4 bytes. We read 8, 24 and 32 bits without compression.
+import imgconv/bytes.{Reader, Writer, checkSize}
+import std/image.{Image, rgba, red, green, blue, alpha}
+
+func signed32(value: Int) -> Int {
+  if value >= 0x80000000 { value - 0x100000000 } else { value }
+}
+
+// How many bits to shift right so that the mask starts at bit zero.
+func maskShift(mask: Int) -> Int {
+  let! shift = 0
+  for _ in 0..32 while mask != 0 && ((mask >> shift) & 1) == 0 { shift += 1 }
+  shift
+}
+
+struct Header {
+  dataAt: Int
+  headerSize: Int
+  width: Int
+  height: Int
+  topDown: Bool
+  bits: Int
+  compression: Int
+  colors: Int
+}
+
+func header!(r!: Reader) -> Result<Header, String> {
+  r.skip!(10)?
+  let dataAt = r.u32le!()?
+  let headerSize = r.u32le!()?
+  let width = signed32(r.u32le!()?)
+  let rawHeight = signed32(r.u32le!()?)
+  r.skip!(2)?
+  let bits = r.u16le!()?
+  let compression = r.u32le!()?
+  r.skip!(12)?
+  let colors = r.u32le!()?
+  r.skip!(4)?
+  let height = if rawHeight < 0 { 0 - rawHeight } else { rawHeight }
+  if headerSize < 40 {
+    Err("BMP: a ${headerSize}-byte header is not supported")
+  } else {
+    Ok(Header(dataAt, headerSize, width, height, rawHeight < 0, bits, compression, colors))
+  }
+}
+
+struct Masks {
+  r: Int
+  g: Int
+  b: Int
+  a: Int
+}
+
+// Channel masks for 32 bits: from the file with BI_BITFIELDS, BGRX otherwise.
+func masks!(r!: Reader, h: Header) -> Result<Masks, String> {
+  match h.compression {
+    3 => {
+      let red = r.u32le!()?
+      let green = r.u32le!()?
+      let blue = r.u32le!()?
+      let alpha = if h.headerSize >= 56 { r.u32le!()? } else { 0 }
+      Ok(Masks(red, green, blue, alpha))
+    }
+    _ => Ok(Masks(0x00FF0000, 0x0000FF00, 0x000000FF, 0))
+  }
+}
+
+func palette!(r!: Reader, h: Header) -> Result<Array<Int>, String> {
+  let! out: Array<Int> = []
+  if h.bits == 8 {
+    r.seek!(14 + h.headerSize)
+    let count = match h.colors { 0 => 256, _ => h.colors }
+    for _ in 0..count {
+      let b = r.u8!()?
+      let g = r.u8!()?
+      let red = r.u8!()?
+      r.skip!(1)?
+      out.append!(rgba(red, g, b, 255))
+    }
+  }
+  Ok(out)
+}
+
+struct Layout {
+  header: Header
+  masks: Masks
+  palette: Array<Int>
+}
+
+func pixelAt(data: Bytes, at: Int, layout: Layout) -> Result<Int, String> {
+  let bits = layout.header.bits
+  match bits {
+    8 => {
+      match layout.palette.at(data.get(at).toInt()) {
+        Some(let color) => Ok(color)
+        None => Err("BMP: color index outside the palette")
+      }
+    }
+    24 => Ok(rgba(data.get(at + 2).toInt(), data.get(at + 1).toInt(), data.get(at).toInt(), 255))
+    _ => {
+      let m = layout.masks
+      let v = data.get(at).toInt() | (data.get(at + 1).toInt() << 8) | (data.get(at + 2).toInt() << 16) | (data.get(at + 3).toInt() << 24)
+      let a = match m.a { 0 => 255, _ => ((v & m.a) >> maskShift(m.a)) & 0xFF }
+      Ok(rgba(((v & m.r) >> maskShift(m.r)) & 0xFF, ((v & m.g) >> maskShift(m.g)) & 0xFF, ((v & m.b) >> maskShift(m.b)) & 0xFF, a))
+    }
+  }
+}
+
+pub func isBmp(data: Bytes) -> Bool { Reader(data: data).startsWith([66, 77]) }
+
+pub func decodeBmp(data: Bytes) -> Result<Image, String> {
+  let! r = Reader(data: data)
+  let h = header!(r!)?
+  checkSize(h.width, h.height)?
+  let supported = (h.bits == 8 && h.compression == 0) || (h.bits == 24 && h.compression == 0) || (h.bits == 32 && (h.compression == 0 || h.compression == 3))
+  match {
+    when !supported => Err("BMP: ${h.bits} bits with compression ${h.compression} is not supported")
+    _ => {
+      let m = masks!(r!, h)?
+      let colors = palette!(r!, h)?
+      let layout = Layout(h, m, colors)
+      let step = h.bits / 8
+      let stride = (h.width * step + 3) / 4 * 4
+      match {
+        when h.dataAt + stride * h.height > data.size() => Err("BMP: not enough pixel data")
+        _ => {
+          let! pixels: Array<Int> = []
+          for let y in 0..h.height {
+            let row = if h.topDown { y } else { h.height - 1 - y }
+            for let x in 0..h.width {
+              pixels.append!(pixelAt(data, h.dataAt + row * stride + x * step, layout)?)
+            }
+          }
+          Ok(Image(h.width, h.height, pixels))
+        }
+      }
+    }
+  }
+}
+
+// Image without transparency: 24 bits. With transparency: 32 bits with channel
+// masks in a V4 header, because only then is alpha in BMP unambiguous.
+pub func encodeBmp(image: Image) -> Bytes {
+  let opaque = image.isOpaque()
+  let step = if opaque { 3 } else { 4 }
+  let headerSize = if opaque { 40 } else { 108 }
+  let stride = (image.width * step + 3) / 4 * 4
+  let size = stride * image.height
+  let! w = Writer()
+  w.text!("BM")
+  w.u32le!(14 + headerSize + size)
+  w.u32le!(0)
+  w.u32le!(14 + headerSize)
+  w.u32le!(headerSize)
+  w.u32le!(image.width)
+  w.u32le!(image.height)
+  w.u16le!(1)
+  w.u16le!(step * 8)
+  w.u32le!(if opaque { 0 } else { 3 })
+  w.u32le!(size)
+  w.u32le!(2835)
+  w.u32le!(2835)
+  w.u32le!(0)
+  w.u32le!(0)
+  if !opaque {
+    w.u32le!(0x00FF0000)
+    w.u32le!(0x0000FF00)
+    w.u32le!(0x000000FF)
+    w.u32le!(0xFF000000)
+    w.text!("BGRs")
+    for _ in 0..48 { w.u8!(0) }
+  }
+  for let y in 0..image.height {
+    let row = (image.height - 1 - y) * image.width
+    for let x in 0..image.width {
+      let p = image.pixels.get(row + x)
+      w.u8!(blue(p))
+      w.u8!(green(p))
+      w.u8!(red(p))
+      if !opaque { w.u8!(alpha(p)) }
+    }
+    for _ in 0..stride - image.width * step { w.u8!(0) }
+  }
+  w.done()
+}

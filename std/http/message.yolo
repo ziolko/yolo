@@ -1,0 +1,78 @@
+// The messages of HTTP: requests, responses, headers and errors (M526). They stand
+// apart from std/http, which sends them, so that a tool, which may not import std/http
+// (it reaches the network), can still name them for std/grant's Site.
+import std/task.{CancelSignal}
+
+// One header line. Names compare without regard to case; they are sent as written.
+pub struct Header {
+  pub name: String
+  pub value: String
+}
+
+// What to ask for. url is a full http or https address. For a body, the caller gives
+// the Content-Type header; Content-Length is added.
+pub struct Request {
+  pub method: String                // "GET", "POST", ...
+  pub url: String
+  pub headers: Array<Header>
+  pub body: Bytes
+  pub cancel: Option<Actor<CancelSignal>> = None   // stops the exchange when it is cancelled (M446)
+}
+
+// The answer. url is the address that gave it: another one than asked for after redirects.
+// headers are in the order received, and a name may repeat (Set-Cookie).
+pub struct Response {
+  pub status: Int
+  pub reason: String                // the text after the status: "OK", "Not Found"
+  pub headers: Array<Header>
+  pub body: Bytes
+  pub url: String
+}
+
+pub enum HttpErrorKind {
+  InvalidRequest                // the address is not a full http(s) address, or a header has a line break
+  Connect                       // no connection: unknown host, refused, ...
+  Tls                           // the TLS handshake failed: certificate not trusted, expired, ...
+  TimedOut                      // the exchange did not finish within timeout
+  TooManyRedirects
+  Protocol                      // the reply is not valid HTTP
+  TooLarge                      // the body is larger than maxBody
+  Closed                        // the connection ended before the whole reply arrived
+  Cancelled                     // the cancel signal was cancelled before the answer came
+}
+
+// HTTP error: kind, the address being asked and a description. As text: "url: reason".
+pub struct HttpError {
+  pub kind: HttpErrorKind
+  pub url: String
+  pub reason: String
+}
+
+impl ToString for HttpError {
+  func toString() -> String { "${self.url}: ${self.reason}" }
+}
+
+// The first value of a header, None when it is absent.
+pub func headerIn(headers: Array<Header>, name: String) -> Option<String> {
+  let wanted = name.lower()
+  headers.filter(h => h.name.lower() == wanted).at(0).map(h => h.value)
+}
+
+impl Response {
+  // The value of a header (the first one when it repeats); None when absent.
+  pub func header(name: String) -> Option<String> { headerIn(self.headers, name) }
+
+  // Every value of a header that may repeat, such as Set-Cookie.
+  pub func headerAll(name: String) -> Array<String> {
+    let wanted = name.lower()
+    self.headers.filter(h => h.name.lower() == wanted).map(h => h.value)
+  }
+
+  // Whether the status is 200 to 299.
+  pub func ok() -> Bool { self.status >= 200 && self.status <= 299 }
+
+  // The body as UTF-8 text; None when it is not valid UTF-8. A page in another
+  // encoding is decoded by whoever knows its encoding.
+  pub func text() -> Option<String> { utf8Decode(self.body) }
+}
+

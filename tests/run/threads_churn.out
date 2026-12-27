@@ -1,0 +1,21 @@
+short-lived: 20000
+from factories: 6000, matching: 3000
+panic: bad number 5
+panic: message to an actor whose earlier message failed: bad number 5
+panic: bad number 10
+panic: message to an actor whose earlier message failed: bad number 10
+panic: bad number 15
+panic: message to an actor whose earlier message failed: bad number 15
+panic: bad number 20
+panic: message to an actor whose earlier message failed: bad number 20
+panic: bad number 25
+panic: message to an actor whose earlier message failed: bad number 25
+panic: bad number 30
+panic: message to an actor whose earlier message failed: bad number 30
+panic: bad number 35
+panic: message to an actor whose earlier message failed: bad number 35
+panic: bad number 40
+panic: message to an actor whose earlier message failed: bad number 40
+failures: 8, refused after: 8, succeeded: 32, state: 32
+futures in messages: 100000
+worker: 1000

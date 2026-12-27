@@ -1,0 +1,195 @@
+// std/space and the ready-made meshes: what every system must agree on (M607).
+import std/math
+import std/test.{expect}
+import std/scene.{Mesh, Camera, Place, Part, Spot, box, plane, sphere, cylinder, cell}
+import std/scene/wire
+import std/space.{Vec3, Quat, Mat4, Ray, same, turn, turnX, turnY, turnZ, facing, placing, lookAt, perspective, flat, degrees}
+
+func close(a: Float, b: Float) -> Bool { math.abs(a - b) < 0.00001 }
+
+func near(a: Vec3, b: Vec3) -> Bool { a.minus(b).length() < 0.00001 }
+
+let x = Vec3(1.0, 0.0, 0.0)
+let y = Vec3(0.0, 1.0, 0.0)
+let z = Vec3(0.0, 0.0, 1.0)
+
+test "right-handed: x cross y is z" {
+  expect(x.cross(y) == z)
+  expect(y.cross(z) == x)
+}
+
+test "a turn goes counter-clockwise seen from the axis's end" {
+  expect(near(turnZ(degrees(90.0)).of(x), y))
+  expect(near(turnX(degrees(90.0)).of(y), z))
+  expect(near(turnY(degrees(90.0)).of(z), x))
+  expect(near(turn(Vec3(0.0, 5.0, 0.0), degrees(90.0)).of(z), x))
+}
+
+test "turns multiplied: the right one first, as with matrices" {
+  let both = turnY(degrees(90.0)).times(turnZ(degrees(90.0)))
+  expect(near(both.of(x), turnY(degrees(90.0)).of(y)))
+  expect(near(placing(Vec3(0.0, 0.0, 0.0), q: both).of(x), both.of(x)))
+  expect(near(both.back().of(both.of(Vec3(1.0, 2.0, 3.0))), Vec3(1.0, 2.0, 3.0)))
+}
+
+test "facing turns -z to the way, its top up" {
+  for let way in [x, x.times(-1.0), z, z.times(-1.0), y, y.times(-1.0), Vec3(1.0, 2.0, -3.0), Vec3(-1.0, 0.2, 3.0)] {
+    expect(near(facing(way).of(z.times(-1.0)), way.unit()))
+    expect(facing(way).of(y).y > -0.00001)
+  }
+}
+
+test "a matrix is kept by columns, its last one the move" {
+  let m = placing(Vec3(5.0, 6.0, 7.0), size: Vec3(2.0, 3.0, 4.0))
+  expect(m.m == [2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 5.0, 6.0, 7.0, 1.0])
+  expect(m.of(Vec3(1.0, 1.0, 1.0)) == Vec3(7.0, 9.0, 11.0))
+}
+
+test "a.times(b) does b first" {
+  let move = placing(x)
+  let grow = placing(Vec3(0.0, 0.0, 0.0), size: Vec3(2.0, 2.0, 2.0))
+  expect(move.times(grow).of(x) == Vec3(3.0, 0.0, 0.0))
+  expect(grow.times(move).of(x) == Vec3(4.0, 0.0, 0.0))
+  expect(same.times(move) == move)
+}
+
+test "the camera looks along -z, with y up and x right" {
+  let view = lookAt(Vec3(0.0, 0.0, 5.0), Vec3(0.0, 0.0, 0.0))
+  expect(near(view.of(Vec3(0.0, 0.0, 0.0)), Vec3(0.0, 0.0, -5.0)))
+  expect(near(view.of(Vec3(1.0, 2.0, 0.0)), Vec3(1.0, 2.0, -5.0)))
+}
+
+test "a camera looking straight down still has a view" {
+  let view = lookAt(Vec3(0.0, 5.0, 0.0), Vec3(0.0, 0.0, 0.0))
+  expect(near(view.of(Vec3(0.0, 0.0, 0.0)), Vec3(0.0, 0.0, -5.0)))
+  expect(view.m.all(n => math.isFinite(n)))
+}
+
+test "depth is 0 at the near plane and 1 at the far one" {
+  let p = perspective(degrees(90.0), 2.0, 0.5, 100.0)
+  expect(close(p.of(Vec3(0.0, 0.0, -0.5)).z, 0.0))
+  expect(close(p.of(Vec3(0.0, 0.0, -100.0)).z, 1.0))
+  // The top of the picture is at 1, and so is its right side.
+  expect(near(p.of(Vec3(20.0, 10.0, -10.0)), Vec3(1.0, 1.0, p.of(Vec3(0.0, 0.0, -10.0)).z)))
+}
+
+test "the ray under a point goes through what is seen there" {
+  let camera = Camera(Vec3(3.0, 4.0, 5.0), target: Vec3(0.0, 1.0, 0.0))
+  let p = Vec3(0.5, 0.7, -1.0)
+  let seen = camera.matrix(1.5).of(p)
+  let ray = camera.rayAt((seen.x + 1.0) * 150.0, (1.0 - seen.y) * 100.0, 300.0, 200.0)
+  expect(near(ray.at(p.minus(camera.at).length()), p))
+}
+
+test "what a ray meets" {
+  let ray = Ray(Vec3(0.0, 5.0, 0.0), Vec3(0.0, -1.0, 0.0))
+  expect(ray.plane(Vec3(9.0, 1.0, 9.0), y) == Some(4.0))
+  expect(ray.plane(Vec3(0.0, 9.0, 0.0), y) == None)
+  expect(ray.plane(Vec3(0.0, 0.0, 0.0), x) == None)
+  expect(ray.ball(Vec3(0.0, 0.0, 0.0), 1.0) == Some(4.0))
+  expect(ray.ball(Vec3(2.0, 0.0, 0.0), 1.0) == None)
+  expect(ray.ball(Vec3(0.0, 9.0, 0.0), 1.0) == None)
+  expect(ray.box(Vec3(-1.0, 0.0, -1.0), Vec3(1.0, 2.0, 1.0)) == Some(3.0))
+  expect(ray.box(Vec3(1.0, 0.0, 1.0), Vec3(2.0, 2.0, 2.0)) == None)
+  expect(ray.box(Vec3(-1.0, 4.0, -1.0), Vec3(1.0, 6.0, 1.0)) == Some(0.0))
+}
+
+// Every triangle's front, the side its corners go round counter-clockwise on, looks the way
+// its normals do, and away from the middle.
+func outward(m: Mesh, hollow: Bool) -> Bool {
+  let p: (Int, Array<Float>) -> Vec3 = (k, from) => Vec3(from.get(k * 3), from.get(k * 3 + 1), from.get(k * 3 + 2))
+  Array.generate(m.indices.size() / 3, t => {
+    let a = m.indices.get(t * 3)
+    let b = m.indices.get(t * 3 + 1)
+    let c = m.indices.get(t * 3 + 2)
+    let front = p(b, m.positions).minus(p(a, m.positions)).cross(p(c, m.positions).minus(p(a, m.positions)))
+    // Those at a ball's ends have no size.
+    front.length() < 0.0000001 || front.dot(p(a, m.normals)) > 0.0 && (hollow || front.dot(p(a, m.positions)) > 0.0)
+  }).all(ok => ok)
+}
+
+test "the fronts of ready-made meshes look outward" {
+  expect(outward(box(1.0, 2.0, 3.0), false))
+  expect(outward(sphere(2.0), false))
+  expect(outward(cylinder(1.0, 2.0), false))
+  expect(outward(plane(1.0, 2.0), true))
+  expect(box(1.0, 1.0, 1.0).indices.size() == 36)
+}
+
+test "a mesh without normals gets those of its triangles" {
+  let bare = Mesh([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2])
+  expect(bare.smooth() == [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+}
+
+test "numbers of 32 bits there and back" {
+  for let n in [0.0, 1.0, -1.0, 0.5, 1.5, -123.25, 16777216.0, 0.0000152587890625] { expect(wire.floatOf(wire.bitsOf(n)) == n) }
+  expect(wire.bitsOf(0.1) == 0x3DCCCCCD)
+  expect(wire.bitsOf(1.0e300) == 0x7F800000)
+  expect(wire.bitsOf(-1.0e300) == 0xFF800000)
+  expect(wire.bitsOf(1.0e-300) == 0)
+  expect(math.isNan(wire.floatOf(wire.bitsOf(math.nan))))
+}
+
+test "a mesh whose lists do not go together is refused" {
+  let good = box(1.0, 1.0, 1.0)
+  expect(wire.meshOf(good).ok() != None)
+  expect(wire.meshOf(Mesh(...good, positions: [1.0, 2.0])).ok() == None)
+  expect(wire.meshOf(Mesh(...good, normals: [1.0])).ok() == None)
+  expect(wire.meshOf(Mesh(...good, uvs: [1.0])).ok() == None)
+  expect(wire.meshOf(Mesh(...good, colors: [1])).ok() == None)
+  expect(wire.meshOf(Mesh(...good, indices: [0, 1])).ok() == None)
+  expect(wire.meshOf(Mesh(...good, indices: [0, 1, 24])).ok() == None)
+  expect(wire.meshOf(Mesh(...good, indices: [0, 1, -1])).ok() == None)
+}
+
+test "a flat view keeps far things their size" {
+  let p = flat(8.0, 4.0, 1.0, 11.0)
+  expect(near(p.of(Vec3(4.0, 2.0, -1.0)), Vec3(1.0, 1.0, 0.0)))
+  expect(near(p.of(Vec3(-4.0, -2.0, -11.0)), Vec3(-1.0, -1.0, 1.0)))
+  expect(near(p.of(Vec3(2.0, 0.0, -6.0)), Vec3(0.5, 0.0, 0.5)))
+}
+
+test "where a point is in the picture, and back" {
+  let camera = Camera(Vec3(3.0, 4.0, 5.0), target: Vec3(0.0, 1.0, 0.0))
+  let p = Vec3(0.5, 0.7, -1.0)
+  let spot = camera.spot(p, 300.0, 200.0) ?? Spot(0.0, 0.0, 0.0)
+  expect(near(camera.rayAt(spot.x, spot.y, 300.0, 200.0).at(p.minus(camera.at).length()), p))
+  expect(close(spot.away, camera.target.minus(camera.at).unit().dot(p.minus(camera.at))))
+  let middle = camera.spot(camera.target, 300.0, 200.0) ?? Spot(0.0, 0.0, 0.0)
+  expect(close(middle.x, 150.0) && close(middle.y, 100.0))
+  expect(camera.spot(Vec3(6.0, 7.0, 10.0), 300.0, 200.0) == None)
+}
+
+test "a place said relative to another" {
+  let car = Place(Vec3(10.0, 0.0, 0.0), turn: turnY(degrees(90.0)), size: Vec3(2.0, 2.0, 2.0), color: 0xFF8080FF)
+  let wheel = Place(Vec3(0.0, 0.0, -1.0), turn: turnY(degrees(90.0)), color: 0x808080FF).within(car)
+  // The car's front, -z, looks along -x after its turn; twice as large, the wheel is 2 away.
+  expect(near(wheel.at, Vec3(8.0, 0.0, 0.0)))
+  expect(near(wheel.turn.of(Vec3(0.0, 0.0, -1.0)), Vec3(0.0, 0.0, 1.0)))
+  expect(wheel.size == Vec3(2.0, 2.0, 2.0))
+  expect(wheel.color == 0x804040FF)
+}
+
+test "one picture of a sheet" {
+  expect(cell(0, 4, 2) == Part(u: 0.0, v: 0.0, width: 0.25, height: 0.5))
+  expect(cell(5, 4, 2) == Part(u: 0.25, v: 0.5, width: 0.25, height: 0.5))
+  expect(cell(8, 4, 2) == Part(u: 0.0, v: 0.0, width: 0.25, height: 0.5))
+}
+
+test "a ray meets a triangle from either side, and a mesh at its place" {
+  let down = Ray(Vec3(0.2, 5.0, 0.2), Vec3(0.0, -1.0, 0.0))
+  let a = Vec3(0.0, 1.0, 0.0)
+  let b = Vec3(1.0, 1.0, 0.0)
+  let c = Vec3(0.0, 1.0, 1.0)
+  expect(close(down.triangle(a, b, c) ?? -1.0, 4.0) && close(down.triangle(a, c, b) ?? -1.0, 4.0))
+  expect(Ray(Vec3(0.8, 5.0, 0.8), Vec3(0.0, -1.0, 0.0)).triangle(a, b, c) == None)
+  expect(Ray(Vec3(0.2, 0.0, 0.2), Vec3(0.0, -1.0, 0.0)).triangle(a, b, c) == None)
+  // A box of 1 by 1 by 1, twice as tall at its place and turned: its top is at y 4.
+  let cube = box(1.0, 1.0, 1.0)
+  let place = Place(Vec3(10.0, 3.0, 0.0), turn: turnY(degrees(45.0)), size: Vec3(1.0, 2.0, 1.0))
+  expect(close(cube.hit(Ray(Vec3(10.0, 9.0, 0.0), Vec3(0.0, -1.0, 0.0)), place) ?? -1.0, 5.0))
+  // Turned by 45 degrees its corner reaches 0.707 along x: hit at 0.6, missed at 0.8.
+  expect(cube.hit(Ray(Vec3(10.6, 9.0, 0.0), Vec3(0.0, -1.0, 0.0)), place) != None)
+  expect(cube.hit(Ray(Vec3(10.8, 9.0, 0.0), Vec3(0.0, -1.0, 0.0)), place) == None)
+  expect(close(cube.hit(Ray(Vec3(0.0, 3.0, 0.0), Vec3(1.0, 0.0, 0.0)), place) ?? -1.0, 10.0 - 0.7071068))
+}

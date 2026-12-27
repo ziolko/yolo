@@ -1,0 +1,90 @@
+import std/test.{expect}
+
+// fast struct (M342): one holder, changed in place with no test of a shared flag.
+// Borrowed by arguments (with and without !), handed over as a function's result,
+// read by closures that end with their call, and held by an actor (on another thread,
+// with --check too: M460).
+fast struct Machine {
+  stack: Vector<Int>
+  depth: Int = 0
+  log: Array<String> = []
+}
+
+impl Machine {
+  func top() -> Int { self.stack.get(self.depth - 1) }
+  func push!(x: Int) -> Unit {
+    if self.depth == self.stack.size() { self.stack.append!(x) } else { self.stack.set!(self.depth, x) }
+    self.depth += 1
+  }
+  func pop!() -> Int {
+    self.depth -= 1
+    self.stack.get(self.depth)
+  }
+  func add!() -> Unit {
+    let b = self.pop!()
+    let a = self.pop!()
+    self.push!(a + b)
+  }
+  // A closure that ends with map reads self.
+  func doubled() -> Array<Int> { [1, 2, 3].map(k => k * self.top()) }
+  func note!(text: String) -> Unit { self.log = self.log.append(text) }
+}
+
+// A fast struct held by a fast struct.
+fast struct Vm {
+  machine: Machine
+  steps: Int = 0
+}
+
+impl Vm {
+  func step!(x: Int) -> Unit {
+    self.machine.push!(x)
+    if self.machine.depth >= 2 { self.machine.add!() }
+    self.steps += 1
+  }
+  async func later!(n: Int) -> Int {
+    self.step!(n)
+    self.machine.top()
+  }
+}
+
+func depthOf(m: Machine) -> Int { m.depth }
+func fill(m!: Machine, n: Int) -> Unit {
+  for let i in 0..n { m.push!(i) }
+}
+
+// A local handed over as the result.
+func made(n: Int) -> Machine {
+  let! m = Machine(Vector.empty())
+  fill(m!, n)
+  m
+}
+
+test "a local handed over as a result is changed in place" {
+  let! m = made(3)
+  m.add!()
+  m.add!()
+  expect(m.top() == 3)
+  expect(depthOf(m) == 1)
+  expect(m.doubled() == [3, 6, 9])
+  m.note!("one")
+  m.note!("two")
+  expect(m.log == ["one", "two"])
+}
+
+test "a fast struct inside a fast struct" {
+  let! vm = Vm(made(0))
+  for let i in 1..5 { vm.step!(i) }
+  expect(vm.machine.top() == 10)
+  expect(vm.steps == 4)
+}
+
+test "an actor holds a fast struct" {
+  let actor = spawn Vm(made(1))
+  expect(await actor->later!(41) == 41)
+}
+
+test "fast is a name, not only a keyword" {
+  let fast = 7
+  expect(fast == 7)
+}

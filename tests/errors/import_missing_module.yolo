@@ -1,0 +1,5 @@
+import lib/nothing
+
+pub func main() -> Unit {
+  print(1)
+}

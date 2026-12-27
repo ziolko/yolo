@@ -1,0 +1,503 @@
+// ZIP archives in memory: reading through the central directory at the end of the
+// archive, and writing a new archive. Entries are stored or compressed with DEFLATE
+// (std/compress); ZIP64 is read and written when sizes or counts need it.
+//
+// Reading trusts only the central directory (as Go's archive/zip and Java's ZipFile):
+// an archive "updated" by appending keeps old local entries that a reader from the
+// front would see. Entries whose data overlap are rejected: that is how the smallest
+// zip bombs reuse one block of compressed data many times.
+import std/compress.{crc32, inflate, deflate, Level, Store, Default, CompressError, Corrupt, TooLarge, Checksum, Unsupported}
+
+// Why reading an archive or an entry failed.
+pub enum ZipErrorKind {
+  Damaged                       // not a ZIP archive, or its structure is broken
+  Overflow                      // an entry is larger than the given limit
+  Mismatch                      // the data decodes, but its CRC-32 or size does not match
+  NotHandled                    // encryption, or a compression method other than stored and DEFLATE
+}
+
+// Error of reading: the kind and a description. As text: the description.
+pub struct ZipError {
+  pub kind: ZipErrorKind
+  pub reason: String
+}
+
+impl ToString for ZipError {
+  func toString() -> String { self.reason }
+}
+
+func damaged(reason: String) -> ZipError { ZipError(Damaged, "zip: ${reason}") }
+
+func check(ok: Bool, reason: String) -> Result<Unit, ZipError> {
+  if ok { Ok(()) } else { Err(damaged(reason)) }
+}
+
+// How an entry's data is kept.
+pub enum Method {
+  Stored
+  Deflated
+  OtherMethod(Int)              // the method number from the archive; reading it is NotHandled
+}
+
+// One file or directory of an archive, as the central directory describes it.
+pub struct Entry {
+  pub name: String                  // path inside the archive, "/" between parts; a directory ends with "/"
+  pub size: Int                     // bytes after decompression
+  pub packedSize: Int               // bytes of the data as stored
+  pub method: Method
+  pub crc: Int                      // CRC-32 of the decompressed bytes
+  pub modified: Int                 // milliseconds since 1970 (the archive's local time read as UTC)
+  pub isDirectory: Bool
+  pub encrypted: Bool
+  pub dosTime: Int                  // the time as the archive keeps it: date << 16 | time
+  pub dataAt: Int                   // position of the entry's data in the archive
+}
+
+impl Entry {
+  // Whether the name stays inside a directory it would be extracted to: not empty, not
+  // absolute, no drive letter, no backslash and no ".." part. Names are not changed
+  // by this module; a program that writes entries to disk should skip the others.
+  pub func isLocalName() -> Bool {
+    let parts = self.name.split("/")
+    let chars = self.name.chars()
+    let drive = chars.size() >= 2 && chars.get(1) == ':'
+    self.name != "" && !self.name.startsWith("/") && !self.name.contains("\\") && !drive && !parts.any(p => p == "..")
+  }
+}
+
+// An archive read into memory: its bytes and its entries in central directory order.
+pub struct Archive {
+  pub data: Bytes
+  pub entries: Array<Entry>
+  pub comment: String
+}
+
+impl Archive {
+  // The first entry with exactly this name.
+  pub func find(name: String) -> Option<Entry> {
+    match self.entries.indexWhere(e => e.name == name) {
+      Some(let i) => Some(self.entries.get(i))
+      None => None
+    }
+  }
+
+  // The decompressed bytes of an entry. An entry larger than limit bytes is an Overflow
+  // error, checked before anything is decompressed and again while decompressing.
+  pub func read(entry: Entry, limit: Int) -> Result<Bytes, ZipError> {
+    match {
+      when entry.encrypted => Err(ZipError(NotHandled, "zip: ${entry.name}: encrypted entries are not supported"))
+      when entry.size > limit => Err(ZipError(Overflow, "zip: ${entry.name}: ${entry.size} bytes, more than the limit of ${limit}"))
+      _ => {
+        let packed = self.data.slice(entry.dataAt, entry.dataAt + entry.packedSize)
+        let out = unpacked(entry, packed, limit)?
+        verified(entry, out)
+      }
+    }
+  }
+}
+
+func unpacked(entry: Entry, packed: Bytes, limit: Int) -> Result<Bytes, ZipError> {
+  match entry.method {
+    Stored => Ok(packed)
+    Deflated => inflate(packed, limit).mapErr(e => fromCompress(entry, e))
+    OtherMethod(let n) => Err(ZipError(NotHandled, "zip: ${entry.name}: compression method ${n} is not supported"))
+  }
+}
+
+func fromCompress(entry: Entry, e: CompressError) -> ZipError {
+  let kind = match e.kind {
+    Corrupt => Damaged
+    TooLarge => Overflow
+    Checksum => Mismatch
+    Unsupported => NotHandled
+  }
+  ZipError(kind, "zip: ${entry.name}: ${e}")
+}
+
+func verified(entry: Entry, out: Bytes) -> Result<Bytes, ZipError> {
+  match {
+    when out.size() != entry.size => Err(ZipError(Mismatch, "zip: ${entry.name}: ${out.size()} bytes instead of ${entry.size}"))
+    when crc32(out) != entry.crc => Err(ZipError(Mismatch, "zip: ${entry.name}: CRC-32 does not match"))
+    _ => Ok(out)
+  }
+}
+
+// --- Reading ---
+
+func number(data: Bytes, at: Int, count: Int) -> Int {
+  let! value = 0
+  for let i in 0..count { value = value | (data.get(at + i).toInt() << (8 * i)) }
+  value
+}
+
+let endSignature: Int = 0x06054B50
+let end64Signature: Int = 0x06064B50
+let locatorSignature: Int = 0x07064B50
+let centralSignature: Int = 0x02014B50
+let localSignature: Int = 0x04034B50
+
+// Position of the end of central directory record: searched backwards, as the archive
+// comment after it may be up to 65535 bytes.
+func endRecord(data: Bytes) -> Result<Int, ZipError> {
+  let lowest = if data.size() > 65557 { data.size() - 65557 } else { 0 }
+  let! at = data.size() - 22
+  let! found = -1
+  while found < 0 && at >= lowest {
+    if number(data, at, 4) == endSignature && at + 22 + number(data, at + 20, 2) == data.size() {
+      found = at
+    }
+    at -= 1
+  }
+  check(found >= 0, "not a ZIP archive (no end of central directory)")?
+  Ok(found)
+}
+
+// Where the central directory is and how many entries it has.
+struct Directory {
+  at: Int
+  size: Int
+  count: Int
+  end: Int                      // where the records after the directory start
+}
+
+func directoryOf(data: Bytes, end: Int) -> Result<Directory, ZipError> {
+  let count = number(data, end + 10, 2)
+  let size = number(data, end + 12, 4)
+  let at = number(data, end + 16, 4)
+  let locator = end - 20
+  match {
+    when (count == 0xFFFF || size == 0xFFFFFFFF || at == 0xFFFFFFFF) && locator >= 0 && number(data, locator, 4) == locatorSignature => {
+      let record = number(data, locator + 8, 8)
+      check(record + 56 <= locator && number(data, record, 4) == end64Signature, "ZIP64 end record not found")?
+      Ok(Directory(number(data, record + 48, 8), number(data, record + 40, 8), number(data, record + 32, 8), record))
+    }
+    _ => Ok(Directory(at, size, count, end))
+  }
+}
+
+let cp437: Array<Char> = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}".chars()
+
+// A name or comment: UTF-8 when marked so; when not marked, UTF-8 if the bytes are
+// valid UTF-8 (as libarchive reads them), else CP437, the encoding the format defines.
+func nameOf(bytes: Bytes, utf8: Bool) -> Result<String, ZipError> {
+  match utf8Decode(bytes) {
+    Some(let text) => Ok(text)
+    None when utf8 => Err(damaged("an entry name marked as UTF-8 is not valid UTF-8"))
+    None => Ok(fromCp437(bytes))
+  }
+}
+
+func fromCp437(bytes: Bytes) -> String {
+  let! chars: Array<Char> = []
+  for let b in bytes {
+    chars.append!(if b.toInt() < 128 { Char.fromInt(b.toInt()) ?? ' ' } else { cp437.get(b.toInt() - 128) })
+  }
+  String.fromChars(chars)
+}
+
+// The Info-ZIP Unicode Path extra field (id 0x7075): a UTF-8 name, used when the CRC-32
+// it holds is that of the name in the header (else the name was changed after it was written).
+func unicodePath(data: Bytes, extra: Int, extraEnd: Int, raw: Bytes) -> Option<String> {
+  let! at = extra
+  let! found: Option<String> = None
+  while at + 4 <= extraEnd {
+    let id = number(data, at, 2)
+    let length = number(data, at + 2, 2)
+    if id == 0x7075 && length >= 5 && at + 4 + length <= extraEnd && number(data, at + 5, 4) == crc32(raw) {
+      found = utf8Decode(data.slice(at + 9, at + 4 + length))
+    }
+    at += 4 + length
+  }
+  found
+}
+
+func daysFromCivil(year: Int, month: Int, day: Int) -> Int {
+  let y = if month <= 2 { year - 1 } else { year }
+  let era = y / 400
+  let yearOfEra = y - era * 400
+  let monthIndex = if month > 2 { month - 3 } else { month + 9 }
+  let dayOfYear = (153 * monthIndex + 2) / 5 + day - 1
+  let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+  era * 146097 + dayOfEra - 719468
+}
+
+func millisOfDos(date: Int, time: Int) -> Int {
+  let month = if ((date >> 5) & 15) == 0 { 1 } else { (date >> 5) & 15 }
+  let day = if (date & 31) == 0 { 1 } else { date & 31 }
+  let days = daysFromCivil(1980 + (date >> 9), month, day)
+  let seconds = (time >> 11) * 3600 + ((time >> 5) & 63) * 60 + (time & 31) * 2
+  (days * 86400 + seconds) * 1000
+}
+
+// Sizes and offset after the ZIP64 extra field (id 1), which holds, in this order,
+// those of the three values that the fixed fields mark as 0xFFFFFFFF.
+struct Sizes {
+  size: Int
+  packedSize: Int
+  offset: Int
+}
+
+func sizesOf(data: Bytes, extra: Int, extraEnd: Int, fixed: Sizes) -> Result<Sizes, ZipError> {
+  let! at = extra
+  let! sizes = fixed
+  while at + 4 <= extraEnd {
+    let id = number(data, at, 2)
+    let length = number(data, at + 2, 2)
+    if id == 1 {
+      let! field = at + 4
+      if fixed.size == 0xFFFFFFFF {
+        sizes = Sizes(...sizes, size: number(data, field, 8))
+        field += 8
+      }
+      if fixed.packedSize == 0xFFFFFFFF {
+        sizes = Sizes(...sizes, packedSize: number(data, field, 8))
+        field += 8
+      }
+      if fixed.offset == 0xFFFFFFFF { sizes = Sizes(...sizes, offset: number(data, field, 8)) }
+      check(field <= at + 4 + length, "ZIP64 extra field too short")?
+    }
+    at += 4 + length
+  }
+  Ok(sizes)
+}
+
+// One central directory record at position at: the entry and the position of the next record.
+struct Central {
+  entry: Entry
+  next: Int
+}
+
+func centralAt(data: Bytes, at: Int, directoryEnd: Int) -> Result<Central, ZipError> {
+  check(at + 46 <= directoryEnd && number(data, at, 4) == centralSignature, "broken central directory")?
+  let flags = number(data, at + 8, 2)
+  let methodNumber = number(data, at + 10, 2)
+  let nameLength = number(data, at + 28, 2)
+  let extraLength = number(data, at + 30, 2)
+  let next = at + 46 + nameLength + extraLength + number(data, at + 32, 2)
+  check(next <= directoryEnd, "broken central directory")?
+  let fixed = Sizes(number(data, at + 24, 4), number(data, at + 20, 4), number(data, at + 42, 4))
+  let sizes = sizesOf(data, at + 46 + nameLength, at + 46 + nameLength + extraLength, fixed)?
+  let utf8 = (flags & 0x800) != 0
+  let raw = data.slice(at + 46, at + 46 + nameLength)
+  let name = unicodePath(data, at + 46 + nameLength, at + 46 + nameLength + extraLength, raw) ?? nameOf(raw, utf8)?
+  let method = match methodNumber {
+    0 => Stored
+    8 => Deflated
+    let n => OtherMethod(n)
+  }
+  let date = number(data, at + 14, 2)
+  let time = number(data, at + 12, 2)
+  let dataAt = localData(data, sizes.offset, directoryEnd)?
+  let entry = Entry(name, sizes.size, sizes.packedSize, method, number(data, at + 16, 4), millisOfDos(date, time), name.endsWith("/"), (flags & 1) != 0, (date << 16) | time, dataAt)
+  Ok(Central(entry, next))
+}
+
+// Position of the data after the local header at offset.
+func localData(data: Bytes, offset: Int, limit: Int) -> Result<Int, ZipError> {
+  check(offset + 30 <= limit && number(data, offset, 4) == localSignature, "local header not found")?
+  Ok(offset + 30 + number(data, offset + 26, 2) + number(data, offset + 28, 2))
+}
+
+// At most this many entries (a central record takes at least 46 bytes, so this is an
+// archive of at least 190 MB of directory alone).
+let entryLimit: Int = 1 << 22
+
+// Entries in the order of their data; each must end before the next one's local header.
+func noOverlap(entries: Array<Entry>, directoryAt: Int) -> Result<Unit, ZipError> {
+  let! end = 0
+  let! ok = true
+  for let entry in entries.sortedBy(e => e.dataAt) {
+    ok = ok && entry.dataAt >= end && entry.dataAt + entry.packedSize <= directoryAt
+    end = entry.dataAt + entry.packedSize
+  }
+  check(ok, "entries overlap or reach into the central directory")
+}
+
+// Reads the central directory of an archive. Entry data is decompressed only by read.
+pub func open(data: Bytes) -> Result<Archive, ZipError> {
+  check(data.size() >= 22, "not a ZIP archive (too short)")?
+  let end = endRecord(data)?
+  let directory = directoryOf(data, end)?
+  check(directory.at >= 0 && directory.at + directory.size <= directory.end, "central directory out of range")?
+  check(directory.count <= directory.size / 46 && directory.count < entryLimit, "more entries than the central directory can hold")?
+  let! entries: Array<Entry> = []
+  let! at = directory.at
+  for _ in 0..directory.count {
+    let central = centralAt(data, at, directory.at + directory.size)?
+    entries.append!(central.entry)
+    at = central.next
+  }
+  noOverlap(entries, directory.at)?
+  let comment = nameOf(data.slice(end + 22, data.size()), false)?
+
+  Ok(Archive(data, entries, comment))
+}
+
+// --- Writing ---
+
+struct Bytewise {
+  out: Array<Byte> = []
+}
+
+impl Bytewise {
+  func put!(value: Int, count: Int) -> Unit {
+    for let i in 0..count { self.out.append!(((value >> (8 * i)) & 0xFF).toByte()) }
+  }
+
+  func done() -> Bytes { Bytes.fromArray(self.out) }
+}
+
+let big: Int = 0xFFFFFFFF
+// 1980-01-01 00:00, the earliest time a ZIP archive can hold.
+let earliest: Int = 0x210000
+
+// What a new entry is, before its headers are written.
+struct Item {
+  name: Bytes
+  method: Int
+  crc: Int
+  size: Int
+  packedSize: Int
+  dosTime: Int
+  offset: Int
+}
+
+impl Item {
+  func zip64() -> Bool { self.size >= big || self.packedSize >= big || self.offset >= big }
+
+  func flags() -> Int {
+    let! ascii = true
+    for let b in self.name { ascii = ascii && b.toInt() < 128 }
+    if ascii { 0 } else { 0x800 }
+  }
+
+  func isDirectory() -> Bool { self.name.size() > 0 && self.name.get(self.name.size() - 1).toInt() == 0x2F }
+
+  func local() -> Bytes {
+    let! w = Bytewise()
+    w.put!(localSignature, 4)
+    w.put!(if self.zip64() { 45 } else { 20 }, 2)
+    header(w!, self)
+    w.put!(if self.zip64() { big } else { self.packedSize }, 4)
+    w.put!(if self.zip64() { big } else { self.size }, 4)
+    w.put!(self.name.size(), 2)
+    w.put!(if self.zip64() { 20 } else { 0 }, 2)
+    let head = w.done()
+    let! extra = Bytewise()
+    if self.zip64() {
+      extra.put!(1, 2)
+      extra.put!(16, 2)
+      extra.put!(self.size, 8)
+      extra.put!(self.packedSize, 8)
+    }
+    Bytes.concat([head, self.name, extra.done()])
+  }
+
+  func central() -> Bytes {
+    let! w = Bytewise()
+    w.put!(centralSignature, 4)
+    w.put!(3 * 256 + 45, 2)
+    w.put!(if self.zip64() { 45 } else { 20 }, 2)
+    header(w!, self)
+    w.put!(if self.zip64() { big } else { self.packedSize }, 4)
+    w.put!(if self.zip64() { big } else { self.size }, 4)
+    w.put!(self.name.size(), 2)
+    w.put!(if self.zip64() { 28 } else { 0 }, 2)
+    w.put!(0, 6)
+    w.put!(if self.isDirectory() { (0x41ED << 16) | 0x10 } else { 0x81A4 << 16 }, 4)
+    w.put!(if self.zip64() { big } else { self.offset }, 4)
+    if self.zip64() {
+      w.put!(1, 2)
+      w.put!(24, 2)
+      w.put!(self.size, 8)
+      w.put!(self.packedSize, 8)
+      w.put!(self.offset, 8)
+    }
+    let head = w.done()
+    Bytes.concat([head.slice(0, 46), self.name, head.slice(46, head.size())])
+  }
+}
+
+// The fields that the local and the central header share.
+func header(w!: Bytewise, item: Item) -> Unit {
+  w.put!(item.flags(), 2)
+  w.put!(item.method, 2)
+  w.put!(item.dosTime & 0xFFFF, 2)
+  w.put!(item.dosTime >> 16, 2)
+  w.put!(item.crc, 4)
+}
+
+// A new archive built entry by entry; finish gives its bytes. Entries keep the order
+// they were added in. Names are written as UTF-8 (marked when not ASCII); new entries
+// get the time 1980-01-01 00:00, so the same input gives the same archive.
+pub struct Writer {
+  pub parts: Array<Bytes> = []
+  pub items: Array<Item> = []
+  pub offset: Int = 0
+}
+
+impl Writer {
+  pub func put!(item: Item, data: Bytes) -> Unit {
+    let local = item.local()
+    self.parts.append!(local)
+    self.parts.append!(data)
+    self.items.append!(item)
+    self.offset += local.size() + data.size()
+  }
+
+  // Adds an entry with these bytes, compressed at the level (Store keeps them as they
+  // are; data that does not get smaller is stored too). A name ending with "/" is a directory.
+  pub func add!(name: String, data: Bytes, level: Level = Default) -> Unit {
+    let packed = match level {
+      Store => data
+      _ => deflate(data, level)
+    }
+    let deflated = packed.size() < data.size()
+    let item = Item(name.utf8(), if deflated { 8 } else { 0 }, crc32(data), data.size(), if deflated { packed.size() } else { data.size() }, earliest, self.offset)
+    self.put!(item, if deflated { packed } else { data })
+  }
+
+  // Adds an entry of another archive as it is: its compressed bytes, CRC-32 and time,
+  // without decompressing. The name is written as UTF-8.
+  pub func copy!(archive: Archive, entry: Entry) -> Unit {
+    let method = match entry.method {
+      Stored => 0
+      Deflated => 8
+      OtherMethod(let n) => n
+    }
+    let item = Item(entry.name.utf8(), method, entry.crc, entry.size, entry.packedSize, entry.dosTime, self.offset)
+    self.put!(item, archive.data.slice(entry.dataAt, entry.dataAt + entry.packedSize))
+  }
+
+  // The bytes of the archive: the entries, the central directory and its end records.
+  pub func finish() -> Bytes {
+    let centrals = self.items.map(item => item.central())
+    let! size = 0
+    for let c in centrals { size += c.size() }
+    let count = self.items.size()
+    let! tail = Bytewise()
+    if count >= 0xFFFF || self.offset >= big || size >= big {
+      tail.put!(end64Signature, 4)
+      tail.put!(44, 8)
+      tail.put!(3 * 256 + 45, 2)
+      tail.put!(45, 2)
+      tail.put!(0, 8)
+      tail.put!(count, 8)
+      tail.put!(count, 8)
+      tail.put!(size, 8)
+      tail.put!(self.offset, 8)
+      tail.put!(locatorSignature, 4)
+      tail.put!(0, 4)
+      tail.put!(self.offset + size, 8)
+      tail.put!(1, 4)
+    }
+    tail.put!(endSignature, 4)
+    tail.put!(0, 4)
+    tail.put!(if count >= 0xFFFF { 0xFFFF } else { count }, 2)
+    tail.put!(if count >= 0xFFFF { 0xFFFF } else { count }, 2)
+    tail.put!(if size >= big { big } else { size }, 4)
+    tail.put!(if self.offset >= big { big } else { self.offset }, 4)
+    tail.put!(0, 2)
+    Bytes.concat(self.parts.concat(centrals).concat([tail.done()]))
+  }
+}

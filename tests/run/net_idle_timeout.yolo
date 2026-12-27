@@ -1,0 +1,54 @@
+// The server closes a connection that stays silent longer than the limit (std/time.timeout),
+// and a connection that made it in time gets a reply.
+import std/net.{listen, connect}
+import std/net/stream.{Connection, Handler}
+import std/time.{sleep, timeout}
+
+struct Echo {}
+
+impl Handler for Echo {
+  async func handle!(connection: Connection) -> Unit {
+    let! open = true
+    while open {
+      match await timeout(connection.read(1024), 80) {
+        Some(let data) when data.size() > 0 => {
+          let sent = await connection.write(data)
+        }
+        _ => { open = false }
+      }
+    }
+  }
+}
+
+async func talk(port: Int, wait: Int) -> String {
+  match await connect("127.0.0.1", port) {
+    Err(let message) => "no connection: ${message}"
+    Ok(let connection) => {
+      await sleep(wait)
+      let sent = await connection.write("ping".utf8())
+      let reply = await connection.read(1024)
+      connection.close()
+      match { when reply.size() == 0 => "closed", when reply == "ping".utf8() => "ping", _ => "?" }
+    }
+  }
+}
+
+pub async func main() -> Unit {
+  match listen("127.0.0.1", 0, () => spawn Echo()) {
+    Err(let message) => print("not listening: ${message}")
+    Ok(let listener) => {
+      let port = listener.port()
+      let quick = talk(port, 10)
+      let silent = talk(port, 400)
+      print(await quick)
+      print(await silent)
+      // Many connections at once, every other one stays silent.
+      let! all: Array<Future<String>> = []
+      for let i in 0..20 { all.append!(talk(port, if i % 2 == 0 { 5 } else { 300 })) }
+      let replies = await Future.all(all)
+      print(replies.filter(r => r == "ping").size())
+      print(replies.filter(r => r == "closed").size())
+      listener.close()
+    }
+  }
+}

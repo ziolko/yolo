@@ -1,0 +1,65 @@
+// What the decoders of the sound formats share. Programs use std/audio; this is its
+// inside: decoded samples, what can be wrong with a file, and the file's tags.
+
+pub enum DecodeErrorKind {
+  Truncated                     // the data ends before the part being read: give more
+  Corrupt                       // the data is not what the format says
+  Unsupported                   // valid data using something this decoder does not do
+}
+
+pub struct DecodeError {
+  pub kind: DecodeErrorKind
+  pub reason: String
+}
+
+impl ToString for DecodeError {
+  func toString() -> String { self.reason }
+}
+
+pub func truncated(reason: String) -> DecodeError { DecodeError(Truncated, reason) }
+pub func corrupt(reason: String) -> DecodeError { DecodeError(Corrupt, reason) }
+pub func unsupported(reason: String) -> DecodeError { DecodeError(Unsupported, reason) }
+
+// Samples of a stretch of the stream. A frame is one sample of every channel; the
+// samples are the frames one after another, channels interleaved (left, right, left,
+// ...), as signed numbers of the stream's bits.
+pub struct Block {
+  pub first: Int                    // the number of its first frame in the stream
+  pub frames: Int
+  pub channels: Int
+  pub samples: Array<Int>
+  pub end: Int                      // where the next block starts in the data
+}
+
+// A tag of the file: TITLE, ARTIST, ALBUM, TRACKNUMBER, ... (names in capitals).
+pub struct Tag {
+  pub name: String
+  pub value: String
+}
+
+// The value of the first tag with this name (any case), or "".
+pub func tagOf(tags: Array<Tag>, name: String) -> String {
+  let wanted = name.upper()
+  tags.find(t => t.name == wanted).map(t => t.value) ?? ""
+}
+
+// Samples as the bytes a sound output takes (std/audio's write, a tool's Speaker): each
+// one clamped to 16 bits, low byte first.
+pub func pcm16(samples: Array<Int>) -> Bytes {
+  let! bytes = Array.filled(samples.size() * 2, 0.toByte())
+  for let i in 0..samples.size() {
+    let v = samples.get(i).clamp(-32768, 32767) & 0xFFFF
+    bytes.set!(i * 2, (v & 0xFF).toByte())
+    bytes.set!(i * 2 + 1, (v >> 8).toByte())
+  }
+  Bytes.fromArray(bytes)
+}
+
+// Samples louder or quieter: each times `by`, rounded. Many at a time, as mixed (M591).
+pub func scaled(samples: Array<Int>, by: Float) -> Array<Int> { hostNumbers(2, samples, [], [by]) }
+
+// Two sounds of the same channels at once: the samples added, the shorter sound silent
+// after its end. The sum can be louder than the output takes: scale the parts first.
+pub func mixed(a: Array<Int>, b: Array<Int>) -> Array<Int> {
+  if a.size() >= b.size() { hostNumbers(3, a, b, []) } else { hostNumbers(3, b, a, []) }
+}

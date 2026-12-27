@@ -1,0 +1,8 @@
+// a pattern with | does not compare with an existing name
+pub func main() -> Unit {
+  let a = 1
+  match [1, 2] {
+    [a, let b] | [let b, a] => print(b)
+    _ => {}
+  }
+}

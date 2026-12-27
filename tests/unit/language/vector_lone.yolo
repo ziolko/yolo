@@ -1,0 +1,29 @@
+// A Vector's size is the word at byte 12 (M336). When an object holding one dies, it
+// leaves the neighbours of the vector alone (M349: a flag was once cleared 12 bytes
+// before the vector, in its neighbour).
+import std/test.{expect}
+
+fast struct Holder {
+  items: Vector<Int>
+  a: Int = 0
+  b: Int = 0
+  c: Int = 0
+  d: Int = 0
+  e: Int = 0
+  f: Int = 0
+  g: Int = 0
+}
+
+func held(items: Vector<Int>) -> Int {
+  let holder = Holder(items.copy())
+  holder.items.size()
+}
+
+test "a dying holder leaves the neighbouring vector alone" {
+  // 2 in the high word of every element: what a level-2 flag looks like.
+  let before = Vector.filled(4, 8589934592)
+  let after = Vector.filled(4, 8589934592)
+  let n = held(after)
+  expect(before.toArray() == [8589934592, 8589934592, 8589934592, 8589934592])
+  expect(n == 4)
+}

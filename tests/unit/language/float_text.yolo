@@ -1,0 +1,62 @@
+// Float: shortest representation and parsing, both written in the language (std/prelude);
+// toString() must give the same as print and interpolation
+import std/test.{expect}
+
+struct Shown {
+  value: Float
+  text: String
+}
+
+test "shortest text, the same from interpolation and toString" {
+  let shown: Array<Shown> = [
+    Shown(0.1, "0.1"),
+    Shown(0.1 + 0.2, "0.30000000000000004"),
+    Shown(1.0 / 3.0, "0.3333333333333333"),
+    Shown(100.0, "100.0"),
+    Shown(123456789012345680000.0, "123456789012345680000.0"),
+    Shown(1.0e21, "1e+21"),
+    Shown(1.5e300, "1.5e+300"),
+    Shown(0.000001, "0.000001"),
+    Shown(0.0000001, "1e-7"),
+    Shown(1.5e-7, "1.5e-7"),
+    Shown(5.0e-324, "5e-324"),
+    Shown(1.7976931348623157e308, "1.7976931348623157e+308"),
+    Shown(2.2250738585072014e-308, "2.2250738585072014e-308"),
+    Shown(4.35, "4.35"),
+    Shown(9007199254740993.0, "9007199254740992.0"),
+    Shown(-2.5, "-2.5"),
+    Shown(0.0, "0.0"),
+    Shown(123.456, "123.456"),
+    Shown(1.0e22, "1e+22"),
+    Shown(1.0e23, "1e+23"),
+    Shown(0.3, "0.3"),
+    Shown(2.0 / 3.0, "0.6666666666666666")
+  ]
+  for let s in shown {
+    expect("${s.value}" == s.text)
+    expect(s.value.toString() == s.text)
+  }
+}
+
+test "parsing text to a float" {
+  expect("3.14".toFloat() == Some(3.14))
+  expect("-0.5".toFloat() == Some(-0.5))
+  expect("1e3".toFloat() == Some(1000.0))
+  expect("2.5E-3".toFloat() == Some(0.0025))
+  expect("12".toFloat() == Some(12.0))
+  expect("1e-400".toFloat() == Some(0.0))
+  expect("0.1e1".toFloat() == Some(1.0))
+  expect("1e400".toFloat().map(x => x.toString()) == Some("Infinity"))
+}
+
+test "text that is not a float" {
+  for let text in ["1.", ".5", "abc", "", "1e"] {
+    expect(text.toFloat() == None)
+  }
+}
+
+test "bits of a float" {
+  expect(1.0.toBits() == 4607182418800017408)
+  expect(Float.fromBits(4611686018427387904) == 2.0)
+  expect((0.1).toBits() == 4591870180066957722)
+}

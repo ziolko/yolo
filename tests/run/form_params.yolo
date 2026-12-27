@@ -1,0 +1,7 @@
+func area(left: Int, top: Int, right: Int, bottom: Int, scale: Int, unit: Int, layers: Int) -> Int {
+  (right - left) * (bottom - top) * scale * unit * layers
+}
+
+pub func main() -> Unit {
+  print(area(0, 0, 2, 3, 1, 1, 1))
+}

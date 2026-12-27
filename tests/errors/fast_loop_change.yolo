@@ -1,0 +1,23 @@
+// A loop over a fast value does not change it in its body (M352): it has no flag that
+// would make the change a copy, so the loop would see it.
+fast struct Engine {
+  depth: Int
+}
+
+fast struct Pool {
+  engines: Array<Engine>
+}
+
+impl Pool {
+  func grow!() -> Unit {
+    for let one in self.engines {
+      self.engines.append!(Engine(one.depth + 1))
+    }
+  }
+}
+
+pub func main() -> Unit {
+  let! pool = Pool([Engine(0)])
+  pool.grow!()
+  print("${pool.engines.size()}")
+}

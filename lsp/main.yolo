@@ -1,0 +1,67 @@
+// Language server (Language Server Protocol): talks to the editor over standard
+// input and output and shows compiler errors in open files.
+//
+//   lsp [--std directory]
+//
+// The editor sends the whole file text on every change; the server checks that file
+// with the compiler front end (compiler/front.yolo) together with what the file imports,
+// and sends back diagnostics. Text open in the editor takes precedence over the file on disk.
+// The source directory that import paths are relative to is chosen by the server for each
+// file (described at locate in lsp/project.yolo).
+//
+// Here is only the loop: lsp/input.yolo reads input, lsp/server.yolo replies
+// (lsp/protocol.yolo builds the messages), lsp/worker.yolo checks files.
+import std/env
+import std/process
+import std/task
+import lsp/project.{Project}
+import lsp/worker.{Worker, Outcome}
+import lsp/server.{Server}
+import lsp/input.{Input}
+
+// How many workers the server starts. The runtime assigns actors to threads in turn,
+// starting from the first one after the main thread (workers, then the server and input),
+// so with at least six cores no worker shares a thread with the server or with
+// reading input.
+let workerCount = 4
+
+// Standard library directory: --std, or std/ one level above the executable.
+func stdDir() -> String {
+  let args = env.args()
+  let parts = env.executable().split("/")
+  let home = if parts.size() > 2 { parts.slice(0, parts.size() - 2).join("/") } else { "." }
+  match args.at(0), args.at(1) {
+    Some("--std"), Some(let given) => given
+    _, _ => "${home}/std"
+  }
+}
+
+enum Event {
+  Message(String)
+  Checked(Outcome)
+  EndServer
+}
+
+pub async func main() -> Unit {
+  let! workers: Array<Actor<Worker>> = []
+  for let id in 0..workerCount { workers.append!(spawn Worker(id)) }
+  let server = spawn Server(project: Project(std: stdDir()), workers: workers)
+  let input = spawn Input()
+
+  while await server->isRunning() {
+    let event = await task.first([
+      input->current().then(msg => msg.map(Message) ?? EndServer),
+      server->checkResult().then(Checked)
+    ])
+
+    match event {
+      Message(let text) => {
+        await server->handle!(text)
+        await input->ack!()
+      }
+      Checked(let found) => await server->checked!(found)
+      EndServer => await server->stop!()
+    }
+  }
+  process.exit(if await server->wasAsked() { 0 } else { 1 })
+}

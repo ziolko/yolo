@@ -1,0 +1,74 @@
+// ! in a function type and on a closure parameter (decision M23).
+import std/test.{expect}
+
+struct Buffer {
+  data: Array<Int> = []
+}
+
+impl Buffer {
+  func push!(x: Int) -> Unit { self.data.append!(x) }
+  func size() -> Int { self.data.size() }
+}
+
+func fill(buf!: Buffer, n: Int) -> Unit {
+  for let i: Int in 0..n { buf.push!(i) }
+}
+
+func bump(n!: Int) -> Unit { n += 1 }
+
+func twice(step: (Buffer!, Int) -> Unit, buf!: Buffer) -> Unit {
+  step(buf!, 2)
+  step(buf!, 3)
+}
+
+func each(xs: Array<Int>, total!: Int, add: (Int!, Int) -> Bool) -> Int {
+  let! hits: Int = 0
+  for let x: Int in xs {
+    if add(total!, x) { hits += 1 }
+  }
+  hits
+}
+
+struct Tools {
+  step: (Int!) -> Unit
+}
+
+test "a named function and a closure as values with a ! parameter" {
+  // A named function as a value.
+  let f: (Buffer!, Int) -> Unit = fill
+  let! a = Buffer()
+  f(a!, 3)
+  twice(fill, a!)
+  expect(a.size() == 8)
+
+  // A closure with a ! parameter.
+  let base: Int = 10
+  let g: (Buffer!, Int) -> Unit = (buf!, n) => buf.push!(n + base)
+  let before: Buffer = a
+  twice(g, a!)
+  expect(a.size() == 10)
+  expect(a.data.get(8) == 12)
+  expect(a.data.get(9) == 13)
+  expect(before.size() == 8)
+}
+
+test "closures with ! parameters and a function in a field" {
+  // One parameter without parentheses, assignment and result.
+  let inc: (Int!) -> Unit = n! => { n += 1 }
+  let! count: Int = 0
+  inc(count!)
+  inc(count!)
+  let! total: Int = 0
+  let hits: Int = each([1, 5, 2, 7], total!, (sum!, x) => {
+    sum += x
+    x > 3
+  })
+  expect(count == 2)
+  expect(total == 15)
+  expect(hits == 2)
+
+  // A function in a field and changing a field through a function value.
+  let tools = Tools(bump)
+  tools.step(count!)
+  expect(count == 3)
+}

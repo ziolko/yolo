@@ -1,0 +1,67 @@
+// compiler/tool: the tool profile (M524).
+//
+// A tool is a program an AI writes for one person and the app runs. Its authority is
+// what its main takes, so its own modules may not reach the std modules that touch the
+// world themselves (files, network, processes, the terminal, windows, sound, the
+// environment, standard input, code generation). Imports are followed all the way: a std
+// module built on one of them (std/http on std/net) is closed too. std/grant is the one
+// door: it reaches them, and its methods check the folder or site first.
+//
+// Only modules outside std/ are checked; std's own modules import each other freely.
+import compiler/diagnostic.{Diagnostic}
+import compiler/resolve.{importDecls, importsOf}
+
+let authority: Array<String> = [
+  "std/fs", "std/env", "std/process", "std/net", "std/tls", "std/io", "std/term",
+  "std/window", "std/audio", "std/jit"
+]
+
+let door: String = "std/grant"
+
+// The errors of the profile: one for each import of a tool module that reaches an
+// authority module. sources: module path -> text, as front.gather gives them.
+pub func toolImports(sources: Map<String, String>) -> Array<Diagnostic> {
+  let! found: Array<Diagnostic> = []
+  let! reached: Map<String, Option<String>> = mapOf([])
+  for let entry in sources.entries() {
+    if !isStd(entry.key) {
+      let file = "${entry.key}.yolo"
+      for let decl in importDecls(entry.value, file) {
+        let path = decl.path.join("/")
+        if isStd(path) {
+          match authorityOf(path, sources, reached!) {
+            Some(let closed) => found.append!(Diagnostic("E0215", message(path, closed), file, decl.pos.line, decl.pos.column))
+            None => {}
+          }
+        }
+      }
+    }
+  }
+  found
+}
+
+func isStd(path: String) -> Bool { path.startsWith("std/") }
+
+func message(path: String, closed: String) -> String {
+  let what = if path == closed { path } else { "${path} (it uses ${closed})" }
+  "a tool cannot import ${what}: take what it needs as a parameter of main (std/grant)"
+}
+
+// The authority module that path reaches through its imports, if any; known: the
+// answers so far (None while a module is being looked at, which also ends a cycle).
+func authorityOf(path: String, sources: Map<String, String>, known!: Map<String, Option<String>>) -> Option<String> {
+  if path == door { return None }
+  if authority.contains(path) { return Some(path) }
+  match known.find(path) {
+    Some(let answer) => return answer
+    None => {}
+  }
+  known.set!(path, None)
+  let text = sources.find(path) ?? ""
+  let! answer: Option<String> = None
+  for let next in importsOf(text, "${path}.yolo") {
+    if answer == None { answer = authorityOf(next, sources, known!) }
+  }
+  known.set!(path, answer)
+  answer
+}

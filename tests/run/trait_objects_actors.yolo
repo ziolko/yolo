@@ -1,0 +1,120 @@
+// Trait objects (M68) with actors: an async method through an object, an object in a message
+// to an actor on another thread, an actor whose state is an object, an object held in state.
+trait Job {
+  func cost() -> Int
+  async func run(scale: Int) -> Int
+}
+
+struct Sum { items: Array<Int> }
+struct Fixed { n: Int }
+
+impl Job for Sum {
+  func cost() -> Int { self.items.size() }
+  async func run(scale: Int) -> Int {
+    let! total = 0
+    for let x in self.items { total += x * scale }
+    total
+  }
+}
+
+impl Job for Fixed {
+  func cost() -> Int { 1 }
+  async func run(scale: Int) -> Int { self.n * scale }
+}
+
+trait Counter {
+  func add!(by: Int) -> Int
+  func get() -> Int
+}
+
+struct Plain { n: Int = 0 }
+struct Doubling { n: Int = 0 }
+
+impl Counter for Plain {
+  func add!(by: Int) -> Int {
+    self.n += by
+    self.n
+  }
+  func get() -> Int { self.n }
+}
+
+impl Counter for Doubling {
+  func add!(by: Int) -> Int {
+    self.n += by * 2
+    self.n
+  }
+  func get() -> Int { self.n }
+}
+
+struct Worker {
+  done: Int = 0
+  last: Option<Job> = None
+  counters: Array<Counter> = []
+}
+
+impl Worker {
+  async func work!(job: Job, scale: Int) -> Int {
+    let got = await job.run(scale)
+    self.done += job.cost()
+    self.last = Some(job)
+    got
+  }
+  func lastCost() -> Int {
+    match self.last {
+      Some(let job) => job.cost()
+      None => -1
+    }
+  }
+  func track!(c: Counter) -> Unit { self.counters.append!(c) }
+  func bump!(by: Int) -> Int {
+    let! sum = 0
+    for let i in 0..self.counters.size() {
+      let! one = self.counters.get(i)
+      sum += one.add!(by)
+      self.counters.set!(i, one)
+    }
+    sum
+  }
+  func getDone() -> Int { self.done }
+}
+
+func numbers(count: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i in 0..count { out.append!(i) }
+  out
+}
+
+pub async func main() -> Unit {
+  let workers = [spawn Worker(), spawn Worker(), spawn Worker()]
+  let jobs: Array<Job> = [Sum([1, 2, 3]), Fixed(7), Sum(numbers(2000))]
+  let! total = 0
+  for let round in 0..30 {
+    let w = workers.get(round % 3)
+    let job = jobs.get(round % 3)
+    let got = await w->work!(job, round)
+    let local = await job.run(round)
+    if got != local { print("difference in round ${round}") }
+    total += got
+  }
+  print("total ${total}")
+  let last = await workers.get(2)->lastCost()
+  let done = await workers.get(0)->getDone()
+  print("${last} ${done}")
+
+  // An object changed in the actor: the sender still has its own.
+  let! mine: Counter = Plain()
+  let first = mine.add!(5)
+  await workers.get(1)->track!(mine)
+  await workers.get(1)->track!(Doubling())
+  let bumped = await workers.get(1)->bump!(10)
+  let again = await workers.get(1)->bump!(1)
+  print("${first} ${bumped} ${again} ${mine.get()}")
+
+  // An actor whose state is a trait object.
+  let! start: Counter = Doubling()
+  let seeded = start.add!(1)
+  let actor: Actor<Counter> = spawn start
+  let a = await actor->add!(4)
+  let b = await actor->get()
+  print("${seeded} ${a} ${b} ${start.get()}")
+}

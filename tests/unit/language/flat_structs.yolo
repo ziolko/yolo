@@ -1,0 +1,217 @@
+// A small struct of numbers only is stored in place, without an object (M88).
+// Behavior must be the same as with an object: the test goes through the places
+// where such a value can end up.
+import std/test.{expect}
+
+struct Point { x: Int, y: Int }
+struct Size { w: Float = 1.5, h: Float = 2.5 }
+struct Rect { at: Point, size: Point }                 // two in-place values inside
+struct Flags { on: Bool, mark: Char, level: Byte, count: Int }
+struct Big { a: Int, b: Int, c: Int, d: Int, e: Int }  // too large: stays an object
+struct Named { name: String, at: Point }               // an object with an in-place value in a field
+struct Pair<A, B> { first: A, second: B }
+
+trait Area { func area() -> Int }
+
+impl Point {
+  func sum() -> Int { self.x + self.y }
+  func moved(dx: Int, dy: Int) -> Point { Point(self.x + dx, self.y + dy) }
+  func shift!(dx: Int) -> Unit { self.x += dx }
+  func swap!() -> Int {
+    let old = self.x
+    self.x = self.y
+    self.y = old
+    old
+  }
+}
+
+impl ToString for Point {
+  func toString() -> String { "(${self.x}, ${self.y})" }
+}
+
+impl Area for Rect {
+  func area() -> Int { self.size.x * self.size.y }
+}
+
+impl Rect {
+  func grow!(by: Int) -> Unit {
+    self.size.shift!(by)
+    self.size = Point(self.size.x, self.size.y + by)
+  }
+  func nudge!() -> Unit { self.at.shift!(4) }
+}
+
+struct Counter {
+  hits: Int
+  last: Point
+}
+
+impl Counter {
+  init(start: Int) {
+    self.hits = start
+    self.last = Point(start, start)
+  }
+  func record!(p: Point) -> Point {
+    let before = self.last
+    self.last = p
+    self.hits += 1
+    before
+  }
+  func latest() -> Point { self.last }
+}
+
+func bump(p!: Point, by: Int) -> Unit {
+  p.shift!(by)
+  p = Point(p.x, p.y + by * 2)
+}
+
+func corner(r: Rect) -> Point { Point(r.at.x + r.size.x, r.at.y + r.size.y) }
+
+func pick(flag: Bool, a: Point, b: Point) -> Point { if flag { a } else { b } }
+
+func first<T>(items: Array<T>, fallback: T) -> T {
+  match items.at(0) {
+    Some(let found) => found
+    None => fallback
+  }
+}
+
+func find(points: Array<Point>, x: Int) -> Option<Point> {
+  for let p in points {
+    if p.x == x { return_(p)? }
+  }
+  None
+}
+
+func return_(p: Point) -> Option<Point> { Some(p) }
+
+async func later(p: Point) -> Point { p.moved(100, 100) }
+
+test "a copy, a new value and a field change" {
+  let! a = Point(1, 2)
+  let b = a
+  a = Point(10, a.y + 5)
+  expect(a == Point(10, 7))
+  expect(b == Point(1, 2))
+  expect(!(a == b))
+  a.shift!(3)
+  expect(a.swap!() == 13)
+  expect(a == Point(7, 13))
+  expect(a.sum() == 20)
+  bump(a!, 4)
+  expect(a == Point(11, 21))
+  expect("${a}" == "(11, 21)")
+}
+
+test "default values and copies with changed fields" {
+  let s = Size()
+  let t = Size(...s, h: 4.0)
+  expect(s.w == 1.5)
+  expect(s.h == 2.5)
+  expect(t.w == 1.5)
+  expect(t.h == 4.0)
+  expect(!(s == t))
+  let f = Flags(true, 'ż', "7".utf8().get(0), -3)
+  let g = Flags(...f, on: false, count: f.count * 2)
+  expect(f.on)
+  expect(f.mark == 'ż')
+  expect(f.level.toInt() == 55)
+  expect(f.count == -3)
+  expect(!g.on)
+  expect(g.mark == 'ż')
+  expect(g.count == -6)
+  expect(!(f == g))
+}
+
+test "an in-place value inside an in-place value" {
+  let! r = Rect(Point(1, 1), Point(3, 4))
+  r.nudge!()
+  r.size.shift!(1)
+  r.at.shift!(-1)
+  r.grow!(2)
+  expect(r.at == Point(4, 1))
+  expect(r.size == Point(6, 6))
+  expect(corner(r) == Point(10, 7))
+  expect(r.area() == 36)
+  let area: Area = r
+  expect(area.area() == 36)
+}
+
+test "an in-place value in an object field" {
+  let! n = Named("home", Point(7, 8))
+  n.at.shift!(2)
+  let m = n
+  n.at.swap!()
+  expect(n.name == "home")
+  expect(n.at == Point(8, 9))
+  expect(m.at == Point(9, 8))
+  let! c = Counter(5)
+  expect(c.record!(Point(1, 1)) == Point(5, 5))
+  expect(c.record!(Point(11, 21)) == Point(1, 1))
+  expect(c.latest() == Point(11, 21))
+  expect(c.hits == 7)
+}
+
+test "arrays of in-place values" {
+  let! points = [Point(3, 30), Point(1, 10), Point(2, 20)]
+  points.append!(Point(4, 40))
+  points.set!(1, points.get(1).moved(0, 5))
+  let! total = 0
+  for let p in points { total += p.sum() }
+  expect(points.size() == 4)
+  expect(total == 115)
+  expect(points.get(1) == Point(1, 15))
+  expect((points.at(9) ?? Point(-1, -1)) == Point(-1, -1))
+  expect(points.map<Int>(p => p.x * p.y) == [90, 15, 40, 160])
+  expect(points.filter(p => p.x > 1) == [Point(3, 30), Point(2, 20), Point(4, 40)])
+  let! many: Array<Point> = []
+  for let i in 0..1000 { many.append!(Point(i, i * i)) }
+  expect(many.size() == 1000)
+  expect(many.get(999) == Point(999, 998001))
+  expect(many.get(500).sum() == 250500)
+  expect(first(points, Point(0, 0)) == Point(3, 30))
+  expect(first<Point>([], Point(0, 0)) == Point(0, 0))
+  // ? on Some only unwraps: find goes on to the end and gives None.
+  expect(find(points, 2) == None)
+  expect(find(points, 77) == None)
+  let! third: Array<Point> = []
+  for let one in points.enumerate() {
+    if one.index == 2 { third.append!(one.item) }
+  }
+  expect(third == [Point(2, 20)])
+}
+
+test "generics, maps, options and closures" {
+  let s = Size()
+  let pair = Pair(Point(1, 2), Size(...s, w: 3.0, h: 4.0))
+  let nums = Pair(5, 'x')
+  expect(pair.first == Point(1, 2))
+  expect(pair.second.w == 3.0)
+  expect(nums.first == 5)
+  expect(nums.second == 'x')
+  let! byName: Map<String, Point> = mapOf([])
+  byName.set!("a", Point(1, 1))
+  byName.set!("b", Point(2, 2))
+  expect(byName.get("b", default: Point(0, 0)) == Point(2, 2))
+  expect(byName.find("c") == None)
+  let! byPoint: Map<Int, Pair<Int, Int>> = [1: Pair(10, 11), 2: Pair(20, 21)]
+  byPoint.set!(3, Pair(30, 31))
+  expect(byPoint.entries().map<String>(e => "${e.key}:${e.value.first}/${e.value.second}") == ["1:10/11", "2:20/21", "3:30/31"])
+  let a = Point(11, 21)
+  let b = Point(1, 2)
+  let maybe: Option<Point> = Some(Point(6, 6))
+  let move: (Point) -> Point = p => p.moved(1, 1)
+  expect((maybe ?? Point(0, 0)) == Point(6, 6))
+  expect(move(move(a)) == Point(13, 23))
+  expect(pick(true, a, b) == Point(11, 21))
+  expect(pick(false, a, b) == Point(1, 2))
+}
+
+test "a large struct and a task" {
+  let big = Big(1, 2, 3, 4, 5)
+  let other = Big(...big, e: 50)
+  expect(big.e == 5)
+  expect(other.e == 50)
+  expect(!(big == other))
+  expect(await later(Point(1, 2)) == Point(101, 102))
+}

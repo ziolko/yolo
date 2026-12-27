@@ -1,0 +1,6 @@
+last use: wrong 0
+read later and loops: wrong 0
+branches, closures, shadowing: wrong 0
+defer sees 3000 elements
+let!, async, defer: wrong 0
+total elements: 80990

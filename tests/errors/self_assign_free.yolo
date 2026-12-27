@@ -1,0 +1,7 @@
+func free() -> Unit {
+  self = 1
+}
+
+pub func main() -> Unit {
+  print(1)
+}

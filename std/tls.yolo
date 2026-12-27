@@ -1,0 +1,61 @@
+// TLS: an encrypted connection to a server whose certificate the system trusts.
+//
+//   let connection = await tls.connect("example.com", 443)?
+//
+// The result is a Connection: read, write and close as with plain TCP. The system's
+// TLS library does the work (M152), so the trusted roots are the system's, and the
+// certificate is always checked against them and against the host name. There is no
+// switch that turns the check off; a private or self-signed root is given in extraRoots.
+
+import std/net/stream.{Connection}
+
+// Why a TLS connection could not be opened.
+pub enum TlsErrorKind {
+  UnknownHost                   // the host name cannot be resolved to an address
+  Refused                       // nobody listens at the address
+  TimedOut                      // no answer in 30 seconds
+  Untrusted                     // the certificate does not lead to a trusted root
+  Expired                       // the certificate is expired or not valid yet
+  WrongHost                     // the certificate is for another host name
+  Handshake                     // the two sides could not agree (protocol version, alert)
+  Failed                        // another reason; reason describes it
+}
+
+// TLS error: kind, address ("host:port") and the reason given by the system (its text
+// depends on the system). As text: "address: reason".
+pub struct TlsError {
+  pub kind: TlsErrorKind
+  pub address: String
+  pub reason: String
+}
+
+impl ToString for TlsError {
+  func toString() -> String { "${self.address}: ${self.reason}" }
+}
+
+// Connects to host:port and does the TLS handshake. host is also the name the
+// certificate must be for. extraRoots is PEM text ("-----BEGIN CERTIFICATE-----" blocks)
+// of certificates trusted in addition to the system's roots.
+// The end of the data does not say whether the server closed the TLS session properly:
+// a protocol on top must know its own lengths, as HTTP does.
+pub async func connect(host: String, port: Int, extraRoots: String = "") -> Result<Connection, TlsError> {
+  let job = hostTlsConnectStart(host, port, extraRoots)
+  await hostDone(job)
+  let handle = hostNumber(job)
+  match {
+    when handle >= 0 => Ok(Connection.adopt(handle))
+    _ => {
+      let kind = match hostErrorKind() {
+        3 => Refused
+        5 => UnknownHost
+        7 => TimedOut
+        8 => Untrusted
+        9 => Expired
+        10 => WrongHost
+        11 => Handshake
+        _ => Failed
+      }
+      Err(TlsError(kind, "${host}:${port}", hostError()))
+    }
+  }
+}

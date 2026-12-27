@@ -1,0 +1,157 @@
+// jit/opt/common: an operation done again on the same values is the value it gave the
+// first time (M479).
+//
+// emit works out an expression where it is written: `r.w / 2.0` twice in one function is
+// two divisions, a field of a struct read twice is two reads. An operation without side
+// effects whose operands are the same as those of one before it, in a block that block
+// dominates (every way to it passes there), is replaced by that one's value. A load is
+// when the one before it is in the same block, with no store or call between.
+import jit/ll/ir.{Inst, ILoad, IStore, ICall, IAtomicAdd, IBin, ICmp, FCmp, ICast, IFneg, IGep, ISelect, IExtract, Val, VLocal, Block, Func}
+import jit/opt/cfg.{defined, withDefined, mapOperands, successors, predecessors, reversePostorder}
+import jit/opt/show.{showInst}
+
+pub func common(f: Func) -> Func {
+  let idom = dominators(f)
+  // For each operation's text: the values that hold it and their blocks.
+  let! seen: Map<String, Array<Held>> = mapOf([])
+  let! replaced: Map<Int, Val> = mapOf([])
+  for let b in f.blocks.enumerate() {
+    // Loads in this block since the last thing that may have written memory.
+    let! loads: Map<String, Int> = mapOf([])
+    for let inst in b.item.insts {
+      match inst {
+        ILoad(let d, _, _) => {
+          let sofar = replaced
+          let key = showInst(withDefined(mapOperands(inst, v => resolved(sofar, v)), 0 - 1))
+          match loads.find(key) {
+            Some(let k) => replaced.set!(d, VLocal(k))
+            None => loads.set!(key, d)
+          }
+        }
+        IStore(_, _) | ICall(_, _, _, _, _, _) | IAtomicAdd(_, _, _, _) => {
+          if loads.size() > 0 { loads = mapOf([]) }
+        }
+        _ => {}
+      }
+      if repeatable(inst) {
+        let sofar = replaced
+        let now = mapOperands(inst, v => resolved(sofar, v))
+        let key = showInst(withDefined(now, 0 - 1))
+        let earlier = seen.get(key, default: [])
+        match earlier.indexWhere(h => dominates(idom, h.block, b.index)) {
+          Some(let k) => replaced.set!(defined(inst), VLocal(earlier.get(k).value))
+          None => seen.set!(key, earlier.append(Held(defined(inst), b.index)))
+        }
+      }
+    }
+  }
+  if replaced.size() == 0 { return f }
+  let! blocks: Array<Block> = []
+  for let b in f.blocks {
+    let! out: Array<Inst> = []
+    for let inst in b.insts {
+      if !replaced.contains(defined(inst)) { out.append!(mapOperands(inst, v => resolved(replaced, v))) }
+    }
+    blocks.append!(Block(b.name, out))
+  }
+  Func(...f, blocks: blocks)
+}
+
+struct Held {
+  value: Int
+  block: Int
+}
+
+func resolved(replaced: Map<Int, Val>, v: Val) -> Val {
+  match v {
+    VLocal(let n) => replaced.get(n, default: v)
+    _ => v
+  }
+}
+
+func repeatable(inst: Inst) -> Bool {
+  match inst {
+    IBin(_, _, _, _, _) | ICmp(_, _, _, _, _) | FCmp(_, _, _, _) | ICast(_, _, _, _, _) | IFneg(_, _) | IGep(_, _, _, _) | ISelect(_, _, _, _, _) | IExtract(_, _, _, _) => true
+    _ => false
+  }
+}
+
+// Whether block a dominates block b.
+pub func dominates(idom: Array<Int>, a: Int, b: Int) -> Bool {
+  let! now = b
+  while now != a {
+    let up = idom.get(now)
+    if up < 0 || up == now { return false }
+    now = up
+  }
+  true
+}
+
+// Each block's immediate dominator (the entry's is itself; -1 for blocks never reached),
+// by Cooper, Harvey and Kennedy's iteration over reverse postorder.
+pub func dominators(f: Func) -> Array<Int> {
+  let order = reversePostorder(f)
+  let! rank = Array.filled(f.blocks.size(), 0 - 1)
+  for let one in order.enumerate() { rank.set!(one.item, one.index) }
+  let preds = predecessors(f)
+  let! idom = Array.filled(f.blocks.size(), 0 - 1)
+  idom.set!(0, 0)
+  let! changed = true
+  while changed {
+    changed = false
+    for let b in order {
+      if b != 0 {
+        let! now = 0 - 1
+        for let p in preds.get(b) {
+          if idom.get(p) >= 0 {
+            now = if now < 0 { p } else { meet(idom, rank, p, now) }
+          }
+        }
+        if now != idom.get(b) {
+          idom.set!(b, now)
+          changed = true
+        }
+      }
+    }
+  }
+  idom
+}
+
+func meet(idom: Array<Int>, rank: Array<Int>, a: Int, b: Int) -> Int {
+  let! x = a
+  let! y = b
+  while x != y {
+    while rank.get(x) > rank.get(y) { x = idom.get(x) }
+    while rank.get(y) > rank.get(x) { y = idom.get(y) }
+  }
+  x
+}
+
+// The blocks in a loop: of each back edge (to a block dominating its source), the blocks
+// that reach its source without passing its target, and the target (M494).
+pub func inLoops(f: Func) -> Array<Bool> {
+  let n = f.blocks.size()
+  let idom = dominators(f)
+  let preds = predecessors(f)
+  let! out = Array.filled(n, false)
+  for let b in 0..n {
+    for let h in successors(f.blocks.get(b)) {
+      if idom.get(b) >= 0 && dominates(idom, h, b) {
+        let! body = Array.filled(n, false)
+        body.set!(h, true)
+        out.set!(h, true)
+        let! work = [b]
+        while work.size() > 0 {
+          let x = work.last() ?? 0
+          work.dropLast!()
+          if !body.get(x) {
+            body.set!(x, true)
+            out.set!(x, true)
+            for let p in preds.get(x) { work.append!(p) }
+          }
+        }
+      }
+    }
+  }
+  out
+}

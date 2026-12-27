@@ -1,0 +1,55 @@
+// std/path (M119): POSIX paths as strings, computed from the text alone.
+import std/path
+import std/test.{expect}
+
+test "join always appends" {
+  expect(path.join("a/b", "c.txt") == "a/b/c.txt")
+  expect(path.join("a/b/", "/c") == "a/b/c")
+  expect(path.join("/", "etc") == "/etc")
+  expect(path.join("", "x") == "x")
+  expect(path.join("a", "") == "a")
+}
+
+test "resolve absolute wins" {
+  expect(path.resolve("/home/ala", "notes") == "/home/ala/notes")
+  expect(path.resolve("/home/ala", "/etc/hosts") == "/etc/hosts")
+}
+
+test "name and parent" {
+  expect(path.name("/usr/lib/libc.so.6") == "libc.so.6")
+  expect(path.name("dir/") == "dir")
+  expect(path.name("/") == "")
+  expect(path.parent("/usr/lib/") == "/usr")
+  expect(path.parent("file") == ".")
+  expect(path.parent("/file") == "/")
+  expect(path.parent("/") == "/")
+}
+
+// stem + ext is the name; a dot at the start is not an extension.
+test "ext and stem" {
+  expect(path.ext("archive.tar.gz") == ".gz")
+  expect(path.stem("archive.tar.gz") == "archive.tar")
+  expect(path.ext(".bashrc") == "")
+  expect(path.stem(".bashrc") == ".bashrc")
+  expect(path.ext("Makefile") == "")
+  expect(path.ext("dir.d/file") == "")
+  expect(path.withExt("notes.txt", ".md") == "notes.md")
+  expect(path.withExt("src/main", ".yolo") == "src/main.yolo")
+  expect(path.withExt("a/archive.tar.gz", "") == "a/archive.tar")
+}
+
+// . and .. from the text alone.
+test "normalize" {
+  expect(path.normalize("a/./b/../c//d/") == "a/c/d")
+  expect(path.normalize("/../x/..") == "/")
+  expect(path.normalize("../../a/..") == "../..")
+  expect(path.normalize("a/..") == ".")
+  expect(path.normalize("") == ".")
+}
+
+test "is absolute and parts" {
+  expect(path.isAbsolute("/x"))
+  expect(!path.isAbsolute("x/y"))
+  expect(path.parts("/usr//lib/./x") == ["/", "usr", "lib", "x"])
+  expect(path.parts("a/b") == ["a", "b"])
+}

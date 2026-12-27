@@ -1,0 +1,27 @@
+struct Box {
+  n: Int
+}
+
+impl Box {
+  init(n: Int) {
+    self.n = n
+    return
+  }
+}
+
+let fixed: Int = return 1
+
+func f(xs: Array<Int>) -> Int {
+  let doubled = xs.map<Int>(x => return x * 2)
+  defer { return 3 }
+  doubled.size()
+}
+
+func g(n: Int) -> Int {
+  if n > 0 { return "positive" }
+  n
+}
+
+pub func main() -> Unit {
+  print(f([1]))
+}

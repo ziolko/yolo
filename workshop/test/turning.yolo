@@ -1,0 +1,17 @@
+// A test tool that changes all the time, seen or not (M590): red, and green after 2 s.
+import std/grant
+import std/ui/item.{Item, el}
+import std/time
+
+func light(color: String) -> Item { el("div#light", []).css("width: 200px; height: 200px; background: ${color}") }
+
+pub async func main() -> Result<Unit, String> {
+  let panel = (await grant.panel())?
+  let! open = await panel.show(el("div", [light("#ff0000")]))
+  let started = time.now()
+  while open {
+    await time.sleep(50)
+    open = await panel.update("light", light(if time.now() - started < 2000 { "#ff0000" } else { "#00ff00" }))
+  }
+  Ok(())
+}

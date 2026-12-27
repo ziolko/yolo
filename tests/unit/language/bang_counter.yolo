@@ -1,0 +1,35 @@
+// struct with ! methods: default value, let field, assignment and += in methods
+import std/test.{expect}
+
+struct Counter {
+  count: Int = 0
+  step: Int
+}
+
+impl Counter {
+  func inc!() -> Unit { self.count += self.step }
+  func dec!() -> Unit { self.count -= self.step }
+  func reset!() -> Unit { self.count = 0 }
+  func get() -> Int { self.count }
+}
+
+test "methods with ! change the counter" {
+  let! c = Counter(step: 2)
+  c.inc!()
+  c.inc!()
+  c.inc!()
+  expect(c.get() == 6)
+  c.dec!()
+  expect(c.get() == 4)
+  c.reset!()
+  expect(c.get() == 0)
+}
+
+test "two counters are separate" {
+  let! c = Counter(step: 2)
+  c.inc!()
+  let! d = Counter(5)
+  d.inc!()
+  expect(d.get() == 5)
+  expect(c.get() == 2)
+}

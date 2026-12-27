@@ -1,0 +1,74 @@
+// Threads: actors know each other (actor references travel in messages),
+// and a chain of awaits goes through many threads back and forth.
+struct Link {
+  name: Int
+  next: Option<Actor<Link>> = None
+  passed: Int = 0
+}
+
+impl Link {
+  func attach!(next: Actor<Link>) -> Unit { self.next = Some(next) }
+
+  async func pass!(left: Int) -> Int {
+    self.passed += 1
+    match left {
+      0 => 0
+      _ => {
+        match self.next {
+          Some(let next) => {
+            let rest: Int = await next->pass!(left - 1)
+            rest + 1
+          }
+          None => 0
+        }
+      }
+    }
+  }
+
+  func getPassed() -> Int { self.passed }
+  func getNext() -> Option<Actor<Link>> { self.next }
+  func getName() -> Int { self.name }
+}
+
+// Walks around the ring using only references taken from the actors.
+async func walk(start: Actor<Link>, steps: Int) -> Int {
+  let! at: Actor<Link> = start
+  let! sum: Int = 0
+  for let i: Int in 0..steps {
+    let name: Int = await at->getName()
+    sum += name
+    let next: Option<Actor<Link>> = await at->getNext()
+    match next {
+      Some(let one) => { at = one }
+      None => {}
+    }
+  }
+  sum
+}
+
+pub async func main() -> Unit {
+  let! links: Array<Actor<Link>> = []
+  for let i: Int in 0..24 { links.append!(spawn Link(i)) }
+  for let i: Int in 0..24 {
+    let done: Unit = await links.get(i)->attach!(links.get((i + 1) % 24))
+  }
+  let! pending: Array<Future<Int>> = []
+  for let lap: Int in 0..40 { pending.append!(links.get(lap % 24)->pass!(240)) }
+  let! depth: Int = 0
+  for let f: Future<Int> in pending {
+    let got: Int = await f
+    depth += got
+  }
+  print("total depth: ${depth}")
+  let! passed: Int = 0
+  for let one: Actor<Link> in links {
+    let n: Int = await one->getPassed()
+    passed += n
+  }
+  print("passes: ${passed}")
+  let a: Future<Int> = walk(links.get(0), 480)
+  let b: Future<Int> = walk(links.get(7), 240)
+  let first: Int = await a
+  let second: Int = await b
+  print("walk: ${first} ${second}")
+}

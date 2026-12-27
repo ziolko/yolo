@@ -1,0 +1,3805 @@
+// Compiler output (M50): trees from the code generator -> LLVM IR text, in one step.
+//
+// This file writes the text of one function. Next to it: layout.yolo (memory layout),
+// llvm.yolo (LLVM text independent of functions), common.yolo (data shared by the
+// program), support.yolo (type functions) and parts.yolo (assembling the program from parts;
+// emit lives there, the entry point for the rest of the compiler).
+//
+// The step settles three things at once: who frees an object (reference counting), how
+// the object lies in memory, and what LLVM text comes out of it. A value computed
+// by a node is an LLVM name (%tN or a constant) together with whether it is owned
+// or borrowed; it waits on the value list until the node above it consumes it.
+//
+// Memory: a reference is the address of an object (64 bits, LLVM type ptr; null means no
+// object). Object layout: reference
+// count (4 bytes), type number (4 bytes), then the struct fields aligned to
+// their own size; an array has its length (4 bytes) after the header, and elements from
+// byte 16. Constant objects (strings, variants without fields) are LLVM globals with the same
+// header and live in the program data, outside the heap.
+// Allocating and freeing blocks is done by the runtime (runtime/runtime.cpp); creating
+// structs and type destructors are here, because they know the field layout.
+//
+// Counting rules:
+// - a local variable and an object field hold an owned reference; a parameter is
+//   borrowed from the caller, unless the function changes it (then it takes an owned one);
+// - a function result and a new object are owned;
+// - a value read from a local variable is borrowed until that variable
+//   gets a new value;
+// - a field read from a borrowed object is borrowed too, as long as nothing can
+//   overwrite it: until the first reference store or a call to a function that
+//   performs such stores;
+// - a variable that only gets borrowed values living at least as long
+//   as it does borrows itself (described at lend!);
+// - whoever consumes an owned value without passing it on frees it.
+// Which reads and variables must take an owned reference after all is known only
+// after walking the function, so the function is walked quietly (without writing
+// text) until the sets stop growing, and finally once with text.
+// A failure that aborts the function does not free its variables: a failure leaks memory.
+import compiler/ir.{parts, Native, TakeField, Move, ValType, I32, I64, F64, I8, Ref, Flat, Addr, AddrOf, FieldAt, Load, Store, Pack, With, Blank, Give, PackLeaves, ReadLeaves, TArray, TStruct, Node, Const32, Const64, ConstF, Null, Var, SetVar, TeeVar, Global, SetGlobal, Un, Bin, Pick, New, Read, Write, Fresh, ArrayOf, Literal, At, SetAt, Len, Head, SetHead, CopyItems, MoveItems, Cast, Call, CallRef, FuncRef, Then, Take, Pop, Scope, Repeat, When, Jump, JumpWith, JumpIf, Return, Trap, Throw, Do, Drop, Body, Module, Unary, Binary, Zero32, Zero64, NegF, SqrtF, CallF, CallF2, Narrow, NarrowIndex, WidenSigned, Widen, ToInt, ToFloat, FloatBits, BitsFloat, IsNull, Shared}
+import compiler/layout.{arrayHeader, immortal, flat, anyRef, sizeOf, refsAt}
+import compiler/common.{Common, builtinTypes}
+import compiler/llvm.{ty, zeroText, stackSpan, stackFloor, threadGlobalsAt, Sig, retType, doubleBits, dataText, sideOf, testOf, calcOf}
+
+// This many variables are freed by one call on function exit.
+let releaseGroup: Int = 4
+
+// What a function does by itself: whether it stores a reference into an existing object (or calls
+// through a value, so anything may happen), which functions it calls, which local variables
+// get a new value.
+struct Facts {
+  writes: Bool
+  calling: Bool                 // it calls other functions: it checks the stack on entry (see recursive)
+  callees: Array<Int>
+  assigned: Set<Int>
+  indirect: Bool                // it calls through a value
+  refTypes: Set<Int> = setOf([]) // the function types it calls through a value with
+  keys: Set<Int> = setOf([])    // the places it overwrites references in, by itself (M255, keyOf)
+  reads: Set<Int> = setOf([])   // the places it reads references from, by itself
+  // It gives back a parameter with a whole new value, by itself: the old one is freed.
+  replaces: Bool = false
+}
+
+// A place that holds references, as the code generator sees it (M255): a field of a
+// struct type, or the elements of an array type. A function's keys say where it may
+// overwrite a reference; a borrowed value's path says through which places it was read.
+// A call can free what a borrowed value points to only by overwriting a place on its path.
+let anywhere: Int = 0 - 1            // a key: any place (a call through a value, a whole new value)
+
+func fieldKey(type: Int, field: Int) -> Int { type * 4096 + field }
+
+// The variable a borrowed value was first read from: a key only when its block ends (letGo!).
+func varKey(index: Int) -> Int { 0 - 2 - index }
+
+func itemsKey(type: Int) -> Int { type * 4096 + 4095 }
+
+// LLVM types of a Native call's result and arguments (M437).
+func llvmNumber(t: ValType) -> String {
+  match t {
+    I64 => "i64"
+    F64 => "double"
+    _ => "i32"
+  }
+}
+
+func llvmArg(t: ValType) -> String {
+  match t {
+    I32 => "i32"
+    I64 => "i64"
+    F64 => "double"
+    _ => "ptr"
+  }
+}
+
+// Whether something that overwrites keys may free what a value read through path points to.
+func everywhere() -> Set<Int> { setOf([anywhere]) }
+
+// Whether a value type is the place of a fast struct (Addr, M360).
+func isPlace(t: ValType) -> Bool {
+  match t {
+    Addr(_) => true
+    _ => false
+  }
+}
+
+// A path: the places a borrowed value was read through, the latest last. Paths grow
+// only at the end and share what came before, so making one copies nothing.
+enum Trail {
+  Begin
+  Via(Trail, Int)
+}
+
+func hits(path: Trail, keys: Set<Int>) -> Bool {
+  let! found = keys.contains(anywhere)
+  let! at = path
+  let! more = true
+  while !found && more {
+    match at {
+      Via(let rest, let one) => {
+        found = keys.contains(one)
+        at = rest
+      }
+      Begin => { more = false }
+    }
+  }
+  found
+}
+
+// The one parameter every variable a path starts from is, or -2.
+func onlyFrom(path: Trail, params: Int) -> Int {
+  let! at = path
+  let! root = 0 - 2
+  let! fine = true
+  let! more = true
+  while fine && more {
+    match at {
+      Via(let rest, let key) => {
+        if key <= anywhere {
+          let index = 0 - 2 - key
+          if key == anywhere || index >= params || (root >= 0 && root != index) { fine = false } else { root = index }
+        }
+        at = rest
+      }
+      Begin => { more = false }
+    }
+  }
+  if fine { root } else { 0 - 2 }
+}
+
+// The path with the keys of more it does not have yet. Mostly the two are the same path
+// (this pass's and the last one's): then nothing to walk.
+func joinPaths(path: Trail, more: Trail) -> Trail {
+  if path == more || more == Begin { path } else { addPaths(path, more) }
+}
+
+func addPaths(path: Trail, more: Trail) -> Trail {
+  let! out = path
+  let! at = more
+  let! going = true
+  while going {
+    match at {
+      Via(let rest, let one) => {
+        if !contains(out, one) { out = Via(out, one) }
+        at = rest
+      }
+      Begin => { going = false }
+    }
+  }
+  out
+}
+
+func contains(path: Trail, key: Int) -> Bool {
+  let! at = path
+  let! found = false
+  let! more = true
+  while !found && more {
+    match at {
+      Via(let rest, let one) => {
+        found = one == key
+        at = rest
+      }
+      Begin => { more = false }
+    }
+  }
+  found
+}
+
+func lengthOf(path: Trail) -> Int {
+  let! at = path
+  let! n = 0
+  let! more = true
+  while more {
+    match at {
+      Via(let rest, _) => {
+        n += 1
+        at = rest
+      }
+      Begin => { more = false }
+    }
+  }
+  n
+}
+
+struct Scan {
+  common: Common
+  writes: Bool
+  calling: Bool
+  indirect: Bool
+  callees: Set<Int>
+  assigned: Set<Int>
+  mutated: Set<Int>             // struct types whose fields someone changes (whole module)
+  failing: Set<Int> = setOf([]) // functions called just before a trap: the way to a failure
+  keys: Set<Int> = setOf([])
+  reads: Set<Int> = setOf([])
+  replaces: Bool = false
+  refTypes: Set<Int> = setOf([])
+  owned: Set<Int> = setOf([])   // the parameters the function gives back (Body.outs)
+  clones: Set<Int> = setOf([])  // the functions that copy an object (clone:, box:clone:)
+  back: Set<Int> = setOf([])    // variables given to the call whose new values are being popped
+}
+
+impl Scan {
+  func fieldHeap(type: Int, field: Int) -> Bool {
+    match self.common.types.get(type) {
+      TStruct(_, let fields) => self.common.heap(fields.get(field))
+      _ => false
+    }
+  }
+
+  func itemHeap(type: Int) -> Bool {
+    match self.common.types.get(type) {
+      TArray(let item) => self.common.heap(item)
+      _ => false
+    }
+  }
+
+  func visit!(n: Node) -> Unit {
+    match n {
+      SetVar(let index, let value) | TeeVar(let index, let value) => {
+        self.assigned.add!(index)
+        // A parameter given back that gets a whole new value frees the old one with all
+        // it holds; not when the new value is the callee's (Pop) or a copy of the old.
+        let kept = match value {
+          Pop => self.back.contains(index)
+          Call(let callee, let args) => self.clones.contains(callee) && args == [Var(index)]
+          _ => false
+        }
+        if self.owned.contains(index) && !kept { self.replaces = true }
+      }
+      Write(let type, let field, _, _) | TakeField(let type, let field, _) => {
+        self.mutated.add!(type)
+        if self.fieldHeap(type, field) {
+          self.writes = true
+          self.keys.add!(fieldKey(type, field))
+        }
+      }
+      // A variable whose place is given away may get a new value there (M360).
+      AddrOf(let index) => {
+        self.assigned.add!(index)
+        if self.owned.contains(index) { self.replaces = true }
+      }
+      Store(let type, _, _) => {
+        self.mutated.add!(type)
+        for let k in 0..self.common.fieldsOf(type).size() {
+          if self.fieldHeap(type, k) {
+            self.writes = true
+            self.keys.add!(fieldKey(type, k))
+          }
+        }
+      }
+      // A variable handed over is left empty: for its value, as an assignment.
+      Move(let index) => {
+        self.assigned.add!(index)
+        if self.owned.contains(index) { self.replaces = true }
+      }
+      SetAt(let type, _, _, _) => {
+        if self.itemHeap(type) {
+          self.writes = true
+          self.keys.add!(itemsKey(type))
+        }
+      }
+      CopyItems(let type, _, _) | MoveItems(let type, _) => {
+        if self.itemHeap(type) {
+          self.writes = true
+          self.keys.add!(itemsKey(type))
+        }
+      }
+      Read(let type, let field, _) => if self.fieldHeap(type, field) { self.reads.add!(fieldKey(type, field)) }
+      At(let type, _, _) => if self.itemHeap(type) { self.reads.add!(itemsKey(type)) }
+      SetGlobal(let index, _) => {
+        if self.common.heap(self.common.globals.get(index)) { self.writes = true }
+      }
+      Call(let index, _) => {
+        self.callees.add!(index)
+        self.calling = true
+      }
+      CallRef(let type, _, _) => {
+        self.writes = true
+        self.calling = true
+        self.indirect = true
+        self.refTypes.add!(type)
+      }
+      // The new values of the variables given to the call come back with Pop.
+      Then(let value, let rest) => {
+        let saved = self.back
+        let! given: Set<Int> = setOf([])
+        match value {
+          Call(_, let args) => {
+            for let one in args {
+              match one {
+                Give(Var(let index)) => given.add!(index)
+                _ => {}
+              }
+            }
+          }
+          _ => {}
+        }
+        self.visit!(value)
+        self.back = given
+        for let one in rest { self.visit!(one) }
+        self.back = saved
+      }
+      Do(let list) | Scope(_, let list) | Repeat(let list) => self.beforeTrap!(list)
+      When(_, _, let yes, let no) => {
+        self.beforeTrap!(yes)
+        self.beforeTrap!(no)
+      }
+      _ => {}
+    }
+    // Then visits its parts itself.
+    match n {
+      Then(_, _) => {}
+      _ => {
+        for let one in parts(n) { self.visit!(one) }
+      }
+    }
+  }
+
+  // A call followed by a trap only builds a failure's message (panicIndex): it is kept out
+  // of line and cold, so that the common way of the function calling it stays short enough
+  // to be inlined (M252).
+  func beforeTrap!(list: Array<Node>) -> Unit {
+    for let at in 1..list.size() {
+      match list.get(at - 1), list.get(at) {
+        Call(let index, _), Trap | Drop(Call(let index, _)), Trap => self.failing.add!(index)
+        _, _ => {}
+      }
+    }
+  }
+
+  func facts!(f: Body) -> Facts {
+    self.writes = false
+    self.calling = false
+    self.indirect = false
+    self.callees = setOf([])
+    self.assigned = setOf([])
+    self.keys = setOf([])
+    self.reads = setOf([])
+    self.replaces = false
+    self.refTypes = setOf([])
+    self.owned = setOf(f.outs)
+    self.back = setOf([])
+    self.visit!(f.code)
+    Facts(...Facts(self.writes, self.calling, self.callees.toArray(), self.assigned, self.indirect), keys: self.keys, reads: self.reads, replaces: self.replaces, refTypes: self.refTypes)
+  }
+}
+
+// The functions on a cycle of direct calls (M251): only they, and those that call through
+// a value, can run the stack out, so only they check it on entry. A chain of other calls
+// is as deep as the program is long, which the reserve below stackFloor covers.
+func recursive(facts: Array<Facts>, first: Int) -> Set<Int> {
+  let! search = Cycles(facts.map(one => one.callees.map(callee => callee - first).filter(callee => callee >= 0)))
+  for let at in 0..facts.size() {
+    if search.order.get(at) < 0 { search.visit!(at) }
+  }
+  search.found
+}
+
+// Tarjan's strongly connected components over the calls between program functions.
+struct Cycles {
+  edges: Array<Array<Int>>
+  order: Array<Int> = []        // when each function was reached, -1 before
+  low: Array<Int> = []
+  open: Array<Bool> = []        // on the stack of the search
+  stack: Array<Int> = []
+  next: Int = 0
+  found: Set<Int> = setOf([])
+}
+
+impl Cycles {
+  init(edges: Array<Array<Int>>) {
+    self.edges = edges
+    self.order = Array.filled(edges.size(), 0 - 1)
+    self.low = Array.filled(edges.size(), 0)
+    self.open = Array.filled(edges.size(), false)
+  }
+
+  func visit!(at: Int) -> Unit {
+    self.order.set!(at, self.next)
+    self.low.set!(at, self.next)
+    self.next += 1
+    self.stack.append!(at)
+    self.open.set!(at, true)
+    for let to in self.edges.get(at) {
+      match {
+        when self.order.get(to) < 0 => {
+          self.visit!(to)
+          self.low.set!(at, self.low.get(at).min(self.low.get(to)))
+        }
+        when self.open.get(to) => self.low.set!(at, self.low.get(at).min(self.order.get(to)))
+        _ => {}
+      }
+    }
+    if self.low.get(at) == self.order.get(at) { self.close!(at) }
+  }
+
+  // The component whose first function is at: on a cycle when it has more than one
+  // function, or one that calls itself.
+  func close!(at: Int) -> Unit {
+    let! members: Array<Int> = []
+    let! more = true
+    while more {
+      let one = self.stack.pop!() ?? at
+      self.open.set!(one, false)
+      members.append!(one)
+      more = one != at
+    }
+    if members.size() > 1 || self.edges.get(at).contains(at) {
+      for let one in members { self.found.add!(one) }
+    }
+  }
+}
+
+func joined(a: Set<Int>, b: Set<Int>) -> Set<Int> {
+  match {
+    when a.contains(anywhere) || b.contains(anywhere) => everywhere()
+    _ => {
+      let! out = a
+      for let key in b.toArray() { out.add!(key) }
+      out
+    }
+  }
+}
+
+// Who a call through a value may call: for each function type it is made with (types), the
+// functions of that type used as values. It must have exactly the callee's type.
+struct Indirect {
+  types: Array<Int>
+  at: Map<Int, Int>             // a type's place in types
+  callees: Array<Array<Int>>
+}
+
+func indirectOf(funcs: Array<Body>, first: Int, values: Array<Int>) -> Indirect {
+  let! at: Map<Int, Int> = mapOf([])
+  let! types: Array<Int> = []
+  let! callees: Array<Array<Int>> = []
+  let! group: Array<Int> = []
+  // The functions in the order of their types, each type's together.
+  let sorted = values.filter(one => one >= first).sortedBy(one => funcs.get(one - first).type)
+  for let one in sorted.enumerate() {
+    group.append!(one.item)
+    let type = funcs.get(one.item - first).type
+    let next = match sorted.at(one.index + 1) {
+      Some(let other) => funcs.get(other - first).type
+      None => 0 - 1
+    }
+    if next != type {
+      at.set!(type, types.size())
+      types.append!(type)
+      callees.append!(group)
+      group = []
+    }
+  }
+  Indirect(types, at, callees)
+}
+
+// The calls of each function, with a call through a value as a call of the entry after
+// the functions for its type (Indirect), which calls the functions of that type.
+func calleesOf(facts: Array<Facts>, first: Int, indirect: Indirect) -> Array<Array<Int>> {
+  let at = indirect.at
+  let virtual = facts.size() + first
+  let! out: Array<Array<Int>> = []
+  for let one in facts {
+    if one.refTypes.size() == 0 {
+      out.append!(one.callees)
+    } else {
+      let! mine: Array<Int> = []
+      for let callee in one.callees { mine.append!(callee) }
+      for let type in one.refTypes.toArray() {
+        match at.find(type) {
+          Some(let k) => mine.append!(virtual + k)
+          None => {}
+        }
+      }
+      out.append!(mine)
+    }
+  }
+  for let one in indirect.callees { out.append!(one) }
+  out
+}
+
+// The keys (or reads) of each function with those of the functions it calls (M255);
+// after them one entry for each function type a call through a value is made with
+// (Indirect), with those of the functions it may call. A function's own, joined with
+// those of every function it reaches; one whose own has anywhere keeps its own, and one
+// that reaches such a function has anywhere alone (joined). Each group of functions
+// that call one another is joined once, after the groups it calls (M412): going over
+// all of them until nothing changed took as many rounds as the longest chain of calls,
+// half the time of compiling the browser.
+func closed(facts: Array<Facts>, first: Int, keys: Bool, indirect: Indirect) -> Array<Set<Int>> {
+  let own = facts.map(one => if keys { one.keys } else { one.reads }).concat(indirect.types.map(_ => setOf([])))
+  let edges = calleesOf(facts, first, indirect).map(list => list.filter(callee => callee >= first).map(callee => callee - first))
+  let parts = componentsOf(edges)
+  let! found = own
+  for let c in 0..parts.groups.size() {
+    let group = parts.groups.get(c)
+    let! all: Set<Int> = setOf([])
+    for let at in group {
+      all = joined(all, own.get(at))
+      for let next in edges.get(at) {
+        if parts.of.get(next) != c { all = joined(all, found.get(next)) }
+      }
+    }
+    for let at in group {
+      if !own.get(at).contains(anywhere) { found.set!(at, all) }
+    }
+  }
+  found
+}
+
+// The groups of a graph's nodes that reach one another (strongly connected
+// components, Tarjan's), each group after those it reaches; of: each node's group.
+struct Components {
+  of: Array<Int>
+  groups: Array<Array<Int>>
+}
+
+func componentsOf(edges: Array<Array<Int>>) -> Components {
+  let n = edges.size()
+  let! order = Array.filled(n, 0 - 1)   // when the walk came to each node; -1: not yet
+  let! low = Array.filled(n, 0)         // the earliest node it reaches that is still open
+  let! of = Array.filled(n, 0 - 1)
+  let! open: Array<Int> = []            // nodes met whose group is not known yet
+  let! groups: Array<Array<Int>> = []
+  let! walk: Array<Int> = []            // the path the walk is on
+  let! taken: Array<Int> = []           // for each node on it, the edges followed
+  let! count = 0
+  for let root in 0..n {
+    if order.get(root) < 0 {
+      order.set!(root, count)
+      low.set!(root, count)
+      count += 1
+      open.append!(root)
+      walk.append!(root)
+      taken.append!(0)
+    }
+    while walk.size() > 0 {
+      let v = walk.get(walk.size() - 1)
+      let k = taken.get(taken.size() - 1)
+      let out = edges.get(v)
+      if k < out.size() {
+        taken.set!(taken.size() - 1, k + 1)
+        let w = out.get(k)
+        if order.get(w) < 0 {
+          order.set!(w, count)
+          low.set!(w, count)
+          count += 1
+          open.append!(w)
+          walk.append!(w)
+          taken.append!(0)
+        } else {
+          if of.get(w) < 0 { low.set!(v, low.get(v).min(order.get(w))) }
+        }
+      } else {
+        walk.dropLast!()
+        taken.dropLast!()
+        if walk.size() > 0 {
+          let u = walk.get(walk.size() - 1)
+          low.set!(u, low.get(u).min(low.get(v)))
+        }
+        // v is the first of its group: the group is v and all still open after it.
+        if low.get(v) == order.get(v) {
+          let start = open.lastIndexWhere(one => one == v) ?? 0
+          let group = open.slice(start, open.size())
+          for let m in group { of.set!(m, groups.size()) }
+          groups.append!(group)
+          open.truncate!(start)
+        }
+      }
+    }
+  }
+  Components(of, groups)
+}
+
+// Functions that, by themselves or through calls, may give back a parameter with a new
+// value (Facts.replaces); a call through a value may call any function used as a value.
+func replacersOf(facts: Array<Facts>, first: Int, indirect: Indirect) -> Set<Int> {
+  let callees = calleesOf(facts, first, indirect)
+  let! found: Set<Int> = setOf([])
+  for let one in facts.enumerate() {
+    if one.item.replaces { found.add!(first + one.index) }
+  }
+  let! changed = true
+  while changed {
+    changed = false
+    for let at in 0..callees.size() {
+      let known = found
+      if !known.contains(first + at) && callees.get(at).any(callee => known.contains(callee)) {
+        found.add!(first + at)
+        changed = true
+      }
+    }
+  }
+  found
+}
+
+// Functions that, by themselves or through calls, may overwrite a reference in an existing object.
+func writersOf(facts: Array<Facts>, first: Int) -> Set<Int> {
+  let! found: Set<Int> = setOf([])
+  for let one in facts.enumerate() {
+    if one.item.writes { found.add!(first + one.index) }
+  }
+  let! changed = true
+  while changed {
+    changed = false
+    for let one in facts.enumerate() {
+      let known = found
+      if !known.contains(first + one.index) && one.item.callees.any(callee => known.contains(callee)) {
+        found.add!(first + one.index)
+        changed = true
+      }
+    }
+  }
+  found
+}
+
+// Something a loop body may do to borrowed values: danger!'s arguments.
+struct Expiry {
+  keys: Set<Int>
+  root: Int
+}
+
+// Where local variables are used (M194). A block is the body of a Scope or one
+// branch of a When, numbered in the order the code generator meets them. A variable whose every use lies in one block is freed
+// when control leaves that block, and not at the end of the function.
+struct Homes {
+  home: Array<Int>              // per variable: its block; -1 the whole function
+  parent: Array<Int>            // per block: the block around it; -1 none
+  scoped: Array<Array<Int>>     // per block: the variables whose block it is
+}
+
+impl Homes {
+  // Whether block inner is block outer or lies in it.
+  func within(inner: Int, outer: Int) -> Bool {
+    let! at = inner
+    while at >= 0 && at != outer { at = self.parent.get(at) }
+    at == outer
+  }
+
+  // Whether variable b is used only where variable a is still held.
+  func covers(a: Int, b: Int) -> Bool { self.home.get(a) < 0 || self.within(self.home.get(b), self.home.get(a)) }
+}
+
+struct Homing {
+  home: Array<Int>              // -2: not used yet
+  parent: Array<Int>
+  depth: Array<Int>
+}
+
+impl Homing {
+  func open!(around: Int) -> Int {
+    self.depth.append!(if around < 0 { 0 } else { self.depth.get(around) + 1 })
+    self.parent.append!(around)
+    self.parent.size() - 1
+  }
+
+  func depthOf(block: Int) -> Int {
+    if block < 0 { -1 } else { self.depth.get(block) }
+  }
+
+  func use!(index: Int, at: Int) -> Unit {
+    let! a = self.home.get(index)
+    let! b = at
+    if a == -2 { a = b }
+    while a != b {
+      if self.depthOf(a) >= self.depthOf(b) {
+        a = self.parent.get(a)
+      } else {
+        b = self.parent.get(b)
+      }
+    }
+    self.home.set!(index, a)
+  }
+
+  func all!(list: Array<Node>, at: Int) -> Unit {
+    for let one in list { self.visit!(one, at) }
+  }
+
+  func visit!(n: Node, at: Int) -> Unit {
+    match n {
+      Var(let index) | Move(let index) | AddrOf(let index) => self.use!(index, at)
+      SetVar(let index, let v) | TeeVar(let index, let v) => {
+        self.use!(index, at)
+        self.visit!(v, at)
+      }
+      Scope(_, let body) => self.all!(body, self.open!(at))
+      When(_, let condition, let yes, let no) => {
+        self.visit!(condition, at)
+        self.all!(yes, self.open!(at))
+        self.all!(no, self.open!(at))
+      }
+      // Nodes with several lists, list by list: parts would join them into a new array.
+      When(_, let condition, let yes, let no) => {
+        self.visit!(condition, at)
+        self.all!(yes, at)
+        self.all!(no, at)
+      }
+      Then(let v, let rest) | Take(let v, let rest) => {
+        self.visit!(v, at)
+        self.all!(rest, at)
+      }
+      CallRef(_, let args, let f) => {
+        self.all!(args, at)
+        self.visit!(f, at)
+      }
+      _ => self.all!(parts(n), at)
+    }
+  }
+}
+
+// The block of every local variable of a function; pinned variables (parameters and
+// those whose values go back to the caller) belong to the whole function.
+func homesOf(code: Node, locals: Int, params: Int, outs: Array<Int>) -> Homes {
+  let! homing = Homing([], [], [])
+  for let index in 0..locals { homing.home.append!(if index < params || outs.contains(index) { -1 } else { -2 }) }
+  homing.visit!(code, -1)
+  let! scoped: Array<Array<Int>> = []
+  for let block in homing.parent { scoped.append!([]) }
+  let! home: Array<Int> = []
+  for let one in homing.home.enumerate() {
+    let at = if one.item < 0 { -1 } else { one.item }
+    home.append!(at)
+    if at >= 0 { scoped.set!(at, scoped.get(at).append(one.index)) }
+  }
+  Homes(home, homing.parent, scoped)
+}
+
+// A block being written: its number and the place of its label among the labels.
+struct Open {
+  block: Int
+  label: Int
+}
+
+// Who owns the reference in a value computed by a node.
+enum Hold {
+  Number                        // a number or a value without references: nothing to count
+  Owned                         // owned: whoever consumes it and does not pass it on frees it
+  Empty                         // borrowed from nobody: no object, or an all-zero value
+  Constant                      // constant object
+  Field(Int)                    // field or element of a borrowed object; read number in the function
+  Local(Int, Int)               // borrowed from the local variable with this number; read number
+  Given                         // handed to the callee of the call it is an argument of (Give)
+}
+
+// A value computed by a node: LLVM name, type and who owns it.
+struct Val {
+  text: String
+  type: ValType
+  hold: Hold
+}
+
+impl Val {
+  func owned() -> Bool { self.hold == Owned }
+
+  // Borrowed: from a variable, a field, a constant object or from nobody.
+  func borrowed() -> Bool {
+    match self.hold {
+      Number | Owned => false
+      _ => true
+    }
+  }
+
+  // Borrowed from someone: to become owned, it must take a reference.
+  func lent() -> Bool { self.borrowed() && self.hold != Empty }
+}
+
+// Jump target: a block, a loop, if branches or a protected block.
+struct Label {
+  base: Int                     // how many values were waiting on entry
+  result: Option<ValType>
+  loop: Bool
+  target: String                // LLVM label
+  slot: String                  // slot for the block result
+  // Borrow.stale on entry, and on the ways that reach the end (M255): stale is a set
+  // for each place in the code, the union of the ways that reach it.
+  entry: Set<Int> = setOf([])
+  came: Set<Int> = setOf([])
+}
+
+// What the function being built needs from outside itself.
+struct Uses {
+  called: Set<Int> = setOf([])          // other functions: called or taken as a value
+  globalsUsed: Set<Int> = setOf([])     // global variables
+  typeIds: Set<Int> = setOf([])         // types whose number it reads
+  tagsUsed: Set<Int> = setOf([])        // constant objects of variants without fields (type * 65536 + variant)
+  empties: Set<Int> = setOf([])         // constant empty arrays (box types)
+  makers: Set<Int> = setOf([])          // struct types it creates
+  releases: Set<Int> = setOf([])        // sizes of groups freed on function exit
+  literals: Map<Int, String> = mapOf([])  // literal -> constant object name
+  constParts: Array<String> = []        // constant objects of the function
+  whys: Map<String, String> = mapOf([])  // --counts: the constant naming each reason a count-up has (M259)
+}
+
+// Which reads and variables must take an owned reference. The sets grow over successive
+// passes over the function until they stop; stale is recomputed in every pass.
+// Borrowing variables are described at lend!.
+struct Borrow {
+  // --counts (M259): why each unsafe read, forced or stale variable is so; only kept then.
+  unsafeBecause: Map<Int, String> = mapOf([])
+  forcedBecause: Map<Int, String> = mapOf([])
+  staleBecause: Map<Int, String> = mapOf([])
+  unsafe: Set<Int> = setOf([])        // reads that must take an owned reference
+  forced: Set<Int> = setOf([])        // variables that must have an owned reference after all
+  fragile: Set<Int> = setOf([])       // borrowing variables whose value comes from an object field
+  overwritten: Set<Int> = setOf([])   // owned variables that get a new value when they already hold one
+  stale: Set<Int> = setOf([])         // variables from fragile after whose assignment something may have overwritten the field
+  // M255: the places a borrowed field was read through (by read site), and those of
+  // the values a fragile variable got.
+  paths: Map<Int, Trail> = mapOf([])
+  // varPaths are made again in each pass, read together with those of the pass before
+  // (a loop reads a variable before the walk reaches its assignment): a path a variable
+  // had only under decisions that have changed since drops out (M255).
+  varPaths: Map<Int, Trail> = mapOf([])
+  lastPaths: Map<Int, Trail> = mapOf([])
+  keepPaths: Bool = false             // after many passes: paths only grow, so the passes end
+  // A fragile variable whose every value came from one other fragile variable: that one
+  // (its lender); -1 when it got a value from a field or from more than one variable.
+  lenders: Map<Int, Int> = mapOf([])
+  ever: Set<Int> = setOf([])          // every variable stale somewhere in this pass
+}
+
+impl Borrow {
+  // Size of the sets that grow between passes.
+  func grown() -> Int {
+    let! paths = 0
+    if self.keepPaths {
+      for let one in self.varPaths.map((_, path) => lengthOf(path)) { paths += one }
+    }
+    let! direct = 0
+    for let one in self.lenders.map((_, from) => from) { if one < 0 { direct += 1 } }
+    self.unsafe.size() + self.forced.size() + self.fragile.size() + self.overwritten.size() + paths + self.lenders.size() + direct
+  }
+
+  // The places a fragile variable's value may have been read through.
+  func pathsOf(index: Int) -> Trail {
+    match self.lastPaths.find(index) {
+      Some(let last) => joinPaths(self.varPaths.get(index, default: Begin), last)
+      None => self.varPaths.get(index, default: Begin)
+    }
+  }
+
+  // Whether this pass found other paths than the one before.
+  func pathsMoved() -> Bool { !self.keepPaths && self.varPaths.entries() != self.lastPaths.entries() }
+
+  // A fragile variable gets a value read through these places.
+  func through!(index: Int, path: Trail) -> Unit {
+    let had = self.varPaths.get(index, default: Begin)
+    let joined = joinPaths(had, path)
+    if joined != had { self.varPaths.set!(index, joined) }
+  }
+
+  // ... from variable from, or not from a variable (-1).
+  func lentBy!(index: Int, from: Int) -> Unit {
+    match self.lenders.find(index) {
+      None => self.lenders.set!(index, from)
+      Some(let had) when had != from => self.lenders.set!(index, 0 - 1)
+      _ => {}
+    }
+  }
+
+  func restore!(stale: Set<Int>) -> Unit { self.stale = stale }
+
+  func keep!() -> Unit {
+    self.keepPaths = true
+    for let one in self.lastPaths.entries() { self.through!(one.key, one.value) }
+  }
+
+  func nextPass!() -> Unit {
+    if !self.keepPaths {
+      self.lastPaths = self.varPaths
+      self.varPaths = mapOf([])
+    }
+    self.stale = setOf([])
+    self.ever = setOf([])
+  }
+}
+
+struct Emit {
+  common: Common
+  writers: Set<Int>
+  keys: Array<Set<Int>>         // by program function: the places it may overwrite references in, with its callees (M255)
+  reads: Array<Set<Int>>        // by program function: the places it reads references from, with its callees
+  replacers: Set<Int>           // functions that may give back a parameter with a whole new value
+  refTypes: Map<Int, Int>       // Indirect.at: keys after the functions' are for calls through a value of these types
+  refTotal: Int
+  first: Int                    // the number of the first program function
+  // The function whose arguments are being computed: whom a Give gives to; -2 - type for a
+  // call through a value of that function type.
+  giving: Int = 0 - 1
+  params: Int = 0               // the number of parameters of the function being built
+  // Inferring lenders (M257): a function assumed to lend whose result at an exit is not
+  // lent through its first parameter clears this, instead of failing.
+  inferring: Bool = false
+  lendable: Bool = true
+  cause: String = ""            // --counts: the danger being handled, for the reasons (M259)
+  lentParam: Int = 0 - 1        // the parameter the results seen so far are lent through
+  prepared: Map<Int, Prepared> = mapOf([])  // locals and blocks of each function, made once
+  mutated: Set<Int>
+  failing: Set<Int>             // Scan.failing
+  data: Bytes                   // bytes of string literals from the code generator
+  owner: Int                    // number of the function whose text is being produced
+  calling: Int = -1             // the function a direct call being written calls (checkGiven!)
+  heldGiven: Set<Int> = setOf([])  // stack places of arguments with ! still held here (call!, M260)
+  uses: Uses                    // what the current function needs from outside itself
+  borrow: Borrow                // which reads and variables must have an owned reference
+  // state of the current function
+  quiet: Bool                   // pass without writing text
+  head: Array<String>           // alloca
+  body: Array<String>
+  next: Int
+  landing: Bool                 // the function has a protected block or cleanup after a failure
+  locals: Array<ValType>
+  results: Array<ValType>
+  outs: Array<Int>
+  own: Set<Int>                 // local variables with an owned reference
+  stack: Array<Val>             // values waiting to be consumed; the first top are valid
+  top: Int
+  labels: Array<Label>
+  dead: Bool
+  sites: Int
+  filled: Set<Int>              // local variables that may already hold an object at this point
+  // Owned variables emptied for a callee (emptied!) since the last join of control flow:
+  // their new value lands in an empty variable, which frees nothing (M255).
+  vacant: Set<Int> = setOf([])
+  homes: Homes = Homes([], [], [])   // the block of every variable
+  blocks: Int = 0               // how many blocks this pass has met
+  open: Array<Open> = []        // the blocks we are in
+  pads: Map<Int, String> = mapOf([])    // per block (-1: the function): cleanup for calls without owned values
+  tails: Map<Int, String> = mapOf([])   // per block: the end of cleanup that frees its variables
+}
+
+impl Emit {
+  // How many references a value of type t carries.
+  func refCount(t: ValType) -> Int {
+    match t {
+      Flat(_) => refsAt(self.common.types, t).size()
+      _ => 1
+    }
+  }
+
+  // References carried by a value of type t: the value itself or, for a value
+  // held in place, its fields with references. Only in the writing pass.
+  func refsOf!(t: ValType, value: String) -> Array<String> {
+    match t {
+      Flat(let type) => {
+        let! out: Array<String> = []
+        for let field in self.common.fieldsOf(type).enumerate() {
+          if self.common.heap(field.item) {
+            let part = self.name!()
+            self.line!("  ${part} = extractvalue ${self.common.ty(t)} ${value}, ${field.index}")
+            out = out.concat(self.refsOf!(field.item, part))
+          }
+        }
+        out
+      }
+      _ => [value]
+    }
+  }
+
+  // --- writing text; in a quiet pass nothing is produced ---
+
+  func name!() -> String {
+    self.next += 1
+    "%t${self.next}"
+  }
+
+  func label!() -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        self.next += 1
+        "L${self.next}"
+      }
+    }
+  }
+
+  func line!(text: String) -> Unit { self.body.append!(text) }
+
+  func place!(label: String) -> Unit {
+    if !self.quiet { self.line!("${label}:") }
+  }
+
+  func br!(label: String) -> Unit {
+    if !self.quiet { self.line!("  br label %${label}") }
+  }
+
+  // Conditional jump: yes when the number condition is nonzero.
+  func test!(condition: String, yes: String, no: String) -> Unit {
+    if !self.quiet {
+      let flag = self.name!()
+      self.line!("  ${flag} = icmp ne i32 ${condition}, 0")
+      self.line!("  br i1 ${flag}, label %${yes}, label %${no}")
+    }
+  }
+
+  // After an unconditional jump the following code is dead, but LLVM wants a new block.
+  func after!() -> Unit {
+    self.dead = true
+    self.place!(self.label!())
+  }
+
+  func lit(v: Int) -> String {
+    if self.quiet { "" } else { "${v}" }
+  }
+
+  func slot!(t: ValType) -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        self.next += 1
+        let name = "%s${self.next}"
+        self.head.append!("  ${name} = alloca ${self.common.ty(t)}")
+        name
+      }
+    }
+  }
+
+  func loadSlot!(slot: String, t: ValType) -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        let out = self.name!()
+        self.line!("  ${out} = load ${self.common.ty(t)}, ptr ${slot}")
+        out
+      }
+    }
+  }
+
+  func storeSlot!(slot: String, t: ValType, value: String) -> Unit {
+    if !self.quiet { self.line!("  store ${self.common.ty(t)} ${value}, ptr ${slot}") }
+  }
+
+  func loadVar!(index: Int) -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        let out = self.name!()
+        self.line!("  ${out} = load ${self.common.ty(self.locals.get(index))}, ptr %l${index}")
+        out
+      }
+    }
+  }
+
+  func storeVar!(index: Int, value: String) -> Unit {
+    if !self.quiet { self.line!("  store ${self.common.ty(self.locals.get(index))} ${value}, ptr %l${index}") }
+  }
+
+  // Pointer to byte offset of object ref.
+  func addr!(ref: String, offset: Int) -> String {
+    match offset {
+      0 => ref
+      _ => {
+        let out = self.name!()
+        self.line!("  ${out} = getelementptr i8, ptr ${ref}, i64 ${offset}")
+        out
+      }
+    }
+  }
+
+  func load!(t: ValType, ref: String, offset: Int) -> String { self.loadAs!(t, ref, offset, AnyMemory) }
+
+  // A load with what it reads (M343).
+  func loadAs!(t: ValType, ref: String, offset: Int, touches: Touches) -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        let from = self.addr!(ref, offset)
+        let out = self.name!()
+        match t {
+          I8 => {
+            let small = self.name!()
+            self.line!("  ${small} = load i8, ptr ${from}${tagOf(touches)}")
+            self.line!("  ${out} = zext i8 ${small} to i32")
+          }
+          _ => self.line!("  ${out} = load ${self.common.ty(t)}, ptr ${from}${tagOf(touches)}")
+        }
+        out
+      }
+    }
+  }
+
+  func store!(t: ValType, ref: String, offset: Int, value: String) -> Unit { self.storeAs!(t, ref, offset, value, AnyMemory) }
+
+  func storeAs!(t: ValType, ref: String, offset: Int, value: String, touches: Touches) -> Unit {
+    if !self.quiet {
+      let to = self.addr!(ref, offset)
+      match t {
+        I8 => {
+          let small = self.name!()
+          self.line!("  ${small} = trunc i32 ${value} to i8")
+          self.line!("  store i8 ${small}, ptr ${to}${tagOf(touches)}")
+        }
+        _ => self.line!("  store ${self.common.ty(t)} ${value}, ptr ${to}${tagOf(touches)}")
+      }
+    }
+  }
+
+  // Address of an array element without the header: the array plus index times element size.
+  // wide: the index already is 64 bits.
+  func element!(array: String, index: String, size: Int, wide: Bool) -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        let long = if wide { index } else { self.name!() }
+        let scaled = self.name!()
+        let out = self.name!()
+        if !wide { self.line!("  ${long} = zext i32 ${index} to i64") }
+        self.line!("  ${scaled} = mul i64 ${long}, ${size}")
+        self.line!("  ${out} = getelementptr i8, ptr ${array}, i64 ${scaled}")
+        out
+      }
+    }
+  }
+
+  // Count up (keep) and down (free); both skip a missing object.
+  // why: the reason, reported with --counts (LANG_COUNTS, M259).
+  func keep!(t: ValType, value: String, why: String) -> Unit {
+    if !self.quiet {
+      let types = self.common.refTypes(t)
+      for let one in self.refsOf!(t, value).enumerate() {
+        self.line!("  call void @rt_keep${self.common.counter(types.get(one.index))}(ptr ${one.item})")
+        // --counts: the function that counts up, for LANG_COUNTS (M255).
+        if self.common.counts { self.line!("  call void @host_counted(ptr ${self.common.funcName(self.owner)}, ptr ${self.whyConst!(why)})") }
+      }
+    }
+  }
+
+  func free!(t: ValType, value: String) -> Unit {
+    if !self.quiet {
+      let types = self.common.refTypes(t)
+      for let one in self.refsOf!(t, value).enumerate() {
+        self.line!("  call void @rt_free${self.common.counter(types.get(one.index))}(ptr ${one.item})")
+      }
+    }
+  }
+
+  func two!(op: String, t: ValType, a: String, b: String) -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        let out = self.name!()
+        self.line!("  ${out} = ${op} ${self.common.ty(t)} ${a}, ${b}")
+        out
+      }
+    }
+  }
+
+  // Comparison: result as the number 0 or 1.
+  func flag!(op: String, t: ValType, a: String, b: String) -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        let test = self.name!()
+        let out = self.name!()
+        self.line!("  ${test} = ${op} ${self.common.ty(t)} ${a}, ${b}")
+        self.line!("  ${out} = zext i1 ${test} to i32")
+        out
+      }
+    }
+  }
+
+  func cast!(op: String, from: String, a: String, to: ValType) -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        let out = self.name!()
+        self.line!("  ${out} = ${op} ${from} ${a} to ${self.common.ty(to)}")
+        out
+      }
+    }
+  }
+
+  // Call of an LLVM function with one argument.
+  func builtin!(callee: String, to: String, from: String, a: String) -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        let out = self.name!()
+        self.line!("  ${out} = call ${to} @${callee}(${from} ${a})")
+        out
+      }
+    }
+  }
+
+  // --- waiting values ---
+
+  func push!(v: Val) -> Unit {
+    if self.top < self.stack.size() {
+      self.stack.set!(self.top, v)
+    } else {
+      self.stack.append!(v)
+    }
+    self.top += 1
+  }
+
+  func pushNumber!(text: String, t: ValType) -> Unit { self.push!(Val(text, flat(t), Number)) }
+
+  func pushOwned!(text: String) -> Unit { self.push!(Val(text, anyRef, Owned)) }
+
+  // A value of type t that nobody holds yet: the reference is owned.
+  func pushType!(text: String, t: ValType) -> Unit {
+    if self.common.heap(t) { self.push!(Val(text, flat(t), Owned)) } else { self.pushNumber!(text, t) }
+  }
+
+  func floor() -> Int {
+    match self.labels.at(self.labels.size() - 1) {
+      Some(let label) => label.base
+      None => 0
+    }
+  }
+
+  // In dead code (after a jump or a failure) the value may be missing: then any number.
+  // A value that is there is not used either: a failure in an argument, as in
+  // f(x, panic("...")), pushes nothing, so the value below it (x) would land in the
+  // wrong place with the wrong type.
+  func pop!() -> Val {
+    match {
+      when self.top > self.floor() => {
+        self.top -= 1
+        let v = self.stack.get(self.top)
+        if self.dead { Val("undef", v.type, v.hold) } else { v }
+      }
+      _ => Val("undef", I32, Number)
+    }
+  }
+
+  // The last count values, in evaluation order.
+  func take!(count: Int) -> Array<Val> {
+    let! back: Array<Val> = []
+    for _ in 0..count { back.append!(self.pop!()) }
+    let! out: Array<Val> = []
+    for let k in 0..count { out.append!(back.get(count - 1 - k)) }
+    out
+  }
+
+  func truncate!(size: Int) -> Unit {
+    if self.top > size { self.top = size }
+  }
+
+  // A consumed value that nobody took over: an owned one is freed.
+  func release!(v: Val) -> Unit {
+    if v.owned() { self.free!(v.type, v.text) }
+  }
+
+  // A value that becomes owned (by a field, a variable, the caller).
+  func own!(v: Val, why: String) -> Unit {
+    if v.lent() { self.keep!(v.type, v.text, why) }
+  }
+
+  // The last value becomes owned.
+  func ownTop!(why: String) -> Unit {
+    let e = self.pop!()
+    if e.borrowed() {
+      self.own!(e, why)
+      self.push!(Val(e.text, e.type, Owned))
+    } else {
+      self.push!(e)
+    }
+  }
+
+  // --- variables ---
+
+  func getLocal!(index: Int) -> Unit {
+    let t = self.locals.get(index)
+    let value = self.loadVar!(index)
+    match t {
+      // A place given to a method with ! (M360): lent by the caller for the whole call.
+      Addr(_) => {
+        let site = self.sites
+        self.sites += 1
+        self.push!(Val(value, t, Local(index, site)))
+      }
+      _ => self.getValue!(index, t, value)
+    }
+  }
+
+  func getValue!(index: Int, t: ValType, value: String) -> Unit {
+    if self.common.heap(t) {
+      let site = self.sites
+      self.sites += 1
+      if self.borrow.stale.contains(index) { self.forced!(self.rootOf(index), "read after ${self.borrow.staleBecause.get(index, default: "a danger")}") }
+      if self.borrow.unsafe.contains(site) {
+        self.keep!(t, value, "borrowed variable read where something may have freed its value")
+        self.pushType!(value, t)
+      } else {
+        self.push!(Val(value, flat(t), Local(index, site)))
+      }
+    } else {
+      self.pushNumber!(value, t)
+    }
+  }
+
+  // Borrowing variable: it does not take an owned reference, so assignment increments
+  // nothing, and function exit frees nothing. This is allowed when every
+  // assigned value is borrowed and lives at least as long as the variable:
+  // - no object, a constant object, a parameter, or an owned variable that is never
+  //   overwritten: the object lives until the end of the function;
+  // - a field or element of a borrowed object: the object lives as long as nobody overwrites
+  //   that field (the variable goes into fragile). Reading such a variable after something that
+  //   may have overwritten the field forces an owned reference (forced).
+  // The decision is made for the whole variable; after the sets change the function is walked
+  // once more.
+  func lend!(index: Int) -> Unit {
+    let e = self.pop!()
+    self.filled.add!(index)
+    // A new value: certain again on every way on from here (M255).
+    self.borrow.stale.remove!(index)
+    match e.hold {
+      Number | Owned => self.forced!(index, "it is given a value it owns (a new object, a call's result)")
+      Empty | Constant => {}
+      Given => panic("emit: a value given to a call lands in a variable")
+      Field(let site) => {
+        self.borrow.fragile.add!(index)
+        self.borrow.lentBy!(index, 0 - 1)
+        self.borrow.through!(index, self.borrow.paths.get(site, default: Begin))
+      }
+      Local(let from, _) => {
+        match {
+          // The lender, or whoever it borrows from, is freed when its block ends: a
+          // borrower used beyond the lender's block must own. Not when the lender borrows
+          // a field itself: then the borrower holds what the field holds, for as long as
+          // nobody overwrites a place on its path (M255).
+          when !self.homes.covers(from, index) && (self.own.contains(from) || !self.shaky(from)) => self.forced!(index, "it borrows from a variable whose block ends before it")
+          // A borrower of an owned variable is stale when the variable gets a new value after
+          // it (M255): its path is the variable.
+          when self.own.contains(from) => if self.borrow.overwritten.contains(from) {
+            self.borrow.fragile.add!(index)
+            self.borrow.lentBy!(index, 0 - 1)
+            self.borrow.through!(index, Via(Begin, varKey(from)))
+          }
+          when self.shaky(from) => {
+            self.borrow.fragile.add!(index)
+            self.borrow.lentBy!(index, from)
+            self.borrow.through!(index, self.borrow.pathsOf(from))
+          }
+          _ => {}
+        }
+      }
+    }
+    self.storeVar!(index, e.text)
+  }
+
+  func setLocal!(index: Int) -> Unit {
+    let counted = self.common.heap(self.locals.get(index))
+    match {
+      when counted && !self.own.contains(index) => self.lend!(index)
+      when counted => {
+        self.ownTop!(if self.borrow.forced.contains(index) { "stored in a variable that must own: ${self.borrow.forcedBecause.get(index, default: "?")}" } else { "stored in an owned variable" })
+        let e = self.pop!()
+        // First assignment, or the value back from a callee: the variable is empty,
+        // nothing to free.
+        let first = !self.filled.contains(index) || self.vacant.contains(index)
+        self.filled.add!(index)
+        self.vacant.remove!(index)
+        if !first {
+          self.borrow.overwritten.add!(index)
+          if self.common.counts { self.cause!("an overwrite of the variable it was read from") }
+          self.danger!(everywhere(), index)
+          // Borrowed reads of this variable that are still waiting would lose the object.
+          for let k in 0..self.top {
+            match self.stack.get(k).hold {
+              Local(let from, let site) => {
+                if from == index { self.borrow.unsafe.add!(site) }
+              }
+              _ => {}
+            }
+          }
+          self.free!(self.locals.get(index), self.loadVar!(index))
+        }
+        self.storeVar!(index, e.text)
+      }
+      _ => {
+        let e = self.pop!()
+        self.storeVar!(index, e.text)
+      }
+    }
+  }
+
+  // Location of a global variable. Each thread has its own task-queue variables: they lie
+  // in the thread state at the start of its stack, from address threadGlobalsAt.
+  func globalPlace!(index: Int) -> String {
+    match self.common.threadSlots.find(index) {
+      None => {
+        self.uses.globalsUsed.add!(index)
+        "@g.${self.common.globalLabels.get(index)}"
+      }
+      Some(let slot) => match {
+        when self.quiet => ""
+        _ => {
+          let frame = self.name!()
+          let asInt = self.name!()
+          let base = self.name!()
+          let place = self.name!()
+          self.line!("  ${frame} = call ptr @llvm.frameaddress.p0(i32 0)")
+          self.line!("  ${asInt} = ptrtoint ptr ${frame} to i64")
+          self.line!("  ${base} = and i64 ${asInt}, ${0 - stackSpan}")
+          self.line!("  ${place} = inttoptr i64 ${base} to ptr")
+          let at = self.name!()
+          self.line!("  ${at} = getelementptr i8, ptr ${place}, i64 ${threadGlobalsAt + slot * 8}")
+          at
+        }
+      }
+    }
+  }
+
+  func getGlobal!(index: Int) -> Unit {
+    let t = self.common.globals.get(index)
+    let out = if self.quiet { "" } else { self.name!() }
+    if !self.quiet {
+      let place = self.globalPlace!(index)
+      self.line!("  ${out} = load ${self.common.ty(t)}, ptr ${place}")
+    }
+    if self.common.heap(t) { self.keep!(t, out, "global read") }
+    self.pushType!(out, t)
+  }
+
+  func setGlobal!(index: Int) -> Unit {
+    let t = self.common.globals.get(index)
+    if self.common.heap(t) {
+      self.ownTop!("stored in a global")
+      let e = self.pop!()
+      if !self.quiet {
+        let old = self.name!()
+        let place = self.globalPlace!(index)
+        self.line!("  ${old} = load ${self.common.ty(t)}, ptr ${place}")
+        self.free!(t, old)
+        self.line!("  store ${self.common.ty(t)} ${e.text}, ptr ${place}")
+      }
+    } else {
+      let e = self.pop!()
+      if !self.quiet {
+        let place = self.globalPlace!(index)
+        self.line!("  store ${self.common.ty(t)} ${e.text}, ptr ${place}")
+      }
+    }
+  }
+
+  // Something may soon overwrite a reference in these places (keys, M255): borrowed
+  // fields read through one of them that are still waiting must have an owned reference.
+  // root: the variable whose value is freed (overwritten, given away, or its block
+  // ends), -1 for a write. An object is freed by its count: what a value borrowed from
+  // another variable's object points to is still held there. A write is decided by the
+  // shared flag, and a value given away without it (M229) may be reached from any
+  // variable, so a write (here or in a callee) endangers values from every variable.
+  func danger!(keys: Set<Int>, root: Int) -> Unit {
+    for let k in 0..self.top {
+      match self.stack.get(k).hold {
+        Field(let site) => if self.reaches(self.borrow.paths.get(site, default: Begin), keys, root) {
+          if self.common.counts && !self.borrow.unsafe.contains(site) { self.borrow.unsafeBecause.set!(site, self.cause) }
+          self.borrow.unsafe.add!(site)
+        }
+        // A read of a variable borrowing a field is waiting: it is cheaper for the variable to take
+        // an owned reference once than for every such read to take one.
+        Local(let from, _) => {
+          if self.shaky(from) && self.reaches(self.borrow.pathsOf(from), keys, root) { self.forced!(self.rootOf(from), "a read of it waits across ${self.cause}") }
+        }
+        _ => {}
+      }
+    }
+    self.expire!(keys, root)
+  }
+
+  // Variables borrowing a field that may already have got a value are no longer certain.
+  func expire!(keys: Set<Int>, root: Int) -> Unit {
+    for let index in self.borrow.fragile.toArray() {
+      if self.filled.contains(index) && self.shaky(index) && self.reaches(self.borrow.pathsOf(index), keys, root) {
+        self.stale!(index)
+      }
+    }
+  }
+
+  // Whether overwriting keys through variable root (-1: any) may free what a value read
+  // through path points to. A path starts at the variable it was read from; one read
+  // from a local variable that only borrows its value may lead anywhere.
+  func reaches(path: Trail, keys: Set<Int>, root: Int) -> Bool {
+    let! through = root < 0
+    let! at = path
+    let! more = true
+    while !through && more {
+      match at {
+        Via(let rest, let key) => {
+          through = key == anywhere || key == varKey(root) || (key < anywhere && 0 - 2 - key >= self.params && !self.own.contains(0 - 2 - key))
+          at = rest
+        }
+        Begin => { more = false }
+      }
+    }
+    through && hits(path, keys)
+  }
+
+  // A fragile variable whose value may go when a field is overwritten: not when it
+  // borrows from a variable that owns its value after all (M255).
+  func shaky(index: Int) -> Bool {
+    let! at = index
+    let! steps = 0
+    // 0 while walking the lenders, 1 shaky, 2 safe
+    let! answer = 0
+    while answer == 0 {
+      answer = match self.borrow.lenders.find(at) {
+        _ when !self.borrow.fragile.contains(at) => 2
+        Some(let from) when from >= 0 && self.own.contains(from) => 2
+        Some(let from) when from >= 0 && steps < 64 => {
+          at = from
+          steps += 1
+          0
+        }
+        _ => 1
+      }
+    }
+    answer == 1
+  }
+
+  // Whether a fragile variable's value was read from an object one of these variables
+  // holds; or from a variable that borrows it from someone not known here.
+  func rootedIn(index: Int, freed: Array<Int>) -> Bool {
+    let! found = false
+    let! at = self.borrow.pathsOf(index)
+    let! more = true
+    while !found && more {
+      match at {
+        Via(let rest, let key) => {
+          found = key == anywhere || (key < anywhere && (freed.contains(0 - 2 - key) || !self.own.contains(0 - 2 - key)))
+          at = rest
+        }
+        Begin => { more = false }
+      }
+    }
+    found
+  }
+
+  // The variable to own so that a fragile one is safe: the one it is a copy of, when it
+  // got every value from one fragile variable (its lender), as a value passed on often is;
+  // owning that makes the copies safe too.
+  func rootOf(index: Int) -> Int {
+    let! at = index
+    let! steps = 0
+    let! more = true
+    while more && steps < 64 {
+      match self.borrow.lenders.find(at) {
+        Some(let from) when from >= 0 && self.borrow.fragile.contains(from) && !self.own.contains(from) => { at = from }
+        _ => { more = false }
+      }
+      steps += 1
+    }
+    at
+  }
+
+  // The parameter a result is borrowed through, alone, so the caller can read it as an
+  // element of that argument (M257); -1 for a value with nothing to borrow, -2 for none.
+  func lentThrough(v: Val) -> Int {
+    match v.hold {
+      Number | Empty | Constant => 0 - 1
+      Local(let from, _) when from < self.params && !self.shaky(from) => from
+      Field(_) | Local(_, _) => onlyFrom(self.pathOf(v), self.params)
+      _ => 0 - 2
+    }
+  }
+
+  // The places a borrowed value was read through, and the variable it was read from.
+  func pathOf(v: Val) -> Trail {
+    match v.hold {
+      Field(let site) => self.borrow.paths.get(site, default: Begin)
+      Local(let from, _) when self.shaky(from) => self.borrow.pathsOf(from)
+      Local(let from, _) => Via(Begin, varKey(from))
+      _ => Begin
+    }
+  }
+
+  // What the callee whose arguments are being computed may do to a variable given to it.
+  func givenKeys() -> Set<Int> {
+    match {
+      when self.giving >= 0 && !self.replacers.contains(self.giving) => self.keysOf(self.giving)
+      when self.giving <= 0 - 2 && !self.refReplaces(0 - 2 - self.giving) => self.refKeys(0 - 2 - self.giving)
+      _ => everywhere()
+    }
+  }
+
+  func keysOf(index: Int) -> Set<Int> {
+    if index >= self.first { self.keys.get(index - self.first) } else { setOf([]) }
+  }
+
+  // What a call through a value of this function type may overwrite.
+  func refKeys(type: Int) -> Set<Int> {
+    match self.refTypes.find(type) {
+      Some(let k) => self.keys.get(self.keys.size() - self.refTotal + k)
+      None => setOf([])
+    }
+  }
+
+  // Whether it may give back a parameter with a whole new value.
+  func refReplaces(type: Int) -> Bool {
+    match self.refTypes.find(type) {
+      Some(let k) => self.replacers.contains(self.first + self.keys.size() - self.refTotal + k)
+      None => false
+    }
+  }
+
+  // Variables given to a callee that may give back a whole new value.
+  func givenAway(args: Array<Node>, found!: Array<Expiry>) -> Unit {
+    for let one in args {
+      match one {
+        Give(Var(let index)) | AddrOf(let index) => if self.own.contains(index) { found.append!(Expiry(everywhere(), index)) }
+        _ => {}
+      }
+    }
+  }
+
+  // A loop body: the variables it assigns, and what it may overwrite near the end of an
+  // iteration, which affects the start of the next: the places where the pass calls
+  // danger! (M255).
+  func loopFacts(list: Array<Node>, assigned!: Set<Int>, found!: Array<Expiry>) -> Unit {
+    for let n in list {
+      match n {
+        SetVar(let index, _) | TeeVar(let index, _) | Move(let index) | AddrOf(let index) => assigned.add!(index)
+        _ => {}
+      }
+      match n {
+        // The new value of a variable given to a call comes back (Pop): not an overwrite.
+        SetVar(_, Pop) => {}
+        SetVar(let index, _) | TeeVar(let index, _) | Take(Var(let index), _) | Move(let index) => if self.own.contains(index) { found.append!(Expiry(everywhere(), index)) }
+        Call(let callee, let args) => {
+          if self.writers.contains(callee) { found.append!(Expiry(self.keysOf(callee), 0 - 1)) }
+          if self.replacers.contains(callee) { self.givenAway(args, found!) }
+        }
+        CallRef(let type, let args, _) => {
+          found.append!(Expiry(self.refKeys(type), 0 - 1))
+          if self.refReplaces(type) { self.givenAway(args, found!) }
+        }
+        Write(let type, let field, _, _) | TakeField(let type, let field, _) => if self.common.heap(self.common.fieldsOf(type).get(field)) { found.append!(Expiry(setOf([fieldKey(type, field)]), 0 - 1)) }
+        SetAt(let type, _, _, _) | CopyItems(let type, _, _) | MoveItems(let type, _) => if self.common.heap(self.common.itemOf(type)) { found.append!(Expiry(setOf([itemsKey(type)]), 0 - 1)) }
+        _ => {}
+      }
+      match n {
+        // Nodes with several lists, list by list: parts would join them into a new array.
+        When(_, let c, let yes, let no) => {
+          self.loopFacts([c], assigned!, found!)
+          self.loopFacts(yes, assigned!, found!)
+          self.loopFacts(no, assigned!, found!)
+        }
+        Then(let v, let rest) | Take(let v, let rest) => {
+          self.loopFacts([v], assigned!, found!)
+          self.loopFacts(rest, assigned!, found!)
+        }
+        CallRef(_, let args, let f) => {
+          self.loopFacts(args, assigned!, found!)
+          self.loopFacts([f], assigned!, found!)
+        }
+        _ => self.loopFacts(parts(n), assigned!, found!)
+      }
+    }
+  }
+
+  // --- objects ---
+
+  // Read of a field or element of type t from object object; value is the value read.
+  // A reference read from a borrowed object is borrowed (Field).
+  // key: the places the value is read through, past those of object.
+  func read!(t: ValType, object: Val, value: String, key: Array<Int>) -> Unit {
+    let lent = object.lent()
+    // Every reference read gets a site number: the numbering must not depend
+    // on decisions that change between passes.
+    let site = self.sites
+    if self.common.heap(t) { self.sites += 1 }
+    match {
+      when !self.common.heap(t) => {
+        self.release!(object)
+        self.pushNumber!(value, t)
+      }
+      when lent && !self.borrow.unsafe.contains(site) => {
+        let! path = self.pathOf(object)
+        for let one in key { if !contains(path, one) { path = Via(path, one) } }
+        self.borrow.paths.set!(site, path)
+        self.push!(Val(value, flat(t), Field(site)))
+      }
+      _ => {
+        self.keep!(t, value, if lent { "field or element read, then endangered before its last use by ${self.borrow.unsafeBecause.get(site, default: "?")}" } else { "field or element of a temporary" })
+        self.release!(object)
+        self.pushType!(value, t)
+      }
+    }
+  }
+
+  // Field k of a packed enum's word (M346), of the field's own type: the variant number,
+  // a 32-bit field (the low half), or the Float variant's bits (the word - 2^48).
+  func unpack!(type: Int, word: String, k: Int) -> String {
+    let slot = self.common.fieldsOf(type).get(k)
+    match {
+      when k == 0 => {
+        let high = self.name!()
+        let shifted = self.name!()
+        self.line!("  ${high} = lshr i64 ${word}, 32")
+        self.line!("  ${shifted} = trunc i64 ${high} to i32")
+        let float = self.common.floatTag(type)
+        match {
+          when float < 0 => shifted
+          _ => {
+            let number = self.name!()
+            let out = self.name!()
+            self.line!("  ${number} = icmp uge i64 ${word}, ${packedOffset}")
+            self.line!("  ${out} = select i1 ${number}, i32 ${float}, i32 ${shifted}")
+            out
+          }
+        }
+      }
+      when slot == I32 => self.cast!("trunc", "i64", word, I32)
+      _ => {
+        let bits = self.name!()
+        self.line!("  ${bits} = sub i64 ${word}, ${packedOffset}")
+        if slot == F64 { self.cast!("bitcast", "i64", bits, F64) } else { bits }
+      }
+    }
+  }
+
+  // The word of a packed enum from its fields (M346). A NaN whose top 16 bits are all
+  // ones would reach past the offset: it is held as the usual NaN.
+  func packWord!(type: Int, parts: Array<String>) -> String {
+    let slots = self.common.fieldsOf(type)
+    let tag = parts.get(0)
+    let float = self.common.floatTag(type)
+    let! payload = "0"
+    let! bits = "0"
+    // Fields not given stay zero, as in a struct made by insertvalue.
+    for let k in 1..parts.size().min(slots.size()) {
+      let text = parts.get(k)
+      match slots.get(k) {
+        I32 => if text != "0" {
+          let wide = self.cast!("zext", "i32", text, I64)
+          let out = self.name!()
+          self.line!("  ${out} = or i64 ${payload}, ${wide}")
+          payload = out
+        }
+        F64 => { bits = self.cast!("bitcast", "double", text, I64) }
+        _ => { bits = text }
+      }
+    }
+    // A 32-bit field may share the Float's field: its low half.
+    if bits != "0" {
+      let low = self.name!()
+      let more = self.name!()
+      self.line!("  ${low} = and i64 ${bits}, 4294967295")
+      self.line!("  ${more} = or i64 ${payload}, ${low}")
+      payload = more
+    }
+    let tagWide = self.cast!("zext", "i32", tag, I64)
+    let high = self.name!()
+    let plain = self.name!()
+    self.line!("  ${high} = shl i64 ${tagWide}, 32")
+    self.line!("  ${plain} = or i64 ${high}, ${payload}")
+    match {
+      when float < 0 || (isNumberText(tag) && tag != "${float}") => plain
+      _ => {
+        let odd = self.name!()
+        let fixed = self.name!()
+        let number = self.name!()
+        self.line!("  ${odd} = icmp uge i64 ${bits}, -281474976710656")
+        self.line!("  ${fixed} = select i1 ${odd}, i64 9221120237041090560, i64 ${bits}")
+        self.line!("  ${number} = add i64 ${fixed}, ${packedOffset}")
+        match {
+          when tag == "${float}" => number
+          _ => {
+            let isFloat = self.name!()
+            let out = self.name!()
+            self.line!("  ${isFloat} = icmp eq i32 ${tag}, ${float}")
+            self.line!("  ${out} = select i1 ${isFloat}, i64 ${number}, i64 ${plain}")
+            out
+          }
+        }
+      }
+    }
+  }
+
+  func readField!(type: Int, field: Int) -> Unit {
+    let t = self.common.fieldsOf(type).get(field)
+    let object = self.pop!()
+    match object.type {
+      // Field of a value held in place.
+      // Field of a value held in place. A reference from a borrowed value is
+      // borrowed from the same place as the whole value.
+      Flat(let index) => {
+        let out = match {
+          when self.quiet => ""
+          when self.common.packed(index) => self.unpack!(index, object.text, field)
+          _ => {
+            let made = self.name!()
+            self.line!("  ${made} = extractvalue ${self.common.ty(object.type)} ${object.text}, ${field}")
+            made
+          }
+        }
+        match {
+          when !self.common.heap(t) => {
+            self.release!(object)
+            self.pushNumber!(out, t)
+          }
+          when object.owned() => {
+            self.keep!(t, out, "field of a temporary value in place")
+            self.release!(object)
+            self.pushType!(out, t)
+          }
+          _ => self.push!(Val(out, flat(t), object.hold))
+        }
+      }
+      _ => self.read!(t, object, self.loadAs!(t, object.text, self.fieldOffset(type, field, object.type), Fields), [fieldKey(type, field)])
+    }
+  }
+
+  // Where a field lies from what leads to it: an object's fields follow its 8-byte
+  // header, a value in place starts at its first field (M360).
+  func fieldOffset(type: Int, field: Int, through: ValType) -> Int {
+    let at = self.common.infos.get(type).offsets.get(field)
+    match through {
+      Addr(_) => at - 8
+      _ => at
+    }
+  }
+
+  // A variable's place (M360): the variable owns its value, since a method with ! changes
+  // it through the place. The address is lent by the variable.
+  func addrOf!(index: Int) -> Unit {
+    let st = match self.locals.get(index) {
+      Flat(let one) => one
+      _ => panic("emit: the place of a variable not held in place")
+    }
+    self.forced!(index, "its place is given to a method with !")
+    let site = self.sites
+    self.sites += 1
+    self.push!(Val(if self.quiet { "" } else { "%l${index}" }, Addr(st), Local(index, site)))
+  }
+
+  // The place of a field held in place, inside an object or a value at an address.
+  func fieldAt!(type: Int, field: Int) -> Unit {
+    let object = self.pop!()
+    let inner = match self.common.fieldsOf(type).get(field) {
+      Flat(let one) => one
+      _ => panic("emit: the place of a field not held in place")
+    }
+    let out = if self.quiet { "" } else { self.addr!(object.text, self.fieldOffset(type, field, object.type)) }
+    let site = self.sites
+    self.sites += 1
+    let! path = self.pathOf(object)
+    path = Via(path, fieldKey(type, field))
+    self.borrow.paths.set!(site, path)
+    self.release!(object)
+    self.push!(Val(out, Addr(inner), Field(site)))
+  }
+
+  // The whole value at an address, counted: a copy the caller owns.
+  func loadWhole!(type: Int) -> Unit {
+    let at = self.pop!()
+    let t = Flat(type)
+    let out = if self.quiet { "" } else { self.name!() }
+    if !self.quiet { self.line!("  ${out} = load ${self.common.ty(t)}, ptr ${at.text}") }
+    if self.common.heap(t) {
+      self.keep!(t, out, "a value in place read whole through its place")
+      self.pushType!(out, t)
+    } else {
+      self.pushNumber!(out, t)
+    }
+  }
+
+  // A new whole value at an address: the old one is freed.
+  func storeWhole!(type: Int) -> Unit {
+    let t = Flat(type)
+    let counted = self.common.heap(t)
+    if counted { self.ownTop!("stored whole through its place") }
+    let value = self.pop!()
+    let at = self.pop!()
+    if counted {
+      let! keys: Set<Int> = setOf([])
+      for let k in 0..self.common.fieldsOf(type).size() { keys.add!(fieldKey(type, k)) }
+      self.danger!(keys, 0 - 1)
+      if !self.quiet {
+        let old = self.name!()
+        self.line!("  ${old} = load ${self.common.ty(t)}, ptr ${at.text}")
+        self.free!(t, old)
+      }
+    }
+    if !self.quiet { self.line!("  store ${self.common.ty(t)} ${value.text}, ptr ${at.text}") }
+  }
+
+  // A value held in place made of fields; references become owned by it.
+  func pack!(type: Int, count: Int) -> Unit {
+    let values = self.take!(count)
+    let types = self.common.fieldsOf(type)
+    if self.common.packed(type) {
+      let word = if self.quiet { "" } else { self.packWord!(type, values.map(v => v.text)) }
+      self.pushNumber!(word, Flat(type))
+    } else {
+      self.packFields!(type, values, types)
+    }
+  }
+
+  func packFields!(type: Int, values: Array<Val>, types: Array<ValType>) -> Unit {
+    let! made = "zeroinitializer"
+    for let v in values.enumerate() {
+      if self.common.heap(types.get(v.index)) { self.own!(v.item, "stored in a value in place") }
+      if !self.quiet {
+        let next = self.name!()
+        self.line!("  ${next} = insertvalue ${self.common.ty(Flat(type))} ${made}, ${self.common.ty(types.get(v.index))} ${v.item.text}, ${v.index}")
+        made = next
+      }
+    }
+    self.pushType!(if self.quiet { "" } else { made }, Flat(type))
+  }
+
+  // A value held in place whose fields are filled by the leaves of values (PackLeaves):
+  // references become owned by it, as in pack!.
+  func packLeaves!(type: Int, count: Int) -> Unit {
+    let values = self.take!(count)
+    let slots = self.common.fieldsOf(type)
+    if self.common.packed(type) {
+      // The fields as the struct would hold them, then the word (M346).
+      let! parts: Array<String> = []
+      for let v in values {
+        let types = self.common.leaves(v.type)
+        let texts = self.leafTexts!(v.type, v.text)
+        for let k in 0..types.size() {
+          parts.append!(if self.quiet { "" } else { self.convert!(types.get(k), slots.get(parts.size()), texts.get(k)) })
+        }
+      }
+      let word = if self.quiet { "" } else { self.packWord!(type, parts) }
+      self.pushNumber!(word, Flat(type))
+    } else {
+      self.packSlots!(type, values, slots)
+    }
+  }
+
+  func packSlots!(type: Int, values: Array<Val>, slots: Array<ValType>) -> Unit {
+    let! made = "zeroinitializer"
+    let! at = 0
+    for let v in values {
+      if self.common.heap(v.type) { self.own!(v, "stored in a value in place") }
+      let types = self.common.leaves(v.type)
+      let texts = self.leafTexts!(v.type, v.text)
+      for let k in 0..types.size() {
+        if !self.quiet {
+          let part = self.convert!(types.get(k), slots.get(at), texts.get(k))
+          let next = self.name!()
+          self.line!("  ${next} = insertvalue ${self.common.ty(Flat(type))} ${made}, ${self.common.ty(slots.get(at))} ${part}, ${at}")
+          made = next
+        }
+        at += 1
+      }
+    }
+    self.pushType!(if self.quiet { "" } else { made }, Flat(type))
+  }
+
+  // A value of type t made of the fields of a value in place from first on
+  // (ReadLeaves); owned or borrowed as readField! gives a field.
+  func readLeaves!(t: ValType, type: Int, first: Int) -> Unit {
+    let whole = self.pop!()
+    let slots = self.common.fieldsOf(type)
+    let types = self.common.leaves(t)
+    let! texts: Array<String> = []
+    for let k in 0..types.size() {
+      if self.quiet {
+        texts.append!("")
+      } else {
+        let part = match {
+          when self.common.packed(type) => self.unpack!(type, whole.text, first + k)
+          _ => {
+            let made = self.name!()
+            self.line!("  ${made} = extractvalue ${self.common.ty(Flat(type))} ${whole.text}, ${first + k}")
+            made
+          }
+        }
+        texts.append!(self.convert!(slots.get(first + k), types.get(k), part))
+      }
+    }
+    let out = if self.quiet { "" } else { self.assemble!(t, texts, 0) }
+    match {
+      when !self.common.heap(t) => {
+        self.release!(whole)
+        self.pushNumber!(out, t)
+      }
+      when whole.owned() => {
+        self.keep!(t, out, "part of a temporary value in place")
+        self.release!(whole)
+        self.pushType!(out, t)
+      }
+      _ => self.push!(Val(out, flat(t), whole.hold))
+    }
+  }
+
+  // The leaves of a value of type t, as common.leaves lists them.
+  func leafTexts!(t: ValType, text: String) -> Array<String> {
+    match t {
+      Flat(let index) when self.common.packed(index) => [text]
+      Flat(let index) => match {
+        when self.quiet => self.common.leaves(t).map(_ => "")
+        _ => {
+          let! out: Array<String> = []
+          for let field in self.common.fieldsOf(index).enumerate() {
+            let part = self.name!()
+            self.line!("  ${part} = extractvalue ${self.common.ty(t)} ${text}, ${field.index}")
+            out = out.concat(self.leafTexts!(field.item, part))
+          }
+          out
+        }
+      }
+      _ => [text]
+    }
+  }
+
+  // A value of type t from its leaves, from index at on.
+  func assemble!(t: ValType, leaves: Array<String>, at: Int) -> String {
+    match t {
+      Flat(let index) when self.common.packed(index) => leaves.get(at)
+      Flat(let index) => {
+        let! made = "zeroinitializer"
+        let! next = at
+        for let field in self.common.fieldsOf(index).enumerate() {
+          let part = self.assemble!(field.item, leaves, next)
+          next += self.common.leaves(field.item).size()
+          let out = self.name!()
+          self.line!("  ${out} = insertvalue ${self.common.ty(t)} ${made}, ${self.common.ty(field.item)} ${part}, ${field.index}")
+          made = out
+        }
+        made
+      }
+      _ => leaves.get(at)
+    }
+  }
+
+  // The bits of a leaf as a leaf of another type: a number widened, narrowed or taken
+  // bit for bit; a reference stays what it is.
+  func convert!(from: ValType, to: ValType, text: String) -> String {
+    let a = self.common.ty(from)
+    let b = self.common.ty(to)
+    match {
+      when a == b => text
+      when a == "i32" && b == "i64" => self.cast!("zext", "i32", text, I64)
+      when a == "i64" && b == "i32" => self.cast!("trunc", "i64", text, I32)
+      when a == "double" && b == "i64" => self.cast!("bitcast", "double", text, I64)
+      when a == "i64" && b == "double" => self.cast!("bitcast", "i64", text, F64)
+      when a == "i32" && b == "double" => self.cast!("bitcast", "i64", self.cast!("zext", "i32", text, I64), F64)
+      when a == "double" && b == "i32" => self.cast!("trunc", "i64", self.cast!("bitcast", "double", text, I64), I32)
+      _ => panic("output: a ${a} cannot be held as a ${b}")
+    }
+  }
+
+  // The same value held in place with one field replaced. Replacing a number does not
+  // change who owns the references. After replacing a reference the result is owned:
+  // a borrowed whole takes references of the other fields, an owned one loses the old one from that field.
+  func withField!(type: Int, field: Int) -> Unit {
+    if self.common.packed(type) {
+      // The fields taken out, one replaced, the word made again.
+      let value = self.pop!()
+      let whole = self.pop!()
+      let! parts: Array<String> = []
+      for let k in 0..self.common.fieldsOf(type).size() {
+        parts.append!(match {
+          when self.quiet => ""
+          when k == field => value.text
+          _ => self.unpack!(type, whole.text, k)
+        })
+      }
+      self.pushNumber!(if self.quiet { "" } else { self.packWord!(type, parts) }, Flat(type))
+    } else {
+      self.withStructField!(type, field)
+    }
+  }
+
+  func withStructField!(type: Int, field: Int) -> Unit {
+    let types = self.common.fieldsOf(type)
+    let t = types.get(field)
+    let counted = self.common.heap(t)
+    if counted { self.ownTop!("stored in a field of a value in place") }
+    let value = self.pop!()
+    let whole = self.pop!()
+    if counted && !self.quiet {
+      match {
+        when whole.owned() => {
+          let old = self.name!()
+          self.line!("  ${old} = extractvalue ${self.common.ty(Flat(type))} ${whole.text}, ${field}")
+          self.free!(t, old)
+        }
+        when whole.lent() => {
+          for let other in types.enumerate() {
+            if other.index != field && self.common.heap(other.item) {
+              let part = self.name!()
+              self.line!("  ${part} = extractvalue ${self.common.ty(Flat(type))} ${whole.text}, ${other.index}")
+              self.keep!(other.item, part, "kept field of a value in place given a new field")
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    let out = if self.quiet { "" } else { self.name!() }
+    if !self.quiet { self.line!("  ${out} = insertvalue ${self.common.ty(Flat(type))} ${whole.text}, ${self.common.ty(t)} ${value.text}, ${field}") }
+    match {
+      when counted => self.pushType!(out, Flat(type))
+      when whole.hold == Number => self.pushNumber!(out, Flat(type))
+      _ => self.push!(Val(out, Flat(type), whole.hold))
+    }
+  }
+
+  // An element's index: a checked one (NarrowIndex) stays 64 bits wide, so the address
+  // needs no masking of its high bits. Whether it was left wide.
+  func index!(index: Node) -> Bool {
+    match index {
+      Un(NarrowIndex, let checked) => {
+        self.node!(checked)
+        true
+      }
+      _ => {
+        self.node!(index)
+        false
+      }
+    }
+  }
+
+  func readItem!(type: Int, wide: Bool) -> Unit {
+    let item = self.common.itemOf(type)
+    let index = self.pop!()
+    let array = self.pop!()
+    let at = self.element!(array.text, index.text, sizeOf(self.common.types, item), wide)
+    self.read!(item, array, self.loadAs!(item, at, arrayHeader, Items), [itemsKey(type)])
+  }
+
+  func writeField!(type: Int, field: Int) -> Unit {
+    let t = self.common.fieldsOf(type).get(field)
+    let counted = self.common.heap(t)
+    if counted { self.ownTop!("stored in a field") }
+    let value = self.pop!()
+    let object = self.pop!()
+    let at = self.fieldOffset(type, field, object.type)
+    if counted {
+      if self.common.counts { self.cause!("a write of a field it was read through") }
+      self.danger!(setOf([fieldKey(type, field)]), 0 - 1)
+      self.free!(t, self.loadAs!(t, object.text, at, Fields))
+    }
+    self.storeAs!(t, object.text, at, value.text, Fields)
+    self.release!(object)
+  }
+
+  // A store into a constant object would be a bug in this step; the checking mode catches it.
+  // Only constants: an object handed to another thread (count sharedCount + holders,
+  // M246) may still be written in place by its one owner, e.g. a fast struct's Vector
+  // moved into an actor (M460).
+  func guardWrite!(array: String) -> Unit {
+    if self.common.check && !self.quiet {
+      let count = self.load!(I32, array, 0)
+      let fixed = self.name!()
+      let bad = self.label!()
+      let fine = self.label!()
+      self.line!("  ${fixed} = icmp uge i32 ${count}, ${immortal}")
+      self.line!("  br i1 ${fixed}, label %${bad}, label %${fine}")
+      self.place!(bad)
+      self.line!("  call void @llvm.trap()")
+      self.line!("  unreachable")
+      self.place!(fine)
+    }
+  }
+
+  func writeItem!(type: Int, wide: Bool) -> Unit {
+    let item = self.common.itemOf(type)
+    let counted = self.common.heap(item)
+    if counted { self.ownTop!("stored in an element") }
+    let value = self.pop!()
+    let index = self.pop!()
+    let array = self.pop!()
+    if self.common.counts { self.cause!("a write of an element it was read through") }
+    if counted { self.danger!(setOf([itemsKey(type)]), 0 - 1) }
+    self.guardWrite!(array.text)
+    let at = self.element!(array.text, index.text, sizeOf(self.common.types, item), wide)
+    if counted { self.free!(item, self.loadAs!(item, at, arrayHeader, Items)) }
+    self.storeAs!(item, at, arrayHeader, value.text, Items)
+    self.release!(array)
+  }
+
+  // A constant object with a header like a heap object: count, type, then the array
+  // length or the first struct field; array elements from byte 16. It is an LLVM
+  // global next to the function that uses it (named after the function number), so a new string
+  // in one function does not change the text of the others. Result: the name, i.e. the object address.
+  func constant!(type: Int, third: Int, body: Bytes) -> String {
+    let name = "@c.${self.common.funcLabels.get(self.owner - self.common.imports.size())}.${self.uses.constParts.size()}"
+    let shape = match body.size() { 0 => "", _ => ", [${body.size()} x i8]" }
+    let bytes = match body.size() { 0 => "", _ => ", [${body.size()} x i8] c\"${dataText(body)}\"" }
+    self.uses.constParts.append!("${name} = private global <{ i32, i32, i32, i32${shape} }> <{ i32 ${immortal}, i32 ${type}, i32 ${third}, i32 0${bytes} }>, align 8")
+    name
+  }
+
+  // The object of a closure that captures nothing: count, type, function (as new.* lays it
+  // out). Immortal, so nothing writes it, and the code never reads the type of a closure:
+  // 0 stands for it, as the real number is known only in the tables part.
+  func closureConstant!(code: Int) -> String {
+    let name = "@c.${self.common.funcLabels.get(self.owner - self.common.imports.size())}.${self.uses.constParts.size()}"
+    self.uses.constParts.append!("${name} = private unnamed_addr constant <{ i32, i32, i64 }> <{ i32 ${immortal}, i32 0, i64 ptrtoint (ptr ${self.common.funcName(code)} to i64) }>, align 8")
+    name
+  }
+
+  // A string literal is always the same: a ready object lies in the program data,
+  // and only its address stays in the code.
+  func literal!(at: Int, size: Int) -> String {
+    let key = at * 2 + (match size { 0 => 1, _ => 0 })
+    match self.uses.literals.find(key) {
+      Some(let found) => found
+      None => {
+        let made = self.constant!(0, size, self.data.slice(at, at + size))
+        self.uses.literals.set!(key, made)
+        made
+      }
+    }
+  }
+
+  // A struct with only a tag (`None`, `Less`, an empty list) whose fields and
+  // supertype fields nobody changes is a constant object too.
+  func frozenTag(type: Int) -> Bool {
+    let! frozen = true
+    let! current = Some(type)
+    for _ in 0..64 while frozen && current != None {
+      let index = current ?? 0
+      frozen = !self.mutated.contains(index)
+      current = match self.common.types.get(index) {
+        TStruct(let parent, _) => parent
+        _ => None
+      }
+    }
+    let small = match self.common.types.get(type) {
+      TStruct(_, let fields) => match fields.at(0) {
+        Some(I32) => fields.size() == 1
+        _ => false
+      }
+      _ => false
+    }
+    frozen && small
+  }
+
+  // The constant object of a variant without fields lies in the tables part (it contains the type number).
+  func tag!(type: Int, tag: Int) -> String {
+    self.uses.tagsUsed.add!(type * 65536 + tag)
+    self.common.tagName(type, tag)
+  }
+
+  // Type number as an i32 value. Built-in types have fixed numbers; the number of every
+  // other type depends on the whole program, so the code reads it from a constant in the tables part.
+  func typeId!(type: Int) -> String {
+    match {
+      when type < builtinTypes || self.quiet => "${type}"
+      _ => {
+        self.uses.typeIds.add!(type)
+        let out = self.name!()
+        self.line!("  ${out} = load i32, ptr @tid.${self.common.typeLabels.get(type)}")
+        out
+      }
+    }
+  }
+
+  func pushConstant!(name: String) -> Unit { self.push!(Val(name, anyRef, Constant)) }
+
+  func new!(type: Int, fields: Array<Node>) -> Unit {
+    let fixed = match fields.at(0) {
+      Some(Const32(let tag)) when fields.size() == 1 && self.frozenTag(type) => Some(tag)
+      _ => None
+    }
+    match fixed {
+      Some(let tag) => self.pushConstant!(self.tag!(type, tag))
+      // A closure that captures nothing (M443): a constant object with its function in the
+      // data of every part that uses it, so LLVM sees which function a call through it reaches.
+      None when fields.size() == 1 && fields.get(0) == FuncRef(let code) && self.common.fieldsOf(type) == [I64] && !self.mutated.contains(type) => {
+        self.uses.called.add!(code)
+        self.pushConstant!(self.closureConstant!(code))
+      }
+      None when isEmptyBox(self.common.fieldsOf(type), fields) => {
+        self.uses.empties.add!(type)
+        self.pushConstant!(self.common.emptyName(type))
+      }
+      None => {
+        self.all!(fields)
+        let values = self.take!(fields.size())
+        // References become owned by the object.
+        for let v in values { self.own!(v, "stored in a new object") }
+        self.uses.makers.add!(type)
+        if self.quiet {
+          self.pushOwned!("")
+        } else {
+          let types = self.common.fieldsOf(type)
+          let common = self.common
+          let args = values.enumerate().map(v => "${common.ty(types.get(v.index))} ${v.item.text}")
+          let out = self.name!()
+          self.line!("  ${out} = call ptr @new.${self.common.typeLabels.get(type)}(${args.join(", ")})")
+          self.pushOwned!(out)
+        }
+      }
+    }
+  }
+
+  // New array. When memory for a large block runs out, lang_array ends with a failure
+  // (M85), so an array whose size is known only at run time (fails) is a
+  // call with cleanup.
+  func newArray!(count: String, type: Int, fails: Bool) -> String {
+    match {
+      when self.quiet => ""
+      _ => {
+        let id = self.typeId!(type)
+        let out = self.name!()
+        let rest = "ptr @lang_array(i32 ${count}, i32 ${sizeOf(self.common.types, self.common.itemOf(type))}, i32 ${id})"
+        if fails {
+          self.invoke!("${out} = ", rest, [])
+        } else {
+          self.line!("  ${out} = call ${rest}")
+        }
+        out
+      }
+    }
+  }
+
+  func arrayOf!(type: Int, items: Array<Node>) -> Unit {
+    let item = self.common.itemOf(type)
+    self.all!(items)
+    let values = self.take!(items.size())
+    let out = self.newArray!(self.lit(items.size()), type, false)
+    for let v in values.enumerate() {
+      self.own!(v.item, "stored in a new array")
+      self.store!(item, out, arrayHeader + v.index * sizeOf(self.common.types, item), v.item.text)
+    }
+    self.pushOwned!(out)
+  }
+
+  // moving: from an array dropped right after (MoveItems).
+  func copyItems!(type: Int, moving: Bool) -> Unit {
+    let item = self.common.itemOf(type)
+    if self.common.counts { self.cause!("a copy into an array it was read from") }
+    if self.common.heap(item) { self.danger!(setOf([itemsKey(type)]), 0 - 1) }
+    let values = self.take!(5)
+    if !self.quiet {
+      let callee = match {
+        when !self.common.heap(item) => "lang_copy"
+        when moving => "lang_move_refs"
+        _ => "lang_copy_refs"
+      }
+      // Arguments: target array, index, source array, index, element count.
+      let args = values.enumerate().map(v => "${match v.index { 0 | 2 => "ptr", _ => "i32" }} ${v.item.text}")
+      self.line!("  call void @${callee}(${args.join(", ")}, i32 ${sizeOf(self.common.types, item)})")
+    }
+    for let v in values { self.release!(v) }
+  }
+
+  // --- calls ---
+
+  // Frees the given references in groups, like function exit.
+  func releaseAll!(refs: Array<String>) -> Unit {
+    for let start in 0..refs.size() {
+      if start % releaseGroup == 0 {
+        let group = refs.slice(start, if start + releaseGroup < refs.size() { start + releaseGroup } else { refs.size() })
+        self.uses.releases.add!(group.size())
+        self.line!("  call void @release_${group.size()}(${group.map(one => "ptr ${one}").join(", ")})")
+      }
+    }
+  }
+
+  // Cleanup after a failure passing through this function (M84): frees the given
+  // owned values and the owned local variables that may hold something, after which
+  // the failure continues.
+  // Variables are freed by ends of cleanup, one per block of variables (M195): the
+  // end of a block frees the block's own variables and goes on to the end of the
+  // block around it; the function's end frees the rest and lets the failure continue.
+  // A call's failure enters the chain at the block the call is in, so the variables
+  // of other blocks, empty at that point, are not touched. The block at the call
+  // stores the caught failure in %caught, frees its values and jumps there.
+  // to: the block whose end to go to; -2 when no variable can hold anything.
+  func cleanup!(pad: String, temps: Array<String>, to: Int) -> Unit {
+    self.place!(pad)
+    let caught = self.name!()
+    self.line!("  ${caught} = landingpad { ptr, i32 } cleanup")
+    self.releaseAll!(temps)
+    match to {
+      -2 => self.line!("  resume { ptr, i32 } ${caught}")
+      _ => {
+        let tail = self.tail!(to)
+        self.line!("  store { ptr, i32 } ${caught}, ptr %caught")
+        self.line!("  br label %${tail}")
+      }
+    }
+  }
+
+  // The label of a block's end of cleanup, made at first use.
+  func tail!(block: Int) -> String {
+    match self.tails.find(block) {
+      Some(let label) => label
+      None => {
+        let label = self.label!()
+        if self.tails.size() == 0 && !self.quiet { self.head.append!("  %caught = alloca { ptr, i32 }") }
+        self.tails.set!(block, label)
+        label
+      }
+    }
+  }
+
+  // The owned variables of a block; of the whole function for -1.
+  func ownedIn(block: Int) -> Array<Int> {
+    let own = self.own
+    let homes = self.homes
+    if block < 0 {
+      own.toArray().filter(index => homes.home.get(index) < 0)
+    } else {
+      homes.scoped.get(block).filter(index => own.contains(index))
+    }
+  }
+
+  // The nearest block from this one outward that has owned variables; -1 the function.
+  func tailBlock(from: Int) -> Int {
+    let! block = from
+    while block >= 0 && self.ownedIn(block).size() == 0 { block = self.homes.parent.get(block) }
+    block
+  }
+
+  // The block we are in; -1 outside all.
+  func inside() -> Int {
+    match self.open.size() {
+      0 => -1
+      _ => self.open.get(self.open.size() - 1).block
+    }
+  }
+
+  // Whether a variable may hold an object here: only those of the blocks we are in
+  // and of the whole function can.
+  func anyLive() -> Bool {
+    let filled = self.filled
+    let! found = self.ownedIn(-1).any(index => filled.contains(index))
+    for let one in self.open while !found { found = self.ownedIn(one.block).any(index => filled.contains(index)) }
+    found
+  }
+
+  // One end of cleanup: frees the block's variables and goes on outward.
+  func cleanupTail!(block: Int, label: String) -> Unit {
+    self.place!(label)
+    let! refs: Array<String> = []
+    for let index in self.ownedIn(block) { refs = refs.concat(self.refsOf!(self.locals.get(index), self.loadVar!(index))) }
+    self.releaseAll!(refs)
+    if block < 0 {
+      let caught = self.name!()
+      self.line!("  ${caught} = load { ptr, i32 }, ptr %caught")
+      self.line!("  resume { ptr, i32 } ${caught}")
+    } else {
+      let next = self.tail!(self.tailBlock(self.homes.parent.get(block)))
+      self.line!("  br label %${next}")
+    }
+  }
+
+  // The cleanup code the function's calls asked for, written after its body.
+  func cleanups!() -> Unit {
+    for let entry in self.pads.entries() { self.cleanup!(entry.value, [], entry.key) }
+    let! written: Set<Int> = setOf([])
+    let! more = true
+    while more {
+      more = false
+      for let entry in self.tails.entries() {
+        if !written.contains(entry.key) {
+          written.add!(entry.key)
+          self.cleanupTail!(entry.key, entry.value)
+          more = true
+        }
+      }
+    }
+  }
+
+  // A call that may end with a failure. When the function holds owned references,
+  // the failure goes to cleanup: args are the arguments of this call (the caller
+  // frees owned ones).
+  func invoke!(result: String, rest: String, args: Array<Val>) -> Unit {
+    let! temps: Array<String> = []
+    for let k in 0..self.top {
+      let one = self.stack.get(k)
+      if one.owned() { temps = temps.concat(self.refsOf!(one.type, one.text)) }
+    }
+    for let one in args {
+      if one.owned() { temps = temps.concat(self.refsOf!(one.type, one.text)) }
+    }
+    let live = self.anyLive()
+    let to = if live { self.tailBlock(self.inside()) } else { -2 }
+    match {
+      when temps.size() == 0 && !live => self.line!("  ${result}call ${rest}")
+      when temps.size() == 0 => {
+        // Variables only: one cleanup per block, appended at the function's end.
+        let pad = match self.pads.find(to) {
+          Some(let known) => known
+          None => {
+            let made = self.label!()
+            self.pads.set!(to, made)
+            made
+          }
+        }
+        self.landing = true
+        let after = self.label!()
+        self.line!("  ${result}invoke ${rest} to label %${after} unwind label %${pad}")
+        self.place!(after)
+      }
+      _ => {
+        self.landing = true
+        let after = self.label!()
+        let pad = self.label!()
+        self.line!("  ${result}invoke ${rest} to label %${after} unwind label %${pad}")
+        self.cleanup!(pad, temps, to)
+        self.place!(after)
+      }
+    }
+  }
+
+  // A call borrows its arguments: owned ones are freed after it. Results are owned;
+  // several results arrive as a struct.
+  // fails: whether the call may end with a failure (host functions other than panic cannot).
+  func callTo!(callee: String, sig: Sig, fails: Bool) -> Unit { self.callWith!(callee, sig, fails, 0 - 1, []) }
+
+  // lent: the argument the result is borrowed from (Body.lends, M257), or -1; it is not
+  // released before the result: the result is read as an element of it (read!).
+  // through: for a lent result, the places the callee reads it through (M255).
+  func callWith!(callee: String, sig: Sig, fails: Bool, lent: Int, through: Array<Int>) -> Unit {
+    let values = self.take!(sig.params.size())
+    self.checkGiven!(values)
+    let! out = ""
+    if !self.quiet {
+      let common = self.common
+      let args = values.enumerate().map(v => "${common.ty(sig.params.get(v.index))} ${v.item.text}")
+      let rest = "${retType(self.common.types, sig.results)} ${callee}(${args.join(", ")})"
+      if sig.results.size() != 0 { out = self.name!() }
+      let result = match sig.results.size() { 0 => "", _ => "${out} = " }
+      if fails {
+        self.invoke!(result, rest, values)
+      } else {
+        self.line!("  ${result}call ${rest}")
+      }
+    }
+    for let v in values.enumerate() { if v.index != lent { self.release!(v.item) } }
+    match sig.results.size() {
+      1 when lent >= 0 => self.read!(sig.results.get(0), values.get(lent), out, through)
+      1 => self.pushType!(out, sig.results.get(0))
+      _ => {
+        for let one in sig.results.enumerate() {
+          let part = if self.quiet { "" } else { self.name!() }
+          if !self.quiet { self.line!("  ${part} = extractvalue ${retType(self.common.types, sig.results)} ${out}, ${one.index}") }
+          self.pushType!(part, one.item)
+        }
+      }
+    }
+  }
+
+  // A callee changes in place only what it reaches through its arguments with !: what
+  // it reaches otherwise is either held by someone else too (and copied before a change)
+  // or not reachable here (M260). Each argument with ! was handled when it was given: a
+  // field taken out endangered what was read through that field, a variable handed over
+  // what was read through it. Not an argument still held here (counted, but without the
+  // shared flag: a protected block, a value in place, M229): the callee may change in
+  // place what the place still points to, so its writes endanger borrowed values from
+  // any variable.
+  func call!(index: Int) -> Unit {
+    let count = self.common.infos.get(self.common.funcTypes.get(index)).sig.params.size()
+    let base = self.top - count
+    if self.heldGiven.size() > 0 {
+      if self.writers.contains(index) && self.heldGiven.toArray().any(at => at >= base) {
+        if self.common.counts { self.cause!("a call to ${self.shortName(index)}, given a value still held here, which may overwrite a place on its path") }
+        self.danger!(self.keysOf(index), 0 - 1)
+      }
+      self.heldGiven = setOf(self.heldGiven.toArray().filter(at => at < base))
+    }
+    self.calling = index
+    // Of host functions, only panic ends with a failure.
+    let fails = match self.common.imports.at(index) {
+      Some(let one) => one.name == "panic"
+      None => true
+    }
+    self.uses.called.add!(index)
+    self.callWith!(if self.quiet { "" } else { self.common.funcName(index) }, self.common.infos.get(self.common.funcTypes.get(index)).sig, fails, self.common.lenders.get(index, default: 0 - 1), if index >= self.first { self.reads.get(index - self.first).toArray() } else { [anywhere] })
+  }
+
+  // Call through a value: the last value is the function's slot in the table.
+  func callRef!(type: Int) -> Unit {
+    let index = self.pop!()
+    if self.common.counts { self.cause!("a call through a value") }
+    self.danger!(self.refKeys(type), 0 - 1)
+    let! target = ""
+    if !self.quiet {
+      target = self.name!()
+      self.line!("  ${target} = inttoptr i64 ${index.text} to ptr")
+    }
+    self.callTo!(target, self.common.infos.get(type).sig, true)
+  }
+
+  // --- numbers ---
+
+  // Shifts take the bit count modulo the width, and the remainder of division
+  // by -1 is zero (LLVM leaves both cases undefined).
+  func calc!(op: String, t: ValType, a: String, b: String) -> String {
+    match {
+      when self.quiet => ""
+      when op == "shl" || op == "ashr" || op == "lshr" => {
+        let masked = self.name!()
+        self.line!("  ${masked} = and ${self.common.ty(t)} ${b}, ${if self.common.ty(t) == "i64" { 63 } else { 31 }}")
+        self.two!(op, t, a, masked)
+      }
+      when op == "srem" => {
+        let minus = self.name!()
+        let safe = self.name!()
+        self.line!("  ${minus} = icmp eq ${self.common.ty(t)} ${b}, -1")
+        self.line!("  ${safe} = select i1 ${minus}, ${self.common.ty(t)} 1, ${self.common.ty(t)} ${b}")
+        self.two!(op, t, a, safe)
+      }
+      _ => self.two!(op, t, a, b)
+    }
+  }
+
+  func binary!(op: Binary) -> Unit {
+    let b = self.pop!()
+    let a = self.pop!()
+    let t = sideOf(op)
+    let test = testOf(op)
+    let callee = match op {
+      CallF2(let name) => name
+      _ => ""
+    }
+    match {
+      when callee != "" => self.pushNumber!(self.builtin!(callee, "double", "double", "${a.text}, double ${b.text}"), F64)
+      when test == "" => self.pushNumber!(self.calc!(if self.quiet { "" } else { calcOf(op) }, t, a.text, b.text), t)
+      _ => {
+        let out = self.flag!(test, t, a.text, b.text)
+        // Compared references (SameRef) are consumed after the comparison.
+        self.release!(a)
+        self.release!(b)
+        self.pushNumber!(out, I32)
+      }
+    }
+  }
+
+  func unary!(op: Unary) -> Unit {
+    let a = self.pop!()
+    match op {
+      Zero32 => self.pushNumber!(self.flag!("icmp eq", I32, a.text, "0"), I32)
+      Zero64 => self.pushNumber!(self.flag!("icmp eq", I64, a.text, "0"), I32)
+      NegF => {
+        let out = if self.quiet { "" } else { self.name!() }
+        if !self.quiet { self.line!("  ${out} = fneg double ${a.text}") }
+        self.pushNumber!(out, F64)
+      }
+      SqrtF => self.pushNumber!(self.builtin!("llvm.sqrt.f64", "double", "double", a.text), F64)
+      CallF(let name) => self.pushNumber!(self.builtin!(name, "double", "double", a.text), F64)
+      ToInt => self.pushNumber!(self.builtin!("llvm.fptosi.sat.i64.f64", "i64", "double", a.text), I64)
+      Narrow => self.pushNumber!(self.cast!("trunc", "i64", a.text, I32), I32)
+      // nuw: a widening of the result gives the index back, with no masking of its high bits.
+      NarrowIndex => self.pushNumber!(self.cast!("trunc nuw", "i64", a.text, I32), I32)
+      Widen => self.pushNumber!(self.cast!("zext", "i32", a.text, I64), I64)
+      WidenSigned => self.pushNumber!(self.cast!("sext", "i32", a.text, I64), I64)
+      ToFloat => self.pushNumber!(self.cast!("sitofp", "i64", a.text, F64), F64)
+      FloatBits => self.pushNumber!(self.cast!("bitcast", "double", a.text, I64), I64)
+      BitsFloat => self.pushNumber!(self.cast!("bitcast", "i64", a.text, F64), F64)
+      IsNull => {
+        let none = self.flag!("icmp eq", anyRef, a.text, "null")
+        self.release!(a)
+        self.pushNumber!(none, I32)
+      }
+      // An owned value would count itself: the code generator asks only of borrowed reads.
+      Shared => {
+        if a.owned() { panic("emit: Shared of an owned value") }
+        let! count = ""
+        if !self.quiet {
+          count = self.name!()
+          self.line!("  ${count} = load atomic i32, ptr ${a.text} unordered, align 4")
+        }
+        let shared = self.flag!("icmp ne", I32, count, "1")
+        self.release!(a)
+        self.pushNumber!(shared, I32)
+      }
+    }
+  }
+
+  func select!() -> Unit {
+    let condition = self.pop!()
+    let b = self.pop!()
+    let a = self.pop!()
+    let! out = ""
+    if !self.quiet {
+      let test = self.name!()
+      out = self.name!()
+      self.line!("  ${test} = icmp ne i32 ${condition.text}, 0")
+      self.line!("  ${out} = select i1 ${test}, ${self.common.ty(a.type)} ${a.text}, ${self.common.ty(a.type)} ${b.text}")
+    }
+    if a.hold != Number || b.hold != Number {
+      // The result takes an owned reference, and both input values are freed.
+      self.keep!(a.type, out, "picked by a condition (select)")
+      self.release!(a)
+      self.release!(b)
+      self.push!(Val(out, a.type, Owned))
+    } else {
+      self.pushNumber!(out, a.type)
+    }
+  }
+
+  // --- control flow ---
+
+  func enter!(result: Option<ValType>, loop: Bool, target: String) -> Unit {
+    self.vacant = setOf([])
+    let slot = match result {
+      Some(let t) => self.slot!(t)
+      None => ""
+    }
+    self.labels.append!(Label(...Label(self.top, result, loop, target, slot), entry: self.borrow.stale))
+  }
+
+  func current() -> Label { self.labels.get(self.labels.size() - 1) }
+
+  // A way to the end of the block at labels[at] leaves here, with the stale variables here.
+  func reach!(at: Int) -> Unit {
+    let label = self.labels.get(at)
+    if !self.dead && !label.loop { self.labels.set!(at, Label(...label, came: joined(label.came, self.borrow.stale))) }
+  }
+
+  // A variable borrowing a field is no longer certain.
+  func stale!(index: Int) -> Unit {
+    if self.common.counts { self.borrow.staleBecause.set!(index, self.cause) }
+    self.borrow.stale.add!(index)
+    self.borrow.ever.add!(index)
+  }
+
+  // End of one path through a block: the result becomes owned and goes to the block slot.
+  func fall!() -> Unit { self.fallFrom!(-1) }
+
+  // The same at the end of a block of variables (-1: none): they are freed.
+  func fallFrom!(block: Int) -> Unit {
+    let label = self.current()
+    match label.result {
+      Some(let t) when !self.dead => {
+        if self.common.heap(t) { self.ownTop!("value of a block") }
+        let v = self.pop!()
+        self.storeSlot!(label.slot, t, v.text)
+      }
+      _ => {}
+    }
+    if block >= 0 && !self.dead { self.letGo!(block) }
+    self.reach!(self.labels.size() - 1)
+    self.br!(label.target)
+    self.end!(block)
+  }
+
+  // A block of variables starts here.
+  func begin!() -> Int {
+    let block = self.blocks
+    self.blocks += 1
+    self.open.append!(Open(block, self.labels.size() - 1))
+    block
+  }
+
+  // The text of a block ends: on every way out its variables were freed and emptied.
+  func end!(block: Int) -> Unit {
+    if block >= 0 {
+      self.open = self.open.slice(0, self.open.size() - 1)
+      for let index in self.homes.scoped.get(block) { self.filled.remove!(index) }
+    }
+  }
+
+  // The variables of a block that hold an owned reference here.
+  func held(block: Int) -> Array<Int> {
+    let own = self.own
+    let filled = self.filled
+    self.homes.scoped.get(block).filter(index => own.contains(index) && filled.contains(index))
+  }
+
+  // Control leaves a block: its variables are freed and left empty (the block may be
+  // entered again in a loop, and the end of a failure frees every variable).
+  func letGo!(block: Int) -> Unit {
+    let mine = self.held(block)
+    if mine.size() > 0 {
+      if self.common.counts { self.cause!("the end of a block that held what it borrows") }
+      // Variables borrowing a field may have borrowed from an object held only here.
+      for let index in self.borrow.fragile.toArray() {
+        if self.filled.contains(index) && self.shaky(index) && !self.homes.within(self.homes.home.get(index), block) && self.rootedIn(index, mine) { self.stale!(index) }
+      }
+      if !self.quiet {
+        let! refs: Array<String> = []
+        for let index in mine { refs = refs.concat(self.refsOf!(self.locals.get(index), self.loadVar!(index))) }
+        self.releaseAll!(refs)
+        for let index in mine { self.storeVar!(index, zeroText(self.locals.get(index))) }
+      }
+    }
+  }
+
+  // A jump to the label at this place leaves these blocks.
+  func leaving(at: Int) -> Array<Int> {
+    self.open.filter(one => one.label >= at).map(one => one.block).reversed()
+  }
+
+  func anyHeld(at: Int) -> Bool {
+    let! found = false
+    for let block in self.leaving(at) while !found { found = self.held(block).size() > 0 }
+    found
+  }
+
+  // A second path through the same block starts from the values at its beginning.
+  func again!() -> Unit {
+    self.vacant = setOf([])
+    self.borrow.restore!(self.current().entry)
+    self.truncate!(self.current().base)
+    self.dead = false
+  }
+
+  func exit!() -> Unit {
+    self.vacant = setOf([])
+    let label = self.current()
+    self.borrow.restore!(label.came)
+    self.place!(label.target)
+    self.labels = self.labels.slice(0, self.labels.size() - 1)
+    self.truncate!(label.base)
+    match label.result {
+      Some(let t) => self.pushType!(self.loadSlot!(label.slot, t), t)
+      None => {}
+    }
+    self.dead = false
+  }
+
+  func scope!(result: Option<ValType>, body: Array<Node>) -> Unit {
+    self.enter!(result, false, self.label!())
+    let block = self.begin!()
+    self.all!(body)
+    self.fallFrom!(block)
+    self.exit!()
+  }
+
+  func repeat!(body: Array<Node>) -> Unit {
+    // The next loop iteration sees variables assigned in the previous one.
+    let! assigned: Set<Int> = setOf([])
+    let! found: Array<Expiry> = []
+    self.loopFacts(body, assigned!, found!)
+    for let index in assigned.toArray() { self.filled.add!(index) }
+    // What the loop overwrites near the end of an iteration also affects the start of the next;
+    // so does a block in it that frees its variables.
+    if self.common.counts { self.cause!("a change later in the loop") }
+    for let one in found { self.expire!(one.keys, one.root) }
+    for let index in assigned.toArray() {
+      if self.own.contains(index) && self.homes.home.get(index) >= 0 { self.expire!(everywhere(), index) }
+    }
+    let top = self.label!()
+    let base = self.top
+    self.br!(top)
+    self.place!(top)
+    self.enter!(None, true, top)
+    self.all!(body)
+    self.labels = self.labels.slice(0, self.labels.size() - 1)
+    self.truncate!(base)
+    self.dead = false
+  }
+
+  func branch!(result: Option<ValType>, yes: Array<Node>, no: Array<Node>) -> Unit {
+    let condition = self.pop!()
+    let first = self.label!()
+    let second = self.label!()
+    self.test!(condition.text, first, second)
+    self.enter!(result, false, self.label!())
+    self.place!(first)
+    let one = self.begin!()
+    self.all!(yes)
+    self.fallFrom!(one)
+    self.again!()
+    self.place!(second)
+    let other = self.begin!()
+    self.all!(no)
+    self.fallFrom!(other)
+    self.exit!()
+  }
+
+  // Owned values waiting from position low: the jump abandons them, so they are freed.
+  func abandon!(low: Int) -> Unit {
+    for let k in low..self.top { self.release!(self.stack.get(k)) }
+  }
+
+  func anyOwned(low: Int) -> Bool {
+    let! found = false
+    for let k in low..self.top while !found { found = self.stack.get(k).owned() }
+    found
+  }
+
+  func target(depth: Int) -> Int { self.labels.size() - 1 - depth }
+
+  // Unconditional jump; the block result, if the block has one, is the last value.
+  func jump!(depth: Int) -> Unit {
+    let at = self.target(depth)
+    if at <= 0 {
+      self.returned!()
+    } else {
+      let label = self.labels.get(at)
+      match label.result {
+        Some(let t) when !label.loop => {
+          if self.common.heap(t) { self.ownTop!("value of a block left by a jump") }
+          let v = self.pop!()
+          self.storeSlot!(label.slot, t, v.text)
+        }
+        _ => {}
+      }
+      self.abandon!(label.base)
+      if !self.dead {
+        for let block in self.leaving(at) { self.letGo!(block) }
+      }
+      self.reach!(at)
+      self.br!(label.target)
+      self.after!()
+    }
+  }
+
+  // Jump when the last value is nonzero. Does not carry the block result.
+  func jumpIf!(depth: Int) -> Unit {
+    let condition = self.pop!()
+    let at = if self.target(depth) < 1 { 1 } else { self.target(depth) }
+    let label = self.labels.get(at)
+    let next = self.label!()
+    if self.anyOwned(label.base) || self.anyHeld(at) {
+      let taken = self.label!()
+      self.test!(condition.text, taken, next)
+      self.place!(taken)
+      self.abandon!(label.base)
+      for let block in self.leaving(at) { self.letGo!(block) }
+      self.reach!(at)
+      self.br!(label.target)
+    } else {
+      self.reach!(at)
+      self.test!(condition.text, label.target, next)
+    }
+    self.place!(next)
+  }
+
+  // releaseMany(a, b, ...): decrements the counts of several objects with one call.
+  // A separate function, because function exits are the most numerous in a program, and count
+  // code inserted at every variable takes many times more space than a call.
+  // Frees owned local variables on function exit; skip omits one.
+  // A variable that is certainly still empty at this point needs nothing.
+  func epilogue!(skip: Array<Int>) -> Unit {
+    let filled = self.filled
+    let live = self.own.toArray().filter(index => !skip.contains(index) && filled.contains(index))
+    let! total = 0
+    for let index in live { total += self.refCount(self.locals.get(index)) }
+    for let start in 0..total {
+      if start % releaseGroup == 0 { self.uses.releases.add!(if start + releaseGroup < total { releaseGroup } else { total - start }) }
+    }
+    if !self.quiet {
+      let! refs: Array<String> = []
+      for let index in live { refs = refs.concat(self.refsOf!(self.locals.get(index), self.loadVar!(index))) }
+      self.releaseAll!(refs)
+    }
+  }
+
+  func ret!(values: Array<Val>) -> Unit {
+    if !self.quiet {
+      match values.size() {
+        0 => self.line!("  ret void")
+        1 => self.line!("  ret ${self.common.ty(self.results.get(0))} ${values.get(0).text}")
+        _ => {
+          let whole = retType(self.common.types, self.results)
+          let! built = "undef"
+          for let one in values.enumerate() {
+            let out = self.name!()
+            self.line!("  ${out} = insertvalue ${whole} ${built}, ${self.common.ty(self.results.get(one.index))} ${one.item.text}, ${one.index}")
+            built = out
+          }
+          self.line!("  ret ${whole} ${built}")
+        }
+      }
+    }
+  }
+
+  // Function exit; the result and the returned values wait last. A result read from an
+  // owned local variable takes over the variable's reference (the new self of a method
+  // with !, the new values of parameters with !, a result in a variable).
+  func leave!(final: Bool) -> Unit {
+    let count = self.results.size()
+    let values = self.take!(count)
+    // A lending function's result stays borrowed: from a parameter, which the caller keeps.
+    let lends = self.common.lenders.contains(self.owner)
+    match {
+      when lends && self.inferring => {
+        for let one in values {
+          let through = self.lentThrough(one)
+          match {
+            when through == 0 - 2 => { self.lendable = false }
+            when through < 0 => {}
+            when self.own.contains(through) || (self.lentParam >= 0 && self.lentParam != through) => { self.lendable = false }
+            _ => { self.lentParam = through }
+          }
+        }
+      }
+      when lends && values.any(one => one.owned()) => panic("emit: a function that lends its result gives an owned one")
+      _ => {}
+    }
+    let! moved: Array<Int> = []
+    if !lends {
+      for let one in values.enumerate() {
+        if self.common.heap(self.results.get(one.index)) {
+          match self.movedFrom(one.item) {
+            Some(let from) when !moved.contains(from) => moved.append!(from)
+            _ => self.own!(one.item, "result of the function")
+          }
+        }
+      }
+    }
+    self.abandon!(0)
+    self.epilogue!(moved)
+    self.ret!(values)
+  }
+
+  // A value for a parameter with ! (Give): the callee takes it over and gives the new
+  // one back. A read of an owned variable outside a protected block hands the variable's
+  // reference over: the variable is empty until the call's new value comes back to it,
+  // so a failure in the callee leaves nothing here to free twice. Anything else is kept
+  // for the callee. In a protected block the variable keeps its value for the handler.
+  func give!() -> Unit {
+    let e = self.pop!()
+    match {
+      when !self.common.heap(e.type) => self.push!(e)
+      when e.owned() => self.push!(Val(e.text, e.type, Given))
+      _ => {
+        match self.movedFrom(e) {
+          Some(let from) => self.emptied!(from, self.givenKeys())
+          _ => {
+            self.own!(e, "given to a parameter with ! while still held here")
+            self.heldGiven.add!(self.top)
+          }
+        }
+        self.push!(Val(e.text, e.type, Given))
+      }
+    }
+  }
+
+  // A temporary read once (Move, M258): an owned one hands its reference over and is left
+  // empty, so a field written with it takes the reference without counting.
+  func move!(index: Int) -> Unit {
+    self.getLocal!(index)
+    let e = self.pop!()
+    match self.movedFrom(e) {
+      Some(let from) when self.common.heap(e.type) => {
+        self.emptied!(from, everywhere())
+        self.push!(Val(e.text, e.type, Owned))
+      }
+      _ => self.push!(e)
+    }
+  }
+
+  // A field's reference moved out for a parameter with ! (TakeField, M258): the object
+  // belongs to this path alone (lowering made it so), so the field is left empty until
+  // the call's new value comes back into it, and nothing is counted.
+  func takeField!(type: Int, field: Int) -> Unit {
+    let t = self.common.fieldsOf(type).get(field)
+    let object = self.pop!()
+    let at = self.fieldOffset(type, field, object.type)
+    let value = self.load!(t, object.text, at)
+    if self.common.heap(t) {
+      if self.common.counts { self.cause!("its place moved to a call with !") }
+      self.danger!(setOf([fieldKey(type, field)]), 0 - 1)
+      self.store!(t, object.text, at, zeroText(t))
+      self.release!(object)
+      self.pushType!(value, t)
+    } else {
+      self.release!(object)
+      self.pushType!(value, t)
+    }
+  }
+
+  // An owned variable whose reference went to a callee: zero until it gets a new value.
+  // Waiting reads of it and variables borrowing from it must own, as when it is overwritten.
+  // keys: the places the callee may overwrite references in (M255): what was read through
+  // the variable stays where it was, unless the callee overwrites it.
+  func emptied!(index: Int, keys: Set<Int>) -> Unit {
+    self.borrow.overwritten.add!(index)
+    if self.common.counts { self.cause!("the variable it was read from given to a call") }
+    self.danger!(keys, index)
+    for let k in 0..self.top {
+      match self.stack.get(k).hold {
+        Local(let from, let site) => {
+          if from == index { self.borrow.unsafe.add!(site) }
+        }
+        _ => {}
+      }
+    }
+    self.storeVar!(index, zeroText(self.locals.get(index)))
+    self.vacant.add!(index)
+  }
+
+  // A match arm's names take the fields of the object an owned variable holds (Take,
+  // M234). With no other holder the fields are cleared in the object, so releasing it
+  // frees only the object; with others each field taken is kept. The variable is left
+  // empty. A variable that does not own its object reads the fields as written.
+  func takeFields!(subject: Node, sets: Array<Node>) -> Unit {
+    let index = match subject {
+      Var(let one) => one
+      _ => panic("emit: Take of something other than a variable")
+    }
+    if !self.own.contains(index) {
+      self.all!(sets)
+    } else {
+      let object = self.loadVar!(index)
+      let! slots: Array<Int> = []
+      let! values: Array<String> = []
+      let! types: Array<ValType> = []
+      let! places: Array<Int> = []
+      let! counted = false
+      for let one in sets {
+        match one {
+          SetVar(let slot, Read(let type, let field, _)) => {
+            let t = self.common.fieldsOf(type).get(field)
+            let at = self.common.infos.get(type).offsets.get(field)
+            slots.append!(slot)
+            types.append!(t)
+            places.append!(at)
+            values.append!(self.load!(t, object, at))
+            counted = counted || self.common.heap(t)
+          }
+          _ => panic("emit: Take of something other than reads of fields")
+        }
+      }
+      if counted && !self.quiet { self.handOver!(object, types, places, values) }
+      self.free!(self.locals.get(index), object)
+      self.emptied!(index, everywhere())
+      for let k in 0..slots.size() {
+        self.pushType!(values.get(k), types.get(k))
+        self.setLocal!(slots.get(k))
+      }
+    }
+  }
+
+  // The fields read from an object at these places become owned by whoever read them:
+  // cleared in the object when nobody else holds it, kept otherwise.
+  func handOver!(object: String, types: Array<ValType>, places: Array<Int>, values: Array<String>) -> Unit {
+    let count = self.name!()
+    let alone = self.name!()
+    let only = self.label!()
+    let shared = self.label!()
+    let done = self.label!()
+    self.line!("  ${count} = load atomic i32, ptr ${object} unordered, align 4")
+    self.line!("  ${alone} = icmp eq i32 ${count}, 1")
+    self.line!("  br i1 ${alone}, label %${only}, label %${shared}")
+    self.place!(only)
+    for let k in 0..types.size() {
+      let t = types.get(k)
+      if self.common.heap(t) { self.store!(t, object, places.get(k), zeroText(t)) }
+    }
+    self.br!(done)
+    self.place!(shared)
+    for let k in 0..types.size() {
+      let t = types.get(k)
+      if self.common.heap(t) { self.keep!(t, values.get(k), "handed over to a shared copy") }
+    }
+    self.br!(done)
+    self.place!(done)
+  }
+
+  // A direct call: the arguments for the callee's given parameters must be given.
+  func checkGiven!(values: Array<Val>) -> Unit {
+    let called = self.calling
+    self.calling = -1
+    match self.common.givers.find(called) {
+      Some(let given) => {
+        for let index in given {
+          let v = values.get(index)
+          if self.common.heap(v.type) && v.hold != Given { panic("emit: function ${called} is called without its parameter ${index} given") }
+        }
+      }
+      None => {}
+    }
+  }
+
+  // The owned local variable a value is a borrowed read of, which can hand it over. A
+  // field of a value held in place is also borrowed from its variable, but has a different type.
+  func movedFrom(v: Val) -> Option<Int> {
+    match v.hold {
+      Local(let from, _) when self.own.contains(from) && v.type == flat(self.locals.get(from)) => Some(from)
+      _ => None
+    }
+  }
+
+  // return: the result is followed by the new values of parameters with !.
+  func returned!() -> Unit {
+    for let index in self.outs { self.getLocal!(index) }
+    self.leave!(false)
+    self.after!()
+  }
+
+  func trap!() -> Unit {
+    if !self.quiet {
+      self.line!("  call void @llvm.trap()")
+      self.line!("  unreachable")
+    }
+    self.after!()
+  }
+
+  func throw!() -> Unit {
+    if !self.quiet {
+      self.invoke!("", "void @lang_throw()", [])
+      self.line!("  unreachable")
+    }
+    self.after!()
+  }
+
+  func drop!() -> Unit {
+    let e = self.pop!()
+    self.release!(e)
+  }
+
+  func all!(list: Array<Node>) -> Unit {
+    for let one in list { self.node!(one) }
+  }
+
+  func node!(n: Node) -> Unit {
+    match n {
+      Const32(let v) => self.pushNumber!(self.lit(v), I32)
+      Const64(let v) => self.pushNumber!(self.lit(v), I64)
+      ConstF(let bits) => self.pushNumber!(if self.quiet { "" } else { doubleBits(bits) }, F64)
+      Null(_) => self.push!(Val("null", anyRef, Empty))
+      Pack(let type, let fields) => {
+        self.all!(fields)
+        self.pack!(type, fields.size())
+      }
+      PackLeaves(let type, let values) => {
+        self.all!(values)
+        self.packLeaves!(type, values.size())
+      }
+      ReadLeaves(let t, let type, let first, let whole) => {
+        self.node!(whole)
+        self.readLeaves!(t, type, first)
+      }
+      With(let type, let field, let whole, let value) => {
+        self.node!(whole)
+        self.node!(value)
+        self.withField!(type, field)
+      }
+      // An all-zero value holds no object.
+      Blank(let type) => if self.common.heap(Flat(type)) {
+        self.push!(Val("zeroinitializer", Flat(type), Empty))
+      } else {
+        self.pushNumber!("zeroinitializer", Flat(type))
+      }
+      Var(let index) => self.getLocal!(index)
+      AddrOf(let index) => self.addrOf!(index)
+      FieldAt(let type, let field, let object) => {
+        self.node!(object)
+        self.fieldAt!(type, field)
+      }
+      Load(let type, let at) => {
+        self.node!(at)
+        self.loadWhole!(type)
+      }
+      Store(let type, let at, let v) => {
+        self.node!(at)
+        self.node!(v)
+        self.storeWhole!(type)
+      }
+      Move(let index) => self.move!(index)
+      TakeField(let type, let field, let object) => {
+        self.node!(object)
+        self.takeField!(type, field)
+      }
+      SetVar(let index, let v) => {
+        self.node!(v)
+        self.setLocal!(index)
+      }
+      TeeVar(let index, let v) => {
+        self.node!(v)
+        self.setLocal!(index)
+        self.getLocal!(index)
+      }
+      Global(let index) => self.getGlobal!(index)
+      SetGlobal(let index, let v) => {
+        self.node!(v)
+        self.setGlobal!(index)
+      }
+      Un(let code, let a) => {
+        self.node!(a)
+        self.unary!(code)
+      }
+      Bin(let code, let a, let b) => {
+        self.node!(a)
+        self.node!(b)
+        self.binary!(code)
+      }
+      Pick(let a, let b, let c) => {
+        self.node!(a)
+        self.node!(b)
+        self.node!(c)
+        self.select!()
+      }
+      New(let type, let fields) => self.new!(type, fields)
+      Read(let type, let field, let object) => {
+        self.node!(object)
+        self.readField!(type, field)
+      }
+      Write(let type, let field, let object, let v) => {
+        self.node!(object)
+        self.node!(v)
+        self.writeField!(type, field)
+      }
+      Fresh(let type, let size) => {
+        self.node!(size)
+        let count = self.pop!()
+        self.pushOwned!(self.newArray!(count.text, type, true))
+      }
+      ArrayOf(let type, let items) => self.arrayOf!(type, items)
+      Literal(let at, let size) => self.pushConstant!(self.literal!(at, size))
+      At(let type, let array, let index) => {
+        self.node!(array)
+        let wide = self.index!(index)
+        self.readItem!(type, wide)
+      }
+      SetAt(let type, let array, let index, let v) => {
+        self.node!(array)
+        let wide = self.index!(index)
+        self.node!(v)
+        self.writeItem!(type, wide)
+      }
+      Len(let array) => {
+        self.node!(array)
+        let object = self.pop!()
+        let size = self.loadAs!(I32, object.text, 8, HeadWords)
+        self.release!(object)
+        self.pushNumber!(size, I32)
+      }
+      Head(let array) => {
+        self.node!(array)
+        let object = self.pop!()
+        let word = self.loadAs!(I32, object.text, 12, HeadWords)
+        self.release!(object)
+        self.pushNumber!(word, I32)
+      }
+      SetHead(let array, let v) => {
+        self.node!(array)
+        self.node!(v)
+        let value = self.pop!()
+        let object = self.pop!()
+        self.storeAs!(I32, object.text, 12, value.text, HeadWords)
+        self.release!(object)
+      }
+      CopyItems(let type, _, let args) => {
+        self.all!(args)
+        self.copyItems!(type, false)
+      }
+      Native(let name, let t, let args) => {
+        self.all!(args)
+        let values = self.take!(args.size())
+        let out = if self.quiet { "" } else { self.name!() }
+        if !self.quiet { self.line!("  ${out} = call ${llvmNumber(t)} @${name}(${values.map(v => "${llvmArg(v.type)} ${v.text}").join(", ")})") }
+        for let v in values { self.release!(v) }
+        self.pushNumber!(out, t)
+      }
+      MoveItems(let type, let args) => {
+        self.all!(args)
+        self.copyItems!(type, true)
+      }
+      // The same reference: object types are not checked. A cast from a type that may hold
+      // objects shared by threads to an unrelated plain one would let such an object be counted
+      // without the test (M246): the code generator never makes one.
+      Cast(let to, let v) => {
+        self.node!(v)
+        match self.stack.get(self.top - 1).type {
+          Ref(let from) when from != 0 && self.common.counter(Ref(to)) != "" && self.common.counter(Ref(from)) == "" && !self.common.below(to, from) => {
+            panic("emit: a cast from type ${from} to the unrelated plain type ${to}")
+          }
+          _ => {}
+        }
+      }
+      Call(let index, let args) => {
+        let outer = self.giving
+        self.giving = index
+        self.all!(args)
+        self.giving = outer
+        self.call!(index)
+      }
+      CallRef(let type, let args, let f) => {
+        let outer = self.giving
+        self.giving = 0 - 2 - type
+        self.all!(args)
+        self.giving = outer
+        self.node!(f)
+        self.callRef!(type)
+      }
+      // A function value is the function address, held as a 64-bit number.
+      FuncRef(let index) => {
+        self.uses.called.add!(index)
+        self.pushNumber!("ptrtoint (ptr ${self.common.funcName(index)} to i64)", I64)
+      }
+      Take(let subject, let sets) => self.takeFields!(subject, sets)
+      // Returned values wait after the result; Pop takes the last of them.
+      Then(let v, let rest) => {
+        self.node!(v)
+        self.all!(rest)
+      }
+      Pop => {}
+      Scope(let result, let body) => self.scope!(result, body)
+      Repeat(let body) => self.repeat!(body)
+      When(let result, let condition, let yes, let no) => {
+        self.node!(condition)
+        self.branch!(result, yes, no)
+      }
+      Jump(let depth) => self.jump!(depth)
+      JumpWith(let depth, let v) => {
+        self.node!(v)
+        self.jump!(depth)
+      }
+      JumpIf(let depth, let condition) => {
+        self.node!(condition)
+        self.jumpIf!(depth)
+      }
+      Return(let v) => {
+        self.node!(v)
+        self.returned!()
+      }
+      Trap => self.trap!()
+      Throw => self.throw!()
+      Do(let list) => self.all!(list)
+      Give(let v) => {
+        self.node!(v)
+        self.give!()
+      }
+      Drop(let v) => {
+        self.node!(v)
+        self.drop!()
+      }
+    }
+  }
+
+  // --- function ---
+
+  // A stack overflow is a failure the program survives (message boundary),
+  // so a function that calls others checks on entry whether the stack is running out.
+  func stackCheck!() -> Unit {
+    if !self.quiet {
+      let frame = self.name!()
+      let limit = self.name!()
+      let low = self.name!()
+      let over = self.label!()
+      let go = self.label!()
+      self.line!("  ${frame} = call ptr @llvm.frameaddress.p0(i32 0)")
+      // Distance of the frame from the start of this thread's stack area.
+      let asInt = self.name!()
+      self.line!("  ${asInt} = ptrtoint ptr ${frame} to i64")
+      self.line!("  ${limit} = and i64 ${asInt}, ${stackSpan - 1}")
+      self.line!("  ${low} = icmp ult i64 ${limit}, ${stackFloor}")
+      self.line!("  br i1 ${low}, label %${over}, label %${go}, !prof !0")
+      self.place!(over)
+      self.line!("  call void @lang_overflow()")
+      self.line!("  unreachable")
+      self.place!(go)
+    }
+  }
+
+  func start!(params: Int, calling: Bool) -> Unit {
+    if !self.quiet {
+      for let one in self.locals.enumerate() {
+        self.head.append!("  %l${one.index} = alloca ${self.common.ty(one.item)}")
+        let first = if one.index < params { "%p${one.index}" } else { zeroText(one.item) }
+        self.storeVar!(one.index, first)
+      }
+      if calling { self.stackCheck!() }
+      // A parameter that the function changes takes an owned reference; one with ! was
+      // given one by the caller (M229).
+      for let index in self.own.toArray() {
+        if index < params && !self.outs.contains(index) { self.keep!(self.locals.get(index), "%p${index}", "parameter the function changes or keeps") }
+      }
+    }
+  }
+
+  // One pass over the function body.
+  func pass!(f: Body, params: Int, calling: Bool) -> Unit {
+    self.head = []
+    self.body = []
+    self.next = 0
+    self.landing = false
+    self.pads = mapOf([])
+    self.tails = mapOf([])
+    self.top = 0
+    self.heldGiven = setOf([])
+    self.labels = [Label(0, None, false, "", "")]
+    self.dead = false
+    self.sites = 0
+    self.filled = setOf([])
+    self.vacant = setOf([])
+    self.blocks = 0
+    self.open = []
+    self.borrow.nextPass!()
+    for let index in 0..params { self.filled.add!(index) }
+    self.start!(params, calling)
+    self.node!(f.code)
+    if self.dead {
+      if !self.quiet { self.line!("  unreachable") }
+    } else {
+      for let index in f.outs { self.getLocal!(index) }
+      self.leave!(true)
+    }
+    self.cleanups!()
+  }
+
+  func settle!(params: Int, assigned: Set<Int>) -> Unit {
+    self.own = setOf([])
+    for let index in 0..self.locals.size() {
+      let mine = if index < params { assigned.contains(index) || self.outs.contains(index) } else { self.borrow.forced.contains(index) }
+      if self.common.heap(self.locals.get(index)) && mine { self.own.add!(index) }
+    }
+  }
+
+  // The whole function as text.
+  // After the call, uses tells what this function needs from outside itself.
+  func function!(index: Int, f: Body, facts: Facts) -> String {
+    let sig = self.common.infos.get(f.type).sig
+    let params = self.setUp!(index, f)
+    self.prepared.remove!(index)
+    // Successive quiet passes find reads and variables that must take an owned
+    // reference; when a pass has added nothing, the last one writes text.
+    self.quiet = true
+    let! changed = true
+    let! passes = 0
+    while changed {
+      self.settle!(params, facts.assigned)
+      let before = self.borrow.grown()
+      self.pass!(f, params, facts.calling)
+      passes += 1
+      if passes == 24 { self.borrow.keep!() }
+      changed = self.borrow.grown() != before || self.borrow.pathsMoved()
+    }
+    self.quiet = false
+    self.settle!(params, facts.assigned)
+    self.pass!(f, params, facts.calling)
+    // The place of a fast struct is noalias (M415): it has one holder, and a call that
+    // changes a fast value may not also read it (E0414), so no other pointer the
+    // function uses reaches what is written through it.
+    let given = sig.params.enumerate().map(one => if isPlace(one.item) { "ptr noalias %p${one.index}" } else { "${self.common.ty(one.item)} %p${one.index}" })
+    let personality = if self.landing { " personality ptr @__gxx_personality_v0" } else { "" }
+    // Without the leading "define" and the visibility kind: emit adds them once it knows how many parts the program is split into.
+    let attributes = match {
+      when self.failing.contains(index) => "#3"
+      when f.apart => "#1"
+      _ => "#0"
+    }
+    let first = "${retType(self.common.types, sig.results)} ${self.common.funcName(index)}(${given.join(", ")}) ${attributes}${personality} {"
+    [first].concat(self.head).concat(self.body).append("}").concat(self.uses.constParts).join("\n")
+  }
+
+  // Whether f, assumed to lend, gives at every exit a result lent through its first
+  // parameter: the passes of function! without the text (M257).
+  func lends!(index: Int, f: Body, facts: Facts) -> Int {
+    let params = self.setUp!(index, f)
+    self.quiet = true
+    self.inferring = true
+    let! changed = true
+    let! passes = 0
+    while changed {
+      self.settle!(params, facts.assigned)
+      let before = self.borrow.grown()
+      self.pass!(f, params, facts.calling)
+      passes += 1
+      if passes == 24 { self.borrow.keep!() }
+      changed = self.borrow.grown() != before || self.borrow.pathsMoved()
+    }
+    self.lendable = true
+    self.lentParam = 0 - 1
+    self.settle!(params, facts.assigned)
+    self.pass!(f, params, facts.calling)
+    self.inferring = false
+    self.quiet = false
+    match {
+      when !self.lendable => 0 - 2
+      when self.lentParam < 0 => self.common.lenders.get(index, default: 0)
+      _ => self.lentParam
+    }
+  }
+
+  func lendWith!(lenders: Map<Int, Int>) -> Unit { self.common = Common(...self.common, lenders: lenders) }
+
+  // The state for building one function; returns its number of parameters.
+  func setUp!(index: Int, f: Body) -> Int {
+    self.owner = index
+    self.uses = Uses()
+    self.borrow = Borrow()
+    let sig = self.common.infos.get(f.type).sig
+    let params = sig.params.size()
+    self.params = params
+    self.results = sig.results
+    self.outs = f.outs
+    match self.prepared.find(index) {
+      Some(let made) => {
+        self.locals = made.locals
+        self.homes = made.homes
+      }
+      None => {
+        let locals = sig.params.concat(f.locals)
+        let homes = homesOf(f.code, locals.size(), params, f.outs)
+        self.prepared.set!(index, Prepared(locals, homes))
+        self.locals = locals
+        self.homes = homes
+      }
+    }
+    params
+  }
+
+  // With --counts, the danger about to be handled (M259).
+  func cause!(text: String) -> Unit { self.cause = text }
+
+  func forced!(index: Int, why: String) -> Unit {
+    if self.common.counts && !self.borrow.forced.contains(index) { self.borrow.forcedBecause.set!(index, why) }
+    self.borrow.forced.add!(index)
+  }
+
+  // A short name of a program function, for the reasons: Type.method or the function.
+  func shortName(index: Int) -> String {
+    match self.common.funcNames.at(index - self.common.imports.size()) {
+      Some(let label) => {
+        let name = (label.splitOnce("<") ?? Split(label, "")).before
+        match name.splitOnce("::m:") {
+          Some(let split) => {
+            let type = (split.before.splitOnceLast(":") ?? Split("", split.before)).after
+            let method = (split.after.splitOnce(".") ?? Split("", split.after)).after
+            "${type}.${method}"
+          }
+          None => (name.splitOnceLast(":") ?? Split("", name)).after
+        }
+      }
+      None => match self.common.imports.at(index) {
+        Some(let one) => "host ${one.name}"
+        None => "function ${index}"
+      }
+    }
+  }
+
+  // The reason of a count-up as a constant string next to the function (--counts, M259).
+  func whyConst!(why: String) -> String {
+    match self.uses.whys.find(why) {
+      Some(let name) => name
+      None => {
+        let name = "@w.${self.common.funcLabels.get(self.owner - self.common.imports.size())}.${self.uses.whys.size()}"
+        self.uses.whys.set!(why, name)
+        self.uses.constParts.append!("${name} = private constant [${why.utf8().size() + 1} x i8] c\"${why}\\00\"")
+        name
+      }
+    }
+  }
+
+  // --- type-dependent functions ---
+
+  // Helper functions the program used, and the destructor table by type number.
+  // Text of the just-created function together with what it uses.
+  func made(label: String, name: String, text: String) -> Made {
+    Made(label, name, text, self.uses.makers.toArray(), self.uses.releases.toArray(), self.uses.called.toArray(), self.uses.globalsUsed.toArray(), self.uses.typeIds.toArray(), self.uses.tagsUsed.toArray(), self.uses.empties.toArray())
+  }
+
+}
+
+// A function that may lend its result (M257): one result with references, no
+// parameter with ! and not already a lender (nor one used as a value: see functions).
+// The parameter assumed first: the first with references, or -1 for none.
+func isAddr(t: ValType) -> Bool {
+  match t {
+    Addr(_) => true
+    _ => false
+  }
+}
+
+func lendCandidate(common: Common, f: Body, index: Int) -> Int {
+  let sig = common.infos.get(f.type).sig
+  let! from = 0 - 1
+  if !common.lenders.contains(index) && f.outs.size() == 0 && sig.results.size() == 1 && common.heap(sig.results.get(0)) {
+    // A place (M360) lends what is read through it, as an object does.
+    for let one in sig.params.enumerate() { if from < 0 && (common.heap(one.item) || isAddr(one.item)) { from = one.index } }
+  }
+  from
+}
+
+// The locals of a function and the block of each, made once for inference and text.
+struct Prepared {
+  locals: Array<ValType>
+  homes: Homes
+}
+
+// An empty array literal ([]) as the array runtime makes it: a box of an empty buffer,
+// size 0, no trie (boxOf in lower). It is one constant object per element type with the
+// "shared" flag set (M216), so a change copies it first, as it does any shared array;
+// its count never changes. Saves an allocation of the box and the buffer per `[]`.
+func isEmptyBox(types: Array<ValType>, fields: Array<Node>) -> Bool {
+  match types.size() == 5 && fields.size() == 5, fields.at(0) {
+    true, Some(ArrayOf(_, let items)) => items.size() == 0 && fields.at(1) == Some(Const32(0)) && fields.at(2) == Some(Const32(0)) && fields.at(4) == Some(Const32(0)) && isNull(fields.get(3)) && boxShape(types)
+    _, _ => false
+  }
+}
+
+func isNull(node: Node) -> Bool {
+  match node {
+    Null(_) => true
+    _ => false
+  }
+}
+
+func boxShape(types: Array<ValType>) -> Bool {
+  match types.get(0), types.get(3) {
+    Ref(_), Ref(_) => types.get(1) == I32 && types.get(2) == I32 && types.get(4) == I32
+    _, _ => false
+  }
+}
+
+// Function text and what it needs from outside.
+pub struct Made {
+  label: String
+  name: String                  // the function's name in the program, for a comment
+  text: String
+  makers: Array<Int>            // struct types it creates
+  releases: Array<Int>          // sizes of groups of variables freed at once
+  called: Array<Int>            // functions it calls or takes as a value
+  globals: Array<Int>
+  typeIds: Array<Int>           // types whose number it reads
+  tags: Array<Int>              // constant objects of variants without fields (type * 65536 + variant)
+  empties: Array<Int>           // constant empty arrays (box types), see emptyArray
+}
+
+// Texts of all program functions, in code generator order.
+pub func functions(m: Module, common: Common) -> Array<Made> {
+  let first = m.imports.size()
+  let! clones: Set<Int> = setOf([])
+  for let one in m.funcNames.enumerate() {
+    if one.item.startsWith("clone:") || one.item.startsWith("box:clone:") { clones.add!(first + one.index) }
+  }
+  let! scan = Scan(...Scan(common, false, false, false, setOf([]), setOf([]), setOf([])), clones: clones)
+  let! found: Array<Facts> = []
+  for let f in m.funcs { found.append!(scan.facts!(f)) }
+  let cycles = recursive(found, first)
+  let facts = found.enumerate().map(one => Facts(...one.item, calling: one.item.indirect || cycles.contains(one.index)))
+  let indirect = indirectOf(m.funcs, first, m.declared)
+  let! state = Emit(
+    common: common, writers: writersOf(facts, first), keys: closed(facts, first, true, indirect), replacers: replacersOf(facts, first, indirect), reads: closed(facts, first, false, indirect), first: first, refTypes: indirect.at, refTotal: indirect.types.size(), mutated: scan.mutated, failing: scan.failing, data: m.data, owner: 0,
+    uses: Uses(), borrow: Borrow(),
+    quiet: false, head: [], body: [], next: 0, landing: false, locals: [], results: [], outs: [], own: setOf([]),
+    stack: [], top: 0, labels: [], dead: false, sites: 0, filled: setOf([])
+  )
+  // Lenders (M257): every candidate is assumed to lend; one that does not is dropped,
+  // until none is: a caller's result read from a dropped one becomes owned.
+  // A function used as a value is called through it, and an exported one by the
+  // runtime: neither caller can know the result is lent.
+  let! asValues: Set<Int> = setOf([])
+  for let one in m.declared { asValues.add!(one) }
+  for let one in m.exports { asValues.add!(one.index) }
+  // Each is assumed to lend through its first parameter with references; one found to
+  // lend through another is moved there, and after a few rounds dropped instead, so the
+  // rounds end.
+  let! candidates: Array<Int> = []
+  let! lenders = common.lenders
+  for let one in m.funcs.enumerate() {
+    let from = if asValues.contains(first + one.index) { 0 - 1 } else { lendCandidate(common, one.item, first + one.index) }
+    if from >= 0 {
+      candidates.append!(one.index)
+      lenders.set!(first + one.index, from)
+    }
+  }
+  let! changed = true
+  let! rounds = 0
+  while changed {
+    changed = false
+    rounds += 1
+    state.lendWith!(lenders)
+    for let one in candidates {
+      match lenders.find(first + one) {
+        Some(let assumed) => {
+          let found = state.lends!(first + one, m.funcs.get(one), facts.get(one))
+          if found != assumed {
+            if found < 0 || rounds > 4 { lenders.remove!(first + one) } else { lenders.set!(first + one, found) }
+            changed = true
+          }
+        }
+        None => {}
+      }
+    }
+  }
+  state.lendWith!(lenders)
+  let! mades: Array<Made> = []
+  for let one in m.funcs.enumerate() {
+    let text = state.function!(first + one.index, one.item, facts.get(one.index))
+    mades.append!(state.made(m.funcLabels.get(one.index), m.funcNames.get(one.index), text))
+  }
+  mades
+}
+
+// What a load or store touches, for LLVM's type-based alias analysis (M343): array
+// elements, an array's header words, struct fields, or memory of any kind. The tag
+// nodes are in llvm.declarations.
+enum Touches { AnyMemory, Items, HeadWords, Fields }
+
+func tagOf(touches: Touches) -> String {
+  match touches {
+    AnyMemory => ""
+    Items => ", !tbaa !5"
+    HeadWords => ", !tbaa !6"
+    Fields => ", !tbaa !7"
+  }
+}
+
+// What the Float variant of a packed enum adds to its bits (M346): 2^48.
+let packedOffset: Int = 281474976710656
+
+// Whether an operand's text is a number constant, not a name.
+func isNumberText(text: String) -> Bool { text != "" && text.chars().all(c => c == '-' || (c >= '0' && c <= '9')) }

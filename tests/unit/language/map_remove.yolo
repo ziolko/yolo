@@ -1,0 +1,41 @@
+// Map.remove and Set.remove: the entry disappears, the rest stays in key order.
+import std/test.{expect}
+
+test "map remove keeps the rest in key order" {
+  let! squares: Map<Int, Int> = mapOf([])
+  for let n in 1..=200 { squares.set!(n, n * n) }
+  let before = squares
+  for let n in 1..=200 {
+    if n % 2 == 0 { squares.remove!(n) }
+  }
+  expect(squares.size() == 100)
+  expect(before.size() == 200)
+  expect(squares.contains(7))
+  expect(!squares.contains(8))
+  expect(squares.get(199, default: -1) == 39601)
+  expect(squares.keys().slice(0, 5) == [1, 3, 5, 7, 9])
+  let! sum = 0
+  for let entry in squares.entries() { sum += entry.key }
+  expect(sum == 10000)
+  // The key is absent: the map is unchanged.
+  expect(squares.remove(1000).size() == 100)
+  for let n in 1..=200 { squares.remove!(n) }
+  expect(squares.size() == 0)
+  expect(squares.keys().size() == 0)
+  squares.set!(5, 25)
+  expect(squares.get(5, default: -1) == 25)
+}
+
+test "remove gives a new map and leaves the old one" {
+  let names: Map<String, Int> = ["ala": 1, "ola": 2, "ela": 3]
+  expect(names.remove("ola").keys() == ["ala", "ela"])
+  expect(names.keys() == ["ala", "ela", "ola"])
+}
+
+test "set remove" {
+  let! seen: Set<String> = setOf(["a", "b", "c"])
+  seen.remove!("b")
+  expect(seen.toArray() == ["a", "c"])
+  expect(seen.remove("zzz").size() == 2)
+  expect(!seen.contains("b"))
+}

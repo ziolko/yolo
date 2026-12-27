@@ -1,0 +1,241 @@
+// A line of text being edited (M445): the text, a caret and a selection, and the keys
+// and mouse presses that change them, for a field in a window or a terminal.
+//
+//   let! field = LineEdit.selected(address)       // all of it selected, as a browser's bar
+//   match field.key!(key) {
+//     Copy(let text) => window.setClipboard(text)  // Command-C, and Command-X, which also cut
+//     Paste => field.insert!(window.clipboard())   // Command-V
+//     Ignored => ...                               // Enter, Esc, Tab: the program's
+//     Handled => {}
+//   }
+//
+// - Positions count characters, as chars() does. Drawing is the program's: with one
+//   width for every character (a terminal, a pixel font) a position is a column, and
+//   show! keeps the caret in sight in a given number of them.
+// - The keys are those of a text field on a Mac, with Ctrl standing in for Command in
+//   shortcuts where there is none: Left and Right move by a character, with Alt or
+//   Ctrl by a word, with Command to the start or the end, as Home and End
+//   (and Up and Down, in one line) do; Shift selects as it moves. Backspace and Delete
+//   take the selection or a character, with Alt a word, with Command all before the
+//   caret. Command-A selects everything, Command-C copies, Command-X cuts, Command-V
+//   pastes. A character typed replaces the selection.
+// - The clipboard is the program's to reach (std/window has one): key! says what to
+//   copy, and that a paste is wanted.
+// - Like Go's Bubbles textinput and Rust's tui-input, without the drawing; unlike them
+//   it keeps a selection, as fields in windows have.
+
+import std/term.{Key, Character, Left, Right, Up, Down, Home, End, Backspace, Delete}
+
+// What a key did.
+pub enum Edit {
+  Handled                       // the text, the caret or the selection changed, or could have
+  Copy(String)                  // this is to go on the clipboard
+  Paste                         // the clipboard's text is to be inserted
+  Ignored                       // not a key for the field: Enter, Esc, Tab and the like
+}
+
+pub struct LineEdit {
+  pub text: String
+  pub caret: Int                    // the characters before the caret
+  pub anchor: Int                   // where the selection started: the caret, when nothing is selected
+  pub from: Int = 0                 // the first character in sight (show!)
+}
+
+// Characters that make up a word, for moving and selecting by words: letters, digits
+// and _, and every character past ASCII.
+func wordy(c: Char) -> Bool {
+  let n = c.toInt()
+  n >= 128 || n == 95 || (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+}
+
+// One line: a line break pasted or typed becomes nothing, a tab a space.
+func oneLine(text: String) -> String { text.replace("\r", "").replace("\n", "").replace("\t", " ") }
+
+impl LineEdit {
+  // The text with the caret at its end.
+  pub static func of(text: String) -> LineEdit {
+    let line = oneLine(text)
+    let end = line.chars().size()
+    LineEdit(line, end, end)
+  }
+
+  // The text, all of it selected.
+  pub static func selected(text: String) -> LineEdit {
+    let line = oneLine(text)
+    LineEdit(line, line.chars().size(), 0)
+  }
+
+  // The selection's start and end; the same when nothing is selected.
+  pub func start() -> Int { self.caret.min(self.anchor) }
+
+  pub func end() -> Int { self.caret.max(self.anchor) }
+
+  pub func hasSelection() -> Bool { self.caret != self.anchor }
+
+  // The selected text.
+  pub func selection() -> String { String.fromChars(self.text.chars().slice(self.start(), self.end())) }
+
+  // The text typed or pasted in place of the selection; the caret after it.
+  pub func insert!(text: String) -> Unit {
+    let chars = self.text.chars()
+    let added = oneLine(text)
+    self.text = "${String.fromChars(chars.slice(0, self.start()))}${added}${String.fromChars(chars.slice(self.end(), chars.size()))}"
+    self.caret = self.start() + added.chars().size()
+    self.anchor = self.caret
+  }
+
+  // Puts the caret at a position; `extend`: the selection reaches there from where it
+  // started (Shift held).
+  pub func moveTo!(at: Int, extend: Bool = false) -> Unit {
+    self.caret = at.clamp(0, self.text.chars().size())
+    if !extend { self.anchor = self.caret }
+  }
+
+  // Selects the text from start to end.
+  pub func select!(start: Int, end: Int) -> Unit {
+    let size = self.text.chars().size()
+    self.anchor = start.clamp(0, size)
+    self.caret = end.clamp(0, size)
+  }
+
+  pub func selectAll!() -> Unit { self.select!(0, self.text.chars().size()) }
+
+  // Selects the word at a position (a double click), or the run of other characters
+  // there.
+  pub func selectWord!(at: Int) -> Unit {
+    let chars = self.text.chars()
+    let place = at.clamp(0, chars.size())
+    // The character after the position decides, or the one before at the end.
+    let probe = if place < chars.size() { place } else { place - 1 }
+    match if probe >= 0 { chars.at(probe) } else { None } {
+      None => self.moveTo!(place)
+      Some(let c) => {
+        let kind = wordy(c)
+        let! start = probe
+        while start > 0 && chars.at(start - 1).map(wordy) == Some(kind) { start -= 1 }
+        let! end = probe + 1
+        while end < chars.size() && chars.at(end).map(wordy) == Some(kind) { end += 1 }
+        self.select!(start, end)
+      }
+    }
+  }
+
+  // Where a word before the position starts: past other characters, then the word.
+  pub func wordBefore(at: Int) -> Int {
+    let chars = self.text.chars()
+    let! place = at
+    while place > 0 && !wordy(chars.get(place - 1)) { place -= 1 }
+    while place > 0 && wordy(chars.get(place - 1)) { place -= 1 }
+    place
+  }
+
+  // Where a word after the position ends.
+  pub func wordAfter(at: Int) -> Int {
+    let chars = self.text.chars()
+    let! place = at
+    while place < chars.size() && !wordy(chars.get(place)) { place += 1 }
+    while place < chars.size() && wordy(chars.get(place)) { place += 1 }
+    place
+  }
+
+  // Takes away the selection, or the text from the caret to a position.
+  func remove!(to: Int) -> Unit {
+    if !self.hasSelection() { self.anchor = to.clamp(0, self.text.chars().size()) }
+    self.insert!("")
+  }
+
+  // Changes the field as the key says.
+  pub func key!(key: Key) -> Edit {
+    let size = self.text.chars().size()
+    // A shortcut: Command, or Ctrl where there is none (a terminal). Words: Alt, as on a
+    // Mac, or Ctrl, as elsewhere.
+    let shortcut = key.command || key.ctrl
+    let word = key.alt || key.ctrl
+    match key.code {
+      Character(let c) when shortcut => match c {
+        'a' => {
+          self.selectAll!()
+          Handled
+        }
+        'c' => if self.hasSelection() { Copy(self.selection()) } else { Handled }
+        'x' => {
+          let taken = self.selection()
+          self.insert!("")
+          if taken == "" { Handled } else { Copy(taken) }
+        }
+        'v' => Paste
+        _ => Ignored
+      }
+      Character(let c) => {
+        self.insert!(c.toString())
+        Handled
+      }
+      Left => {
+        match {
+          when key.command => self.moveTo!(0, extend: key.shift)
+          when word => self.moveTo!(self.wordBefore(self.caret), extend: key.shift)
+          // Without Shift, a selection gives way to the caret at its start.
+          when self.hasSelection() && !key.shift => self.moveTo!(self.start())
+          _ => self.moveTo!(self.caret - 1, extend: key.shift)
+        }
+        Handled
+      }
+      Right => {
+        match {
+          when key.command => self.moveTo!(size, extend: key.shift)
+          when word => self.moveTo!(self.wordAfter(self.caret), extend: key.shift)
+          when self.hasSelection() && !key.shift => self.moveTo!(self.end())
+          _ => self.moveTo!(self.caret + 1, extend: key.shift)
+        }
+        Handled
+      }
+      Home | Up => {
+        self.moveTo!(0, extend: key.shift)
+        Handled
+      }
+      End | Down => {
+        self.moveTo!(size, extend: key.shift)
+        Handled
+      }
+      Backspace => {
+        match {
+          when key.command => self.remove!(0)
+          when word => self.remove!(self.wordBefore(self.caret))
+          _ => self.remove!(self.caret - 1)
+        }
+        Handled
+      }
+      Delete => {
+        match {
+          when key.command => self.remove!(size)
+          when word => self.remove!(self.wordAfter(self.caret))
+          _ => self.remove!(self.caret + 1)
+        }
+        Handled
+      }
+      _ => Ignored
+    }
+  }
+
+  // Keeps the caret in sight when `room` characters are: `from` moves only as far as
+  // it must, and never leaves room unused after the end of the text. All of it
+  // selected shows its start, as a browser's bar does when clicked.
+  pub func show!(room: Int) -> Unit {
+    let size = self.text.chars().size()
+    let wide = room.max(1)
+    if self.start() == 0 && self.end() == size && self.hasSelection() {
+      self.from = 0
+      return
+    }
+    // The caret after the last character needs a place too.
+    if self.caret < self.from { self.from = self.caret }
+    if self.caret >= self.from + wide { self.from = self.caret - wide + 1 }
+    self.from = self.from.clamp(0, (size + 1 - wide).max(0))
+  }
+
+  // The characters in sight in `room` of them, from `from`.
+  pub func shown(room: Int) -> String {
+    let chars = self.text.chars()
+    String.fromChars(chars.slice(self.from.min(chars.size()), (self.from + room.max(0)).min(chars.size())))
+  }
+}

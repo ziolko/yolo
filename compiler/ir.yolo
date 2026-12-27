@@ -1,0 +1,311 @@
+// Intermediate representation of a program (M50): an expression tree, without a value stack.
+//
+// The code generator (lower.yolo) builds one Node tree for each function. A node has
+// its arguments as subtrees, evaluated from left to right; the value of a Do sequence
+// is the value of its last node. Objects are typed references: who frees
+// them and how they lie in memory is decided only by the output to LLVM IR (emit.yolo).
+//
+// Jumps have relative depth: 0 is the nearest enclosing Scope or Repeat
+// (When does not count as a target, but counts as a level).
+pub enum ValType {
+  I32
+  I64
+  F64
+  I8                            // only as an element of a byte array and a field
+  Ref(Int)                      // an object of the type with this number or no object
+  Flat(Int)                     // a value of the struct with this number held in place, without an object (M88)
+  // Where a fast struct held in place lies (M360): its fields are read and written through
+  // it, and it is never counted or freed; the place outlives it.
+  Addr(Int)
+}
+
+pub enum TypeDef {
+  TArray(ValType)                       // array with mutable elements
+  TStruct(Option<Int>, Array<ValType>)  // supertype, fields (mutable)
+  // An enum held in one 64-bit word (M346): its fields as an in-place struct would have
+  // them (the variant number first) and the number of its Float variant, -1 for none.
+  // A variant other than the Float one is its number << 32 | its one 32-bit field; the
+  // Float variant is the double's bits + 2^48, so the word of variant 0 without fields is 0.
+  TPacked(Array<ValType>, Int)
+  TFunc(Array<ValType>, ValType)        // parameters, result
+  TProc(Array<ValType>)                 // function without a result (host functions, start)
+  TMulti(Array<ValType>, Array<ValType>) // parameters; result and values returned after it
+}
+
+// Host function (runtime), called like a program function.
+pub struct Import {
+  name: String
+  type: Int
+}
+
+// Program function visible to the host.
+pub struct Export {
+  name: String
+  index: Int
+}
+
+pub enum Node {
+  Const32(Int)
+  Const64(Int)
+  ConstF(Int)                           // IEEE 754 bits
+  Null(Int)                             // no object of the type with this number
+  Var(Int)
+  SetVar(Int, Node)
+  TeeVar(Int, Node)                     // stores and returns the same value
+  Global(Int)
+  SetGlobal(Int, Node)
+  Un(Unary, Node)                       // operations on numbers: below
+  Bin(Binary, Node, Node)
+  Pick(Node, Node, Node)                // the first value when the condition (third) is nonzero; evaluates all three
+  New(Int, Array<Node>)                 // struct: type, fields in order
+  Pack(Int, Array<Node>)                // value in place (Flat): type, fields in order
+  With(Int, Int, Node, Node)            // value in place with one field replaced: type, field, value, new field
+  Blank(Int)                            // value in place made of zeros only
+  // An enum in place whose variants share fields (M223): the values' leaves (numbers
+  // and references, those of values in place one by one) fill the type's fields in
+  // order, each converted to its field's type: a number field holds any number's bits.
+  PackLeaves(Int, Array<Node>)
+  // A value of a type made of the fields of a value in place from one on: the reverse.
+  ReadLeaves(ValType, Int, Int, Node)   // type of the result, type and first field of the whole, the whole
+  Read(Int, Int, Node)                  // type, field, object
+  Write(Int, Int, Node, Node)           // type, field, object, value
+  // Places of fast structs held in place (M360): a variable's, a field's (of an object or
+  // of an address: type, field, holder), the whole value read (counted) or replaced
+  // (the old one freed) through an address: type, address(, value).
+  AddrOf(Int)
+  FieldAt(Int, Int, Node)
+  Load(Int, Node)
+  Store(Int, Node, Node)
+  // A field's reference moved out, the field left empty (M258): for a parameter with !,
+  // read from an object that belongs to this path alone (unique!), outside a protected block.
+  TakeField(Int, Int, Node)             // type, field, object
+  // A variable's reference handed over (M258), the variable left empty: a temporary read once.
+  Move(Int)
+  Fresh(Int, Node)                      // array: type, length; elements zeroed
+  ArrayOf(Int, Array<Node>)
+  Literal(Int, Int)                     // byte array from the module data: offset, length
+  At(Int, Node, Node)                   // array type, array, index
+  SetAt(Int, Node, Node, Node)
+  Len(Node)
+  // A Vector's word in an array's header, at byte 12 (M336): its size in the low 30 bits,
+  // its "shared" flag in the top 2.
+  Head(Node)
+  SetHead(Node, Node)                   // array, value
+  CopyItems(Int, Int, Array<Node>)      // types: to, from; arguments: target, from, source, from, count
+  MoveItems(Int, Array<Node>)           // the same within one array type, from a source dropped right after (append! growing): its references go along
+  Cast(Int, Node)                       // the same reference as a subtype
+  // A call of a C function of the runtime (runtime/runtime.cpp) by name (M437): the
+  // result is a number of the type given; reference arguments are borrowed, not taken.
+  Native(String, ValType, Array<Node>)
+  Call(Int, Array<Node>)
+  CallRef(Int, Array<Node>, Node)       // function type, arguments, function
+  FuncRef(Int)
+  // Call of a function that besides the result returns new values (parameters with !):
+  // first the value, then the statements; Pop in them is the next returned value, from
+  // the last one. Without Pop: a plain "compute the value, then do the rest".
+  Then(Node, Array<Node>)
+  // An argument for a parameter with ! (M229): the callee takes the reference over and
+  // gives the new value back after its result.
+  Give(Node)
+  // A match arm's names taken from the matched object (M234): the read of the variable
+  // holding it, then a SetVar of a Read of each field named. When the variable owns the
+  // object, the names take its fields over and the object is released: with no other
+  // holder, without counting the fields. Otherwise the reads are made as written.
+  Take(Node, Array<Node>)
+  Pop
+  Scope(Option<ValType>, Array<Node>)   // block: a jump to it goes past its end
+  Repeat(Array<Node>)                   // loop: a jump to it goes back to its start
+  When(Option<ValType>, Node, Array<Node>, Array<Node>)
+  Jump(Int)
+  JumpWith(Int, Node)                   // jump with the block's value
+  JumpIf(Int, Node)
+  Return(Node)                          // the value is followed by Body.outs
+  Trap
+  Throw                                 // failure: to the host
+  Do(Array<Node>)
+  Drop(Node)
+}
+
+pub struct Body {
+  type: Int
+  locals: Array<ValType>        // without parameters
+  // Variables returned after the result (parameters with !). A parameter among them is
+  // given by the caller (Give): the function owns it from the start (M229).
+  outs: Array<Int>
+  code: Node
+  // The result is lent, not given: it is borrowed from the first argument, which keeps it
+  // alive (M212). A call of the function reads it as an element of that argument.
+  lends: Bool = false
+  // Never inlined: the rare way of a small function inlined everywhere (Body.apart), so
+  // that its common way stays short there.
+  apart: Bool = false
+}
+
+pub struct Module {
+  types: Array<TypeDef>
+  imports: Array<Import>        // host functions
+  funcs: Array<Body>
+  globals: Array<ValType>
+  exports: Array<Export>
+  start: Option<Int>
+  declared: Array<Int>          // functions used as values (FuncRef)
+  data: Bytes                   // data of string literals
+  threadGlobals: Array<Int>     // global variables that each thread has its own copy of (task queue)
+  cells: Array<Int>             // actor cell types
+  futures: Array<Int>           // future types
+  flags: Array<Int>             // pairs: type of an object with the "shared" flag, field number of the flag
+  sent: Array<ValType>          // types of message arguments: values the runtime marks shared by threads (M246)
+  funcLabels: Array<String>     // labels of functions (like funcs), types and global variables: names in the output
+  typeLabels: Array<String>     // program, independent of the order in which the code generator reached a function or type
+  globalLabels: Array<String>
+  funcNames: Array<String>      // the names of the functions (like funcs), for people: comments in the output
+  // Module constants whose value the compiler computed (M338): global -> Const64, Const32
+  // or ConstF. Such a global starts with its value and nothing writes it.
+  globalValues: Map<Int, Node> = mapOf([])
+}
+
+pub let nothing: Node = Do([])
+
+// --- operations on numbers ---
+// The name suffix is the kind of numbers: 32 and 64 bit integers, F floating point.
+// U: unsigned numbers. Comparisons give 0 or 1 (32 bits).
+
+pub enum Unary {
+  Zero32                        // whether the number is zero
+  Zero64
+  NegF
+  SqrtF
+  CallF(String)                 // a C function from double to double (std/math), by its name
+  Narrow                        // 64 bits -> 32, the high bits are lost
+  NarrowIndex                   // 64 bits -> 32 of an index already checked against a size: the high bits are zero
+  Widen                         // 32 bits -> 64, unsigned
+  WidenSigned                   // 32 bits -> 64, signed (Int32, M345)
+  ToInt                         // floating point -> integer, saturating
+  ToFloat
+  FloatBits                     // bits of a floating point number as an integer
+  BitsFloat
+  IsNull                        // whether there is no object
+  Shared                        // whether the object's count is not 1 (M138); never of an owned value
+}
+
+pub enum Binary {
+  Eq32
+  Ne32
+  Lt32
+  LtU32
+  Gt32
+  Le32
+  Ge32
+  GeU32
+  Eq64
+  Ne64
+  Lt64
+  LtU64
+  Gt64
+  GtU64
+  Le64
+  Ge64
+  GeU64
+  EqF
+  LtF
+  GtF
+  LeF
+  GeF
+  Add32
+  Sub32
+  Mul32
+  And32
+  Or32
+  Shl32                         // shifts take the bit count modulo the width
+  ShrU32
+  Add64
+  Sub64
+  Mul64
+  Div64
+  Rem64                         // remainder of division by -1 is zero
+  And64
+  Or64
+  Xor64
+  Shl64
+  Shr64
+  ShrU64
+  AddF
+  SubF
+  MulF
+  RemF                          // remainder of truncated division (frem), as % on Int
+  DivF
+  CallF2(String)                // a C function of two doubles (std/math), by its name
+  SameRef                       // the same reference
+}
+
+// Direct subtrees of a node, in evaluation order.
+pub func parts(n: Node) -> Array<Node> {
+  match n {
+    SetVar(_, let v) | TeeVar(_, let v) | SetGlobal(_, let v) | Un(_, let v) | Fresh(_, let v) | Cast(_, let v) | JumpWith(_, let v) | JumpIf(_, let v) => [v]
+    Len(let v) | Head(let v) | Return(let v) | Drop(let v) => [v]
+    Read(_, _, let v) | Give(let v) | ReadLeaves(_, _, _, let v) | TakeField(_, _, let v) | FieldAt(_, _, let v) | Load(_, let v) => [v]
+    Bin(_, let a, let b) | At(_, let a, let b) => [a, b]
+    Write(_, _, let a, let b) | SetHead(let a, let b) | Store(_, let a, let b) => [a, b]
+    Pick(let a, let b, let c) => [a, b, c]
+    SetAt(_, let a, let b, let c) => [a, b, c]
+    New(_, let list) | ArrayOf(_, let list) | Call(_, let list) | Scope(_, let list) | Pack(_, let list) | PackLeaves(_, let list) => list
+    With(_, _, let a, let b) => [a, b]
+    CopyItems(_, _, let list) | MoveItems(_, let list) | Native(_, _, let list) => list
+    Repeat(let list) | Do(let list) => list
+    CallRef(_, let args, let f) => args.append(f)
+    Then(let v, let rest) | Take(let v, let rest) => [v].concat(rest)
+    When(_, let c, let yes, let no) => [c].concat(yes).concat(no)
+    _ => []
+  }
+}
+
+// The node with its direct subtrees replaced by kids, given in the order of parts(n).
+pub func rebuilt(n: Node, kids: Array<Node>) -> Node {
+  let one = kids.at(0) ?? nothing
+  let two = kids.at(1) ?? nothing
+  let three = kids.at(2) ?? nothing
+  match n {
+    SetVar(let i, _) => SetVar(i, one)
+    TeeVar(let i, _) => TeeVar(i, one)
+    SetGlobal(let i, _) => SetGlobal(i, one)
+    Un(let op, _) => Un(op, one)
+    Fresh(let t, _) => Fresh(t, one)
+    Cast(let t, _) => Cast(t, one)
+    JumpWith(let l, _) => JumpWith(l, one)
+    JumpIf(let l, _) => JumpIf(l, one)
+    Len(_) => Len(one)
+    Head(_) => Head(one)
+    SetHead(_, _) => SetHead(one, two)
+    Return(_) => Return(one)
+    Drop(_) => Drop(one)
+    Read(let t, let f, _) => Read(t, f, one)
+    TakeField(let t, let f, _) => TakeField(t, f, one)
+    FieldAt(let t, let f, _) => FieldAt(t, f, one)
+    Load(let t, _) => Load(t, one)
+    Store(let t, _, _) => Store(t, one, two)
+    Give(_) => Give(one)
+    ReadLeaves(let r, let t, let f, _) => ReadLeaves(r, t, f, one)
+    Bin(let op, _, _) => Bin(op, one, two)
+    At(let t, _, _) => At(t, one, two)
+    Write(let t, let f, _, _) => Write(t, f, one, two)
+    Pick(_, _, _) => Pick(one, two, three)
+    SetAt(let t, _, _, _) => SetAt(t, one, two, three)
+    New(let t, _) => New(t, kids)
+    ArrayOf(let t, _) => ArrayOf(t, kids)
+    Call(let f, _) => Call(f, kids)
+    Scope(let t, _) => Scope(t, kids)
+    Pack(let t, _) => Pack(t, kids)
+    PackLeaves(let t, _) => PackLeaves(t, kids)
+    With(let t, let f, _, _) => With(t, f, one, two)
+    CopyItems(let to, let from, _) => CopyItems(to, from, kids)
+    MoveItems(let t, _) => MoveItems(t, kids)
+    Native(let name, let t, _) => Native(name, t, kids)
+    Repeat(_) => Repeat(kids)
+    Do(_) => Do(kids)
+    CallRef(let t, _, _) => CallRef(t, kids.slice(0, kids.size() - 1), kids.get(kids.size() - 1))
+    Then(_, _) => Then(one, kids.slice(1, kids.size()))
+    Take(_, _) => Take(one, kids.slice(1, kids.size()))
+    When(let t, _, let yes, _) => When(t, one, kids.slice(1, 1 + yes.size()), kids.slice(1 + yes.size(), kids.size()))
+    _ => n
+  }
+}

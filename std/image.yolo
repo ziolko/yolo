@@ -1,0 +1,339 @@
+// Pictures: PNG, JPEG, GIF and WebP files as pixels and back (M170, M181, M182).
+//
+//   match image.decode(await fs.read("photo.jpg")?) {
+//     Ok(let picture) => print("${picture.width} x ${picture.height}")
+//     Err(let e) => print(e.toString())
+//   }
+//
+// - An Image is always the same thing: rows of pixels from the top, each one number
+//   0xRRGGBBAA, whatever the file kept (grey, a palette, 16 bits, CMYK).
+// - The format is told from the file's first bytes, never from its name.
+// - A picture with more pixels than `maxPixels` is refused before memory is taken for
+//   it; sizeOf reads only the header.
+// - A JPEG file is turned the way its camera says (EXIF orientation), as browsers do.
+// - Reads: PNG (all colour types and depths, interlaced too), JPEG (baseline and
+//   progressive, grey, YCbCr, RGB, CMYK), GIF (interlaced too), WebP (lossless,
+//   lossy, see-through). Writes: PNG. Not yet: writing the others, arithmetic-coded
+//   and lossless JPEG, animated PNG.
+// - A picture that moves (GIF, WebP) is its first frame to decode; decodeFrames
+//   gives them all, each as the whole picture looks then, with how long it stays.
+//   A long one need not be held whole: film gives a Film, and its next!() one
+//   frame after another, from the first again after the last.
+// - The reader of each format is a file of its own in std/image/ (png, jpeg, gif,
+//   webp, vp8; base is what they share); this file is what programs use.
+import std/math
+import std/image/base
+import std/image/png
+import std/image/jpeg
+import std/image/gif
+import std/image/webp
+
+pub struct Image {
+  pub width: Int
+  pub height: Int
+  pub pixels: Array<Int>            // rows from the top; a pixel is 0xRRGGBBAA
+}
+
+pub struct Size {
+  pub width: Int
+  pub height: Int
+}
+
+// One picture of those that follow each other in a picture that moves.
+pub struct Frame {
+  pub image: Image                  // the whole picture as it looks then
+  pub delay: Int                    // how long it stays, in milliseconds, as the file says (0 too)
+}
+
+pub struct Animation {
+  pub width: Int
+  pub height: Int
+  pub frames: Array<Frame>          // at least one
+  pub loops: Int                    // how many times it plays; 0: without end
+}
+
+pub enum Format {
+  Png
+  Jpeg
+  Gif
+  Webp
+}
+
+pub enum ImageError {
+  UnknownFormat                 // not PNG, JPEG, GIF or WebP
+  Invalid(String)               // the file is damaged
+  Unsupported(String)           // a valid file of a kind not read here
+  TooLarge(Size)                // more pixels than allowed
+}
+
+impl ImageError {
+  pub func toString() -> String {
+    match self {
+      UnknownFormat => "not a PNG, JPEG, GIF or WebP picture"
+      Invalid(let what) => what
+      Unsupported(let what) => what
+      TooLarge(let size) => "the picture is too large: ${size.width} x ${size.height}"
+    }
+  }
+}
+
+pub func rgba(r: Int, g: Int, b: Int, a: Int) -> Int { (r << 24) | (g << 16) | (b << 8) | a }
+
+pub func red(pixel: Int) -> Int { (pixel >> 24) & 0xFF }
+
+pub func green(pixel: Int) -> Int { (pixel >> 16) & 0xFF }
+
+pub func blue(pixel: Int) -> Int { (pixel >> 8) & 0xFF }
+
+pub func alpha(pixel: Int) -> Int { pixel & 0xFF }
+
+// The most pixels a picture may have unless the caller says otherwise.
+pub let defaultMaxPixels: Int = 64000000
+
+impl Image {
+  // The pixel at column x, row y; None outside the picture.
+  pub func at(x: Int, y: Int) -> Option<Int> {
+    if x < 0 || y < 0 || x >= self.width || y >= self.height { None } else { self.pixels.at(y * self.width + x) }
+  }
+
+  pub func isOpaque() -> Bool {
+    let! opaque = true
+    for let p in self.pixels while opaque { opaque = (p & 0xFF) == 0xFF }
+    opaque
+  }
+
+  // The picture at another size: every new pixel is the average of the pixels it
+  // covers (one pixel repeated when the picture grows).
+  pub func resized(width: Int, height: Int) -> Image {
+    let wide = width.max(0)
+    let high = height.max(0)
+    let! pixels: Array<Int> = []
+    for let y in 0..(if self.width < 1 || self.height < 1 { 0 } else { high }) {
+      let top = y * self.height / high
+      let bottom = ((y + 1) * self.height / high).max(top + 1).min(self.height)
+      for let x in 0..wide {
+        let left = x * self.width / wide
+        let right = ((x + 1) * self.width / wide).max(left + 1).min(self.width)
+        pixels.append!(self.average(left, top, right, bottom))
+      }
+    }
+    // A picture without pixels stays without them.
+    Image(wide, high, if pixels.size() == wide * high { pixels } else { Array.filled(wide * high, 0) })
+  }
+
+  // --- a whole picture at once (M591) ---
+  // Many pixels at a time, so many times faster than a loop over them.
+
+  // Every colour through a matrix: three rows of four numbers, for the new red, green and
+  // blue. Each is red, green and blue times the row's first three, plus its fourth, rounded
+  // and kept within 0 to 255. Transparency stays. Any formula of this kind is one matrix:
+  //
+  //   let sepia = picture.recolored([
+  //     0.393, 0.769, 0.189, 0.0,
+  //     0.349, 0.686, 0.168, 0.0,
+  //     0.272, 0.534, 0.131, 0.0])
+  pub func recolored(matrix: Array<Float>) -> Image {
+    if matrix.size() != 12 { panic("recolored: a matrix has 12 numbers, not ${matrix.size()}") }
+    Image(self.width, self.height, hostNumbers(0, self.pixels, [], matrix))
+  }
+
+  // Brightness, contrast and saturation as in CSS filters: 1.0 leaves the picture as it
+  // is, 1.2 is a fifth more, 0.0 is black, plain grey and without colours.
+  pub func brightened(by: Float) -> Image { self.recolored([by, 0.0, 0.0, 0.0, 0.0, by, 0.0, 0.0, 0.0, 0.0, by, 0.0]) }
+
+  pub func contrasted(by: Float) -> Image {
+    let more = 127.5 * (1.0 - by)
+    self.recolored([by, 0.0, 0.0, more, 0.0, by, 0.0, more, 0.0, 0.0, by, more])
+  }
+
+  pub func saturated(by: Float) -> Image {
+    let r = 0.2126 * (1.0 - by)
+    let g = 0.7152 * (1.0 - by)
+    let b = 0.0722 * (1.0 - by)
+    self.recolored([r + by, g, b, 0.0, r, g + by, b, 0.0, r, g, b + by, 0.0])
+  }
+
+  // This picture with another over it, whose corner is at x, y; what lies outside this one
+  // is cut off. `opacity` (0.0 to 1.0) makes the upper one see-through: at 0.5 two opaque
+  // pictures are mixed half and half.
+  pub func with(top: Image, x: Int = 0, y: Int = 0, opacity: Float = 1.0) -> Image {
+    if self.width < 1 || top.width < 1 { return self }
+    let place = [self.width.toFloat(), top.width.toFloat(), x.toFloat(), y.toFloat(), math.max(0.0, math.min(1.0, opacity))]
+    Image(self.width, self.height, hostNumbers(1, self.pixels, top.pixels, place))
+  }
+
+  pub func average(left: Int, top: Int, right: Int, bottom: Int) -> Int {
+    let! r = 0
+    let! g = 0
+    let! b = 0
+    let! a = 0
+    for let y in top..bottom {
+      for let x in left..right {
+        let p = self.pixels.get(y * self.width + x)
+        // A clear pixel has no colour to give.
+        r += red(p) * alpha(p)
+        g += green(p) * alpha(p)
+        b += blue(p) * alpha(p)
+        a += alpha(p)
+      }
+    }
+    let count = (right - left) * (bottom - top)
+    match {
+      when count == 1 => self.pixels.get(top * self.width + left)
+      when a == 0 => 0
+      _ => rgba(r / a, g / a, b / a, a / count)
+    }
+  }
+}
+
+// What the readers of the formats give (std/image/base) as what programs get.
+func pictureOf(found: base.Pixels) -> Image { Image(found.width, found.height, found.pixels) }
+
+func errorOf(problem: base.Problem) -> ImageError {
+  match problem {
+    base.Invalid(let what) => Invalid(what)
+    base.Unsupported(let what) => Unsupported(what)
+    base.TooLarge(let width, let height) => TooLarge(Size(width, height))
+  }
+}
+
+func lifted(found: Result<base.Pixels, base.Problem>) -> Result<Image, ImageError> {
+  match found {
+    Ok(let picture) => Ok(pictureOf(picture))
+    Err(let problem) => Err(errorOf(problem))
+  }
+}
+
+func sized(found: Result<base.Extent, base.Problem>) -> Result<Size, ImageError> {
+  match found {
+    Ok(let size) => Ok(Size(size.width, size.height))
+    Err(let problem) => Err(errorOf(problem))
+  }
+}
+
+func frameOf(shot: base.Shot) -> Frame { Frame(pictureOf(shot.picture), shot.delay) }
+
+// What kind of picture the bytes start as.
+pub func formatOf(data: Bytes) -> Option<Format> {
+  match {
+    when base.startsWith(data, png.pngSign) => Some(Png)
+    when base.startsWith(data, [0xFF, 0xD8, 0xFF]) => Some(Jpeg)
+    // "GIF87a" or "GIF89a".
+    when base.startsWith(data, [71, 73, 70, 56, 55, 97]) || base.startsWith(data, [71, 73, 70, 56, 57, 97]) => Some(Gif)
+    // "RIFF", a size, "WEBP".
+    when base.startsWith(data, [82, 73, 70, 70]) && base.startsWith(data.slice(8.min(data.size()), data.size()), [87, 69, 66, 80]) => Some(Webp)
+    _ => None
+  }
+}
+
+// The picture's size from its header alone.
+pub func sizeOf(data: Bytes) -> Result<Size, ImageError> {
+  match formatOf(data) {
+    Some(Png) => sized(png.pngSize(data))
+    Some(Jpeg) => sized(jpeg.jpegSize(data))
+    Some(Gif) => sized(gif.gifSize(data))
+    Some(Webp) => sized(webp.webpSize(data))
+    None => Err(UnknownFormat)
+  }
+}
+
+// A PNG, JPEG, GIF or WebP file as pixels; of a picture that moves, its first frame.
+pub func decode(data: Bytes, maxPixels: Int = defaultMaxPixels) -> Result<Image, ImageError> {
+  match formatOf(data) {
+    Some(Png) => decodePng(data, maxPixels: maxPixels)
+    Some(Jpeg) => decodeJpeg(data, maxPixels: maxPixels)
+    Some(Gif) => decodeGif(data, maxPixels: maxPixels)
+    Some(Webp) => decodeWebp(data, maxPixels: maxPixels)
+    None => Err(UnknownFormat)
+  }
+}
+
+pub func decodePng(data: Bytes, maxPixels: Int = defaultMaxPixels) -> Result<Image, ImageError> { lifted(png.decodePng(data, maxPixels)) }
+
+pub func decodeJpeg(data: Bytes, maxPixels: Int = defaultMaxPixels) -> Result<Image, ImageError> { lifted(jpeg.decodeJpeg(data, maxPixels)) }
+
+// The first frame of a GIF file.
+pub func decodeGif(data: Bytes, maxPixels: Int = defaultMaxPixels) -> Result<Image, ImageError> { lifted(gif.decodeGif(data, maxPixels)) }
+
+// A WebP file's picture, or its first frame.
+pub func decodeWebp(data: Bytes, maxPixels: Int = defaultMaxPixels) -> Result<Image, ImageError> {
+  let! reel = webpFilm(data, maxPixels)?
+  Ok(reel.next!()?.image)
+}
+
+pub func encodePng(image: Image) -> Bytes { png.encodePng(base.Pixels(image.width, image.height, image.pixels)) }
+
+// Every frame of a picture: one for a picture that does not move. All the frames
+// together have at most `maxPixels` pixels: those past that are left out.
+pub func decodeFrames(data: Bytes, maxPixels: Int = defaultMaxPixels) -> Result<Animation, ImageError> {
+  match formatOf(data) {
+    Some(Gif) => match gif.gifFrames(data, maxPixels, 1 << 30) {
+      Ok(let found) => Ok(Animation(found.width, found.height, found.frames.map(frameOf), found.loops))
+      Err(let problem) => Err(errorOf(problem))
+    }
+    Some(Webp) => {
+      let! reel = webpFilm(data, maxPixels)?
+      let! frames: Array<Frame> = []
+      let most = (maxPixels / (reel.width * reel.height).max(1)).max(1).min(reel.count)
+      for _ in 0..most { frames.append!(reel.next!()?) }
+      Ok(Animation(reel.width, reel.height, frames, reel.loops))
+    }
+    _ => {
+      let picture = decode(data, maxPixels: maxPixels)?
+      Ok(Animation(picture.width, picture.height, [Frame(picture, 0)], 1))
+    }
+  }
+}
+
+// A picture that moves, read one frame at a time, so that only the frame shown is
+// held: next!() gives the following frame, and after the last the first again.
+pub struct Film {
+  pub width: Int
+  pub height: Int
+  pub count: Int                    // frames
+  pub loops: Int                    // times it plays; 0: without end
+  pub ready: Array<Frame>           // every frame, of a picture that is not read one at a time
+  pub reel: webp.Reel               // the frames of one that is (WebP)
+  pub at: Int                       // the frame of `ready` that next!() gives
+}
+
+impl Film {
+  pub func next!() -> Result<Frame, ImageError> {
+    match self.ready.size() {
+      0 => match self.reel.next!() {
+        Ok(let shot) => Ok(frameOf(shot))
+        Err(let problem) => Err(errorOf(problem))
+      }
+      let held => {
+        let at = self.at
+        self.at = (at + 1) % held
+        Ok(self.ready.get(at))
+      }
+    }
+  }
+}
+
+pub func film(data: Bytes, maxPixels: Int = defaultMaxPixels) -> Result<Film, ImageError> {
+  match formatOf(data) {
+    Some(Webp) => webpFilm(data, maxPixels)
+    _ => {
+      let all = decodeFrames(data, maxPixels: maxPixels)?
+      Ok(Film(all.width, all.height, all.frames.size(), all.loops, all.frames, webp.noReel(), 0))
+    }
+  }
+}
+
+// A WebP file as a Film: one that does not move is read here and held.
+func webpFilm(data: Bytes, maxPixels: Int) -> Result<Film, ImageError> {
+  match webp.webpReel(data, maxPixels) {
+    Ok(let found) when found.count > 1 => Ok(Film(found.width, found.height, found.count, found.loops, [], found, 0))
+    Ok(let found) => {
+      let! reel = found
+      match reel.next!() {
+        Ok(let shot) => Ok(Film(shot.picture.width, shot.picture.height, 1, 1, [frameOf(shot)], webp.noReel(), 0))
+        Err(let problem) => Err(errorOf(problem))
+      }
+    }
+    Err(let problem) => Err(errorOf(problem))
+  }
+}

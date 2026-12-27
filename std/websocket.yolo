@@ -1,0 +1,463 @@
+// WebSocket client (RFC 6455): a connection to a server over which both sides send
+// messages, text or binary, whenever they like.
+//
+//   let! socket = (await websocket.open("wss://example.com/chat", [], []))?
+//   let sent = await socket.send(Text("hello"))
+//   match await socket.next!() {
+//     Received(Text(let text)) => print(text)
+//     Received(Binary(let data)) => print(data.size())
+//     Closed(let code, let reason, let clean) => print("closed ${code}")
+//   }
+//
+// next! answers the server's pings and puts messages sent in parts back together. A
+// socket is a value: copies send through the same connection, and a writer actor puts
+// what they send on the wire one message after another, so that two messages never
+// mix even when the system's buffer is full. Only one task reads (next!).
+//
+// What is not done: extensions (permessage-deflate is not asked for, so a server must
+// not use it), and redirects (a WebSocket handshake does not follow them).
+
+import std/net.{connect}
+import std/net/stream.{Connection}
+import std/tls
+import std/sha.{digest, Sha1}
+import std/random
+import std/uri
+import std/base64
+
+// A message: text, or bytes.
+pub enum Message {
+  Text(String)
+  Binary(Bytes)
+}
+
+// What next! gives: a message, or the end of the connection with the code and reason
+// the closing side gave (1005: it gave none; 1006: the connection broke without a
+// close frame) and whether it ended with the closing handshake.
+pub enum Event {
+  Received(Message)
+  Closed(Int, String, Bool)
+}
+
+// Why a socket could not be opened.
+pub enum WebSocketErrorKind {
+  BadAddress                    // not a ws: or wss: address, or one with a fragment
+  Unreachable                   // no connection to the server
+  Refused                       // the server did not agree to the WebSocket handshake
+}
+
+pub struct WebSocketError {
+  pub kind: WebSocketErrorKind
+  pub reason: String
+}
+
+impl ToString for WebSocketError {
+  func toString() -> String { self.reason }
+}
+
+// The largest message next! puts together: a larger one closes the socket with 1009.
+pub let maxMessage: Int = 64 * 1024 * 1024
+
+// Puts what is written on the wire, a whole frame at a time and in the order given,
+// and nothing after the close frame. The one state of a socket that its copies share.
+struct Writer {
+  connection: Connection
+  outbox: Array<Bytes> = []
+  draining: Bool = false
+  broken: Bool = false
+  closing: Bool = false         // the close frame was queued
+}
+
+impl Writer {
+  // Queues a frame, unless the close frame went before it; whether it was queued and
+  // the connection took everything so far.
+  async func put!(data: Bytes) -> Bool {
+    if self.closing { false } else { await self.queued!(data) }
+  }
+
+  // Queues the close frame, unless one went already; whether this one was queued.
+  async func closing!(data: Bytes) -> Bool {
+    let first = !self.closing
+    self.closing = true
+    if first { await self.queued!(data) } else { false }
+  }
+
+  // Queues the bytes and sends the queue unless a call before is doing so: an await in
+  // a write lets other messages in, and they only add to the queue. Whether the
+  // connection took everything so far.
+  async func queued!(data: Bytes) -> Bool {
+    self.outbox = self.outbox.concat([data])
+    if !self.draining {
+      self.draining = true
+      while self.outbox.size() > 0 && !self.broken {
+        let next = self.outbox.get(0)
+        self.outbox = self.outbox.slice(1, self.outbox.size())
+        let ok = await self.connection.write(next)
+        if !ok { self.broken = true }
+      }
+      self.draining = false
+    }
+    !self.broken
+  }
+
+  // Ends the connection once what is queued went out.
+  async func end!() -> Unit {
+    let flushed = await self.queued!(Bytes.empty())
+    self.connection.close()
+  }
+
+  // Ends the connection now, with nothing more sent.
+  func cut!() -> Unit {
+    self.closing = true
+    self.outbox = []
+    self.connection.close()
+  }
+}
+
+// An open socket.
+pub struct Socket {
+  pub connection: Connection
+  pub writer: Actor<Writer>
+  pub protocol: String              // the subprotocol the server chose; "" for none
+  pub extensions: String            // the extensions it agreed to; always "" here
+  pub buffer: Bytes = Bytes.empty() // read and not yet taken as frames
+  pub parts: Array<Bytes> = []      // of a message that came in parts so far
+  pub partsText: Bool = false       // whether that message is text
+  pub ended: Bool = false           // next! gave Closed
+}
+
+// One frame read from the server.
+struct Frame {
+  final: Bool
+  opcode: Int
+  payload: Bytes
+}
+
+// A frame or what was wrong with what came: a code to close with, and a reason.
+enum Read {
+  Got(Frame)
+  Wrong(Int, String)
+  Ended                         // the connection ended
+}
+
+// Opens a socket to a ws: or wss: address (http: and https: count as them, as in
+// browsers), asking for one of the subprotocols when there are any. headers go with
+// the handshake: Origin, Cookie, User-Agent as a browser sends them.
+pub async func open(address: String, protocols: Array<String>, headers: Array<Entry<String, String>>) -> Result<Socket, WebSocketError> {
+  let target = targetOf(address)?
+  let connection = (await connectTo(target))?
+  let key = base64.encode(Bytes.fromArray(random.bytes(16).map(b => b.toByte())))
+  let sent = await connection.write(handshake(target, key, protocols, headers).utf8())
+  match await answerTo(connection) {
+    Some(let answer) => socketOf(connection, answer, key, protocols)
+    None => {
+      connection.close()
+      Err(WebSocketError(Refused, "the server closed the connection during the handshake"))
+    }
+  }
+}
+
+async func connectTo(target: Target) -> Result<Connection, WebSocketError> {
+  if target.secure {
+    (await tls.connect(target.host, target.port)).mapErr(e => WebSocketError(Unreachable, e.toString()))
+  } else {
+    (await connect(target.host, target.port)).mapErr(e => WebSocketError(Unreachable, e.toString()))
+  }
+}
+
+// Where an address leads.
+struct Target {
+  secure: Bool
+  host: String
+  port: Int
+  resource: String              // the path and query
+  hostHeader: String
+}
+
+func targetOf(address: String) -> Result<Target, WebSocketError> {
+  let wrong = WebSocketError(BadAddress, "'${address}' is not a WebSocket address")
+  match uri.parse(address) {
+    Some(let parts) when parts.fragment != None => Err(WebSocketError(BadAddress, "a WebSocket address has no fragment: '${address}'"))
+    Some(let parts) => {
+      let scheme = (parts.scheme ?? "").lower()
+      let secure = scheme == "wss" || scheme == "https"
+      match parts.host {
+        Some(let host) when host != "" && (secure || scheme == "ws" || scheme == "http") => {
+          let port = parts.port ?? (if secure { 443 } else { 80 })
+          let bare = (host.stripPrefix("[") ?? host).stripSuffix("]") ?? host
+          let path = if parts.path == "" { "/" } else { parts.path }
+          let query = match parts.query {
+            Some(let q) => "?${q}"
+            None => ""
+          }
+          let shownPort = if parts.port == None { "" } else { ":${port}" }
+          Ok(Target(secure, bare, port, "${path}${query}", "${host}${shownPort}"))
+        }
+        _ => Err(wrong)
+      }
+    }
+    None => Err(wrong)
+  }
+}
+
+func handshake(target: Target, key: String, protocols: Array<String>, headers: Array<Entry<String, String>>) -> String {
+  let! lines = [
+    "GET ${target.resource} HTTP/1.1", "Host: ${target.hostHeader}", "Upgrade: websocket", "Connection: Upgrade",
+    "Sec-WebSocket-Key: ${key}", "Sec-WebSocket-Version: 13"
+  ]
+  if protocols.size() > 0 { lines = lines.concat(["Sec-WebSocket-Protocol: ${protocols.join(", ")}"]) }
+  for let header in headers { lines = lines.concat(["${header.key}: ${header.value}"]) }
+  "${lines.join("\r\n")}\r\n\r\n"
+}
+
+// The server's answer to the handshake: its status, headers, and the bytes after them.
+struct Answer {
+  status: Int
+  headers: Array<Entry<String, String>>
+  rest: Bytes
+}
+
+impl Answer {
+  func header(name: String) -> String {
+    match self.headers.indexWhere(h => h.key.lower() == name) {
+      Some(let i) => self.headers.get(i).value
+      None => ""
+    }
+  }
+}
+
+// Reads up to the empty line after the headers; None when the connection ends first
+// or the headers are past 64 KiB.
+async func answerTo(connection: Connection) -> Option<Answer> {
+  let! got = Bytes.empty()
+  let! end = 0 - 1
+  let! open = true
+  while end < 0 && open {
+    let more = await connection.read(16384)
+    open = more.size() > 0 && got.size() < 65536
+    got = Bytes.concat([got, more])
+    end = headersEnd(got)
+  }
+  match {
+    when end < 0 => None
+    _ => {
+      let lines = (utf8Decode(got.slice(0, end)) ?? "").split("\r\n")
+      let status = match lines.get(0).split(" ").at(1) {
+        Some(let code) => code.toInt() ?? 0
+        None => 0
+      }
+      let! headers: Array<Entry<String, String>> = []
+      for let line in lines.slice(1, lines.size()) {
+        if line.splitOnce(":") == Some(let split) { headers = headers.concat([Entry(split.before.trim(), split.after.trim())]) }
+      }
+      Some(Answer(status, headers, got.slice(end + 4, got.size())))
+    }
+  }
+}
+
+// Where "\r\n\r\n" starts; -1 when it has not come.
+func headersEnd(data: Bytes) -> Int {
+  let! found = 0 - 1
+  let! i = 0
+  while found < 0 && i + 3 < data.size() {
+    if data.get(i).toInt() == 13 && data.get(i + 1).toInt() == 10 && data.get(i + 2).toInt() == 13 && data.get(i + 3).toInt() == 10 { found = i }
+    i += 1
+  }
+  found
+}
+
+// The socket, when the server agreed as RFC 6455 4.1 says it must.
+func socketOf(connection: Connection, answer: Answer, key: String, protocols: Array<String>) -> Result<Socket, WebSocketError> {
+  let accept = base64.encode(digest(Sha1, "${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".utf8()))
+  let protocol = answer.header("sec-websocket-protocol")
+  let problem = match {
+    when answer.status != 101 => Some("the server answered the handshake with ${answer.status}")
+    when answer.header("upgrade").lower() != "websocket" => Some("the server did not upgrade to websocket")
+    when !answer.header("connection").lower().split(",").map(one => one.trim()).contains("upgrade") => Some("the server did not upgrade the connection")
+    when answer.header("sec-websocket-accept") != accept => Some("the server's Sec-WebSocket-Accept is wrong")
+    when answer.header("sec-websocket-extensions") != "" => Some("the server uses an extension that was not asked for")
+    when protocol != "" && !protocols.contains(protocol) => Some("the server chose a subprotocol that was not asked for")
+    when protocol == "" && protocols.size() > 0 => Some("the server chose none of the subprotocols asked for")
+    _ => None
+  }
+  match problem {
+    Some(let reason) => {
+      connection.close()
+      Err(WebSocketError(Refused, reason))
+    }
+    None => Ok(Socket(...Socket(connection, spawn Writer(connection), protocol, ""), buffer: answer.rest))
+  }
+}
+
+impl Socket {
+  // Sends a message; whether the connection took it. After close it sends nothing.
+  pub async func send(message: Message) -> Bool {
+    match message {
+      Text(let text) => await self.writer->put!(frameOf(1, text.utf8()))
+      Binary(let data) => await self.writer->put!(frameOf(2, data))
+    }
+  }
+
+  // Starts the closing handshake with a code (1000, or 3000 to 4999 for programs; 1005
+  // sends none) and a reason of at most 123 bytes; next! then gives Closed when the
+  // server answers. Any copy of the socket may close it while another waits in next!.
+  pub async func close(code: Int, reason: String) -> Unit {
+    let payload = if code == 1005 { Bytes.empty() } else { closePayload(code, reason) }
+    let sent = await self.writer->closing!(frameOf(8, payload))
+  }
+
+  // Ends the connection at once, without the closing handshake: next! gives Closed
+  // with 1006.
+  pub func cut() -> Unit { let done = self.writer->cut!() }
+
+  // Waits for the next message, or the end. Pings are answered on the way.
+  pub async func next!() -> Event {
+    let! event: Option<Event> = if self.ended { Some(Closed(1006, "", false)) } else { None }
+    while event == None {
+      let read = await self.frame!()
+      event = match read {
+        Ended => Some(self.broke!())
+        Wrong(let code, let reason) => Some(await self.fail!(code, reason))
+        Got(let frame) => await self.took!(frame)
+      }
+    }
+    event ?? Closed(1006, "", false)
+  }
+
+  // A frame that came: the event it makes, if any.
+  async func took!(frame: Frame) -> Option<Event> {
+    match frame.opcode {
+      9 => {
+        let sent = await self.writer->put!(frameOf(10, frame.payload))
+        None
+      }
+      10 => None
+      8 => Some(await self.closed!(frame.payload))
+      0 when self.parts.size() == 0 => Some(await self.fail!(1002, "a continuation frame with nothing to continue"))
+      1 when self.parts.size() > 0 => Some(await self.fail!(1002, "a new message before the last one ended"))
+      2 when self.parts.size() > 0 => Some(await self.fail!(1002, "a new message before the last one ended"))
+      _ => {
+        if frame.opcode != 0 { self.partsText = frame.opcode == 1 }
+        self.parts = self.parts.concat([frame.payload])
+        match {
+          when !frame.final => None
+          _ => {
+            let whole = Bytes.concat(self.parts)
+            self.parts = []
+            match utf8Decode(whole) {
+              _ when !self.partsText => Some(Received(Binary(whole)))
+              Some(let text) => Some(Received(Text(text)))
+              None => Some(await self.fail!(1007, "a text message that is not UTF-8"))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // The server's close frame: answered with the same code when it began, then the
+  // connection ends.
+  async func closed!(payload: Bytes) -> Event {
+    let code = if payload.size() >= 2 { payload.get(0).toInt() * 256 + payload.get(1).toInt() } else { 1005 }
+    let reason = if payload.size() > 2 { utf8Decode(payload.slice(2, payload.size())) ?? "" } else { "" }
+    let echoed = if code == 1005 { Bytes.empty() } else { payload.slice(0, 2) }
+    let sent = await self.writer->closing!(frameOf(8, echoed))
+    self.ended = true
+    await self.writer->end!()
+    Closed(code, reason, true)
+  }
+
+  // What came breaks the protocol: the socket is closed with a code.
+  async func fail!(code: Int, reason: String) -> Event {
+    let sent = await self.writer->closing!(frameOf(8, closePayload(code, reason)))
+    self.ended = true
+    await self.writer->end!()
+    Closed(1006, "", false)
+  }
+
+  func broke!() -> Event {
+    self.ended = true
+    self.connection.close()
+    Closed(1006, "", false)
+  }
+
+  // Reads one frame, waiting for its bytes.
+  async func frame!() -> Read {
+    let! read: Option<Read> = None
+    while read == None {
+      match frameIn(self.buffer) {
+        Some(let found) => {
+          read = Some(found.read)
+          self.buffer = self.buffer.slice(found.used, self.buffer.size())
+        }
+        None => {
+          let more = await self.connection.read(65536)
+          if more.size() == 0 { read = Some(Ended) } else { self.buffer = Bytes.concat([self.buffer, more]) }
+        }
+      }
+    }
+    read ?? Ended
+  }
+}
+
+// A frame at the start of the bytes and how many it took; None when they are not all
+// there yet.
+struct Found {
+  read: Read
+  used: Int
+}
+
+func frameIn(data: Bytes) -> Option<Found> {
+  match {
+    when data.size() < 2 => None
+    _ => {
+      let first = data.get(0).toInt()
+      let second = data.get(1).toInt()
+      let short = second & 127
+      let start = if short == 126 { 4 } else { if short == 127 { 10 } else { 2 } }
+      match {
+        when data.size() < start => None
+        _ => {
+          let length = if short < 126 { short } else { bigEndian(data, 2, start) }
+          let opcode = first & 15
+          let control = opcode >= 8
+          let wrong = match {
+            when (first & 0x70) != 0 => Some("a frame with reserved bits set")
+            when (second & 128) != 0 => Some("a frame from the server is masked")
+            when control && (length > 125 || (first & 128) == 0) => Some("a control frame that is too long or in parts")
+            when opcode == 3 || opcode == 4 || opcode == 5 || opcode == 6 || opcode == 7 || opcode > 10 => Some("a frame of an unknown kind")
+            _ => None
+          }
+          match wrong {
+            Some(let reason) => Some(Found(Wrong(1002, reason), data.size()))
+            None when length > maxMessage => Some(Found(Wrong(1009, "a message that is too big"), data.size()))
+            None when data.size() < start + length => None
+            None => Some(Found(Got(Frame((first & 128) != 0, opcode, data.slice(start, start + length))), start + length))
+          }
+        }
+      }
+    }
+  }
+}
+
+func bigEndian(data: Bytes, from: Int, to: Int) -> Int {
+  let! n = 0
+  for let i in from..to { n = n * 256 + data.get(i).toInt() }
+  n
+}
+
+// A frame from the client: final, masked with a random key, as every client frame must be.
+func frameOf(opcode: Int, payload: Bytes) -> Bytes {
+  let size = payload.size()
+  let length = if size < 126 { [128 | size] } else {
+    if size < 65536 { [128 | 126, size >> 8, size & 255] } else { [128 | 127, 0, 0, 0, 0, (size >> 24) & 255, (size >> 16) & 255, (size >> 8) & 255, size & 255] }
+  }
+  let mask = random.bytes(4)
+  let! masked: Array<Byte> = []
+  for let i in 0..size { masked.append!((payload.get(i).toInt() ^ mask.get(i & 3)).toByte()) }
+  Bytes.concat([Bytes.fromArray([128 | opcode].concat(length).concat(mask).map(b => b.toByte())), Bytes.fromArray(masked)])
+}
+
+func closePayload(code: Int, reason: String) -> Bytes {
+  Bytes.concat([Bytes.fromArray([(code >> 8) & 255, code & 255].map(b => b.toByte())), reason.utf8()])
+}

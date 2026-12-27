@@ -1,0 +1,10 @@
+struct Point { x: Int }
+
+impl ToString for Point {
+  func toString() -> String { "p" }
+  func other() -> Int { self.x }
+}
+
+pub func main() -> Unit {
+  print(1)
+}

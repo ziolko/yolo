@@ -1,0 +1,8 @@
+// A method without pub is called only in the module that declares it (M191).
+import lib/hidden.{Counter}
+
+pub func main() -> Unit {
+  let c = Counter.zero()
+  print("${c.value()}")
+  print("${c.doubled()}")
+}

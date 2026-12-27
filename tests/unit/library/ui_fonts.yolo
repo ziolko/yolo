@@ -1,0 +1,78 @@
+// std/ui fonts by name and the spare fonts (M623), on a headless screen. The families are
+// the machine's: where one is not installed, its test asks for nothing.
+import std/ui.{Ui, el, span}
+import std/ui/item.{Item}
+import std/ui/layout.{Box, kidsOf}
+import std/ui/style.{familyOf}
+import std/ui/text.{familyFaces}
+import std/test.{expect}
+
+func find(box: Box, id: String) -> Option<Box> {
+  if box.node.id == id { return Some(box) }
+  for let kid in kidsOf(box) {
+    match find(kid, id) {
+      Some(let found) => return Some(found)
+      None => {}
+    }
+  }
+  None
+}
+
+func widthOf(screen: Ui, id: String) -> Float { screen.root.map(r => find(r, id)).flat().map(b => b.rect().w) ?? -1.0 }
+
+let css = ".georgia { font-family: Georgia, serif } .none { font-family: 'No Such Family At All' } .w { display: inline-block }"
+
+func view() -> Item {
+  el("div", [span("span.w#plain", "Handgloves 123"), span("span.w.georgia#named", "Handgloves 123"), span("span.w.none#missing", "Handgloves 123"),
+    span("span.w.georgia.font-bold#bold", "Handgloves 123")])
+}
+
+test "a font-family value as a style keeps it" {
+  expect(familyOf("Georgia, 'Times New Roman', serif") == "georgia,times new roman,times new roman,georgia,dejavu serif")
+  expect(familyOf("system-ui, sans-serif") == "")
+  expect(familyOf("monospace") == "")
+  expect(familyOf("\"Avenir Next\"") == "avenir next")
+}
+
+test "a family is looked for once, and its text is laid out again with it" {
+  let! screen: Ui = (await ui.headless(900, 200, 1, css))?
+  screen.draw!(view())
+  expect(screen.wantedFonts().size() == 2)
+  let before = widthOf(screen, "named")
+  expect(before > 0.0 && before == widthOf(screen, "plain"))
+  let has = (await familyFaces("georgia")) != None
+  expect((await screen.loadFonts!()) == has)
+  expect(screen.wantedFonts().size() == 0)
+  screen.draw!(view())
+  // Not asked for again, found or not.
+  expect(screen.wantedFonts().size() == 0)
+  expect(widthOf(screen, "missing") == widthOf(screen, "plain"))
+  if has {
+    expect(widthOf(screen, "named") != before)
+    expect(widthOf(screen, "bold") != widthOf(screen, "named"))
+    expect(widthOf(screen, "plain") == before)
+  }
+}
+
+test "a family's four faces are the nearest it has" {
+  match await familyFaces("georgia") {
+    Some(let faces) => {
+      expect(faces.size() == 4)
+      expect(faces.map(f => f.family).all(f => f == "Georgia"))
+      expect(!faces.get(0).bold && !faces.get(0).italic && faces.get(1).bold && !faces.get(1).italic)
+      expect(faces.get(2).italic && !faces.get(2).bold && faces.get(3).italic && faces.get(3).bold)
+    }
+    None => {}
+  }
+  expect((await familyFaces("no such family at all")) == None)
+}
+
+test "characters of other scripts have pictures where the machine has a font for them" {
+  let screen: Ui = (await ui.headless(900, 200, 1, css))?
+  let fonts = screen.layout.fonts
+  // Latin always; the others when a spare font has them (on macOS all of these).
+  expect(fonts.letter(0, 'A').glyph != 0)
+  if fonts.spares.size() > 4 {
+    for let c in ['中', '語', 'я', 'א', 'ก', 'မ', '㐀'] { expect(fonts.letter(0, c).glyph != 0) }
+  }
+}

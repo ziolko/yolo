@@ -1,0 +1,24 @@
+// A let may read through a fast value when nothing changes what it reads through
+// until its last use (M353): here the vector grows while the name is still used.
+fast struct Unit2 {
+  ops: Vector<Int>
+}
+
+fast struct Pool {
+  units: Vector<Unit2>
+}
+
+impl Pool {
+  func grow!() -> Int {
+    let first = self.units.get(0)
+    self.units.append!(Unit2(Vector.empty()))
+    first.ops.size()
+  }
+}
+
+pub func main() -> Unit {
+  let! units: Vector<Unit2> = Vector.empty()
+  units.append!(Unit2(Vector.fromArray([1, 2])))
+  let! pool = Pool(units)
+  print("${pool.grow!()}")
+}

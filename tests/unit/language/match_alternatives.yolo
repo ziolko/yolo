@@ -1,0 +1,80 @@
+// alternatives in patterns: A | B => ... (decision M4)
+import std/test.{expect}
+
+enum Shape { Circle(Float), Square(Float), Rect(Float, Float), Dot }
+
+func kind(c: Char) -> String {
+  match c {
+    'a' | 'e' | 'i' | 'o' | 'u' | 'y' => "vowel"
+    ' ' | '\n' => "space"
+    _ => "other"
+  }
+}
+
+func size(s: Shape) -> Float {
+  match s {
+    Circle(let x) | Square(let x) => x
+    Rect(let w, let h) when w > h => w
+    Rect(_, let h) => h
+    Dot => 0.0
+  }
+}
+
+func small(n: Int) -> Bool {
+  match n {
+    0 | 1 | -1 => true
+    _ => false
+  }
+}
+
+func classify(n: Int, value: Option<Int>) -> String {
+  match n, value {
+    0, _ | _, None => "empty"
+    1, Some(let v) | 2, Some(let v) when v > 10 => "large ${v}"
+    _, Some(let v) => "plain ${v}"
+  }
+}
+
+func word(text: String) -> Int {
+  match text {
+    "yes" | "oui"
+      | "ja" => 1
+    "no" | "non" => 0
+    _ => -1
+  }
+}
+
+test "alternatives of chars" {
+  expect(kind('a') == "vowel")
+  expect(kind('y') == "vowel")
+  expect(kind(' ') == "space")
+  expect(kind('z') == "other")
+}
+
+test "alternatives of variants bind the same name" {
+  expect(size(Circle(2.0)) == 2.0)
+  expect(size(Square(3.0)) == 3.0)
+  expect(size(Rect(5.0, 4.0)) == 5.0)
+  expect(size(Rect(1.0, 4.0)) == 4.0)
+  expect(size(Dot) == 0.0)
+}
+
+test "alternatives of numbers" {
+  expect(small(-1))
+  expect(!small(2))
+}
+
+test "alternatives of several values with a guard" {
+  expect(classify(0, Some(5)) == "empty")
+  expect(classify(7, None) == "empty")
+  expect(classify(1, Some(50)) == "large 50")
+  expect(classify(2, Some(50)) == "large 50")
+  expect(classify(2, Some(5)) == "plain 5")
+  expect(classify(3, Some(50)) == "plain 50")
+}
+
+test "alternatives of strings over several lines" {
+  expect(word("ja") == 1)
+  expect(word("no") == 0)
+  expect(word("maybe") == -1)
+}

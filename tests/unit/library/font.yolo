@@ -1,0 +1,309 @@
+// std/font: a TrueType file as measures, outlines and pictures of letters. The font
+// is made by tools/testfont.py: 1000 units per em; a frame for "missing", a space,
+// 'A' a triangle, 'B' a square with a hole, 'o' a ring of curves, and U+00C5 put
+// together from 'A' and a small 'o'.
+import std/font.{Font, Bitmap, Invalid, Unsupported, NoFace}
+import std/test.{expect}
+
+func bytesOf(hex: String) -> Bytes {
+  let digits = "0123456789abcdef".chars()
+  let! out: Array<Byte> = []
+  let! high: Option<Int> = None
+  for let c in hex.chars() {
+    match digits.indexWhere(digit => digit == c), high {
+      Some(let low), Some(let first) => {
+        out.append!((first * 16 + low).toByte())
+        high = None
+      }
+      Some(let first), None => { high = Some(first) }
+      None, _ => {}
+    }
+  }
+  Bytes.fromArray(out)
+}
+
+// A picture as text: the darker the more of the pixel is covered.
+func show(picture: Bitmap) -> Array<String> {
+  let! lines = ["at ${picture.x},${picture.y} ${picture.width}x${picture.height}"]
+  let shades = " .:-=+*#%@".chars()
+  for let row in 0..picture.height {
+    let! line: Array<Char> = []
+    for let column in 0..picture.width { line.append!(shades.get(picture.coverage.get(row * picture.width + column) * 9 / 255)) }
+    lines.append!("|${String.fromChars(line)}|")
+  }
+  lines
+}
+
+func total(picture: Bitmap) -> Int {
+  let! sum = 0
+  for let cover in picture.coverage { sum += cover }
+  sum
+}
+
+func glyphOf(face: Font, c: Char) -> String {
+  match face.glyph(c) {
+    Some(let glyph) => "${glyph}"
+    None => "none"
+  }
+}
+
+func opened(data: Bytes, face: Int) -> String {
+  match font.open(data, face: face) {
+    Ok(let found) => "${found.family} ${found.style}, ${found.glyphs} glyphs, ${found.kerns.size()} pairs"
+    Err(let e) => e.toString()
+  }
+}
+
+func ring(left: Float, top: Float, right: Float, bottom: Float, clockwise: Bool) -> Array<font.Point> {
+  let corners = [font.Point(left, top, true), font.Point(right, top, true), font.Point(right, bottom, true), font.Point(left, bottom, true)]
+  if clockwise { corners } else { corners.reversed() }
+}
+
+// The cover of an area as a row of digits 0 to 9 for each row of pixels.
+func cover(cells: Array<Int>, width: Int) -> Array<String> {
+  let! rows: Array<String> = []
+  for let row in 0..cells.size() / width.max(1) {
+    rows.append!(cells.slice(row * width, (row + 1) * width).map(c => "${c * 9 / 255}").join(""))
+  }
+  rows
+}
+
+// font.fill: outlines given in pixels.
+test "fill follows the winding of the outlines" {
+  let outer = ring(1.0, 1.0, 7.0, 5.0, true)
+  // A hole runs the other way.
+  expect(cover(font.fill([outer, ring(3.0, 2.0, 5.0, 4.0, false)], 8, 6), 8) == ["00000000", "09999990", "09900990", "09900990", "09999990", "00000000"])
+  // The same way: no hole.
+  expect(cover(font.fill([outer, ring(3.0, 2.0, 5.0, 4.0, true)], 8, 6), 8) == ["00000000", "09999990", "09999990", "09999990", "09999990", "00000000"])
+  // Even-odd: a hole either way.
+  expect(cover(font.fill([outer, ring(3.0, 2.0, 5.0, 4.0, true)], 8, 6, evenOdd: true), 8) == ["00000000", "09999990", "09900990", "09900990", "09999990", "00000000"])
+  expect(font.fill([outer], 0, 5).size() == 0)
+}
+
+test "fill covers parts of pixels" {
+  expect(cover(font.fill([ring(0.5, 0.5, 3.5, 2.5, true)], 4, 3), 4) == ["2442", "4994", "2442"])
+  // Cut off on every side.
+  expect(cover(font.fill([ring(-5.0, -5.0, 2.0, 2.0, true), ring(2.5, 1.0, 9.0, 9.0, true)], 4, 3), 4) == ["9900", "9949", "0049"])
+  // A point off the curve bends it: a quarter of a disc.
+  expect(cover(font.fill([[font.Point(0.0, 0.0, true), font.Point(6.0, 0.0, false), font.Point(6.0, 6.0, true), font.Point(0.0, 6.0, true)]], 6, 6), 6) == ["875100", "999830", "999981", "999995", "999997", "999998"])
+}
+
+test "names and measures of a face" {
+  let data = bytesOf(plain)
+  expect(font.count(data) == 1)
+  let face = font.open(data)?
+  expect(face.family == "Test Sans")
+  expect(face.style == "Regular")
+  expect(face.weight == 400)
+  expect(!face.bold)
+  expect(!face.italic)
+  expect([face.unitsPerEm, face.ascent, face.descent, face.lineGap, face.xHeight, face.glyphs] == [1000, 800, 200, 100, 480, 6])
+}
+
+test "glyphs advances and kerning" {
+  let face = font.open(bytesOf(plain))?
+  expect(['A', 'B', 'o', ' ', 'Å', '😀', 'C', '€'].map(c => glyphOf(face, c)) == ["2", "3", "4", "1", "5", "5", "none", "none"])
+  expect([0, 1, 2, 3, 4, 5, 99].map(glyph => face.advance(glyph)) == [500, 250, 600, 600, 500, 600, 600])
+  expect([face.kerning(2, 3), face.kerning(3, 2), face.kerning(2, 2)] == [-80, 40, 0])
+  expect("${face.width("AB", 100.0)} ${face.width("A B", 100.0)} ${face.width("A?", 100.0)}" == "112.0 145.0 110.0")
+}
+
+test "outlines" {
+  let face = font.open(bytesOf(plain))?
+  expect([0, 1, 2, 3, 4, 5].map(glyph => face.outline(glyph).map(curve => "${curve.size()}").join("+")) == ["4+4", "", "3", "4+4", "5", "3+5"])
+  expect(face.outline(5).map(curve => curve.map(p => "${p.x},${p.y}${if p.on { "" } else { "*" }}").join(" ")) == ["0.0,0.0 300.0,700.0 600.0,0.0", "200.0,775.0* 200.0,900.0* 400.0,900.0* 400.0,650.0* 200.0,650.0*"])
+}
+
+test "render pictures of letters" {
+  let face = font.open(bytesOf(plain))?
+  // A
+  expect(show(face.render(2, 20.0)) == [
+    "at 0,-14 12x14",
+    "|     ..     |",
+    "|     ++     |",
+    "|     %%     |",
+    "|    =@@=    |",
+    "|    %@@%    |",
+    "|   -@@@@-   |",
+    "|   #@@@@#   |",
+    "|  .@@@@@@.  |",
+    "|  +@@@@@@+  |",
+    "|  %@@@@@@%  |",
+    "| =@@@@@@@@= |",
+    "| %@@@@@@@@% |",
+    "|-@@@@@@@@@@-|",
+    "|#@@@@@@@@@@#|",
+  ])
+  // B
+  expect(show(face.render(3, 20.0)) == [
+    "at 2,-12 8x12",
+    "|@@@@@@@@|",
+    "|@@@@@@@@|",
+    "|@@@@@@@@|",
+    "|@@@@@@@@|",
+    "|@@    @@|",
+    "|@@    @@|",
+    "|@@    @@|",
+    "|@@    @@|",
+    "|@@@@@@@@|",
+    "|@@@@@@@@|",
+    "|@@@@@@@@|",
+    "|@@@@@@@@|",
+  ])
+  // o
+  expect(show(face.render(4, 20.0)) == [
+    "at 1,-10 8x10",
+    "| =#%%*. |",
+    "|*@@@@@%.|",
+    "|%@@@@@@+|",
+    "|@@@@@@@#|",
+    "|@@@@@@@%|",
+    "|@@@@@@@%|",
+    "|@@@@@@@#|",
+    "|%@@@@@@+|",
+    "|*@@@@@%.|",
+    "| =#%%*. |",
+  ])
+  // Å
+  expect(show(face.render(5, 20.0)) == [
+    "at 0,-18 12x18",
+    "|    +%#:    |",
+    "|    %@@#    |",
+    "|    @@@%    |",
+    "|    %@@#    |",
+    "|    +@@:    |",
+    "|     ++     |",
+    "|     %%     |",
+    "|    =@@=    |",
+    "|    %@@%    |",
+    "|   -@@@@-   |",
+    "|   #@@@@#   |",
+    "|  .@@@@@@.  |",
+    "|  +@@@@@@+  |",
+    "|  %@@@@@@%  |",
+    "| =@@@@@@@@= |",
+    "| %@@@@@@@@% |",
+    "|-@@@@@@@@@@-|",
+    "|#@@@@@@@@@@#|",
+  ])
+  // missing
+  expect(show(face.render(0, 20.0)) == [
+    "at 1,-14 8x14",
+    "|@@@@@@@@|",
+    "|@      @|",
+    "|@      @|",
+    "|@      @|",
+    "|@      @|",
+    "|@      @|",
+    "|@      @|",
+    "|@      @|",
+    "|@      @|",
+    "|@      @|",
+    "|@      @|",
+    "|@      @|",
+    "|@      @|",
+    "|@@@@@@@@|",
+  ])
+}
+
+test "render with a shift and at other sizes" {
+  let face = font.open(bytesOf(plain))?
+  // A whole pixel of shift moves the picture; a part of one keeps what is covered.
+  let moved = face.render(3, 20.0, shift: 1.0)
+  let part = face.render(3, 20.0, shift: 0.4)
+  expect(moved.x == 3)
+  expect(moved.y == -12)
+  expect(total(moved) == total(face.render(3, 20.0)))
+  expect(part.x == 2)
+  expect(part.width == 9)
+  expect((total(part) - total(moved)).abs() <= 2)
+  // The square is 400 x 600 units less its hole of 200 x 200: a fifth of the em square at any size.
+  expect(total(face.render(3, 10.0)) == 5100)
+  expect(total(face.render(3, 100.0)) == 510000)
+  let space = face.render(1, 20.0)
+  expect(space.width == 0)
+  expect(space.height == 0)
+  expect(face.render(99, 20.0).width == 0)
+}
+
+test "a collection holds several faces" {
+  let both = bytesOf(collection)
+  expect(font.count(both) == 2)
+  expect(opened(both, 0) == "Test Sans Regular, 6 glyphs, 2 pairs")
+  expect(opened(both, 1) == "Test Sans Regular, 6 glyphs, 0 pairs")
+  expect(opened(both, 2) == "the font file has no face number 2")
+}
+
+test "files that cannot be opened" {
+  let data = bytesOf(plain)
+  expect(opened(data, 1) == "the font file has no face number 1")
+  expect(opened(Bytes.empty(), 0) == "not a font file")
+  expect(opened(bytesOf("68656c6c6f20776f726c64"), 0) == "not a font file")
+  expect(opened(bytesOf("4f54544f000a0080000300204346462000000000"), 0) == "fonts with CFF outlines are not read")
+  expect(opened(data.slice(0, 300), 0) == "the font has no head table")
+}
+
+let plain: String = `
+00010000000a0080000300204f532f3200000000000000ac00000060636d6170000000000000010c000000a4676c7966
+00000000000001b0000000d4686561640000000000000284000000366868656100000000000002bc00000024686d7478
+00000000000002e0000000186b65726e00000000000002f80000001e6c6f636100000000000003180000000e6d617870
+0000000000000328000000206e616d6500000000000003480000005c000401e001900005000000000000000000000000
+000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+02eeff0600320384012c000000000000000001e000000000000000000000000200030001000000140003000a0000004c
+000400380000000a00080002000200200042006f00c5ffff000000200041006f00c5ffffffe1ffc1ff95ff4000010000
+0000000000000000000c0000000000580000000000000006000000200000002000000001000000410000004100000002
+0000004200000042000000030000006f0000006f00000004000000c5000000c5000000050001f6000001f60000000005
+00020032000001c202bc00030007000001010101010101010032000001900000fea2012c0000fed4000002bc0000fd44
+0032000002580000000100000000025802bc000200000101010000012c012c000002bcfd4400000000020064000001f4
+025800030007000001010101010101010064000001900000fed400c80000ff38000002580000fda800c8000000c80000
+00010032000001c201f40004000000000000000032000001900000fe7000fa00fa0000fe0c000000ffff000000000258
+03840023000200000000000b000400af028a20000001000000010000000000005f0f3cf5000003e80000000000000000
+00000000000000000000000002580384000000080002000000000000000100000320ff38006402580000000002580001
+0000000000000000000000000000000601f4003200fa0000025800000258006401f4003202580000000000010000001a
+0001000200020001000000020003ffb000030002002800000000001c001c002c0048005c006a00000001000000060000
+00000000000000000000000000000000000000000000000000000003002a000300010409000100120000000300010409
+0002000e00120003000104090004001200200054006500730074002000530061006e00730052006500670075006c0061
+00720054006500730074002000530061006e0073
+`
+
+let collection: String = `
+74746366000100000000000200000014000003b800010000000a0080000300204f532f3200000000000000c000000060
+636d61700000000000000120000000a4676c796600000000000001c4000000d468656164000000000000029800000036
+6868656100000000000002d000000024686d747800000000000002f4000000186b65726e000000000000030c0000001e
+6c6f6361000000000000032c0000000e6d617870000000000000033c000000206e616d65000000000000035c0000005c
+000401e00190000500000000000000000000000000000000000000000000000000000000000000000000000000000000
+000000000000000000000000000000000000000002eeff0600320384012c000000000000000001e00000000000000000
+0000000200030001000000140003000a0000004c000400380000000a00080002000200200042006f00c5ffff00000020
+0041006f00c5ffffffe1ffc1ff95ff40000100000000000000000000000c000000000058000000000000000600000020
+00000020000000010000004100000041000000020000004200000042000000030000006f0000006f00000004000000c5
+000000c5000000050001f6000001f6000000000500020032000001c202bc000300070000010101010101010100320000
+01900000fea2012c0000fed4000002bc0000fd440032000002580000000100000000025802bc00020000010101000001
+2c012c000002bcfd4400000000020064000001f4025800030007000001010101010101010064000001900000fed400c8
+0000ff38000002580000fda800c8000000c8000000010032000001c201f40004000000000000000032000001900000fe
+7000fa00fa0000fe0c000000ffff00000000025803840023000200000000000b000400af028a20000001000000010000
+000000005f0f3cf5000003e8000000000000000000000000000000000000000002580384000000080002000000000000
+000100000320ff380064025800000000025800010000000000000000000000000000000601f4003200fa000002580000
+0258006401f4003202580000000000010000001a0001000200020001000000020003ffb000030002002800000000001c
+001c002c0048005c006a0000000100000006000000000000000000000000000000000000000000000000000000000003
+002a0003000104090001001200000003000104090002000e001200030001040900040012002000540065007300740020
+00530061006e00730052006500670075006c006100720054006500730074002000530061006e00730001000000090080
+000300104f532f32000000000000045400000060636d617000000000000004b4000000a4676c79660000000000000558
+000000d468656164000000000000062c0000003668686561000000000000066400000024686d74780000000000000688
+000000186c6f636100000000000006a00000000e6d61787000000000000006b0000000206e616d6500000000000006d0
+0000005c000401e001900005000000000000000000000000000000000000000000000000000000000000000000000000
+00000000000000000000000000000000000000000000000002eeff0600320384012c000000000000000001e000000000
+000000000000000200030001000000140003000a0000004c000400380000000a00080002000200200042006f00c5ffff
+000000200041006f00c5ffffffe1ffc1ff95ff40000100000000000000000000000c0000000000580000000000000006
+0000002000000020000000010000004100000041000000020000004200000042000000030000006f0000006f00000004
+000000c5000000c5000000050001f6000001f6000000000500020032000001c202bc0003000700000101010101010101
+0032000001900000fea2012c0000fed4000002bc0000fd440032000002580000000100000000025802bc000200000101
+010000012c012c000002bcfd4400000000020064000001f4025800030007000001010101010101010064000001900000
+fed400c80000ff38000002580000fda800c8000000c8000000010032000001c201f40004000000000000000032000001
+900000fe7000fa00fa0000fe0c000000ffff00000000025803840023000200000000000b000400af028a200000010000
+00010000000000005f0f3cf5000003e80000000000000000000000000000000000000000025803840000000800020000
+00000000000100000320ff380064025800000000025800010000000000000000000000000000000601f4003200fa0000
+025800000258006401f40032025800000000001c001c002c0048005c006a000000010000000600000000000000000000
+0000000000000000000000000000000000000003002a0003000104090001001200000003000104090002000e00120003
+000104090004001200200054006500730074002000530061006e00730052006500670075006c00610072005400650073
+0074002000530061006e0073
+`

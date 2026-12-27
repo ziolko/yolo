@@ -1,0 +1,136 @@
+// Form rules: values equal to the limits are allowed (depth 5, six
+// parameters, a block of 20 statements), match arms count each separately,
+// and function length is not limited.
+
+struct Box {
+  scale: Int
+}
+
+impl Box {
+  // self does not count as a parameter.
+  func volume(width: Int, height: Int, depth: Int, unit: Int, count: Int, layers: Int) -> Int {
+    width * height * depth * unit * count * layers * self.scale
+  }
+}
+
+func sum6(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {
+  a + b + c + d + e + f
+}
+
+func twentyFour() -> Int {
+  let a1: Int = 1
+  let a2: Int = a1 + 1
+  let a3: Int = a2 + 1
+  let a4: Int = a3 + 1
+  let a5: Int = a4 + 1
+  let a6: Int = a5 + 1
+  let a7: Int = a6 + 1
+  let a8: Int = a7 + 1
+  let a9: Int = a8 + 1
+  let a10: Int = a9 + 1
+  let a11: Int = a10 + 1
+  let a12: Int = a11 + 1
+  let a13: Int = a12 + 1
+  let a14: Int = a13 + 1
+  let a15: Int = a14 + 1
+  let a16: Int = a15 + 1
+  let a17: Int = a16 + 1
+  let a18: Int = a17 + 1
+  let a19: Int = a18 + 1
+  let a20: Int = a19 + 1
+  let a21: Int = a20 + 1
+  let a22: Int = a21 + 1
+  let a23: Int = a22 + 1
+  a23
+}
+
+func depthFive(rows: Array<Array<Int>>) -> Unit {
+  for let row: Array<Int> in rows {
+    if row.size() > 1 {
+      for let x: Int in row {
+        if x > 2 {
+          match x {
+            3 => print("three")
+            _ => print("large ${x}")
+          }
+        }
+      }
+    }
+  }
+}
+
+func blockTwenty() -> Int {
+  let! total = Var<Int>(0)
+  for let i: Int in 0..2 {
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+    total.update!(n => n + i)
+  }
+  total.get()
+}
+
+func wide(x: Int) -> Int {
+  match x {
+    0 => {
+      let a1: Int = 1
+      let a2: Int = a1 + 1
+      let a3: Int = a2 + 1
+      let a4: Int = a3 + 1
+      let a5: Int = a4 + 1
+      let a6: Int = a5 + 1
+      let a7: Int = a6 + 1
+      let a8: Int = a7 + 1
+      let a9: Int = a8 + 1
+      a9 + 1
+    }
+    1 => {
+      let a1: Int = 2
+      let a2: Int = a1 + 2
+      let a3: Int = a2 + 2
+      let a4: Int = a3 + 2
+      let a5: Int = a4 + 2
+      let a6: Int = a5 + 2
+      let a7: Int = a6 + 2
+      let a8: Int = a7 + 2
+      let a9: Int = a8 + 2
+      a9 + 2
+    }
+    _ => {
+      let a1: Int = 3
+      let a2: Int = a1 + 3
+      let a3: Int = a2 + 3
+      let a4: Int = a3 + 3
+      let a5: Int = a4 + 3
+      let a6: Int = a5 + 3
+      let a7: Int = a6 + 3
+      let a8: Int = a7 + 3
+      let a9: Int = a8 + 3
+      a9 + 3
+    }
+  }
+}
+
+pub func main() -> Unit {
+  print("${twentyFour()}")
+  depthFive([[1, 2], [3, 4], [5]])
+  print("${blockTwenty()}")
+  print("${wide(0)} ${wide(1)} ${wide(7)}")
+  print("${sum6(1, 2, 3, 4, 5, 6)} ${Box(2).volume(1, 2, 3, 4, 1, 1)}")
+}

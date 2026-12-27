@@ -1,0 +1,13 @@
+struct Box {}
+
+impl Box {
+  func later() -> Future<Int> { twice(1) }
+}
+
+async func twice(n: Int) -> Int { n * 2 }
+
+pub async func main() -> Unit {
+  let b = spawn Box()
+  let c: Future<Future<Int>> = b->later()
+  print(await await c)
+}

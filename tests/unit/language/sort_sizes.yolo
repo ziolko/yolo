@@ -1,0 +1,83 @@
+// Sorting around the sizes where the merge sort changes its work (runs of 16, M140) and on
+// large inputs: the order, and stability (equal keys keep their order).
+import std/test.{expect}
+
+struct Item { key: Int, at: Int }
+
+func numbers(n: Int, seed: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  let! s = seed
+  for _ in 0..n {
+    s = (s * 1103515245 + 12345) % 2147483648
+    out.append!(s % 1000)
+  }
+  out
+}
+
+// A weighted sum: equal for two arrays only when they agree in order too (as good as).
+func digest(xs: Array<Int>) -> Int {
+  let! h = 0
+  for let x in xs.enumerate() { h = (h * 31 + x.item * (x.index + 7)) % 1000000007 }
+  h
+}
+
+func ordered(xs: Array<Int>) -> Bool {
+  let! ok = true
+  for let i in 1..xs.size() {
+    if xs.get(i - 1) > xs.get(i) { ok = false }
+  }
+  ok
+}
+
+// Sorted by key, items with the same key must keep the order of at.
+func stable(items: Array<Item>) -> Bool {
+  let! ok = true
+  for let i in 1..items.size() {
+    let a = items.get(i - 1)
+    let b = items.get(i)
+    if a.key > b.key || (a.key == b.key && a.at > b.at) { ok = false }
+  }
+  ok
+}
+
+test "order and stability at the sizes where the sort changes its work" {
+  let! got: Array<String> = []
+  for let n in [0, 1, 2, 15, 16, 17, 31, 32, 33, 48, 64, 65, 100, 1000, 1023, 1024, 1025, 100000] {
+    let xs = numbers(n, n + 1)
+    let up = xs.sorted()
+    let down = xs.sortedWith((a, b) => b.compare(a))
+    let items = xs.enumerate().map<Item>(e => Item(e.item % 10, e.index))
+    let byKey = items.sortedBy<Int>(it => it.key)
+    let byCompare = items.sortedWith((a, b) => a.key.compare(b.key))
+    expect(ordered(up))
+    expect(stable(byKey))
+    expect(stable(byCompare))
+    expect(up.size() == xs.size())
+    got.append!("${n}: ${digest(up)} ${digest(down)} ${up.size()}")
+  }
+  expect(got == [
+    "0: 0 0 0",
+    "1: 1309 1309 1",
+    "2: 38393 95032 2",
+    "15: 956495562 226410054 15",
+    "16: 666886081 285165921 16",
+    "17: 725059684 155996513 17",
+    "31: 840727905 944440093 31",
+    "32: 433846540 364675272 32",
+    "33: 871020687 834557708 33",
+    "48: 526909128 834194019 48",
+    "64: 629931333 937359576 64",
+    "65: 1975996 491376838 65",
+    "100: 32749932 7688245 100",
+    "1000: 530052784 980687611 1000",
+    "1023: 271126887 229921063 1023",
+    "1024: 771477654 529556993 1024",
+    "1025: 73226309 203388519 1025",
+    "100000: 169711237 191823798 100000"
+  ])
+}
+
+test "sorting many strings" {
+  let words = numbers(5000, 3).map<String>(x => "w${x % 300}")
+  expect(digest(words.sorted().map<Int>(w => w.utf8().size())) == 511760434)
+}

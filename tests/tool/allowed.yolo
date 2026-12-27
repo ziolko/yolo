@@ -1,0 +1,10 @@
+// Pure std modules and the tool's own modules are open to a tool.
+import std/json
+import std/time
+import std/random
+import std/markdown
+import lib/helper.{twice}
+
+pub func main() -> Unit {
+  print("${twice(21)} ${time.now() > 0}")
+}

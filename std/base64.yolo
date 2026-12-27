@@ -1,0 +1,62 @@
+// std/base64: bytes as text of 64 letters and back (RFC 4648), the standard alphabet
+// with "=" padding, as in data: URLs, MIME and JSON payloads such as an image sent
+// to an agent. The URL alphabet ("-" and "_") is accepted when decoding.
+//
+//   base64.encode("hi".utf8())        // "aGk="
+//   base64.decode("aGk=")             // Some(the bytes of "hi")
+
+let letters: Array<Char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".chars()
+
+// The bytes as base64 with padding.
+pub func encode(data: Bytes) -> String {
+  let! out: Array<Char> = []
+  let! i = 0
+  while i < data.size() {
+    let left = data.size() - i
+    let b0 = data.get(i).toInt()
+    let b1 = if left > 1 { data.get(i + 1).toInt() } else { 0 }
+    let b2 = if left > 2 { data.get(i + 2).toInt() } else { 0 }
+    let n = (b0 << 16) | (b1 << 8) | b2
+    out.append!(letters.get((n >> 18) & 63))
+    out.append!(letters.get((n >> 12) & 63))
+    out.append!(if left > 1 { letters.get((n >> 6) & 63) } else { '=' })
+    out.append!(if left > 2 { letters.get(n & 63) } else { '=' })
+    i += 3
+  }
+  String.fromChars(out)
+}
+
+// The bytes the text stands for; None when it has a character outside the
+// alphabet or a length no encoding gives. Padding and white space may be left out.
+pub func decode(text: String) -> Option<Bytes> {
+  let! values: Array<Int> = []
+  for let c in text.chars() {
+    if c != '=' && c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+      values.append!(valueOf(c) ?? 64)
+    }
+  }
+  if values.any(v => v == 64) || values.size() % 4 == 1 { return None }
+  let! out: Array<Byte> = []
+  let! i = 0
+  while i < values.size() {
+    let left = values.size() - i
+    let n = (values.get(i) << 18) | (values.get(i + 1) << 12) | ((values.at(i + 2) ?? 0) << 6) | (values.at(i + 3) ?? 0)
+    out.append!(((n >> 16) & 255).toByte())
+    if left > 2 { out.append!(((n >> 8) & 255).toByte()) }
+    if left > 3 { out.append!((n & 255).toByte()) }
+    i += 4
+  }
+  Some(Bytes.fromArray(out))
+}
+
+func valueOf(c: Char) -> Option<Int> {
+  let code = c.toInt()
+  match {
+    when c >= 'A' && c <= 'Z' => Some(code - 65)
+    when c >= 'a' && c <= 'z' => Some(code - 71)
+    when c >= '0' && c <= '9' => Some(code + 4)
+    when c == '+' || c == '-' => Some(62)
+    when c == '/' || c == '_' => Some(63)
+    _ => None
+  }
+}

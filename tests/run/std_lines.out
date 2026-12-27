@@ -1,0 +1,12 @@
+[first]
+[second]
+[]
+read 3 bytes
+[rth]
+[bad � byte]
+readAll 17 bytes
+end
+a|b||c
+2
+0
+1

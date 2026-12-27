@@ -1,0 +1,27 @@
+struct Counter {
+  count: Int = 0
+}
+
+impl Counter {
+  func get() -> Int { self.count }
+  func inc!() -> Unit { self.count += 1 }
+}
+
+async func run(c: Actor<Counter>, on: Bool) -> Int {
+  defer { print(await c->get()) }
+  if on && await c->get() > 0 { print(1) }
+  for let i: Int in 0..3 while await c->get() < 2 { c->inc!() }
+  await pick(c, 1)
+}
+
+async func pick(c: Actor<Counter>, n: Int) -> Int {
+  match n {
+    1 when await c->get() > 0 => 1
+    _ => 0
+  }
+}
+
+pub async func main() -> Unit {
+  let c = spawn Counter()
+  print(await run(c, true))
+}

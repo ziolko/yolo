@@ -1,0 +1,682 @@
+// Fonts: TrueType files as outlines, measures and pictures of letters (M174).
+//
+//   let face = font.open(await fs.read("/System/Library/Fonts/Helvetica.ttc")?)?
+//   let size = 16.0                                  // pixels for one em
+//   if face.glyph('A') == Some(let a) {
+//     let picture = face.render(a, size)             // how much of each pixel the letter covers
+//     let next = face.advance(a).toFloat() * face.scale(size)
+//   }
+//
+// - A size is the height of the em square in pixels, the number CSS calls font-size.
+//   Ascent plus descent is usually more than that.
+// - Measures (advance, ascent, descent, lineGap, kerning, outlines) are in the font's
+//   own units; scale(size) turns them into pixels. Nothing is rounded here: where to
+//   round is for the one who places the letters.
+// - A glyph is a number inside one font. glyph() gives None for a character the font
+//   has no picture of, so that another font can be asked; glyph 0 is the font's
+//   "missing" box.
+// - A Bitmap says where it goes: its x and y are from the pen's place on the line
+//   letters stand on to its top left corner, y growing downwards as on a screen.
+// - A collection (.ttc) holds several faces: count() says how many, open() takes
+//   the number of one.
+// - Reads: TrueType outlines (also composite ones), character maps of formats 4 and
+//   12, the kern table. Not yet: symbol fonts, CFF outlines (most .otf files), variable fonts (the
+//   default shape is read), kerning kept in GPOS, hinting, bitmap and colour fonts.
+import std/math
+
+pub enum FontError {
+  Invalid(String)               // the file is damaged or not a font
+  Unsupported(String)           // a font of a kind not read here
+  NoFace(Int)                   // a collection has no face of this number
+}
+
+impl FontError {
+  pub func toString() -> String {
+    match self {
+      Invalid(let what) => what
+      Unsupported(let what) => what
+      NoFace(let face) => "the font file has no face number ${face}"
+    }
+  }
+}
+
+// A point of an outline in the font's units, y growing upwards. Between two points
+// that are not on the curve lies one that is, half way.
+pub struct Point {
+  pub x: Float
+  pub y: Float
+  pub on: Bool                      // on the curve; otherwise it bends the curve towards itself
+}
+
+// A letter at one size: for every pixel how much of it is covered, 0 to 255, rows
+// from the top.
+pub struct Bitmap {
+  pub x: Int                        // from the pen to the left edge
+  pub y: Int                        // from the line letters stand on to the top edge; negative: above it
+  pub width: Int
+  pub height: Int
+  pub coverage: Array<Int>
+}
+
+pub struct Font {
+  pub family: String                // "Helvetica"
+  pub style: String                 // "Bold Oblique"
+  pub bold: Bool
+  pub italic: Bool
+  pub weight: Int                   // 400 regular, 700 bold
+  pub unitsPerEm: Int
+  pub ascent: Int                   // above the line letters stand on
+  pub descent: Int                  // below it, a positive number
+  pub lineGap: Int                  // more room between lines the font asks for
+  pub xHeight: Int                  // how high a small x is: as the font says (OS/2), else the top of its 'x'; 0 when neither tells
+  pub glyphs: Int                   // how many the font has
+  pub data: Bytes
+  pub places: Places
+  pub ranges: Array<Range>
+  pub kerns: Map<Int, Int>
+}
+
+// Where the tables used after opening are in the file.
+struct Places {
+  glyf: Int
+  loca: Int
+  long: Bool                    // loca holds 32-bit offsets
+  hmtx: Int
+  measured: Int                 // glyphs with their own advance; the rest share the last
+}
+
+// Characters first..last map to glyphs. `at` is zero or where format 4 keeps the
+// offset into its list of glyphs for this range.
+struct Range {
+  first: Int
+  last: Int
+  delta: Int
+  at: Int
+}
+
+// Numbers in the file. Outside it they read as zero: a damaged font gives wrong
+// letters, never an error half way through a line of text.
+func u8(data: Bytes, at: Int) -> Int { if at >= 0 && at < data.size() { data.get(at).toInt() } else { 0 } }
+
+func u16(data: Bytes, at: Int) -> Int { (u8(data, at) << 8) | u8(data, at + 1) }
+
+func u32(data: Bytes, at: Int) -> Int { (u16(data, at) << 16) | u16(data, at + 2) }
+
+func i8(data: Bytes, at: Int) -> Int {
+  let value = u8(data, at)
+  if value >= 128 { value - 256 } else { value }
+}
+
+func i16(data: Bytes, at: Int) -> Int {
+  let value = u16(data, at)
+  if value >= 32768 { value - 65536 } else { value }
+}
+
+func tag(data: Bytes, at: Int) -> String {
+  String.fromChars([0, 1, 2, 3].filterMap(i => Char.fromInt(u8(data, at + i))))
+}
+
+// How many faces the file holds: one unless it is a collection.
+pub func count(data: Bytes) -> Int { if tag(data, 0) == "ttcf" { u32(data, 8).clamp(0, 65535) } else { 1 } }
+
+func startOf(data: Bytes, face: Int) -> Result<Int, FontError> {
+  if face >= 0 && face < count(data) {
+    Ok(if tag(data, 0) == "ttcf" { u32(data, 12 + 4 * face) } else { 0 })
+  } else {
+    Err(NoFace(face))
+  }
+}
+
+func checked(data: Bytes, start: Int) -> Result<Unit, FontError> {
+  match u32(data, start) {
+    0x00010000 | 0x74727565 => Ok(())
+    0x4F54544F => Err(Unsupported("fonts with CFF outlines are not read"))
+    0x774F4646 | 0x774F4632 => Err(Unsupported("WOFF files are not read"))
+    _ => Err(Invalid("not a font file"))
+  }
+}
+
+func need(tables: Map<String, Int>, name: String) -> Result<Int, FontError> {
+  tables.find(name).okOr(Invalid("the font has no ${name} table"))
+}
+
+// One face of a font file.
+pub func open(data: Bytes, face: Int = 0) -> Result<Font, FontError> {
+  let start = startOf(data, face)?
+  checked(data, start)?
+  let! tables: Map<String, Int> = mapOf([])
+  for let i in 0..u16(data, start + 4) {
+    let entry = start + 12 + 16 * i
+    let at = u32(data, entry + 8)
+    if at + u32(data, entry + 12) <= data.size() { tables.set!(tag(data, entry), at) }
+  }
+  let head = need(tables, "head")?
+  let hhea = need(tables, "hhea")?
+  let maxp = need(tables, "maxp")?
+  let places = Places(need(tables, "glyf")?, need(tables, "loca")?, i16(data, head + 50) != 0, need(tables, "hmtx")?, u16(data, hhea + 34).max(1))
+  let unitsPerEm = u16(data, head + 18)
+  if unitsPerEm < 16 || unitsPerEm > 16384 { wrong("the font's em square has an impossible size")? }
+  let names = tables.find("name")
+  let os2 = tables.find("OS/2")
+  let selection = os2.map(at => u16(data, at + 62)) ?? 0
+  let style = u16(data, head + 44)
+  let lines = linesOf(data, hhea, os2)
+  let made = Font(
+    names.map(at => nameOf(data, at, 1)) ?? "",
+    names.map(at => nameOf(data, at, 2)) ?? "",
+    (style & 1) != 0 || (selection & 32) != 0,
+    (style & 2) != 0 || (selection & 1) != 0,
+    os2.map(at => u16(data, at + 4)) ?? (if (style & 1) != 0 { 700 } else { 400 }),
+    unitsPerEm, lines.ascent, lines.descent, lines.gap,
+    // sxHeight is there from version 2 of the table on.
+    os2.map(at => if u16(data, at) >= 2 && at + 88 <= data.size() { i16(data, at + 86).max(0) } else { 0 }) ?? 0,
+    u16(data, maxp + 4), data, places,
+    rangesOf(data, need(tables, "cmap")?),
+    match tables.find("kern") {
+      Some(let at) => kernsOf(data, at)
+      None => mapOf([])
+    }
+  )
+  // A font that does not say how high its x is: the top of the letter (as Skia finds it).
+  let top = made.glyph('x').map(glyph => made.outline(glyph).flatMap(curve => curve.map(point => point.y)).max()).flat()
+  Ok(if made.xHeight > 0 { made } else { Font(...made, xHeight: top.map(high => math.round(high).toInt().max(0)) ?? 0) })
+}
+
+func wrong(what: String) -> Result<Unit, FontError> { Err(Invalid(what)) }
+
+struct Lines {
+  ascent: Int
+  descent: Int
+  gap: Int
+}
+
+// The line measures: those of hhea, which is what browsers on a Mac and most text
+// engines use, unless the font says its "typographic" ones are the ones to use or
+// hhea is empty.
+func linesOf(data: Bytes, hhea: Int, os2: Option<Int>) -> Lines {
+  let own = Lines(i16(data, hhea + 4), 0 - i16(data, hhea + 6), i16(data, hhea + 8))
+  match os2 {
+    Some(let at) when (u16(data, at + 62) & 128) != 0 || (own.ascent == 0 && own.descent == 0) => {
+      Lines(i16(data, at + 68), 0 - i16(data, at + 70), i16(data, at + 72))
+    }
+    _ => own
+  }
+}
+
+// A name of the font: 1 is the family, 2 the style. In English when the font has it
+// so (a font may name its styles in many languages), as Unicode rather than in the
+// old Mac record.
+func nameOf(data: Bytes, table: Int, wanted: Int) -> String {
+  let strings = table + u16(data, table + 4)
+  let! found = ""
+  let! best = 0
+  for let i in 0..u16(data, table + 2).min(2000) {
+    let record = table + 6 + 12 * i
+    let platform = u16(data, record)
+    let language = u16(data, record + 4)
+    let rank = match platform {
+      3 => if language == 0x409 { 4 } else { 1 }
+      0 => 3
+      1 => if language == 0 { 2 } else { 0 }
+      _ => 0
+    }
+    if u16(data, record + 6) == wanted && rank > best {
+      best = rank
+      found = textAt(data, strings + u16(data, record + 10), u16(data, record + 8), platform != 1)
+    }
+  }
+  found
+}
+
+// A name's text: 16-bit characters, or bytes in the old Mac record.
+func textAt(data: Bytes, at: Int, size: Int, wide: Bool) -> String {
+  let! chars: Array<Char> = []
+  for let j in 0..(if wide { size / 2 } else { size }) {
+    if Char.fromInt(if wide { u16(data, at + 2 * j) } else { u8(data, at + j) }) == Some(let c) { chars.append!(c) }
+  }
+  String.fromChars(chars)
+}
+
+// Which characters have which glyphs: the map for all of Unicode (format 12) when the
+// font has one, else the one for its first 65536 characters (format 4).
+func rangesOf(data: Bytes, cmap: Int) -> Array<Range> {
+  let! short: Option<Int> = None
+  let! full: Option<Int> = None
+  for let i in 0..u16(data, cmap + 2).min(64) {
+    let record = cmap + 4 + 8 * i
+    let platform = u16(data, record)
+    let at = cmap + u32(data, record + 4)
+    if platform == 0 || (platform == 3 && (u16(data, record + 2) == 1 || u16(data, record + 2) == 10)) {
+      match u16(data, at) {
+        4 => { short = Some(at) }
+        12 => { full = Some(at) }
+        _ => {}
+      }
+    }
+  }
+  match full, short {
+    Some(let at), _ => {
+      let! ranges: Array<Range> = []
+      for let i in 0..u32(data, at + 12).clamp(0, 200000) {
+        let group = at + 16 + 12 * i
+        let first = u32(data, group)
+        ranges.append!(Range(first, u32(data, group + 4), u32(data, group + 8) - first, 0))
+      }
+      ranges
+    }
+    None, Some(let at) => {
+      let count = u16(data, at + 6) / 2
+      let! ranges: Array<Range> = []
+      for let i in 0..count {
+        let offset = at + 16 + 6 * count + 2 * i
+        ranges.append!(Range(u16(data, at + 16 + 2 * count + 2 * i), u16(data, at + 14 + 2 * i), u16(data, at + 16 + 4 * count + 2 * i), if u16(data, offset) == 0 { 0 } else { offset }))
+      }
+      ranges
+    }
+    None, None => []
+  }
+}
+
+// The pairs of glyphs that stand closer or further apart, from the kern table in
+// either of its two layouts.
+func kernsOf(data: Bytes, table: Int) -> Map<Int, Int> {
+  let! kerns: Map<Int, Int> = mapOf([])
+  let old = u16(data, table) == 0
+  let! at = table + (if old { 4 } else { 8 })
+  for _ in 0..(if old { u16(data, table + 2) } else { u32(data, table + 4) }).clamp(0, 32) {
+    let length = if old { u16(data, at + 2) } else { u32(data, at) }
+    let coverage = u16(data, at + 4)
+    // Format 0, along the line, not "minimum" values and not across the line.
+    let plain = if old { (coverage >> 8) == 0 && (coverage & 7) == 1 } else { (coverage & 0xFF) == 0 && (coverage & 0xE000) == 0 }
+    let pairs = at + (if old { 6 } else { 8 })
+    if plain {
+      for let i in 0..u16(data, pairs).min(100000 - kerns.size()) {
+        let pair = pairs + 8 + 6 * i
+        kerns.set!(u16(data, pair) * 65536 + u16(data, pair + 2), i16(data, pair + 4))
+      }
+    }
+    // A table too long for its 16-bit length says a wrong one; it is then the last.
+    at = if length < 6 { data.size() } else { at + length }
+  }
+  kerns
+}
+
+impl Font {
+  // The glyph of a character, None when the font has no picture of it.
+  pub func glyph(c: Char) -> Option<Int> {
+    let code = c.toInt()
+    let! low = 0
+    let! high = self.ranges.size()
+    while low < high {
+      let middle = (low + high) / 2
+      if self.ranges.get(middle).last < code { low = middle + 1 } else { high = middle }
+    }
+    match self.ranges.at(low) {
+      Some(let range) when range.first <= code => {
+        let found = match range.at {
+          0 => (code + range.delta) & 0xFFFF
+          _ => match u16(self.data, range.at + u16(self.data, range.at) + 2 * (code - range.first)) {
+            0 => 0
+            let listed => (listed + range.delta) & 0xFFFF
+          }
+        }
+        if found > 0 && found < self.glyphs { Some(found) } else { None }
+      }
+      _ => None
+    }
+  }
+
+  // Pixels for one unit of the font at this size.
+  pub func scale(size: Float) -> Float { size / self.unitsPerEm.toFloat() }
+
+  // How far the pen moves after this glyph, in units.
+  pub func advance(glyph: Int) -> Int { u16(self.data, self.places.hmtx + 4 * glyph.clamp(0, self.places.measured - 1)) }
+
+  // How much closer (negative) or further apart this pair stands than their advances say.
+  pub func kerning(left: Int, right: Int) -> Int { self.kerns.get(left * 65536 + right, 0) }
+
+  // The width of a text on one line in pixels: advances and kerning, characters the
+  // font does not have as its "missing" box.
+  pub func width(text: String, size: Float) -> Float {
+    let! units = 0
+    let! before: Option<Int> = None
+    for let c in text.chars() {
+      let glyph = self.glyph(c) ?? 0
+      if before == Some(let left) { units += self.kerning(left, glyph) }
+      units += self.advance(glyph)
+      before = Some(glyph)
+    }
+    units.toFloat() * self.scale(size)
+  }
+
+  // Where a glyph's outline is in the file; None for one without a shape (a space).
+  pub func place(glyph: Int) -> Option<Int> {
+    let places = self.places
+    let from = if places.long { u32(self.data, places.loca + 4 * glyph) } else { 2 * u16(self.data, places.loca + 2 * glyph) }
+    let to = if places.long { u32(self.data, places.loca + 4 * glyph + 4) } else { 2 * u16(self.data, places.loca + 2 * glyph + 2) }
+    if glyph >= 0 && glyph < self.glyphs && to > from && places.glyf + to <= self.data.size() { Some(places.glyf + from) } else { None }
+  }
+
+  // The closed curves of a glyph. Inside is to the right of a curve's direction; a
+  // curve that runs the other way cuts a hole.
+  pub func outline(glyph: Int) -> Array<Array<Point>> { self.curves(glyph, 0) }
+
+  pub func curves(glyph: Int, depth: Int) -> Array<Array<Point>> {
+    match self.place(glyph) {
+      Some(let at) => match i16(self.data, at) >= 0, depth < 8 {
+        true, _ => self.simple(at, i16(self.data, at))
+        false, true => {
+          let! all: Array<Array<Point>> = []
+          let! next = Some(at + 10)
+          let! parts = 0
+          while next == Some(let part) {
+            all = all.concat(self.part(part, depth))
+            parts += 1
+            next = if (u16(self.data, part) & 32) != 0 && parts < 64 { Some(part + partSize(u16(self.data, part))) } else { None }
+          }
+          all
+        }
+        false, false => []
+      }
+      None => []
+    }
+  }
+
+  // A glyph drawn with its own points.
+  pub func simple(at: Int, count: Int) -> Array<Array<Point>> {
+    let data = self.data
+    let points = if count == 0 { 0 } else { u16(data, at + 10 + 2 * (count - 1)) + 1 }
+    let! from = at + 12 + 2 * count + u16(data, at + 10 + 2 * count)
+    let! flags: Array<Int> = []
+    while flags.size() < points && from < data.size() {
+      let flag = u8(data, from)
+      flags.append!(flag)
+      from += 1
+      if (flag & 8) != 0 {
+        for _ in 0..u8(data, from) { flags.append!(flag) }
+        from += 1
+      }
+    }
+    match {
+      when flags.size() < points => []
+      _ => {
+        let xs = self.steps(flags.slice(0, points), from, 2, 16)
+        let ys = self.steps(flags.slice(0, points), from + xs.used, 4, 32)
+        let! all: Array<Array<Point>> = []
+        let! first = 0
+        for let i in 0..count {
+          let last = u16(data, at + 10 + 2 * i)
+          let! curve: Array<Point> = []
+          for let j in first..(last + 1).min(points) { curve.append!(Point(xs.values.get(j).toFloat(), ys.values.get(j).toFloat(), (flags.get(j) & 1) != 0)) }
+          if curve.size() > 0 { all.append!(curve) }
+          first = (last + 1).max(first)
+        }
+        all
+      }
+    }
+  }
+
+  // One coordinate of every point: each is kept as a step from the one before, in a
+  // byte (flag `short`, with `same` as its sign) or a word, or left out when `same`.
+  pub func steps(flags: Array<Int>, from: Int, short: Int, same: Int) -> Steps {
+    let! at = from
+    let! value = 0
+    let! values: Array<Int> = []
+    for let flag in flags {
+      match (flag & short) != 0, (flag & same) != 0 {
+        true, let plus => {
+          value += if plus { u8(self.data, at) } else { 0 - u8(self.data, at) }
+          at += 1
+        }
+        false, false => {
+          value += i16(self.data, at)
+          at += 2
+        }
+        false, true => {}
+      }
+      values.append!(value)
+    }
+    Steps(values, at - from)
+  }
+
+  // One part of a glyph put together from others: that glyph moved and stretched.
+  pub func part(at: Int, depth: Int) -> Array<Array<Point>> {
+    let data = self.data
+    let flags = u16(data, at)
+    let words = (flags & 1) != 0
+    // Parts tied by point numbers instead of distances are put at the same place.
+    let moved = (flags & 2) != 0
+    let dx = if !moved { 0 } else { if words { i16(data, at + 4) } else { i8(data, at + 4) } }
+    let dy = if !moved { 0 } else { if words { i16(data, at + 6) } else { i8(data, at + 5) } }
+    let after = at + (if words { 8 } else { 6 })
+    let turn = match (flags & 8) != 0, (flags & 64) != 0, (flags & 128) != 0 {
+      true, _, _ => Turn(part14(data, after), 0.0, 0.0, part14(data, after))
+      _, true, _ => Turn(part14(data, after), 0.0, 0.0, part14(data, after + 2))
+      _, _, true => Turn(part14(data, after), part14(data, after + 2), part14(data, after + 4), part14(data, after + 6))
+      _, _, _ => Turn(1.0, 0.0, 0.0, 1.0)
+    }
+    self.curves(u16(data, at + 2), depth + 1).map(curve => curve.map(p => Point(turn.xx * p.x + turn.yx * p.y + dx.toFloat(), turn.xy * p.x + turn.yy * p.y + dy.toFloat(), p.on)))
+  }
+
+  // The picture of a glyph at a size. `shift` moves it right by a part of a pixel,
+  // for text placed finer than whole pixels.
+  pub func render(glyph: Int, size: Float, shift: Float = 0.0) -> Bitmap {
+    let scale = self.scale(size)
+    // On the screen: y downwards.
+    let curves = self.outline(glyph).map(curve => curve.map(p => Point(p.x * scale + shift, 0.0 - p.y * scale, p.on)))
+    let all = curves.flatMap(curve => curve)
+    match all.at(0) {
+      Some(let one) => {
+        let! box = Box(one.x, one.y, one.x, one.y)
+        for let p in all { box = Box(math.min(box.left, p.x), math.min(box.top, p.y), math.max(box.right, p.x), math.max(box.bottom, p.y)) }
+        let x = math.floor(box.left).toInt()
+        let y = math.floor(box.top).toInt()
+        let width = (math.ceil(box.right).toInt() - x).max(1)
+        let height = (math.ceil(box.bottom).toInt() - y).max(1)
+        match {
+          when width * height > 16000000 => Bitmap(0, 0, 0, 0, [])
+          _ => {
+            let! cells = Cells(width, height, Array.filled(width * height + 2, 0.0))
+            for let curve in curves { cells.curve!(curve.map(p => Point(p.x - x.toFloat(), p.y - y.toFloat(), p.on))) }
+            Bitmap(x, y, width, height, cells.coverage())
+          }
+        }
+      }
+      None => Bitmap(0, 0, 0, 0, [])
+    }
+  }
+}
+
+struct Steps {
+  values: Array<Int>
+  used: Int                     // bytes read
+}
+
+// How a part of a composite glyph is stretched and turned.
+struct Turn {
+  xx: Float
+  xy: Float
+  yx: Float
+  yy: Float
+}
+
+struct Box {
+  left: Float
+  top: Float
+  right: Float
+  bottom: Float
+}
+
+// A number of 2 bits before and 14 after the point.
+func part14(data: Bytes, at: Int) -> Float { i16(data, at).toFloat() / 16384.0 }
+
+// The bytes one part of a composite glyph takes.
+func partSize(flags: Int) -> Int {
+  4 + (if (flags & 1) != 0 { 4 } else { 2 }) + match (flags & 8) != 0, (flags & 64) != 0, (flags & 128) != 0 {
+    true, _, _ => 2
+    _, true, _ => 4
+    _, _, true => 8
+    _, _, _ => 0
+  }
+}
+
+// Fills closed outlines the way letters are filled: the cover, 0 to 255, of every
+// pixel of an area `width` by `height`, rows from the top. The points are in pixels
+// from the area's top left corner, y downwards; what is outside the area is cut off.
+// An outline inside another that runs the other way round is a hole; with evenOdd
+// any outline inside another is.
+pub func fill(curves: Array<Array<Point>>, width: Int, height: Int, evenOdd: Bool = false) -> Array<Int> {
+  match {
+    when width > 0 && height > 0 && width * height <= 64000000 => {
+      let! cells = Cells(width, height, Array.filled(width * height + 2, 0.0))
+      for let curve in curves { cells.curve!(curve) }
+      cells.coverage(evenOdd)
+    }
+    _ => []
+  }
+}
+
+// The pixels of one letter while it is drawn. Every edge of the outline adds to the
+// cells it crosses how much area lies to its right in that cell (signed: down adds,
+// up takes away); summing a row from the left then gives every pixel's cover. One
+// pass over the edges and one over the pixels, exact for any shape. The sum runs on
+// from one row into the next: an edge on the right border puts its part into the
+// first cell of the row below, where the sum is then nothing again.
+struct Cells {
+  width: Int
+  height: Int
+  cells: Array<Float>
+}
+
+impl Cells {
+  func add!(at: Int, value: Float) -> Unit {
+    if at >= 0 && at < self.cells.size() { self.cells.set!(at, self.cells.get(at) + value) }
+  }
+
+  // A straight edge.
+  func line!(from: Point, to: Point) -> Unit {
+    if from.y != to.y {
+      let down = from.y < to.y
+      let sign = if down { 1.0 } else { -1.0 }
+      let top = if down { from } else { to }
+      let bottom = if down { to } else { from }
+      let slope = (bottom.x - top.x) / (bottom.y - top.y)
+      let! x = top.x
+      for let row in math.floor(top.y).toInt().max(0)..math.ceil(bottom.y).toInt().min(self.height) {
+        let high = math.min((row + 1).toFloat(), bottom.y) - math.max(row.toFloat(), top.y)
+        let next = x + slope * high
+        self.span!(row * self.width, x, next, high * sign)
+        x = next
+      }
+    }
+  }
+
+  // The part of an edge inside one row: from x to next, `area` high (signed). What
+  // lies left of the area counts as on its left border, what lies right of it as on
+  // its right border.
+  func span!(start: Int, from: Float, to: Float, area: Float) -> Unit {
+    let limit = self.width.toFloat()
+    let x = math.min(math.max(from, 0.0), limit)
+    let next = math.min(math.max(to, 0.0), limit)
+    let left = math.min(x, next)
+    let right = math.max(x, next)
+    let first = math.floor(left).toInt()
+    let last = math.ceil(right).toInt()
+    // Within one pixel: what is right of the edge's middle stays in it, the rest
+    // goes to every pixel after.
+    if last <= first + 1 {
+      let middle = (x + next) / 2.0 - first.toFloat()
+      self.add!(start + first, area - area * middle)
+      self.add!(start + first + 1, area * middle)
+    } else {
+      let each = 1.0 / (right - left)
+      let before = left - first.toFloat()
+      let begun = each * (1.0 - before) * (1.0 - before) / 2.0
+      let over = right - last.toFloat() + 1.0
+      let ended = each * over * over / 2.0
+      self.add!(start + first, area * begun)
+      if last == first + 2 {
+        self.add!(start + first + 1, area * (1.0 - begun - ended))
+      } else {
+        let second = each * (1.5 - before)
+        self.add!(start + first + 1, area * (second - begun))
+        for let i in first + 2..last - 1 { self.add!(start + i, area * each) }
+        self.add!(start + last - 1, area * (1.0 - second - (last - first - 3).toFloat() * each - ended))
+      }
+      self.add!(start + last, area * ended)
+    }
+  }
+
+  // A bent edge from `from` to `to` pulled towards `by`: as straight pieces, more of
+  // them the more it bends.
+  func bend!(from: Point, by: Point, to: Point) -> Unit {
+    let devX = from.x - 2.0 * by.x + to.x
+    let devY = from.y - 2.0 * by.y + to.y
+    let pieces = 1 + math.floor(math.pow(3.0 * (devX * devX + devY * devY), 0.25)).toInt().min(64)
+    let! last = from
+    for let i in 1..pieces + 1 {
+      let t = i.toFloat() / pieces.toFloat()
+      let u = 1.0 - t
+      let next = Point(u * u * from.x + 2.0 * u * t * by.x + t * t * to.x, u * u * from.y + 2.0 * u * t * by.y + t * t * to.y, true)
+      self.line!(last, next)
+      last = next
+    }
+  }
+
+  // One closed curve of an outline.
+  func curve!(points: Array<Point>) -> Unit {
+    let count = points.size()
+    if count >= 2 {
+      let head = points.get(0)
+      let tail = points.get(count - 1)
+      // It starts at a point on the curve: the first, the last, or half way between them.
+      let start = match head.on, tail.on {
+        true, _ => head
+        false, true => tail
+        false, false => half(tail, head)
+      }
+      let! pen = start
+      let! bent: Option<Point> = None
+      for let p in points.slice(if head.on { 1 } else { 0 }, if !head.on && tail.on { count - 1 } else { count }) {
+        match p.on, bent {
+          true, Some(let by) => {
+            self.bend!(pen, by, p)
+            pen = p
+            bent = None
+          }
+          true, None => {
+            self.line!(pen, p)
+            pen = p
+          }
+          false, Some(let by) => {
+            self.bend!(pen, by, half(by, p))
+            pen = half(by, p)
+            bent = Some(p)
+          }
+          false, None => { bent = Some(p) }
+        }
+      }
+      match bent {
+        Some(let by) => self.bend!(pen, by, start)
+        None => self.line!(pen, start)
+      }
+    }
+  }
+
+  // The cover of every pixel, 0 to 255. `evenOdd`: where outlines lie over each other
+  // an even number of times there is a hole, whichever way they run.
+  func coverage(evenOdd: Bool = false) -> Array<Int> {
+    let! out: Array<Int> = []
+    let! sum = 0.0
+    for let i in 0..self.width * self.height {
+      sum += self.cells.get(i)
+      let times = math.abs(sum)
+      let folded = times - 2.0 * math.floor(times / 2.0)
+      let cover = if evenOdd { if folded > 1.0 { 2.0 - folded } else { folded } } else { math.min(times, 1.0) }
+      out.append!(math.round(cover * 255.0).toInt())
+    }
+    out
+  }
+}
+
+func half(a: Point, b: Point) -> Point { Point((a.x + b.x) / 2.0, (a.y + b.y) / 2.0, true) }

@@ -1,0 +1,29 @@
+// io.readLine and String.lines (M120): "\n" and "\r\n" end a line, the last line may
+// lack one, invalid UTF-8 becomes U+FFFD, and readLine, read and readAll share one buffer.
+import std/io
+
+func show(line: Option<String>) -> String {
+  match line {
+    Some(let text) => "[${text}]"
+    None => "end"
+  }
+}
+
+pub async func main() -> Unit {
+  print(show(await io.readLine()))
+  print(show(await io.readLine()))
+  print(show(await io.readLine()))
+  // read takes what readLine read ahead, without waiting for more input
+  let part = await io.read(3)
+  print("read ${part.size()} bytes")
+  print(show(await io.readLine()))
+  print(show(await io.readLine()))
+  let rest = await io.readAll()
+  print("readAll ${rest.size()} bytes")
+  print(show(await io.readLine()))
+
+  print("a\r\nb\n\nc".lines().join("|"))
+  print("a\nb\n".lines().size())
+  print("".lines().size())
+  print("\n".lines().size())
+}

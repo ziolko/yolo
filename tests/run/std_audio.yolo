@@ -1,0 +1,85 @@
+// std/audio without a device (LANG_AUDIO=null, see the .env file): the runtime's
+// pretend output takes samples in real time, so what was played, what waits, pause,
+// flush and running dry can be checked. (Real sound is checked by hand.)
+import std/audio
+import std/time
+
+func tone(frames: Int) -> Bytes {
+  let! samples: Array<Int> = []
+  for let i in 0..frames { samples = samples.append(if i % 20 < 10 { 8000 } else { -8000 }) }
+  audio.pcm16(samples)
+}
+
+pub async func main() -> Unit {
+  print(audio.pcm16([0, 1, -1, 32767, -32768, 40000, -40000]).size())
+  print(audio.pcm16([1, -2]).get(2).toInt())
+  match audio.open(8000, 1) {
+    None => print("no output")
+    Some(let out) => {
+      print("open ${out.rate} ${out.channels}")
+      print("written ${await out.write(tone(2000))}")
+      out.pause()
+      let waitingPaused = out.waiting()
+      await time.sleep(100)
+      print("paused keeps it: ${out.waiting() == waitingPaused}")
+      out.play()
+      await time.sleep(400)
+      print("played it all: ${out.waiting() == 0} ${out.played() == 2000}")
+      print("never ran dry: ${out.underruns() == 0}")
+      print("written ${await out.write(tone(3000))}")
+      out.flush()
+      await time.sleep(50)
+      print("flushed: ${out.waiting() == 0} ${out.played() < 3000}")
+      out.close()
+      print("closed: ${out.played()} ${out.waiting()}")
+      print("written after close ${await out.write(tone(10))}")
+    }
+  }
+  await flushedWhileWriting()
+  await two()              // the last: it takes every output
+}
+
+// A write waiting for room ends at a flush (M603), and what it had left is not played.
+async func flushedWhileWriting() -> Unit {
+  match audio.open(8000, 1) {
+    None => print("no output")
+    Some(let out) => {
+      out.pause()
+      let writing = out.write(tone(10000))
+      await time.sleep(100)
+      out.flush()
+      print("flushed at once: ${out.played()}")
+      print("ended by the flush: ${(await writing) < 10000}")
+      out.play()
+      print("written ${await out.write(tone(1000))}")
+      await time.sleep(400)
+      print("only what came after: ${out.played()} ${out.waiting()}")
+      out.close()
+    }
+  }
+}
+
+// Two outputs at once (M600), at their own rates: what one is told does not reach the other.
+async func two() -> Unit {
+  match audio.open(8000, 1), audio.open(16000, 2) {
+    Some(let one), Some(let other) => {
+      let first = one.write(tone(1600))
+      let second = other.write(tone(6400))
+      print("two written ${await first} ${await second}")
+      one.pause()
+      await time.sleep(50)
+      let held = one.played()
+      await time.sleep(400)
+      print("the other plays on: ${one.played() == held} ${other.played() == 3200}")
+      other.close()
+      one.play()
+      await time.sleep(400)
+      print("closing one leaves the other: ${one.played() == 1600} ${other.played()}")
+      one.close()
+      let! open = 0
+      while audio.open(8000, 1) != None { open += 1 }
+      print("at most ${open}")
+    }
+    _, _ => print("no two outputs")
+  }
+}

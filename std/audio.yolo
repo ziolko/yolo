@@ -1,0 +1,96 @@
+// Sound (M487): the program's samples played on the system's output.
+//
+//   match audio.open(44100, 2) {
+//     None => print("no sound device")
+//     Some(let output) => {
+//       await output.write(audio.pcm16(samples))   // waits while the output is full
+//       ...
+//       output.close()
+//     }
+//   }
+//
+// - A program may have several outputs at once, each with its own rate, volume and pause; the
+//   system mixes them (M600). Close one that is done with: 64 may be open.
+// - Samples are 16-bit numbers from -32768 to 32767, channels interleaved (left, right,
+//   left, ...); pcm16 makes the bytes. write waits only for room: the output holds about
+//   half a second, so a program that writes as it decodes stays that far ahead.
+// - The sound is played by a system thread that takes no lock and never waits for the
+//   program, so a program busy with other things does not make it crackle; when the
+//   program falls behind, the output plays silence and counts it (underruns).
+// - pause and play take effect at once, without dropping what waits; flush drops what
+//   waits, a write under way included (for a jump to another place in a track), and counts
+//   played frames from zero.
+// - On macOS the output follows the system's default device: plugging headphones in
+//   moves the sound to them. LANG_AUDIO=null: no device, the samples are taken in
+//   real time and dropped (tests, machines without sound).
+
+import std/audio/base
+
+pub struct Output {
+  pub rate: Int                     // frames a second
+  pub channels: Int                 // 1 or 2
+  id: Int                       // the runtime's number for it
+}
+
+// The output at this rate (8000 to 192000 frames a second) with 1 or 2 channels; None
+// when there is no sound device or 64 are open.
+pub func open(rate: Int, channels: Int) -> Option<Output> {
+  match hostAudioOpen(rate, channels) {
+    0 => None
+    let id => Some(Output(rate, channels, id))
+  }
+}
+
+// Samples as the bytes write takes: each one clamped to 16 bits, low byte first.
+pub func pcm16(samples: Array<Int>) -> Bytes { base.pcm16(samples) }
+
+impl Output {
+  // An output that plays nothing, where there is no sound device: what is written to it
+  // is dropped.
+  pub static func none(rate: Int, channels: Int) -> Output { Output(rate, channels, 0) }
+
+  // Puts the samples (from pcm16) after what waits; ends when they are all in, which
+  // is when the output has room for them. The number of frames taken: fewer when the
+  // output was closed or flushed meanwhile.
+  pub async func write(samples: Bytes) -> Int {
+    let job = hostAudioWriteStart(self.id, samples)
+    await hostDone(job)
+    hostNumber(job).max(0)
+  }
+
+  pub func pause() -> Unit {
+    hostAudioControl(self.id, 0, 0)
+    {}
+  }
+
+  pub func play() -> Unit {
+    hostAudioControl(self.id, 1, 0)
+    {}
+  }
+
+  // How loud: 0.0 silent, 1.0 as the samples are.
+  pub func setVolume(volume: Float) -> Unit {
+    hostAudioControl(self.id, 2, (volume * 1000.0).toInt())
+    {}
+  }
+
+  // Drops what waits to be played, also in a write under way; played() starts again from 0.
+  pub func flush() -> Unit {
+    hostAudioControl(self.id, 3, 0)
+    {}
+  }
+
+  pub func close() -> Unit {
+    hostAudioControl(self.id, 4, 0)
+    {}
+  }
+
+  // Frames played since the output was opened or last flushed.
+  pub func played() -> Int { hostAudioControl(self.id, 10, 0).max(0) }
+
+  // Frames written and not played yet.
+  pub func waiting() -> Int { hostAudioControl(self.id, 11, 0).max(0) }
+
+  // Times the output had sound to play but ran out of it.
+  pub func underruns() -> Int { hostAudioControl(self.id, 12, 0).max(0) }
+}

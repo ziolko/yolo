@@ -1,0 +1,13 @@
+trait A {
+  func name() -> String
+}
+
+trait B {
+  func name() -> String
+}
+
+func pick<T: A + B>(x: T) -> String { x.name() }
+
+pub func main() -> Unit {
+  print(1)
+}

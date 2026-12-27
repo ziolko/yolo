@@ -1,0 +1,167 @@
+// Array.fill!(from, to, value) (M187): a block of elements gets one value, in place
+// when nobody else holds the array, and other names keep what they had.
+import std/test.{expect}
+struct Point { x: Int, y: Int }
+
+struct Holder { cells: Array<Int> }
+
+impl Holder {
+  func wipe!(from: Int, to: Int) -> Unit { self.cells.fill!(from, to, -1) }
+}
+
+func sumInts(xs: Array<Int>) -> Int {
+  let! s = 0
+  for let x in xs { s += x }
+  s
+}
+
+func sumBytes(xs: Array<Byte>) -> Int {
+  let! s = 0
+  for let x in xs { s += x.toInt() }
+  s
+}
+
+func build(n: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i in 0..n { out.append!(i) }
+  out
+}
+
+func whole<T>(xs!: Array<T>, value: T) -> Unit { xs.fill!(0, xs.size(), value) }
+
+// One line per kind of array, with sums and chosen elements.
+func check(n: Int) -> Array<String> {
+  let! lines: Array<String> = []
+  let! ints = build(n)
+  ints.fill!(n / 4, n / 2, 7)
+  lines.append!("ints: ${sumInts(ints)} ${ints.get(n / 4)} ${ints.get(n / 2)} ${ints.get(n - 1)}")
+  let kept = ints
+  ints.fill!(0, n, 3)
+  ints.fill!(n - 1, n, 100)
+  ints.fill!(n / 2, n / 2, 55)
+  lines.append!("kept: ${sumInts(kept)}, filled: ${sumInts(ints)} ${ints.size()}")
+  // A trie (written while held), filled in parts and whole, with copies kept.
+  let! shared = build(n)
+  let before = shared
+  shared.set!(0, 9)
+  shared.fill!(n / 3, n - n / 3, 2)
+  let middle = shared
+  shared.fill!(0, n, 1)
+  shared.append!(4)
+  lines.append!("trie: ${sumInts(before)} ${sumInts(middle)} ${sumInts(shared)}")
+  let! bytes: Array<Byte> = Array.filled(n, 1.toByte())
+  bytes.fill!(n / 2, n, 200.toByte())
+  let held = bytes
+  bytes.fill!(0, n / 2, 255.toByte())
+  lines.append!("bytes: ${sumBytes(held)} ${sumBytes(bytes)} ${Bytes.fromArray(bytes).size()}")
+  let! floats = Array.filled(n, 0.5)
+  floats.fill!(0, n / 2, 1.5)
+  let! chars = Array.filled(n, 'a')
+  chars.fill!(n / 2, n, 'ż')
+  let! flags = Array.filled(n, false)
+  flags.fill!(0, n / 2 + 1, true)
+  lines.append!("others: ${floats.get(0)} ${floats.get(n - 1)} ${String.fromChars(chars.slice(n / 2 - 1, n / 2 + 1))} ${flags.filter(f => f).size()}")
+  let! texts = Array.filled(n, "a")
+  texts.fill!(n / 2, n, "bc")
+  let! points = Array.filled(n, Point(1, 2))
+  points.fill!(0, n / 2, Point(3, 4))
+  let! rows: Array<Array<Int>> = Array.filled(n, [1])
+  rows.fill!(n / 2, n, [2, 3])
+  lines.append!("objects: ${texts.join("").chars().size()} ${points.get(0).x} ${points.get(n - 1).y} ${rows.map(row => row.size()).sum()}")
+  let! held2 = Holder(build(n))
+  let seen = held2.cells
+  held2.wipe!(1, n)
+  whole(ints!, 6)
+  lines.append!("struct: ${sumInts(seen)} ${sumInts(held2.cells)} ${sumInts(ints)}")
+  lines
+}
+
+test "fill keeps other holders, 4 elements" {
+  expect(check(4) == [
+    "ints: 12 7 2 3",
+    "kept: 12, filled: 109 4",
+    "trie: 6 16 8",
+    "bytes: 402 910 4",
+    "others: 1.5 0.5 aż 3",
+    "objects: 6 3 2 6",
+    "struct: 6 -3 24",
+  ])
+}
+
+test "fill keeps other holders, 32 elements" {
+  expect(check(32) == [
+    "ints: 460 7 16 31",
+    "kept: 460, filled: 193 32",
+    "trie: 496 343 36",
+    "bytes: 3216 7280 32",
+    "others: 1.5 0.5 aż 17",
+    "objects: 48 3 2 48",
+    "struct: 496 -31 192",
+  ])
+}
+
+test "fill keeps other holders, 33 elements" {
+  expect(check(33) == [
+    "ints: 492 7 16 32",
+    "kept: 492, filled: 196 33",
+    "trie: 528 383 37",
+    "bytes: 3416 7480 33",
+    "others: 1.5 0.5 aż 17",
+    "objects: 50 3 2 50",
+    "struct: 528 -32 198",
+  ])
+}
+
+test "fill keeps other holders, 100 elements" {
+  expect(check(100) == [
+    "ints: 4200 7 50 99",
+    "kept: 4200, filled: 397 100",
+    "trie: 4950 3344 104",
+    "bytes: 10050 22750 100",
+    "others: 1.5 0.5 aż 51",
+    "objects: 150 3 2 150",
+    "struct: 4950 -99 600",
+  ])
+}
+
+test "fill keeps other holders, 1056 elements" {
+  expect(check(1056) == [
+    "ints: 454476 7 528 1055",
+    "kept: 454476, filled: 3265 1056",
+    "trie: 557040 372073 1060",
+    "bytes: 106128 240240 1056",
+    "others: 1.5 0.5 aż 529",
+    "objects: 1584 3 2 1584",
+    "struct: 557040 -1055 6336",
+  ])
+}
+
+test "fill keeps other holders, 1057 elements" {
+  expect(check(1057) == [
+    "ints: 455532 7 528 1056",
+    "kept: 455532, filled: 3268 1057",
+    "trie: 558096 372427 1061",
+    "bytes: 106328 240440 1057",
+    "others: 1.5 0.5 aż 529",
+    "objects: 1586 3 2 1586",
+    "struct: 558096 -1056 6342",
+  ])
+}
+
+test "fill keeps other holders, 40000 elements" {
+  expect(check(40000) == [
+    "ints: 650055000 7 20000 39999",
+    "kept: 650055000, filled: 120097 40000",
+    "trie: 799980000 533333344 40004",
+    "bytes: 4020000 9100000 40000",
+    "others: 1.5 0.5 aż 20001",
+    "objects: 60000 3 2 60000",
+    "struct: 799980000 -39999 240000",
+  ])
+}
+
+test "fill of an empty array" {
+  let! none: Array<Int> = []
+  none.fill!(0, 0, 1)
+  expect(none.size() == 0)
+}

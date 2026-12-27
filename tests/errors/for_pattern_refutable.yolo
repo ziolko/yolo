@@ -1,0 +1,5 @@
+// a for pattern must match every element
+pub func main() -> Unit {
+  let options = [Some(1), None]
+  for Some(let x) in options { print(x) }
+}

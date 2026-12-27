@@ -1,0 +1,57 @@
+// append and set give a changed copy: in place only when nothing else holds the receiver (M237).
+import std/test.{expect}
+
+struct Bag {
+  items: Array<Int>
+}
+
+test "append keeps an array held by another name" {
+  let a = [1]
+  let b = a
+  let c = a.append(2)
+  expect(b == [1])
+  expect(c == [1, 2])
+}
+
+test "append keeps an array captured by a closure" {
+  let d = [3]
+  let f: () -> Int = () => d.size()
+  let e = d.append(4)
+  expect(f() == 1)
+  expect(e == [3, 4])
+}
+
+test "append keeps an array in a struct field" {
+  let bag = Bag([5])
+  let g = bag.items.append(6)
+  expect(bag.items == [5])
+  expect(g == [5, 6])
+}
+
+test "append keeps an array bound by a pattern" {
+  let h = Some([7])
+  let i = match h {
+    Some(let xs) => xs.append(8)
+    None => []
+  }
+  expect(h == Some([7]))
+  expect(i == [7, 8])
+}
+
+test "append keeps the rows of a loop" {
+  let rows = [[1], [2]]
+  let! out: Array<Array<Int>> = []
+  for let row in rows { out.append!(row.append(0)) }
+  expect(rows == [[1], [2]])
+  expect(out == [[1, 0], [2, 0]])
+}
+
+test "set keeps an array held by another name" {
+  let m = [1, 2]
+  let n = m
+  let o = m.set(0, 9)
+  expect(n == [1, 2])
+  expect(o == [9, 2])
+  let k = [4, 5].set(1, 6).append(7)
+  expect(k == [4, 6, 7])
+}

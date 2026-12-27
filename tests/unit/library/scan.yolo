@@ -1,0 +1,87 @@
+// std/scan (M135): reading text character by character
+import std/scan.{Scanner}
+import std/test.{expect}
+
+func isDigit(c: Char) -> Bool { c >= '0' && c <= '9' }
+
+func isSpace(c: Char) -> Bool { c == ' ' || c == '\t' }
+
+test "looking without moving" {
+  let s = Scanner.of("let x1 = -42;")
+  expect(s.pos() == 0)
+  expect(!s.done())
+  expect(s.peek() == Some('l'))
+  expect(s.peekAt(4) == Some('x'))
+  expect(s.peekAt(-1) == None)
+  expect(s.peekAt(99) == None)
+  expect(s.sees('l'))
+  expect(!s.sees('x'))
+  expect(s.seesText("let"))
+  expect(!s.seesText("lex"))
+  expect(!s.seesText("let x1 = -42; and more"))
+}
+
+test "eating pieces of the text" {
+  let! s = Scanner.of("let x1 = -42;")
+  expect(s.eatText!("let"))
+  expect(!s.eatText!("var"))
+  expect(s.eatWhile!(isSpace).chars().size() == 1)
+  let start = s.pos()
+  expect(s.eatWhile!(c => c != ' ' && c != '=') == "x1")
+  expect(s.from(start) == "x1")
+  expect(s.eatUntil!(c => c == '-') == " = ")
+  expect(s.eatChar!('-'))
+  expect(!s.eatChar!('-'))
+  expect(s.eatWhile!(isDigit) == "42")
+  expect(s.eatIf!(c => c == ';') == Some(';'))
+  expect(s.eatIf!(c => c == ';') == None)
+  // At the end.
+  expect(s.done())
+  expect(s.pos() == 13)
+  expect(s.peek() == None)
+  expect(s.eat!() == None)
+  expect(s.eatWhile!(isDigit) == "")
+  expect(s.eatUntil!(isDigit) == "")
+}
+
+test "jumps" {
+  let! s = Scanner.of("let x1 = -42;")
+  s.jump!(4)
+  expect(s.pos() == 4)
+  expect(s.eat!() == Some('x'))
+  expect(s.peekAt(-3) == Some('t'))
+  // A jump outside the text stays at its ends.
+  s.jump!(-5)
+  expect(s.pos() == 0)
+  s.jump!(500)
+  expect(s.pos() == 13)
+  expect(s.done())
+}
+
+// Positions count characters, not bytes.
+test "positions count characters" {
+  let! t = Scanner.of("zażółć gęślą")
+  expect(t.eatUntil!(c => c == ' ') == "zażółć")
+  expect(t.pos() == 6)
+  expect(t.eatChar!(' '))
+  expect(t.from(3) == "ółć ")
+}
+
+// A copy moves on its own: a way to look ahead.
+test "a copy moves on its own" {
+  let u = Scanner.of("ab1")
+  let! probe = u
+  probe.eatWhile!(c => c != '1')
+  expect(u.pos() == 0)
+  expect(probe.pos() == 2)
+  expect(!u.seesIf(isDigit))
+  expect(probe.seesIf(isDigit))
+}
+
+test "an empty text" {
+  let! empty = Scanner.of("")
+  expect(empty.done())
+  expect(empty.eat!() == None)
+  expect(empty.eatWhile!(isDigit) == "")
+  expect(empty.from(0) == "")
+}

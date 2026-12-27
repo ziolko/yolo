@@ -1,0 +1,59 @@
+// M108: an actor method that itself returns a future: x->m() gives that future
+// (Future<T>), not Future<Future<T>>. Same as an async method.
+import std/time.{sleep}
+
+// Whether recover() gave a failure (M325: Err with its text).
+func isFailure<T>(r: Result<T, String>) -> Bool {
+  match r {
+    Ok(_) => false
+    Err(_) => true
+  }
+}
+
+async func twice(n: Int) -> Int { n * 2 }
+
+async func late(text: String, ms: Int) -> String {
+  await sleep(ms)
+  text
+}
+
+struct Box {
+  n: Int = 1
+  waits: Array<Future<String>> = []
+}
+
+impl Box {
+  async func direct() -> Int { self.n }
+  func later() -> Future<Int> { twice(self.n) }
+  func bump!() -> Future<Int> {
+    self.n += 1
+    twice(self.n)
+  }
+  // A future kept in the actor: every asker gets the same one.
+  func keep!(f: Future<String>) -> Unit { self.waits.append!(f) }
+  func kept() -> Future<String> { self.waits.get(0) }
+  func broken() -> Future<Int> { fail(self.n) }
+}
+
+async func fail(n: Int) -> Int { n / (n - n) }
+
+pub async func main() -> Unit {
+  let b = spawn Box()
+  let a: Future<Int> = b->direct()
+  print(await a)
+  let c: Future<Int> = b->later()
+  print(await c)
+  print(await b->bump!())
+  print(await b->later())
+  // Messages from one sender still arrive in order.
+  b->keep!(late("remembered", 30))
+  let one = b->kept()
+  let two = b->kept()
+  print(await one)
+  print(await two)
+  // Same type as an async method: both in one array, no map.
+  let both: Array<Future<Int>> = [b->later(), b->direct()]
+  print((await Future.all(both)).map(n => "${n}").join(" "))
+  // A failure of the inner future passes to the waiter.
+  print(isFailure(await b->broken().recover()))
+}

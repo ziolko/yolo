@@ -1,0 +1,21 @@
+// Result.ok turns a result into an Option, losing the error; Result.orElse tries
+// again (or makes another error) only when there is an error (M261).
+import std/test.{expect}
+
+func parse(text: String) -> Result<Int, String> { text.toInt().okOr("not a number: ${text}") }
+
+func either(first: String, second: String) -> Result<Int, String> {
+  parse(first).orElse(_ => parse(second))
+}
+
+test "ok turns a result into an option" {
+  expect(parse("12").ok() == Some(12))
+  expect(parse("x").ok() == None)
+}
+
+test "or else tries again only on an error" {
+  expect(either("1", "2") == Ok(1))
+  expect(either("x", "2") == Ok(2))
+  expect(either("x", "y") == Err("not a number: y"))
+  expect(parse("x").orElse(error => Err(error.chars().size())) == Err(15))
+}

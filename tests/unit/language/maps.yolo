@@ -1,0 +1,30 @@
+// Map<K, V>: literal, find, get with default, set; iteration in ascending key order
+import std/test.{expect}
+
+test "literal, get with default and find" {
+  let ages: Map<String, Int> = ["Ola": 25, "Ala": 30]
+  expect(ages.size() == 2)
+  expect(ages.get("Ala", default: 0) == 30)
+  expect(ages.get("Ewa", default: -1) == -1)
+  expect(ages.find("Ola") == Some(25))
+}
+
+test "set gives a new map and leaves the old one" {
+  let ages: Map<String, Int> = ["Ola": 25, "Ala": 30]
+  let more: Map<String, Int> = ages.set("Ewa", 41).set("Ala", 31)
+  expect(ages.size() == 2)
+  expect(more.size() == 3)
+  expect(more.map((name, age) => "${name}: ${age}") == ["Ala: 31", "Ewa: 41", "Ola: 25"])
+}
+
+test "an empty map finds nothing" {
+  let empty: Map<Int, String> = [:]
+  expect(empty.size() == 0)
+  expect(empty.find(1) == None)
+}
+
+test "keys come in ascending order" {
+  let byId: Map<Int, String> = [10: "ten", 2: "two"]
+  expect(byId.keys() == [2, 10])
+  expect(byId.get(2, default: "?") == "two")
+}

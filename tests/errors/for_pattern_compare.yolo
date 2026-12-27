@@ -1,0 +1,7 @@
+// a for pattern does not compare with an existing value
+struct Point { x: Int, y: Int }
+
+pub func main() -> Unit {
+  let limit = 1
+  for Point(limit, let y) in [Point(x: 1, y: 2)] { print(y) }
+}

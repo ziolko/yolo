@@ -1,0 +1,40 @@
+// *=, /= and %= are x = x * v, x = x / v and x = x % v: on let! names and on self's
+// fields, Int and Float, with the right side computed whole first.
+import std/test.{expect}
+
+struct Counter {
+  n: Int
+  scale: Float
+}
+
+impl Counter {
+  func grow!(by: Int) -> Unit {
+    self.n *= by + 1
+    self.scale /= 2.0
+  }
+}
+
+test "compound assignment on an int" {
+  let! x = 7
+  x *= 2 + 1
+  expect(x == 21)
+  x /= 4
+  expect(x == 5)
+  x %= 3
+  expect(x == 2)
+}
+
+test "compound assignment on a float" {
+  let! f = 1.5
+  f *= 4.0
+  expect(f == 6.0)
+  f /= 0.5
+  expect(f == 12.0)
+}
+
+test "compound assignment on fields of self" {
+  let! c = Counter(n: 3, scale: 10.0)
+  c.grow!(2)
+  expect(c.n == 9)
+  expect(c.scale == 5.0)
+}

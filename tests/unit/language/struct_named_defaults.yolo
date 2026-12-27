@@ -1,0 +1,35 @@
+// M437: a field with a default can be given by name in the constructor; positional
+// arguments still fill only the fields without one, in order.
+import std/test.{expect}
+
+struct Opts {
+  name: String
+  size: Int = 3
+  tags: Array<String> = ["a"]
+  deep: Bool = false
+}
+
+test "defaults fill the fields not given" {
+  expect(Opts("x") == Opts(name: "x", size: 3, tags: ["a"], deep: false))
+}
+
+test "a default field given by name" {
+  let b = Opts("y", deep: true)
+  expect(b.name == "y")
+  expect(b.size == 3)
+  expect(b.tags == ["a"])
+  expect(b.deep)
+}
+
+test "all fields by name in any order" {
+  let c = Opts(tags: ["p", "q"], name: "z", size: 9)
+  expect(c.name == "z")
+  expect(c.size == 9)
+  expect(c.tags == ["p", "q"])
+  expect(!c.deep)
+  let d = Opts(size: 1, name: "w")
+  expect(d.name == "w")
+  expect(d.size == 1)
+  expect(d.tags == ["a"])
+  expect(!d.deep)
+}

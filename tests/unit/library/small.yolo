@@ -1,0 +1,46 @@
+// Result.getOr and Array.contains (M100).
+import std/test.{expect}
+
+struct Point {
+  x: Int
+  y: Int
+}
+
+enum Shape {
+  Dot
+  Box(Int)
+}
+
+func parse(text: String) -> Result<Int, String> {
+  match text.toInt() {
+    Some(let n) => Ok(n)
+    None => Err("not a number: ${text}")
+  }
+}
+
+test "result get or" {
+  expect(parse("12").getOr(0) == 12)
+  expect(parse("x").getOr(-1) == -1)
+  let names: Result<Array<String>, String> = Err("none")
+  expect(names.getOr(["default"]).size() == 1)
+}
+
+test "array contains" {
+  expect([1, 2, 3].contains(2))
+  expect(![1, 2, 3].contains(4))
+  let empty: Array<Int> = []
+  expect(!empty.contains(1))
+  expect(["a", "żółw"].contains("żółw"))
+  expect([Point(1, 2), Point(3, 4)].contains(Point(3, 4)))
+  expect(![Point(1, 2)].contains(Point(2, 1)))
+  expect([Dot, Box(1)].contains(Box(1)))
+  expect(![Dot, Box(1)].contains(Box(2)))
+  expect([[1], [2, 3]].contains([2, 3]))
+  expect([Some(1), None].contains(None))
+}
+
+test "array reversed" {
+  expect(["1", "2", "3"].reversed().join(" ") == "3 2 1")
+  let none: Array<String> = []
+  expect(none.reversed().size() == 0)
+}

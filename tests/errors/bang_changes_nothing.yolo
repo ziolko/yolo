@@ -1,0 +1,13 @@
+struct Counter {
+  count: Int
+}
+
+impl Counter {
+  func peek!() -> Int {
+    self.count
+  }
+}
+
+pub func main() -> Unit {
+  print(1)
+}

@@ -1,0 +1,234 @@
+// jit/opt/idiom: a loop that fills memory with one byte becomes a call of memset (M479).
+//
+// Array.filled writes its value into each element in a loop: a block (the header) with
+// a counter i = phi [start, before], [i + 1, body], a comparison of i with the end, and a
+// branch out or to the body; the body works out an address that moves by the size of
+// what it stores each time round, stores a value that does not change, adds 1 to i and
+// jumps back. When the value is a byte (or every byte of it is the same, as for 0), the
+// whole loop is memset(address at start, byte, (end - start) * size), done if start < end.
+// The body is kept for the address at the start: i in it becomes start.
+import jit/ll/ir.{Ty, TVoid, TInt, TPtr, Val, VLocal, VInt, VZero, VNull, VSym, Op, Inst, IBin, ICmp, ICast, IGep, IStore, ICall, IPhi, IBr, ICondBr, Block, Func}
+import jit/ll/layout.{sizeOf}
+import jit/opt/cfg.{predecessors, defined, reads, mapOperands}
+
+pub func fills(f: Func) -> Func {
+  let! now = f
+  let! preds = predecessors(f)
+  let! h = 0
+  while h < now.blocks.size() {
+    match loopAt(now, preds, h) {
+      Some(let lp) => match fillAt(now, h, lp) {
+        Some(let next) => {
+          now = next
+          preds = predecessors(now)
+        }
+        None => {}
+      }
+      None => {}
+    }
+    h += 1
+  }
+  now
+}
+
+// The loop parts fillAt looks at.
+struct Loop {
+  phi: Int        // i
+  ty: Ty          // its type
+  start: Val
+  end: Val
+  signed: Bool
+  body: Int
+  exit: Int
+  before: Int
+}
+
+func loopAt(f: Func, preds: Array<Array<Int>>, h: Int) -> Option<Loop> {
+  let insts = f.blocks.get(h).insts
+  if insts.size() != 3 { return None }
+  match insts.get(0), insts.get(1), insts.get(2) {
+    IPhi(let i, let ty, let vals, let froms), ICmp(let c, let pred, _, VLocal(let x), let end), ICondBr(VLocal(let cc), let yes, let no) when x == i && cc == c && froms.size() == 2 => {
+      // Out when i >= end, or on while i < end.
+      let way = match pred {
+        "sge" | "uge" => Some(Pair(no, yes))
+        "slt" | "ult" => Some(Pair(yes, no))
+        _ => None
+      }
+      match way {
+        Some(let w) => {
+          let body = w.a
+          let k = froms.indexWhere(b => b == body) ?? 0 - 1
+          if k < 0 || body == h || preds.get(body).size() != 1 || preds.get(h).size() != 2 { return None }
+          Some(Loop(i, ty, vals.get(1 - k), end, pred == "sge" || pred == "slt", body, w.b, froms.get(1 - k)))
+        }
+        None => None
+      }
+    }
+    _, _, _ => None
+  }
+}
+
+struct Pair {
+  a: Int
+  b: Int
+}
+
+func fillAt(f: Func, h: Int, lp: Loop) -> Option<Func> {
+  if dependsOn(f, lp.end, lp.phi) { return None }
+  let body = f.blocks.get(lp.body).insts
+  // The body: pure operations, one store, the increment, the jump back.
+  let! store: Option<Inst> = None
+  let! next = -1
+  let! kept: Array<Inst> = []
+  for let inst in body.slice(0, body.size() - 1) {
+    match inst {
+      IStore(_, _) => {
+        if store != None { return None }
+        store = Some(inst)
+      }
+      IBin(let d, "add", _, VLocal(let x), VInt(1)) when x == lp.phi => { next = d }
+      IBin(_, let op, _, _, _) when !(op == "sdiv" || op == "udiv" || op == "srem" || op == "urem" || op == "frem") => kept.append!(inst)
+      ICast(_, _, _, _, _) | IGep(_, _, _, _) => kept.append!(inst)
+      _ => return None
+    }
+  }
+  match body.last() {
+    Some(IBr(let to)) when to == h => {}
+    _ => return None
+  }
+  if next < 0 || f.blocks.get(lp.exit).insts.any(i => isPhi(i)) { return None }
+  match f.blocks.get(h).insts.get(0) {
+    IPhi(_, _, let vals, let froms) => if vals.get(froms.indexWhere(b => b == lp.body) ?? 0) != VLocal(next) { return None }
+    _ => return None
+  }
+  // Nothing outside the loop reads what the loop makes, i among it.
+  let mine = body.map(i => defined(i)).filter(d => d >= 0).append(lp.phi)
+  for let b in f.blocks.enumerate() {
+    if b.index != h && b.index != lp.body {
+      for let inst in b.item.insts { if reads(inst).any(v => mine.contains(v)) { return None } }
+    }
+  }
+  match store? {
+    IStore(let v, VLocal(let p)) => {
+      let size = sizeOf(v.ty)
+      let byte = byteOf(v)?
+      if dependsOn(f, v.v, lp.phi) { return None }
+      let step = strideOf(f, lp, VLocal(p))?
+      if step != size { return None }
+      // A counter widened without its sign must not start below 0.
+      if usesZext(f, lp, VLocal(p)) && !startsAtLeastZero(lp.start) { return None }
+      Some(rewrite(f, h, lp, kept, p, byte, size))
+    }
+    _ => None
+  }
+}
+
+func isPhi(i: Inst) -> Bool {
+  match i {
+    IPhi(_, _, _, _) => true
+    _ => false
+  }
+}
+
+func startsAtLeastZero(v: Val) -> Bool {
+  match v {
+    VInt(let k) => k >= 0 && k < 2147483648
+    _ => false
+  }
+}
+
+// The byte every byte of a stored value is: a byte itself, or a constant of one byte repeated.
+func byteOf(v: Op) -> Option<Val> {
+  if v.ty == TInt(8) { return Some(v.v) }
+  match v.v {
+    VZero | VNull | VInt(0) => Some(VInt(0))
+    VInt(-1) when v.ty == TInt(64) => Some(VInt(255))
+    _ => None
+  }
+}
+
+func defOf(f: Func, n: Int) -> Option<Inst> {
+  for let b in f.blocks {
+    for let inst in b.insts { if defined(inst) == n { return Some(inst) } }
+  }
+  None
+}
+
+// Whether a value is worked out from value x.
+func dependsOn(f: Func, v: Val, x: Int) -> Bool {
+  match v {
+    VLocal(let n) when n == x => true
+    VLocal(let n) => match defOf(f, n) {
+      Some(IPhi(_, _, _, _)) => false
+      Some(let inst) => reads(inst).any(r => dependsOn(f, VLocal(r), x))
+      None => false
+    }
+    _ => false
+  }
+}
+
+// How much a value grows each time round (in bytes for an address); None: not by a constant.
+func strideOf(f: Func, lp: Loop, v: Val) -> Option<Int> {
+  match v {
+    VLocal(let n) when n == lp.phi => Some(1)
+    VLocal(let n) => match defOf(f, n) {
+      Some(IGep(_, let ty, let base, let index)) => {
+        let a = strideOf(f, lp, base)?
+        let b = strideOf(f, lp, index.v)?
+        Some(a + b * sizeOf(ty))
+      }
+      Some(ICast(_, "zext", _, let x, _)) | Some(ICast(_, "sext", _, let x, _)) => strideOf(f, lp, x)
+      Some(IBin(_, "add", _, let a, let b)) => {
+        let x = strideOf(f, lp, a)?
+        let y = strideOf(f, lp, b)?
+        Some(x + y)
+      }
+      Some(IBin(_, "mul", _, let a, VInt(let k))) => strideOf(f, lp, a).map(s => s * k)
+      Some(IBin(_, "shl", _, let a, VInt(let k))) when k >= 0 && k < 16 => strideOf(f, lp, a).map(s => s << k)
+      Some(_) => if dependsOn(f, v, lp.phi) { None } else { Some(0) }
+      None => Some(0)
+    }
+    _ => Some(0)
+  }
+}
+
+func usesZext(f: Func, lp: Loop, v: Val) -> Bool {
+  match v {
+    VLocal(let n) when n == lp.phi => false
+    VLocal(let n) => match defOf(f, n) {
+      Some(ICast(_, "zext", _, let x, _)) => dependsOn(f, x, lp.phi) || usesZext(f, lp, x)
+      Some(IPhi(_, _, _, _)) => false
+      Some(let inst) => reads(inst).any(r => usesZext(f, lp, VLocal(r)))
+      None => false
+    }
+    _ => false
+  }
+}
+
+// The header tests start < end once; the body works out the first address and calls memset.
+func rewrite(f: Func, h: Int, lp: Loop, kept: Array<Inst>, p: Int, byte: Val, size: Int) -> Func {
+  let! types = f.types
+  let test = types.size()
+  types.append!(TInt(1))
+  let count = types.size()
+  types.append!(lp.ty)
+  let wide = types.size()
+  types.append!(TInt(64))
+  let bytes = types.size()
+  types.append!(TInt(64))
+  let pred = if lp.signed { "slt" } else { "ult" }
+  let head = [ICmp(test, pred, lp.ty, lp.start, lp.end), ICondBr(VLocal(test), lp.body, lp.exit)]
+  let startAt = kept.map(i => mapOperands(i, v => if v == VLocal(lp.phi) { lp.start } else { v }))
+  let widen = if lp.ty == TInt(64) { IBin(wide, "add", TInt(64), VLocal(count), VInt(0)) } else { ICast(wide, "zext", lp.ty, VLocal(count), TInt(64)) }
+  let tail = [
+    IBin(count, "sub", lp.ty, lp.end, lp.start),
+    widen,
+    IBin(bytes, "mul", TInt(64), VLocal(wide), VInt(size)),
+    ICall(0 - 1, TVoid, VSym("llvm.memset.p0.i64"), [Op(TPtr, VLocal(p)), Op(TInt(8), byte), Op(TInt(64), VLocal(bytes)), Op(TInt(1), VInt(0))], 0 - 1, 0 - 1),
+    IBr(lp.exit)
+  ]
+  let! blocks = f.blocks
+  blocks.set!(h, Block(f.blocks.get(h).name, head))
+  blocks.set!(lp.body, Block(f.blocks.get(lp.body).name, startAt.concat(tail)))
+  Func(...f, blocks: blocks, values: types.size(), types: types)
+}

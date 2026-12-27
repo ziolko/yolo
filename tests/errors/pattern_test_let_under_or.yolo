@@ -1,0 +1,5 @@
+// under || the test may be false, so it gives no names
+pub func main() -> Unit {
+  let x = Some(1)
+  if x == Some(let v) || true { print("yes") }
+}

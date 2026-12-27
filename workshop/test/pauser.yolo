@@ -1,0 +1,75 @@
+// A test tool for a speaker told things while its output is full (M603, M604): in the
+// middle of a write, and by a tool that does one thing after another.
+import std/grant.{Speaker}
+import std/task
+import std/time
+
+let rate: Int = 8000
+let long: Int = 10000           // frames: more than the output holds (4096 at this rate)
+
+func silence(frames: Int) -> Bytes { Bytes.fromArray(Array.filled(frames * 2, 0.toByte())) }
+
+// Frames played, -1 when YOLO does not answer: the speaker is stuck.
+async func played(s: Speaker) -> Int { await task.first([s.played(), time.sleep(5000).then(_ => -1)]) }
+
+// Whether it comes at all.
+async func comes(f: Future<Bool>) -> Bool { await task.first([f, time.sleep(5000).then(_ => false)]) }
+
+async func fresh() -> Result<Speaker, String> { await grant.speaker("tests pausing", rate: rate, channels: 1) }
+
+pub async func main() -> Result<Unit, String> {
+  // Paused in the middle of a write, then played.
+  let! s = (await fresh())?
+  let! writing = s.write(silence(long))
+  await time.sleep(200)
+  await s.pause()
+  await time.sleep(50)
+  let held = await played(s)
+  await time.sleep(200)
+  print("paused: ${held > 0 && held < 4096 && (await played(s)) == held}")
+  await s.play()
+  await time.sleep(1400)
+  print("played on: ${await played(s)} ${await comes(writing)}")
+  s.close()
+
+  // Flushed instead: nothing from before is heard, what comes after is.
+  s = (await fresh())?
+  writing = s.write(silence(long))
+  await time.sleep(100)
+  await s.pause()
+  await s.flush()
+  print("flushed: ${await played(s)} ${await comes(writing)}")
+  writing = s.write(silence(2000))
+  await s.play()
+  await time.sleep(500)
+  print("only what came after: ${await played(s)}")
+  s.close()
+
+  // One thing after another: 12 MB while paused, in pieces, and only then play.
+  s = (await fresh())?
+  await s.pause()
+  let! all = true
+  for let i in 0..12 { all = all && await comes(s.write(silence(524288))) }
+  print("written while paused: ${all} ${await played(s)}")
+  await s.play()
+  await time.sleep(1200)
+  print("plays after that: ${(await played(s)) > 4096}")
+  // Told in the middle of all that waits.
+  await s.setVolume(0.5)
+  await s.flush()
+  await s.write(silence(1000))
+  await time.sleep(300)
+  print("and flushed while it plays: ${await played(s)}")
+  // Written and flushed many times at once, by several: the messages do not mix.
+  for let i in 0..20 {
+    let one = s.write(silence(3000))
+    let other = s.write(silence(500))
+    let flushed = s.flush()
+  }
+  await s.write(silence(1500))
+  await time.sleep(400)
+  print("many at once: ${await played(s)}")
+  s.close()
+  print("closed: ${await s.write(silence(10))} ${await s.played()}")
+  Ok(())
+}

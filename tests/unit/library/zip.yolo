@@ -1,0 +1,226 @@
+// std/zip: archives from the zip command and Python (tests/fixtures/zip), an xlsx file
+// saved by Excel, errors, and archives written here, read back by this module and by
+// the unzip command.
+import std/fs
+import std/process
+import std/compress.{crc32, Store, Fast, Best}
+import std/test.{expect}
+import std/zip.{open, Archive, Entry, Writer, ZipError, Damaged, Overflow, Mismatch, NotHandled, Stored, Deflated, OtherMethod}
+
+func hex(n: Int) -> String {
+  let digits = "0123456789abcdef".chars()
+  let! out: Array<Char> = []
+  for let i in 0..8 { out.append!(digits.get((n >> (28 - 4 * i)) & 15)) }
+  String.fromChars(out)
+}
+
+func kindOf(e: ZipError) -> String {
+  match e.kind {
+    Damaged => "damaged"
+    Overflow => "overflow"
+    Mismatch => "mismatch"
+    NotHandled => "not handled"
+  }
+}
+
+func methodOf(entry: Entry) -> String {
+  match entry.method {
+    Stored => "stored"
+    Deflated => "deflated"
+    OtherMethod(let n) => "method ${n}"
+  }
+}
+
+async func fixture(path: String) -> Bytes {
+  match await fs.read(path) {
+    Ok(let data) => data
+    Err(let e) => panic("${e}")
+  }
+}
+
+func describe(archive: Archive, entry: Entry) -> String {
+  let content = match archive.read(entry, 1 << 20) {
+    Ok(let data) => "crc ${hex(crc32(data))}"
+    Err(let e) => "${kindOf(e)}: ${e}"
+  }
+  let local = if entry.isLocalName() { "" } else { " (not local)" }
+  "${entry.name}${local}: ${entry.size} bytes, ${methodOf(entry)}, ${content}"
+}
+
+// An archive as lines: a title line, then one line for each entry.
+func listing(title: String, data: Bytes) -> Array<String> {
+  match open(data) {
+    Ok(let archive) => [
+      "${title}: ${archive.entries.size()} entries, comment '${archive.comment.trim()}'"
+    ].concat(archive.entries.map(entry => "  ${describe(archive, entry)}"))
+    Err(let e) => ["${title}: ${kindOf(e)}: ${e}"]
+  }
+}
+
+func flipped(data: Bytes, at: Int) -> Bytes {
+  let! all: Array<Byte> = []
+  for let b in data { all.append!(b) }
+  all.set!(at, (all.get(at).toInt() ^ 1).toByte())
+  Bytes.fromArray(all)
+}
+
+async func unzipTest(data: Bytes) -> String {
+  let path = "build/std_zip_test.zip"
+  match await fs.write(path, data) {
+    Ok(_) => {
+      match await process.command("unzip", ["-tq", path]).output() {
+        Ok(let out) => out.text()
+        Err(let e) => "${e}"
+      }
+    }
+    Err(let e) => "${e}"
+  }
+}
+
+func written(basic: Archive) -> Bytes {
+  let! w = Writer()
+  w.add!("readme.txt", "hello from the writer\n".utf8())
+  w.add!("dir/", Bytes.empty())
+  w.add!("dir/repeated.txt", "abc".utf8().slice(0, 3), level: Best)
+  let! long: Array<Bytes> = []
+  for let i in 0..2000 { long.append!("row ${i % 10}\n".utf8()) }
+  w.add!("dir/long.txt", Bytes.concat(long), level: Fast)
+  w.add!("stored.txt", Bytes.concat(long), level: Store)
+  w.add!("empty.txt", Bytes.empty())
+  w.add!("zażółć.txt", "ünïcödé".utf8())
+  for let entry in basic.entries { w.copy!(basic, entry) }
+  w.finish()
+}
+
+test "basic archive from tests fixtures" {
+  expect(listing("basic.zip", await fixture("tests/fixtures/zip/basic.zip")) == [
+    "basic.zip: 4 entries, comment 'archive comment'",
+    "  hello.txt: 10 bytes, stored, crc 4811c948",
+    "  docs/: 0 bytes, stored, crc 00000000",
+    "  docs/spec.md: 30000 bytes, deflated, crc f1bd61f8",
+    "  zażółć.txt: 11 bytes, stored, crc 3f9975e2"
+  ])
+}
+
+test "stored archive from tests fixtures" {
+  expect(listing("stored.zip", await fixture("tests/fixtures/zip/stored.zip")) == [
+    "stored.zip: 1 entries, comment ''",
+    "  hello.txt: 10 bytes, stored, crc 4811c948"
+  ])
+}
+
+test "zip64 archive from tests fixtures" {
+  expect(listing("zip64.zip", await fixture("tests/fixtures/zip/zip64.zip")) == [
+    "zip64.zip: 2 entries, comment ''",
+    "  hello.txt: 10 bytes, stored, crc 4811c948",
+    "  docs/spec.md: 30000 bytes, deflated, crc f1bd61f8"
+  ])
+}
+
+test "stream archive from tests fixtures" {
+  expect(listing("stream.zip", await fixture("tests/fixtures/zip/stream.zip")) == [
+    "stream.zip: 1 entries, comment ''",
+    "  -: 10 bytes, deflated, crc 4811c948"
+  ])
+}
+
+test "cp437 archive from tests fixtures" {
+  expect(listing("cp437.zip", await fixture("tests/fixtures/zip/cp437.zip")) == [
+    "cp437.zip: 1 entries, comment ''",
+    "  café.txt: 9 bytes, stored, crc 870af52a"
+  ])
+}
+
+test "overlap archive from tests fixtures" {
+  expect(listing("overlap.zip", await fixture("tests/fixtures/zip/overlap.zip")) == [
+    "overlap.zip: damaged: zip: entries overlap or reach into the central directory"
+  ])
+}
+
+test "names archive from tests fixtures" {
+  expect(listing("names.zip", await fixture("tests/fixtures/zip/names.zip")) == [
+    "names.zip: 6 entries, comment ''",
+    "  ok/file.txt: 1 bytes, stored, crc 8cdc1683",
+    "  ../evil.txt (not local): 1 bytes, stored, crc 8cdc1683",
+    "  /abs.txt (not local): 1 bytes, stored, crc 8cdc1683",
+    "  a/../../b.txt (not local): 1 bytes, stored, crc 8cdc1683",
+    "  c:/win.txt (not local): 1 bytes, stored, crc 8cdc1683",
+    "  back\\slash.txt (not local): 1 bytes, stored, crc 8cdc1683"
+  ])
+}
+
+test "find modified time and the read limit" {
+  let archive = open(await fixture("tests/fixtures/zip/basic.zip")).ok()?
+  let hello = archive.find("hello.txt")?
+  expect(hello.size == 10)
+  expect(archive.find("nope") == None)
+  expect(hello.modified > 1767225600000)
+  let spec = archive.find("docs/spec.md")?
+  match archive.read(spec, 100) {
+    Ok(_) => expect(false)
+    Err(let e) => expect("${kindOf(e)}: ${e}" == "overflow: zip: docs/spec.md: 30000 bytes, more than the limit of 100")
+  }
+}
+
+test "damaged archives" {
+  let basic = await fixture("tests/fixtures/zip/basic.zip")
+  expect(listing("stored, damaged byte", flipped(await fixture("tests/fixtures/zip/stored.zip"), 40)) == [
+    "stored, damaged byte: 1 entries, comment ''",
+    "  hello.txt: 10 bytes, stored, mismatch: zip: hello.txt: CRC-32 does not match"
+  ])
+  expect(listing("cut short", basic.slice(0, basic.size() - 30)) == [
+    "cut short: damaged: zip: not a ZIP archive (no end of central directory)"
+  ])
+  expect(listing("not an archive", "plain text, long enough to be searched for a record".utf8()) == [
+    "not an archive: damaged: zip: not a ZIP archive (no end of central directory)"
+  ])
+  expect(listing("empty", Bytes.empty()) == [
+    "empty: damaged: zip: not a ZIP archive (too short)"
+  ])
+}
+
+test "an xlsx file saved by excel" {
+  expect(listing("excel", await fixture("tests/fixtures/zip/excel.xlsx")) == [
+    "excel: 13 entries, comment ''",
+    "  [Content_Types].xml: 1412 bytes, deflated, crc 061f50aa",
+    "  _rels/.rels: 588 bytes, deflated, crc 233055b5",
+    "  xl/_rels/workbook.xml.rels: 831 bytes, deflated, crc ec940792",
+    "  xl/workbook.xml: 4832 bytes, deflated, crc e60dc67f",
+    "  xl/sharedStrings.xml: 808 bytes, deflated, crc 77577b41",
+    "  xl/worksheets/_rels/sheet1.xml.rels: 322 bytes, deflated, crc 4b326d3b",
+    "  xl/theme/theme1.xml: 6995 bytes, deflated, crc b825a6e9",
+    "  xl/styles.xml: 1056 bytes, deflated, crc 380ecfa7",
+    "  xl/worksheets/sheet1.xml: 5854 bytes, deflated, crc 0a887635",
+    "  xl/calcChain.xml: 624 bytes, deflated, crc e4dde511",
+    "  xl/printerSettings/printerSettings1.bin: 364 bytes, deflated, crc 201efaca",
+    "  docProps/core.xml: 732 bytes, deflated, crc 9c684b73",
+    "  docProps/app.xml: 796 bytes, deflated, crc 8926c2d4"
+  ])
+}
+
+test "a written archive read back" {
+  let basic = open(await fixture("tests/fixtures/zip/basic.zip")).ok()?
+  let data = written(basic)
+  expect(listing("written", data) == [
+    "written: 11 entries, comment ''",
+    "  readme.txt: 22 bytes, stored, crc 75af5daf",
+    "  dir/: 0 bytes, stored, crc 00000000",
+    "  dir/repeated.txt: 3 bytes, stored, crc 352441c2",
+    "  dir/long.txt: 12000 bytes, deflated, crc 96b14d7d",
+    "  stored.txt: 12000 bytes, stored, crc 96b14d7d",
+    "  empty.txt: 0 bytes, stored, crc 00000000",
+    "  zażółć.txt: 11 bytes, stored, crc 0ea22bcb",
+    "  hello.txt: 10 bytes, stored, crc 4811c948",
+    "  docs/: 0 bytes, stored, crc 00000000",
+    "  docs/spec.md: 30000 bytes, deflated, crc f1bd61f8",
+    "  zażółć.txt: 11 bytes, stored, crc 3f9975e2"
+  ])
+  expect(data == written(basic))
+  expect(listing("empty archive", Writer().finish()) == ["empty archive: 0 entries, comment ''"])
+}
+
+test "unzip accepts the written archives" {
+  let basic = open(await fixture("tests/fixtures/zip/basic.zip")).ok()?
+  expect(await unzipTest(written(basic)) == "No errors detected in compressed data of build/std_zip_test.zip.")
+  expect(await unzipTest(Writer().finish()) == "warning [build/std_zip_test.zip]:  zipfile is empty")
+}

@@ -1,0 +1,6 @@
+let counter = Var<Int>(0)
+
+pub func main() -> Unit {
+  counter.set!(1)
+  print(counter.get())
+}

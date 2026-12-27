@@ -1,0 +1,24 @@
+// M149: await in the value of a test a == Pattern; the names reach the body.
+import std/test.{expect}
+
+async func item(xs: Array<Int>, i: Int) -> Option<Int> { xs.at(i) }
+
+test "await in a pattern test of while" {
+  let xs = [3, 4, 5, 100, 6]
+  let! i = 0
+  let! sum = 0
+  while await item(xs, i) == Some(let x) && x < 50 {
+    sum += x
+    i += 1
+  }
+  expect(sum == 12)
+}
+
+test "await in a pattern test of if" {
+  let xs = [3, 4, 5, 100, 6]
+  let far = if await item(xs, 9) == Some(let far) { "${far}" } else { "none at 9" }
+  expect(far == "none at 9")
+  let shown = if await item(xs, 1) == Some(let n) { n * 10 } else { 0 }
+  expect(shown == 40)
+  expect((await item(xs, 7)) == None)
+}

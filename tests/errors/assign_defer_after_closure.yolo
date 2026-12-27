@@ -1,0 +1,8 @@
+pub func main() -> Unit {
+  let! n: Int = 1
+  defer {
+    n = 0
+  }
+  let add: (Int) -> Int = x => x + n
+  print(add(1))
+}

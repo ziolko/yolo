@@ -1,0 +1,7 @@
+enum F { Both(Int, String) }
+
+pub func main() -> Unit {
+  let r: Result<Int, Int> = Err(1)
+  let x: Result<Int, F> = r.mapErr(Both)
+  print(1)
+}

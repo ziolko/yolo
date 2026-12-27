@@ -1,0 +1,14 @@
+// A fast struct has one holder (M342): a name or field of one is not kept elsewhere.
+// A name read for the last time hands its value over (M352); a is read again here.
+fast struct Engine {
+  stack: Vector<Int>
+  depth: Int = 0
+}
+
+func make() -> Engine { Engine(Vector.empty()) }
+
+pub func main() -> Unit {
+  let a = make()
+  let b = a
+  print("${a.depth} ${b.depth}")
+}

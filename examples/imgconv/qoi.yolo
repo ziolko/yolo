@@ -1,0 +1,150 @@
+// QOI (Quite OK Image): a lossless format with a fixed, very simple encoding.
+// Description: https://qoiformat.org/qoi-specification.pdf
+import imgconv/bytes.{Reader, Writer, zeros, checkSize}
+import std/image.{Image, rgba, red, green, blue, alpha}
+
+func slotOf(p: Int) -> Int { (red(p) * 3 + green(p) * 5 + blue(p) * 7 + alpha(p) * 11) % 64 }
+
+// Difference of two bytes as a number from -128 to 127 (with wraparound).
+func delta(now: Int, before: Int) -> Int { ((now - before + 128) & 0xFF) - 128 }
+
+func small(d: Int, low: Int, high: Int) -> Bool { d >= low && d <= high }
+
+struct Encoder {
+  out: Writer = Writer()
+  index: Array<Int> = zeros(64)
+  prev: Int = 0x000000FF
+  run: Int = 0
+}
+
+impl Encoder {
+  func flushRun!() -> Unit {
+    if self.run > 0 {
+      self.out.u8!(0xC0 | (self.run - 1))
+      self.run = 0
+    }
+  }
+
+  func pixel!(p: Int) -> Unit {
+    if p == self.prev {
+      self.run += 1
+      if self.run == 62 { self.flushRun!() }
+    } else {
+      self.flushRun!()
+      let slot = slotOf(p)
+      if self.index.get(slot) == p {
+        self.out.u8!(slot)
+      } else {
+        self.index.set!(slot, p)
+        self.fresh!(p)
+      }
+      self.prev = p
+    }
+  }
+
+  // A pixel not in the table of recently seen ones: a difference or the full value.
+  func fresh!(p: Int) -> Unit {
+    let dr = delta(red(p), red(self.prev))
+    let dg = delta(green(p), green(self.prev))
+    let db = delta(blue(p), blue(self.prev))
+    match {
+      when alpha(p) != alpha(self.prev) => {
+        self.out.u8!(0xFF)
+        self.out.u32be!(p)
+      }
+      when small(dr, -2, 1) && small(dg, -2, 1) && small(db, -2, 1) => self.out.u8!(0x40 | ((dr + 2) << 4) | ((dg + 2) << 2) | (db + 2))
+      when small(dg, -32, 31) && small(dr - dg, -8, 7) && small(db - dg, -8, 7) => {
+        self.out.u8!(0x80 | (dg + 32))
+        self.out.u8!(((dr - dg + 8) << 4) | (db - dg + 8))
+      }
+      _ => {
+        self.out.u8!(0xFE)
+        self.out.u8!(red(p))
+        self.out.u8!(green(p))
+        self.out.u8!(blue(p))
+      }
+    }
+  }
+}
+
+pub func encodeQoi(image: Image) -> Bytes {
+  let! e = Encoder()
+  e.out.text!("qoif")
+  e.out.u32be!(image.width)
+  e.out.u32be!(image.height)
+  e.out.u8!(if image.isOpaque() { 3 } else { 4 })
+  e.out.u8!(0)
+  for let p in image.pixels { e.pixel!(p) }
+  e.flushRun!()
+  for _ in 0..7 { e.out.u8!(0) }
+  e.out.u8!(1)
+  e.out.done()
+}
+
+struct Decoder {
+  r: Reader
+  index: Array<Int> = zeros(64)
+  prev: Int = 0x000000FF
+  pixels: Array<Int> = []
+}
+
+impl Decoder {
+  func emit!(p: Int) -> Unit {
+    self.index.set!(slotOf(p), p)
+    self.prev = p
+    self.pixels.append!(p)
+  }
+
+  // One stream tag; limit is the number of pixels still missing.
+  func step!(limit: Int) -> Result<Unit, String> {
+    let tag = self.r.u8!()?
+    let prev = self.prev
+    match {
+      when tag == 0xFE => {
+        let r = self.r.u8!()?
+        let g = self.r.u8!()?
+        let b = self.r.u8!()?
+        self.emit!(rgba(r, g, b, alpha(prev)))
+      }
+      when tag == 0xFF => {
+        let p = self.r.u32be!()?
+        self.emit!(p)
+      }
+      when tag >> 6 == 0 => self.emit!(self.index.get(tag))
+      when tag >> 6 == 1 => {
+        let r = red(prev) + ((tag >> 4) & 3) - 2
+        let g = green(prev) + ((tag >> 2) & 3) - 2
+        let b = blue(prev) + (tag & 3) - 2
+        self.emit!(rgba(r & 0xFF, g & 0xFF, b & 0xFF, alpha(prev)))
+      }
+      when tag >> 6 == 2 => {
+        let second = self.r.u8!()?
+        let dg = (tag & 63) - 32
+        let r = red(prev) + dg + ((second >> 4) & 15) - 8
+        let b = blue(prev) + dg + (second & 15) - 8
+        self.emit!(rgba(r & 0xFF, (green(prev) + dg) & 0xFF, b & 0xFF, alpha(prev)))
+      }
+      _ => {
+        let count = (tag & 63) + 1
+        for _ in 0..count while self.pixels.size() < limit { self.pixels.append!(prev) }
+        // A run also stores its pixel in the table, like any other.
+        self.index.set!(slotOf(prev), prev)
+      }
+    }
+    Ok(())
+  }
+}
+
+pub func isQoi(data: Bytes) -> Bool { Reader(data: data).startsWith([113, 111, 105, 102]) }
+
+pub func decodeQoi(data: Bytes) -> Result<Image, String> {
+  let! d = Decoder(r: Reader(data: data))
+  d.r.skip!(4)?
+  let width = d.r.u32be!()?
+  let height = d.r.u32be!()?
+  d.r.skip!(2)?
+  checkSize(width, height)?
+  let total = width * height
+  while d.pixels.size() < total { d.step!(total)? }
+  Ok(Image(width, height, d.pixels))
+}

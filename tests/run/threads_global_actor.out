@@ -1,0 +1,12 @@
+5
+true
+201 lines, 3960 bytes
+true
+true
+panic: failure in the log
+true
+panic: message to an actor whose earlier message failed: failure in the log
+true
+panic: message to an actor whose earlier message failed: failure in the log
+true
+2

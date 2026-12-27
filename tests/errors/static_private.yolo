@@ -1,0 +1,6 @@
+// A static function without pub is called only in the module that declares it (M191).
+import lib/hidden.{Counter}
+
+pub func main() -> Unit {
+  print("${Counter.blank().value()}")
+}

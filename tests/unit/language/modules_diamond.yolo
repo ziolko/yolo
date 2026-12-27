@@ -1,0 +1,17 @@
+// the same module imported by two paths; private names are local to the file
+import lib/units
+import lib/route.{Leg, total, tag}
+import std/test.{expect}
+
+func helper() -> String { "main" }
+
+test "a module imported directly and through another" {
+  expect(units.kilo == 1000)
+  expect(total([Leg(2), Leg(3)]) == 5000)
+}
+
+test "private names of the same spelling stay in their files" {
+  expect(units.tag() == "units")
+  expect(tag() == "route")
+  expect(helper() == "main")
+}

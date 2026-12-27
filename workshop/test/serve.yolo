@@ -1,0 +1,103 @@
+// workshop/serve (M593): what a tool may ask for, what the person reads about it, and what
+// their yes covers.
+import std/grant.{Frames, frameOf, storageKey}
+import std/json.{JText}
+import std/net/stream.{Connection}
+import std/toolhost.{Request, SoundFrames}
+import std/test.{expect}
+import workshop/serve.{Decision, decide, allowed, closed, forPerson, question, runKey, runShown, Give, AskPerson, Refuse}
+import workshop/store.{Grants, FolderGrant, drawable}
+
+func decided(grants: Grants, request: Request) -> Decision { decide(grants, request, "/Users/ada/Tools") }
+
+func refused(request: Request) -> Bool {
+  match decided(Grants(origins: [request.origin], programs: [request.origin]), request) {
+    Refuse(_) => true
+    _ => false
+  }
+}
+
+test "only a plain origin is asked about" {
+  for let fine in ["https://api.nbp.pl", "http://127.0.0.1:8080", "tcp://mail.example.org:25", "tls://my_host:993"] {
+    expect(decided(Grants(), Request("site", "", true, origin: fine)) == AskPerson)
+  }
+  for let bad in ["https://api.nbp.pl@example.org", "https://api.nbp.pl/x", "https://api.nbp.pl?x", "https://a b", "https://é.org", "file://host", "api.nbp.pl", ""] {
+    for let kind in ["site", "connection", "open"] { expect(refused(Request(kind, "", true, origin: bad))) }
+  }
+}
+
+test "a program is a name or a whole path" {
+  for let fine in ["git", "/opt/homebrew/bin/yt-dlp"] { expect(decided(Grants(), Request("program", "", true, origin: fine)) == AskPerson) }
+  for let bad in ["", "./git", "bin/git", "-git", "git\n", "/usr/bin/../../tmp/x", "/.vol/1/2", "/usr//bin/git"] {
+    for let kind in ["program", "run"] { expect(refused(Request(kind, "", true, origin: bad))) }
+  }
+  expect(refused(Request("run", "", false, origin: "git", args: ["log\u{202E}"])))
+}
+
+test "a yes to a run covers that run in that folder" {
+  let held = Grants(programs: ["git"], folders: [FolderGrant("notes", "/a", true), FolderGrant("photos", "/b", true)])
+  let run = Request("run", "", false, origin: "git", args: ["clean", "-f"], at: "notes")
+  let now = allowed(held, run, "")
+  expect(decided(held, run) == AskPerson && decided(now, run) == Give)
+  expect(decided(now, Request(...run, at: "photos")) == AskPerson)
+  expect(decided(now, Request(...run, at: storageKey)) == AskPerson)
+  expect(decided(now, Request(...run, args: ["clean -f"])) == AskPerson)
+  expect(runKey(Request(...run, at: "", args: ["notes"])) != runKey(Request(...run, args: [])))
+}
+
+test "a run is shown with its folder and its arguments apart" {
+  let run = Request("run", "", false, origin: "git", args: ["commit", "-m", "two words", ""], at: "notes")
+  expect(question(run) == "wants to run: git commit -m \"two words\" \"\", in the folder for “notes”")
+  expect(runShown(runKey(run)) == Some("git commit -m \"two words\" \"\", in the folder for “notes”"))
+  expect(runShown("git\tlog") == None)
+}
+
+test "a reason is shown on one line, and not all of a long one" {
+  expect(question(Request("speaker", "a\n\nb\u{202E}c", true)) == "wants to play sound: a  b c")
+  let long = String.fromChars(Array.filled(5000, 'x'))
+  expect(question(Request("speaker", long, true)).chars().size() < 400)
+}
+
+test "YOLO's own folder is not given to be changed" {
+  let home = "/Users/ada/Tools"
+  for let folder in [home, "/users/ada/tools/", "/Users/ada", "/", "/Users/ada/Tools/kik", "/Users/ada/Tools/.private", "/System/Volumes/Data/Users/ada"] { expect(closed(folder, home) != None) }
+  for let folder in ["/Users/ada/Music", "/Users/ada/Tools2", "/Users/bob"] { expect(closed(folder, home) == None) }
+}
+
+test "a message longer than allowed is not gathered" {
+  let! frames = Frames(Connection.adopt(-1), most: 10)
+  expect(frames.took!(frameOf(JText("short"))) == ["\"short\""] && !frames.spoiled)
+  expect(frames.took!(frameOf(JText("longer than ten"))) == [] && frames.spoiled)
+  expect(frames.took!(frameOf(JText("short"))) == [] && frames.buffer.size() == 0)
+  let! sounds = SoundFrames()
+  let none = sounds.took!(Bytes.fromArray([1, 255, 0, 0, 0, 7].map(n => n.toByte())))
+  expect(sounds.spoiled && sounds.buffer.size() == 0)
+}
+
+test "a program the tool could have written is not run" {
+  let held = Grants(programs: ["/Users/ada/Tools/.data/kik/x", "/tmp/out/x", "/tmp/in/x"], folders: [FolderGrant("out", "/private/tmp/out", true), FolderGrant("in", "/tmp/in", false)])
+  for let own in ["/Users/ada/Tools/.data/kik/x", "/users/ada/tools/kik/x", "/tmp/out/x", "/TMP/out/deep/x"] {
+    for let kind in ["program", "run"] { expect(decided(held, Request(kind, "", true, origin: own)) == Refuse(_)) }
+  }
+  expect(decided(held, Request("program", "", true, origin: "/tmp/in/x")) == Give)
+}
+
+test "a shell or an interpreter is for the person to allow" {
+  for let any in ["sh", "/bin/zsh", "python3", "/opt/homebrew/bin/python3.12", "Node", "env", "osascript"] { expect(forPerson(Request("run", "", false, origin: any)) != None) }
+  for let one in ["git", "/opt/homebrew/bin/yt-dlp", "ffmpeg", "shasum"] { expect(forPerson(Request("program", "", true, origin: one)) == None) }
+  expect(forPerson(Request("site", "", true, origin: "https://sh")) == None)
+}
+
+test "a yes to a server covers its port" {
+  let web = Request("listen", "web", true, origin: "tcp://127.0.0.1:8080")
+  let held = allowed(Grants(), web, "")
+  expect(decided(held, web) == Give && question(web) == "wants to run a server on this computer (port 8080): web")
+  expect(decided(held, Request(...web, origin: "tcp://127.0.0.1:9090")) == AskPerson)
+  expect(decided(held, Request(...web, origin: "tcp://127.0.0.1:0")) == AskPerson)
+  expect(decided(held, Request(...web, origin: "tcp://127.0.0.1:70000")) == Refuse(_))
+}
+
+test "an icon is tried before it is shown" {
+  expect(await drawable("<svg viewBox=\"0 0 24 24\"><path d=\"M4 4h16v16z\"/></svg>"))
+  expect(!(await drawable("no picture")) && !(await drawable("")))
+}

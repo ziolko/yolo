@@ -1,0 +1,46 @@
+// Multiline string: ` opens (followed directly by a line end) and closes, the closing line's indentation is
+// stripped from every line, the last line end is not part of the string.
+import std/test.{expect}
+
+func page(title: String, n: Int) -> String {
+  `
+  <h1>${title}</h1>
+    <p class="x">indented, "quote" without a backslash</p>
+
+  end: ${n + 1}\tafter a tab \${n}
+  `
+}
+
+test "indentation, quotes, blank lines, escapes and interpolation" {
+  expect(page("Title", 41) == "<h1>Title</h1>\n  <p class=\"x\">indented, \"quote\" without a backslash</p>\n\nend: 42\tafter a tab \${n}")
+}
+
+test "empty, one line and blank lines around" {
+  let empty: String = `
+  `
+  let one: String = `
+      one line
+      `
+  let blank: String = `
+
+    after gap
+
+    `
+  expect(empty == "")
+  expect(one == "one line")
+  expect(blank.chars().size() == 11)
+}
+
+test "a multiline string as a method receiver" {
+  expect(`
+    in argument
+    `.upper() == "IN ARGUMENT")
+}
+
+test "nested interpolation inside a multiline string" {
+  let nested: String = `
+    a ${"middle ${1 + 1}"} b
+    c
+    `
+  expect(nested == "a middle 2 b\nc")
+}

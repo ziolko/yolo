@@ -1,0 +1,13 @@
+enum Color { Red, Green }
+
+func name(c: Color) -> String {
+  match c {
+    Red => "red"
+    Blue => "blue"
+    Green => "green"
+  }
+}
+
+pub func main() -> Unit {
+  print(name(Red))
+}

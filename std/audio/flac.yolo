@@ -1,0 +1,499 @@
+// FLAC (RFC 9639): the stream's description and tags, then its frames one at a time.
+//
+//   let stream = flac.readStream(data)?         // up to the first frame
+//   let! at = stream.audioStart
+//   while at < data.size() {
+//     let block = flac.decodeFrame(data, at, stream)?
+//     ... block.samples ...
+//     at = block.end
+//   }
+//
+// - Frames are decoded from the bytes at hand: a part of a file still coming over the
+//   network gives a Truncated error at its end, and the same call with more bytes goes
+//   on. Nothing is kept between frames.
+// - findFrame finds the next frame from any place in the data (after a jump into the
+//   middle of a file); the seek table, when the file has one, says where frames are.
+// - Every subframe kind (constant, verbatim, fixed, LPC), wasted bits, the three
+//   stereo decorrelations, 4 to 32 bits a sample. Both checksums of a frame are checked.
+import std/audio/base.{DecodeError, Block, Tag, truncated, corrupt, unsupported}
+
+pub struct Info {
+  pub rate: Int                     // frames a second
+  pub channels: Int
+  pub bits: Int                     // of a sample
+  pub frames: Int                   // in the stream; 0 when the file does not say
+  pub minBlock: Int                 // frames in a block: the fixed size of a fixed-size stream
+  pub maxBlock: Int
+}
+
+// A place the seek table names: the frame that starts a block, and where the block is,
+// in bytes from the first frame (audioStart).
+pub struct SeekPoint {
+  pub frame: Int
+  pub offset: Int
+}
+
+pub struct Stream {
+  pub info: Info
+  pub tags: Array<Tag>
+  pub seekPoints: Array<SeekPoint>
+  pub audioStart: Int               // where the first frame is in the data
+}
+
+// --- reading bits ---
+
+// Bits of the data, the first one the highest bit of a byte. Reading past the end gives
+// zeros and sets over: a frame checks it once at its end, not at every sample.
+struct Bits {
+  data: Bytes
+  at: Int                       // the next byte to take
+  hold: Int = 0                 // bits taken and not used yet: the lowest `held` bits
+  held: Int = 0
+  over: Bool = false
+}
+
+impl Bits {
+  func fill!() -> Unit {
+    while self.held <= 48 {
+      if self.at >= self.data.size() { return }
+      self.hold = (self.hold << 8) | self.data.get(self.at).toInt()
+      self.at += 1
+      self.held += 8
+    }
+  }
+
+  // The next count bits (up to 48) as a number.
+  func bits!(count: Int) -> Int {
+    if self.held < count { self.fill!() }
+    if self.held < count {
+      self.over = true
+      self.held = 0
+      self.hold = 0
+      return 0
+    }
+    self.held -= count
+    let value = self.hold >> self.held
+    self.hold = self.hold & ((1 << self.held) - 1)
+    value
+  }
+
+  // The next count bits as a signed number (two's complement).
+  func signed!(count: Int) -> Int {
+    if count == 0 { return 0 }
+    let value = self.bits!(count)
+    if value >= (1 << (count - 1)) { value - (1 << count) } else { value }
+  }
+
+  // How many 0 bits come before the next 1 bit (the 1 is taken too).
+  func unary!() -> Int {
+    let! count = 0
+    while true {
+      if self.held == 0 {
+        self.fill!()
+        if self.held == 0 {
+          self.over = true
+          return count
+        }
+      }
+      if self.hold == 0 {
+        count += self.held
+        self.held = 0
+      } else {
+        let! top = self.held - 1
+        while ((self.hold >> top) & 1) == 0 { top -= 1 }
+        count += self.held - 1 - top
+        self.held = top
+        self.hold = self.hold & ((1 << top) - 1)
+        return count
+      }
+    }
+    count
+  }
+
+  // The byte the next bit is in, when at the start of a byte.
+  func position() -> Int { self.at - self.held / 8 }
+
+  func align!() -> Unit {
+    let extra = self.held % 8
+    self.held -= extra
+    self.hold = self.hold & ((1 << self.held) - 1)
+  }
+}
+
+// --- checksums ---
+
+func makeTable(poly: Int, width: Int) -> Array<Int> {
+  let top = 1 << (width - 1)
+  let mask = (1 << width) - 1
+  Array.generate(256, n => {
+    let! c = n << (width - 8)
+    for _ in 0..8 {
+      c = if (c & top) != 0 { ((c << 1) ^ poly) & mask } else { (c << 1) & mask }
+    }
+    c
+  })
+}
+
+let crc8Table: Array<Int> = makeTable(0x07, 8)
+let crc16Table: Array<Int> = makeTable(0x8005, 16)
+
+func crc8(data: Bytes, from: Int, to: Int) -> Int {
+  let! c = 0
+  for let i in from..to { c = crc8Table.get(c ^ data.get(i).toInt()) }
+  c
+}
+
+func crc16(data: Bytes, from: Int, to: Int) -> Int {
+  let! c = 0
+  for let i in from..to { c = ((c << 8) & 0xFFFF) ^ crc16Table.get((c >> 8) ^ data.get(i).toInt()) }
+  c
+}
+
+// --- the stream's description ---
+
+func readInt(data: Bytes, at: Int, count: Int) -> Int {
+  let! value = 0
+  for let i in 0..count { value = (value << 8) | data.get(at + i).toInt() }
+  value
+}
+
+func readLittle(data: Bytes, at: Int) -> Int {
+  data.get(at).toInt() | (data.get(at + 1).toInt() << 8) | (data.get(at + 2).toInt() << 16) | (data.get(at + 3).toInt() << 24)
+}
+
+// Where the FLAC data starts: after an ID3v2 tag some files have in front.
+func skipId3(data: Bytes) -> Result<Int, DecodeError> {
+  if data.size() < 10 || data.get(0).toInt() != 0x49 || data.get(1).toInt() != 0x44 || data.get(2).toInt() != 0x33 { return Ok(0) }
+  let! size = 0
+  for let i in 6..10 { size = (size << 7) | (data.get(i).toInt() & 0x7F) }
+  let footer = if (data.get(5).toInt() & 0x10) != 0 { 10 } else { 0 }
+  Ok(10 + size + footer)
+}
+
+func streamInfo(data: Bytes, at: Int) -> Info {
+  let! r = Bits(data: data, at: at)
+  let minBlock = r.bits!(16)
+  let maxBlock = r.bits!(16)
+  r.bits!(24)
+  r.bits!(24)
+  let rate = r.bits!(20)
+  let channels = r.bits!(3) + 1
+  let bits = r.bits!(5) + 1
+  let frames = r.bits!(36)
+  Info(rate, channels, bits, frames, minBlock, maxBlock)
+}
+
+func seekTable(data: Bytes, at: Int, length: Int) -> Array<SeekPoint> {
+  let! points: Array<SeekPoint> = []
+  for let i in 0..length / 18 {
+    let place = at + i * 18
+    let high = readInt(data, place, 4)
+    // A placeholder's frame number is all ones.
+    if high != 0xFFFFFFFF { points.append!(SeekPoint((high << 32) | readInt(data, place + 4, 4), readInt(data, place + 8, 8))) }
+  }
+  points
+}
+
+func comments(data: Bytes, at: Int, length: Int) -> Array<Tag> {
+  let end = at + length
+  let! place = at
+  if place + 4 > end { return [] }
+  place += 4 + readLittle(data, place)
+  if place + 4 > end { return [] }
+  let count = readLittle(data, place)
+  place += 4
+  let! tags: Array<Tag> = []
+  for _ in 0..count {
+    if place + 4 > end { return tags }
+    let size = readLittle(data, place)
+    if place + 4 + size > end { return tags }
+    let text = String.fromUtf8(data.slice(place + 4, place + 4 + size)) ?? ""
+    match text.splitOnce("=") {
+      Some(let parts) => tags.append!(Tag(parts.before.upper(), parts.after))
+      None => {}
+    }
+    place += 4 + size
+  }
+  tags
+}
+
+// The stream's description, tags and seek table: everything up to the first frame.
+// Truncated when the data ends before that.
+pub func readStream(data: Bytes) -> Result<Stream, DecodeError> {
+  let start = skipId3(data)?
+  ensure(data.size() >= start + 4, truncated("flac: the data ends before the stream starts"))?
+  ensure(readInt(data, start, 4) == 0x664C6143, corrupt("flac: no fLaC marker"))?
+  let! at = start + 4
+  let! info: Option<Info> = None
+  let! tags: Array<Tag> = []
+  let! points: Array<SeekPoint> = []
+  let! last = false
+  while !last {
+    ensure(data.size() >= at + 4, truncated("flac: the data ends in the metadata"))?
+    let head = data.get(at).toInt()
+    let length = readInt(data, at + 1, 3)
+    ensure(data.size() >= at + 4 + length, truncated("flac: the data ends in the metadata"))?
+    last = (head & 0x80) != 0
+    match head & 0x7F {
+      0 => {
+        ensure(length >= 34, corrupt("flac: STREAMINFO is too short"))?
+        info = Some(streamInfo(data, at + 4))
+      }
+      3 => { points = seekTable(data, at + 4, length) }
+      4 => { tags = comments(data, at + 4, length) }
+      127 => return Err(corrupt("flac: a metadata block of the invalid type 127"))
+      _ => {}
+    }
+    at += 4 + length
+  }
+  match info {
+    Some(let found) => {
+      ensure(found.rate > 0 && found.bits >= 4, corrupt("flac: STREAMINFO says no rate or too few bits"))?
+      Ok(Stream(found, tags, points, at))
+    }
+    None => Err(corrupt("flac: no STREAMINFO"))
+  }
+}
+
+// --- frames ---
+
+struct FrameHeader {
+  blockSize: Int
+  rate: Int
+  assignment: Int               // 0-7: independent channels; 8 left/side, 9 side/right, 10 mid/side
+  channels: Int
+  bits: Int
+  first: Int                    // the number of the block's first frame
+  end: Int                      // where the subframes start
+}
+
+// The header of the frame at `at`, its checksum checked.
+func frameHeader(data: Bytes, at: Int, stream: Stream) -> Result<FrameHeader, DecodeError> {
+  ensure(data.size() >= at + 4, truncated("flac: the data ends in a frame header"))?
+  let! r = Bits(data: data, at: at)
+  ensure(r.bits!(14) == 0x3FFE, corrupt("flac: no frame sync at ${at}"))?
+  ensure(r.bits!(1) == 0, corrupt("flac: a reserved bit is set"))?
+  let variable = r.bits!(1) == 1
+  let sizeCode = r.bits!(4)
+  let rateCode = r.bits!(4)
+  let assignment = r.bits!(4)
+  let bitsCode = r.bits!(3)
+  ensure(r.bits!(1) == 0, corrupt("flac: a reserved bit is set"))?
+  // The frame or sample number, coded like UTF-8 (up to 36 bits).
+  let lead = r.bits!(8)
+  let! extra = 0
+  while extra < 7 && ((lead << extra) & 0x80) != 0 { extra += 1 }
+  ensure(extra != 1 && extra < 8, corrupt("flac: a bad frame number"))?
+  let! number = if extra == 0 { lead } else { lead & (0x7F >> extra) }
+  for _ in 1..extra {
+    let next = r.bits!(8)
+    ensure((next & 0xC0) == 0x80, corrupt("flac: a bad frame number"))?
+    number = (number << 6) | (next & 0x3F)
+  }
+  let blockSize = match sizeCode {
+    0 => return Err(corrupt("flac: block size code 0 is reserved"))
+    1 => 192
+    6 => r.bits!(8) + 1
+    7 => r.bits!(16) + 1
+    let c when c <= 5 => 576 << (c - 2)
+    let c => 256 << (c - 8)
+  }
+  let rate = match rateCode {
+    0 => stream.info.rate
+    1 => 88200
+    2 => 176400
+    3 => 192000
+    4 => 8000
+    5 => 16000
+    6 => 22050
+    7 => 24000
+    8 => 32000
+    9 => 44100
+    10 => 48000
+    11 => 96000
+    12 => r.bits!(8) * 1000
+    13 => r.bits!(16)
+    14 => r.bits!(16) * 10
+    _ => return Err(corrupt("flac: sample rate code 15 is invalid"))
+  }
+  let bits = match bitsCode {
+    0 => stream.info.bits
+    1 => 8
+    2 => 12
+    4 => 16
+    5 => 20
+    6 => 24
+    7 => 32
+    _ => return Err(corrupt("flac: sample size code 3 is reserved"))
+  }
+  ensure(assignment <= 10, corrupt("flac: channel assignment ${assignment} is reserved"))?
+  let channels = if assignment < 8 { assignment + 1 } else { 2 }
+  let crcAt = r.position()
+  let sum = r.bits!(8)
+  ensure(!r.over, truncated("flac: the data ends in a frame header"))?
+  ensure(crc8(data, at, crcAt) == sum, corrupt("flac: the frame header's checksum does not match"))?
+  let first = if variable { number } else { number * stream.info.minBlock }
+  Ok(FrameHeader(blockSize, rate, assignment, channels, bits, first, r.position()))
+}
+
+// Residual of a predictor: Rice-coded partitions, written into samples from `order` on.
+func residual(r!: Bits, samples!: Array<Int>, order: Int) -> Result<Unit, DecodeError> {
+  let method = r.bits!(2)
+  ensure(method <= 1, corrupt("flac: residual coding method ${method} is reserved"))?
+  let paramBits = if method == 0 { 4 } else { 5 }
+  let escape = (1 << paramBits) - 1
+  let partitionOrder = r.bits!(4)
+  let size = samples.size()
+  let each = size >> partitionOrder
+  ensure(each << partitionOrder == size && each >= order, corrupt("flac: a partition order that does not fit the block"))?
+  let! i = order
+  for let p in 0..(1 << partitionOrder) {
+    let end = (p + 1) * each
+    let k = r.bits!(paramBits)
+    if k == escape {
+      let width = r.bits!(5)
+      while i < end {
+        samples.set!(i, r.signed!(width))
+        i += 1
+      }
+    } else {
+      while i < end {
+        let v = (r.unary!() << k) | r.bits!(k)
+        samples.set!(i, (v >> 1) ^ (0 - (v & 1)))
+        i += 1
+      }
+    }
+  }
+  Ok(())
+}
+
+func fixedPredict(samples!: Array<Int>, order: Int) -> Unit {
+  let size = samples.size()
+  match order {
+    1 => { for let i in 1..size { samples.set!(i, samples.get(i) + samples.get(i - 1)) } }
+    2 => { for let i in 2..size { samples.set!(i, samples.get(i) + 2 * samples.get(i - 1) - samples.get(i - 2)) } }
+    3 => { for let i in 3..size { samples.set!(i, samples.get(i) + 3 * samples.get(i - 1) - 3 * samples.get(i - 2) + samples.get(i - 3)) } }
+    4 => { for let i in 4..size { samples.set!(i, samples.get(i) + 4 * samples.get(i - 1) - 6 * samples.get(i - 2) + 4 * samples.get(i - 3) - samples.get(i - 4)) } }
+    _ => {}
+  }
+}
+
+func lpcPredict(samples!: Array<Int>, coefs: Array<Int>, shift: Int) -> Unit {
+  let order = coefs.size()
+  for let i in order..samples.size() {
+    let! sum = 0
+    for let j in 0..order { sum += coefs.get(j) * samples.get(i - 1 - j) }
+    samples.set!(i, samples.get(i) + (sum >> shift))
+  }
+}
+
+// One channel's samples of the block.
+func subframe(r!: Bits, size: Int, bits: Int) -> Result<Array<Int>, DecodeError> {
+  ensure(r.bits!(1) == 0, corrupt("flac: a subframe's padding bit is set"))?
+  let kind = r.bits!(6)
+  let wasted = if r.bits!(1) == 1 { r.unary!() + 1 } else { 0 }
+  ensure(wasted < bits, corrupt("flac: more wasted bits than bits"))?
+  let width = bits - wasted
+  let! samples = Array.filled(size, 0)
+  match kind {
+    0 => samples.fill!(0, size, r.signed!(width))
+    1 => { for let i in 0..size { samples.set!(i, r.signed!(width)) } }
+    let k when k >= 8 && k <= 12 => {
+      let order = k - 8
+      ensure(order <= size, corrupt("flac: a predictor longer than the block"))?
+      for let i in 0..order { samples.set!(i, r.signed!(width)) }
+      residual(r!, samples!, order)?
+      fixedPredict(samples!, order)
+    }
+    let k when k >= 32 => {
+      let order = k - 31
+      ensure(order <= size, corrupt("flac: a predictor longer than the block"))?
+      for let i in 0..order { samples.set!(i, r.signed!(width)) }
+      let precision = r.bits!(4) + 1
+      ensure(precision < 16, corrupt("flac: LPC precision 15 is invalid"))?
+      let shift = r.signed!(5)
+      ensure(shift >= 0, unsupported("flac: a negative LPC shift"))?
+      let! coefs = Array.filled(order, 0)
+      for let j in 0..order { coefs.set!(j, r.signed!(precision)) }
+      residual(r!, samples!, order)?
+      lpcPredict(samples!, coefs, shift)
+    }
+    _ => return Err(corrupt("flac: subframe type ${kind} is reserved"))
+  }
+  if wasted > 0 {
+    for let i in 0..size { samples.set!(i, samples.get(i) << wasted) }
+  }
+  Ok(samples)
+}
+
+// The frame at `at`: its samples and where the next frame starts.
+pub func decodeFrame(data: Bytes, at: Int, stream: Stream) -> Result<Block, DecodeError> {
+  let header = frameHeader(data, at, stream)?
+  let size = header.blockSize
+  let! r = Bits(data: data, at: header.end)
+  let! channels: Array<Array<Int>> = []
+  for let c in 0..header.channels {
+    // The side channel has one bit more.
+    let side = (header.assignment == 8 && c == 1) || (header.assignment == 9 && c == 0) || (header.assignment == 10 && c == 1)
+    channels.append!(subframe(r!, size, header.bits + if side { 1 } else { 0 })?)
+    ensure(!r.over, truncated("flac: the data ends in a frame"))?
+  }
+  r.align!()
+  let crcAt = r.position()
+  let sum = r.bits!(16)
+  ensure(!r.over, truncated("flac: the data ends in a frame"))?
+  ensure(crc16(data, at, crcAt) == sum, corrupt("flac: the frame's checksum does not match"))?
+  Ok(Block(header.first, size, header.channels, interleaved(channels, header.assignment, size), r.position()))
+}
+
+// The channels' samples one frame after another, the stereo decorrelation undone.
+func interleaved(channels: Array<Array<Int>>, assignment: Int, size: Int) -> Array<Int> {
+  let count = channels.size()
+  if count == 1 { return channels.get(0) }
+  let! out = Array.filled(size * count, 0)
+  if assignment < 8 {
+    for let c in 0..count {
+      let one = channels.get(c)
+      for let i in 0..size { out.set!(i * count + c, one.get(i)) }
+    }
+    return out
+  }
+  let a = channels.get(0)
+  let b = channels.get(1)
+  for let i in 0..size {
+    let x = a.get(i)
+    let y = b.get(i)
+    match assignment {
+      8 => {
+        out.set!(2 * i, x)
+        out.set!(2 * i + 1, x - y)
+      }
+      9 => {
+        out.set!(2 * i, x + y)
+        out.set!(2 * i + 1, y)
+      }
+      _ => {
+        let mid = (x << 1) | (y & 1)
+        out.set!(2 * i, (mid + y) >> 1)
+        out.set!(2 * i + 1, (mid - y) >> 1)
+      }
+    }
+  }
+  out
+}
+
+// Where the next frame starts at or after `from`: a frame sync whose header and its
+// checksum are good and agree with the stream. None when there is none in the data.
+pub func findFrame(data: Bytes, from: Int, stream: Stream) -> Option<Int> {
+  let! at = from
+  while at + 1 < data.size() {
+    if data.get(at).toInt() == 0xFF && (data.get(at + 1).toInt() & 0xFE) == 0xF8 {
+      match frameHeader(data, at, stream) {
+        Ok(let h) when h.channels == stream.info.channels && h.bits == stream.info.bits => return Some(at)
+        _ => {}
+      }
+    }
+    at += 1
+  }
+  None
+}

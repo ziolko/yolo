@@ -1,0 +1,413 @@
+// std/http against a server in this program: lengths, chunks, compression, redirects,
+// limits and broken answers.
+import std/http
+import std/net/stream.{Connection, Handler}
+import std/http/message.{Request, Response, Header, HttpError, InvalidRequest, Connect, Tls, TimedOut, TooManyRedirects, Protocol, TooLarge, Closed, Cancelled}
+import std/task.{cancelSignal}
+import std/net.{listen}
+import std/compress
+import std/time.{sleep, now}
+import std/test.{expect}
+
+struct Site {}
+
+// The request head and body as received, up to the end of a body of Content-Length.
+async func receive(connection: Connection) -> String {
+  let! all = ""
+  let! complete = false
+  while !complete {
+    let more = await connection.read(65536)
+    all = "${all}${utf8Decode(more) ?? ""}"
+    complete = more.size() == 0 || match all.splitOnce("\r\n\r\n") {
+      Some(Split(let head, let body)) => {
+        let length = head.lines().filter(line => line.lower().startsWith("content-length:")).at(0).map(line => line.split(":").get(1).trim().toInt() ?? 0) ?? 0
+        body.utf8().size() >= length
+      }
+      None => false
+    }
+  }
+  all
+}
+
+func answer(status: String, headers: Array<String>, body: Bytes) -> Bytes {
+  Bytes.concat(["HTTP/1.1 ${status}\r\n${headers.map(h => "${h}\r\n").join("")}\r\n".utf8(), body])
+}
+
+func sized(body: String) -> Bytes { answer("200 OK", ["Content-Length: ${body.utf8().size()}", "Content-Type: text/plain"], body.utf8()) }
+
+func moved(status: String, to: String) -> Bytes { answer(status, ["Location: ${to}", "Content-Length: 0"], Bytes.empty()) }
+
+let long: String = Array.filled(2000, "0123456789").join("")
+
+// "Sent with brotli. " 50 times, as Node's zlib compresses it.
+let brotliBody: Bytes = Bytes.fromArray([
+  0x1b, 0x83, 0x03, 0xf8, 0x45, 0x77, 0x78, 0xbd, 0x3b, 0xae, 0xbe, 0xa7, 0xe3, 0x8b, 0x68, 0xa4,
+  0xc8, 0x28, 0x2a, 0x8c, 0x10, 0xc0, 0xd2, 0x73, 0x84, 0xa7, 0x0a, 0x71, 0xab, 0xa6, 0x01,
+].map(b => b.toByte()))
+
+// What the server sends for a path.
+func reply(path: String, request: String) -> Bytes {
+  match path.split("?").get(0) {
+    "/hello" => sized("hello")
+    "/slow" => sized("slow")
+    "/echo" | "/" => sized(request)
+    "/chunked" => answer("200 OK", ["Transfer-Encoding: chunked"], "5;note=1\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n0\r\nTrailer: x\r\n\r\n".utf8())
+    "/gzip" => answer("200 OK", ["Content-Encoding: gzip", "Transfer-Encoding: chunked"], Bytes.concat(["${hex(compress.gzipEncode(long.utf8()).size())}\r\n".utf8(), compress.gzipEncode(long.utf8()), "\r\n0\r\n\r\n".utf8()]))
+    "/zlib" => answer("200 OK", ["Content-Encoding: deflate", "Content-Length: ${compress.zlibEncode(long.utf8()).size()}"], compress.zlibEncode(long.utf8()))
+    "/raw-deflate" => answer("200 OK", ["Content-Encoding: deflate"], compress.deflate(long.utf8()))
+    "/broken-gzip" => answer("200 OK", ["Content-Encoding: gzip", "Content-Length: 5"], "nope!".utf8())
+    "/brotli" => answer("200 OK", ["Content-Encoding: br", "Content-Length: ${brotliBody.size()}"], brotliBody)
+    "/broken-brotli" => answer("200 OK", ["Content-Encoding: br", "Content-Length: 5"], "nope!".utf8())
+    "/to-close" => answer("200 OK", ["Content-Type: text/plain"], "until the end".utf8())
+    "/short" => answer("200 OK", ["Content-Length: 100"], "too short".utf8())
+    "/cut-chunk" => answer("200 OK", ["Transfer-Encoding: chunked"], "5\r\nhel".utf8())
+    "/bad-chunk" => answer("200 OK", ["Transfer-Encoding: chunked"], "zz\r\nhello\r\n0\r\n\r\n".utf8())
+    "/garbage" => "SSH-2.0-OpenSSH\r\n\r\n".utf8()
+    "/lengths" => answer("200 OK", ["Content-Length: 5", "Content-Length: 6"], "hello!".utf8())
+    "/continue" => Bytes.concat(["HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n".utf8(), sized("after interim")])
+    "/empty" => answer("204 No Content", ["Content-Length: 7"], Bytes.empty())
+    "/headers" => answer("200 OK", ["Set-Cookie: a=1", "X-Folded: one", "  two", "set-cookie: b=2", "Content-Length: 0", "X-Latin: caf\u{e9}"], Bytes.empty())
+    "/missing" => answer("404 Not Found", ["Content-Length: 9"], "not here.".utf8())
+    "/r1" => moved("301 Moved Permanently", "/r2?x=1")
+    "/r2" => moved("302 Found", "r3")
+    "/r3" => moved("307 Temporary Redirect", "/echo#part")
+    "/see-other" => moved("303 See Other", "/echo")
+    "/loop" => moved("302 Found", "/loop")
+    "/spaced" => moved("302 Found", " /echo?a b ")
+    "/elsewhere" => moved("302 Found", "mailto:someone@example.com")
+    "/hop" => moved("302 Found", "http://127.0.0.1:${path.split("?").at(1) ?? ""}/echo")
+    "/no-location" => answer("302 Found", ["Content-Length: 4"], "stay".utf8())
+    _ => answer("500 Unexpected", ["Content-Length: 0"], Bytes.empty())
+  }
+}
+
+func hex(n: Int) -> String {
+  let digits = "0123456789abcdef".chars()
+  let! out: Array<Char> = []
+  let! rest = n
+  while rest > 0 {
+    out.append!(digits.get(rest % 16))
+    rest = rest / 16
+  }
+  String.fromChars(out.reversed())
+}
+
+impl Handler for Site {
+  async func handle!(connection: Connection) -> Unit {
+    let request = await receive(connection)
+    let path = request.split(" ").at(1) ?? ""
+    if path == "/slow" { await sleep(400) }
+    let sent = await connection.write(reply(path, request))
+  }
+}
+
+// A server that keeps its connections open and says in every answer which connection
+// it came on and which request on that connection it was.
+struct Keeper {}
+
+struct Counter { connections: Int }
+
+impl Counter {
+  func next!() -> Int {
+    self.connections += 1
+    self.connections
+  }
+}
+
+let counter: Actor<Counter> = spawn Counter(0)
+
+// What the keeping server sends for a path, and whether it then closes the connection.
+func kept(path: String, said: String, request: String) -> Bytes {
+  let length = "Content-Length: ${said.utf8().size()}"
+  match path {
+    "/says-close" => answer("200 OK", [length, "Connection: close"], said.utf8())
+    "/short-wait" => answer("200 OK", [length, "Keep-Alive: timeout=1, max=5"], said.utf8())
+    "/old" => Bytes.concat(["HTTP/1.0 200 OK\r\n${length}\r\n\r\n".utf8(), said.utf8()])
+    "/to-close" => answer("200 OK", [], said.utf8())
+    "/extra" => Bytes.concat([answer("200 OK", [length], said.utf8()), "more".utf8()])
+    "/asked" => answer("200 OK", ["Content-Length: ${"${said}${if request.lower().contains("connection: close") { " asked to close" } else { "" }}".utf8().size()}"], "${said}${if request.lower().contains("connection: close") { " asked to close" } else { "" }}".utf8())
+    _ => answer("200 OK", [length], said.utf8())
+  }
+}
+
+impl Handler for Keeper {
+  async func handle!(connection: Connection) -> Unit {
+    let number = await counter->next!()
+    let! requests = 0
+    let! open = true
+    while open {
+      let request = await receive(connection)
+      let path = request.split(" ").at(1) ?? ""
+      requests += 1
+      if path == "/slow" { await sleep(300) }
+      let said = "connection ${number}, request ${requests}"
+      // The answer to HEAD is the head alone.
+      let whole = if request.startsWith("HEAD ") { answer("200 OK", ["Content-Length: ${said.utf8().size()}", "X-Said: ${said}"], Bytes.empty()) } else { kept(path, said, request) }
+      open = request != "" && await connection.write(whole)
+      // Closing without a word, or ending a body by closing: the handler is over.
+      if path == "/drops" || path == "/to-close" || path == "/says-close" { open = false }
+    }
+  }
+}
+
+func kind(e: HttpError) -> String {
+  match e.kind {
+    InvalidRequest => "InvalidRequest", Connect => "Connect", Tls => "Tls", TimedOut => "TimedOut"
+    TooManyRedirects => "TooManyRedirects", Protocol => "Protocol", TooLarge => "TooLarge", Closed => "Closed"
+    Cancelled => "Cancelled"
+  }
+}
+
+// The answer in one line: status, reason, [body], the final address without the base;
+// or the kind of error.
+func shown(result: Result<Response, HttpError>, base: String) -> String {
+  match result {
+    Ok(let r) => {
+      let body = r.text() ?? "<not text>"
+      let inside = if body.chars().size() > 60 { "${body.chars().size()} characters" } else { body }
+      "${r.status} ${r.reason} [${inside}] ${r.url.replace(base, "")}"
+    }
+    Err(let e) => kind(e)
+  }
+}
+
+// The lines of an echoed request that the test cares about, after the status and address.
+func echoed(result: Result<Response, HttpError>, port: Int) -> Array<String> {
+  match result {
+    Ok(let r) => ["${r.status} from ${r.url.replace("${port}", "PORT")}"].concat((r.text() ?? "").lines().filter(line => line != "").map(line => line.replace("${port}", "PORT")))
+    Err(let e) => [kind(e)]
+  }
+}
+
+// What a keeping server said: the X-Said header or the body.
+func said(result: Result<Response, HttpError>) -> String {
+  match result {
+    Ok(let r) => r.header("X-Said") ?? r.text() ?? "<not text>"
+    Err(let e) => kind(e)
+  }
+}
+
+func plain(method: String, address: String) -> Request { Request(method, address, [], Bytes.empty()) }
+
+let usual: Array<String> = ["Host: 127.0.0.1:PORT", "User-Agent: yolo-http/1", "Accept: */*", "Accept-Encoding: gzip, deflate, br"]
+
+test "bodies by length, chunks and until the close" {
+  let listener = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { listener.close() }
+  let base = "http://127.0.0.1:${listener.port()}"
+  expect(shown(await http.get("${base}/hello"), base) == "200 OK [hello] /hello")
+  expect(shown(await http.get("${base}/chunked"), base) == "200 OK [hello world] /chunked")
+  expect(shown(await http.get("${base}/to-close"), base) == "200 OK [until the end] /to-close")
+  expect(shown(await http.get("${base}/continue"), base) == "200 OK [after interim] /continue")
+  expect(shown(await http.get("${base}/empty"), base) == "204 No Content [] /empty")
+  expect(shown(await http.get("${base}/missing"), base) == "404 Not Found [not here.] /missing")
+  expect(shown(await http.send(plain("HEAD", "${base}/hello")), base) == "200 OK [] /hello")
+}
+
+test "compressed bodies" {
+  let listener = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { listener.close() }
+  let base = "http://127.0.0.1:${listener.port()}"
+  expect(shown(await http.get("${base}/gzip"), base) == "200 OK [20000 characters] /gzip")
+  expect(shown(await http.get("${base}/zlib"), base) == "200 OK [20000 characters] /zlib")
+  expect(shown(await http.get("${base}/raw-deflate"), base) == "200 OK [20000 characters] /raw-deflate")
+  expect(shown(await http.get("${base}/broken-gzip"), base) == "Protocol")
+  expect(shown(await http.get("${base}/brotli"), base) == "200 OK [900 characters] /brotli")
+  expect(shown(await http.get("${base}/broken-brotli"), base) == "Protocol")
+}
+
+test "broken answers" {
+  let listener = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { listener.close() }
+  let base = "http://127.0.0.1:${listener.port()}"
+  expect(shown(await http.get("${base}/short"), base) == "Closed")
+  expect(shown(await http.get("${base}/cut-chunk"), base) == "Closed")
+  expect(shown(await http.get("${base}/bad-chunk"), base) == "Protocol")
+  expect(shown(await http.get("${base}/garbage"), base) == "Protocol")
+  // Two Content-Length headers that disagree.
+  expect(shown(await http.get("${base}/lengths"), base) == "Protocol")
+}
+
+test "a body over the limit" {
+  let listener = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { listener.close() }
+  let base = "http://127.0.0.1:${listener.port()}"
+  expect(shown(await http.send(plain("GET", "${base}/hello"), maxBody: 4), base) == "TooLarge")
+  expect(shown(await http.send(plain("GET", "${base}/chunked"), maxBody: 8), base) == "TooLarge")
+  expect(shown(await http.send(plain("GET", "${base}/to-close"), maxBody: 8), base) == "TooLarge")
+  // The limit is on the unpacked body.
+  expect(shown(await http.send(plain("GET", "${base}/gzip"), maxBody: 1000), base) == "TooLarge")
+  expect(shown(await http.send(plain("GET", "${base}/brotli"), maxBody: 100), base) == "TooLarge")
+}
+
+test "timeouts and cancelling" {
+  let listener = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { listener.close() }
+  let base = "http://127.0.0.1:${listener.port()}"
+  expect(shown(await http.send(plain("GET", "${base}/slow"), timeout: 100), base) == "TimedOut")
+  expect(shown(await http.send(plain("GET", "${base}/slow"), timeout: 5000), base) == "200 OK [slow] /slow")
+  // A cancel signal ends the exchange as soon as it is cancelled (M446); one cancelled
+  // before the start sends nothing.
+  let signal = cancelSignal()
+  let started = now()
+  let asked = http.send(Request(...plain("GET", "${base}/slow"), cancel: Some(signal)))
+  await sleep(50)
+  signal->cancel!()
+  expect(shown(await asked, base) == "Cancelled")
+  expect(now() - started < 300)
+  expect(shown(await http.send(Request(...plain("GET", "${base}/hello"), cancel: Some(signal))), base) == "Cancelled")
+  expect(shown(await http.send(Request(...plain("GET", "${base}/hello"), cancel: Some(cancelSignal()))), base) == "200 OK [hello] /hello")
+}
+
+test "redirects are followed" {
+  let listener = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { listener.close() }
+  let other = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { other.close() }
+  let port = listener.port()
+  let base = "http://127.0.0.1:${port}"
+  let secret = [Header("Authorization", "Bearer x"), Header("Cookie", "id=1"), Header("X-Kept", "yes")]
+  // Three redirects: the fragment of the last Location wins, secrets stay on one origin.
+  expect(echoed(await http.send(Request("GET", "${base}/r1#first", secret, Bytes.empty())), port)
+    == ["200 from http://127.0.0.1:PORT/echo#part", "GET /echo HTTP/1.1"].concat(usual).concat(["Authorization: Bearer x", "Cookie: id=1", "X-Kept: yes"]))
+  // 307 keeps the method and the body.
+  expect(echoed(await http.send(Request("POST", "${base}/r3", [Header("Content-Type", "text/plain")], "data".utf8())), port)
+    == ["200 from http://127.0.0.1:PORT/echo#part", "POST /echo HTTP/1.1"].concat(usual).concat(["Content-Type: text/plain", "Content-Length: 4", "data"]))
+  // 303 becomes GET.
+  expect(echoed(await http.send(Request("POST", "${base}/see-other", [Header("Content-Type", "text/plain")], "data".utf8())), port)
+    == ["200 from http://127.0.0.1:PORT/echo", "GET /echo HTTP/1.1"].concat(usual))
+  // Another port: the secrets are not sent there.
+  expect(echoed(await http.send(Request("GET", "${base}/hop?${other.port()}", secret, Bytes.empty())), other.port())
+    == ["200 from http://127.0.0.1:PORT/echo", "GET /echo HTTP/1.1"].concat(usual).concat(["X-Kept: yes"]))
+  // Spaces in Location.
+  expect(echoed(await http.get("${base}/spaced"), port)
+    == ["200 from http://127.0.0.1:PORT/echo?a%20b", "GET /echo?a%20b HTTP/1.1"].concat(usual))
+}
+
+test "redirects that are not followed" {
+  let listener = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { listener.close() }
+  let base = "http://127.0.0.1:${listener.port()}"
+  expect(shown(await http.get("${base}/loop"), base) == "TooManyRedirects")
+  expect(shown(await http.send(plain("GET", "${base}/r1"), maxRedirects: 1), base) == "TooManyRedirects")
+  expect(shown(await http.send(plain("GET", "${base}/r1"), maxRedirects: 0), base) == "301 Moved Permanently [] /r1")
+  // To another scheme.
+  expect(shown(await http.get("${base}/elsewhere"), base) == "InvalidRequest")
+  expect(shown(await http.get("${base}/no-location"), base) == "302 Found [stay] /no-location")
+}
+
+test "the request head" {
+  let listener = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { listener.close() }
+  let port = listener.port()
+  let base = "http://127.0.0.1:${port}"
+  expect(echoed(await http.get("${base}/echo?q=1"), port)
+    == ["200 from http://127.0.0.1:PORT/echo?q=1", "GET /echo?q=1 HTTP/1.1"].concat(usual))
+  // Own headers replace the defaults of the same name, in any case.
+  expect(echoed(await http.send(Request("PUT", "${base}/echo", [Header("user-agent", "test"), Header("Accept", "text/html"), Header("X-One", "1")], Bytes.empty())), port)
+    == ["200 from http://127.0.0.1:PORT/echo", "PUT /echo HTTP/1.1", "Host: 127.0.0.1:PORT", "Accept-Encoding: gzip, deflate, br", "user-agent: test", "Accept: text/html", "X-One: 1", "Content-Length: 0"])
+  expect(echoed(await http.get("${base}/echo?ż=ó"), port)
+    == ["200 from http://127.0.0.1:PORT/echo?ż=ó", "GET /echo?%C5%BC=%C3%B3 HTTP/1.1"].concat(usual))
+  // No path.
+  expect(echoed(await http.get("${base}?x"), port)
+    == ["200 from http://127.0.0.1:PORT?x", "GET /?x HTTP/1.1"].concat(usual))
+}
+
+test "response headers" {
+  let listener = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { listener.close() }
+  let base = "http://127.0.0.1:${listener.port()}"
+  let r = (await http.get("${base}/headers"))?
+  expect(r.headerAll("Set-Cookie") == ["a=1", "b=2"])
+  expect(r.header("set-cookie") == Some("a=1"))
+  expect(r.header("x-folded") == Some("one two"))
+  expect(r.header("X-Latin") == Some("café"))
+  expect(r.header("X-None") == None)
+  expect(r.ok())
+}
+
+test "invalid requests" {
+  let listener = listen("127.0.0.1", 0, () => spawn Site())?
+  defer { listener.close() }
+  let base = "http://127.0.0.1:${listener.port()}"
+  expect(shown(await http.send(Request("GET", "${base}/echo", [Header("X", "a\r\nY: b")], Bytes.empty())), base) == "InvalidRequest")
+  expect(shown(await http.send(plain("GET /x", "${base}/echo")), base) == "InvalidRequest")
+  expect(shown(await http.get("/echo"), base) == "InvalidRequest")
+  expect(shown(await http.get("ftp://127.0.0.1/"), base) == "InvalidRequest")
+  expect(shown(await http.get("${base}/a b"), base) == "InvalidRequest")
+}
+
+test "a closed port" {
+  let other = listen("127.0.0.1", 0, () => spawn Site())?
+  let free = other.port()
+  other.close()
+  expect(shown(await http.get("http://127.0.0.1:${free}/hello"), "") == "Connect")
+}
+
+// Connections that wait for the next request.
+test "connections are kept for the next request" {
+  let keeper = listen("127.0.0.1", 0, () => spawn Keeper())?
+  let base = "http://127.0.0.1:${keeper.port()}"
+  let get: (String) -> Future<Result<Response, HttpError>> = path => http.get("${base}${path}")
+  let! got: Array<String> = []
+  got.append!("first: ${said(await get("/a"))}")
+  got.append!("second, the same connection: ${said(await get("/b"))}")
+  got.append!("HEAD on it: ${said(await http.send(plain("HEAD", "${base}/a")))}")
+  got.append!("after HEAD: ${said(await get("/a"))}")
+  got.append!("POST, a connection of its own: ${said(await http.send(Request("POST", "${base}/a", [], "x".utf8())))}")
+  got.append!("GET after POST: the one used last: ${said(await get("/a"))}")
+  got.append!("the server says close: ${said(await get("/says-close"))}")
+  got.append!("so a new one: ${said(await get("/a"))}")
+  got.append!("the server drops it without a word: ${said(await get("/drops"))}")
+  got.append!("sent again on a new one, unseen: ${said(await get("/a"))}")
+  got.append!("the body ends by closing: ${said(await get("/to-close"))}")
+  got.append!("not kept: ${said(await get("/a"))}")
+  got.append!("HTTP/1.0: ${said(await get("/old"))}")
+  got.append!("not kept: ${said(await get("/a"))}")
+  got.append!("bytes after the answer: ${said(await get("/extra"))}")
+  got.append!("not kept: ${said(await get("/a"))}")
+  got.append!("the server waits a second only: ${said(await get("/short-wait"))}")
+  got.append!("so not kept: ${said(await get("/a"))}")
+  got.append!("reuse: false: ${said(await http.send(plain("GET", "${base}/asked"), reuse: false))}")
+  got.append!("and the next: ${said(await get("/asked"))}")
+  got.append!("own Connection: close: ${said(await http.send(Request("GET", "${base}/asked", [Header("Connection", "close")], Bytes.empty())))}")
+  got.append!("and the next: ${said(await get("/a"))}")
+  expect(got == [
+    "first: connection 1, request 1",
+    "second, the same connection: connection 1, request 2",
+    "HEAD on it: connection 1, request 3",
+    "after HEAD: connection 1, request 4",
+    "POST, a connection of its own: connection 2, request 1",
+    "GET after POST: the one used last: connection 2, request 2",
+    "the server says close: connection 2, request 3",
+    "so a new one: connection 1, request 5",
+    "the server drops it without a word: connection 1, request 6",
+    "sent again on a new one, unseen: connection 3, request 1",
+    "the body ends by closing: connection 3, request 2",
+    "not kept: connection 4, request 1",
+    "HTTP/1.0: connection 4, request 2",
+    "not kept: connection 5, request 1",
+    "bytes after the answer: connection 5, request 2",
+    "not kept: connection 6, request 1",
+    "the server waits a second only: connection 6, request 2",
+    "so not kept: connection 7, request 1",
+    "reuse: false: connection 8, request 1 asked to close",
+    "and the next: connection 7, request 2",
+    "own Connection: close: connection 7, request 3 asked to close",
+    "and the next: connection 9, request 1",
+  ])
+  // Three at once need three; the three after them find those waiting.
+  await http.closeIdle()
+  let texts: (Array<Result<Response, HttpError>>) -> Array<String> = all => all.filterMap(one => match one {
+    Ok(let r) => r.text()
+    Err(_) => None
+  }).sorted()
+  expect(texts(await Future.all([get("/a"), get("/a"), get("/a")])) == ["connection 10, request 1", "connection 11, request 1", "connection 12, request 1"])
+  expect(texts(await Future.all([get("/a"), get("/a"), get("/a")])) == ["connection 10, request 2", "connection 11, request 2", "connection 12, request 2"])
+  expect(said(await http.send(plain("GET", "${base}/slow"), timeout: 100)) == "TimedOut")
+  await http.closeIdle()
+  expect(said(await get("/a")) == "connection 13, request 1")
+  // The server's side of a waiting connection waits too: this program would not end.
+  await http.closeIdle()
+  keeper.close()
+}

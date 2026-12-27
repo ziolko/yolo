@@ -1,0 +1,293 @@
+// std/ui (M468): elements styled by CSS, laid out, drawn and made to answer events;
+// headless, so no window is needed.
+import std/ui.{Ui, Action, el, text, span, field, Clicked, Submitted, Changed}
+import std/ui/item.{Curve, Item}
+import std/image.{Image}
+import std/window.{Event, Pressed, MouseDown, MouseUp, MouseMoved, Scrolled, Point, LeftButton}
+import std/term.{Key, Character, Enter}
+import std/test.{expect}
+import std/time
+
+let css = `
+  .row { display: flex; gap: 40px; padding: 10px }
+  .box { padding: 12px; border: 1px solid #000; background: white; overflow: auto; color: black; font-size: 16px }
+`
+
+async func screenOf(width: Int, height: Int) -> Ui {
+  match await ui.headless(width, height, 1, css) {
+    Ok(let screen) => screen
+    Err(let problem) => panic(problem)
+  }
+}
+
+func clickAt(at: Point) -> Array<Event> { [MouseMoved(at), MouseDown(LeftButton, at), MouseUp(LeftButton, at)] }
+
+func dark(image: Image, x: Int, y: Int) -> Bool { ((image.at(x, y) ?? 0xFFFFFFFF) >> 24) & 255 < 128 }
+
+func key(c: Char) -> Event { Pressed(Key(Character(c), false, false, false)) }
+
+test "a click on an element gives its action" {
+  let! screen = await screenOf(300, 100)
+  screen.draw!(el("div.row", [span("span", "One").on("one"), span("span", "Two").on("two")]))
+  let spot = screen.spot("two") ?? Point(-1, -1)
+  let! actions: Array<Action> = []
+  for let event in clickAt(spot) { actions = actions.concat(screen.handle!(event)) }
+  expect(actions == [Clicked("two")])
+  expect(screen.spot("three") == None)
+  expect(screen.spot("tw*") == Some(spot))
+}
+
+test "inline children of a flex container are its items: gap applies" {
+  let! screen = await screenOf(300, 100)
+  screen.draw!(el("div.row", [span("span", "A").on("a"), span("span", "B").on("b")]))
+  let a = screen.spot("a") ?? Point(0, 0)
+  let b = screen.spot("b") ?? Point(0, 0)
+  expect(b.x - a.x >= 40)
+}
+
+test "typing into a field, Enter submits it" {
+  let! screen = await screenOf(300, 100)
+  let view = el("div", [field("div.box#f", "Say something")])
+  screen.draw!(view)
+  screen.focusOn!("f")
+  let! actions: Array<Action> = []
+  for let c in "hi".chars() { actions = actions.concat(screen.handle!(key(c))) }
+  expect(screen.text("f") == "hi")
+  expect(actions.contains(Changed("f")))
+  expect(screen.handle!(Pressed(Key(Enter, false, false, false))) == [Submitted("f")])
+}
+
+test "a field that scrolls draws its text inside its padding" {
+  let! screen = await screenOf(200, 60)
+  screen.setText!("f", "WWWW")
+  screen.draw!(el("div", [field("div.box#f", "")]))
+  let image = screen.image()
+  // The text starts after the border and the padding (13 px) and is dark.
+  let! inked = 0
+  for let y in 13..32 {
+    for let x in 13..60 {
+      let c = image.at(x, y) ?? 0xFFFFFFFF
+      if (c >> 24) & 255 < 100 { inked += 1 }
+    }
+  }
+  expect(inked > 20)
+}
+
+test "a curve is drawn from one point to the other, level at both ends" {
+  let! screen = await screenOf(200, 100)
+  screen.draw!(el("div", []).css("height: 100px").curves([Curve(10.0, 20.0, 190.0, 80.0, color: 0x000000FF, width: 2.0)]))
+  let image = screen.image()
+  // Near its start it runs at the height it starts at, near its end at the end's.
+  expect(dark(image, 14, 20) && !dark(image, 14, 30))
+  expect(dark(image, 186, 80) && !dark(image, 186, 70))
+  // In the middle it passes halfway, and nothing is drawn far from it.
+  expect(dark(image, 100, 50))
+  expect(!dark(image, 30, 80) && !dark(image, 170, 20))
+}
+
+test "a scroller wider inside than out scrolls across" {
+  let! screen = await screenOf(200, 100)
+  let view = el("div#s", [el("div", [text("Far")]).on("far").css("position: absolute; left: 300px; top: 10px")]).css("position: relative; height: 100px; overflow: auto")
+  screen.draw!(view)
+  expect(screen.spot("far") == None || (screen.spot("far") ?? Point(0, 0)).x >= 200)
+  screen.handle!(Scrolled(Point(250, 0), Point(100, 50)))
+  screen.draw!(view)
+  let far = screen.spot("far") ?? Point(-1, -1)
+  // It moved left as far as it can go: its right edge at the scroller's.
+  expect(far.x > 150 && far.x < 200)
+}
+
+test "reveal scrolls a scroller to an element in it" {
+  let! screen = await screenOf(200, 100)
+  let rows = Array.generate(20, i => span("div", "Row ${i}"))
+  let view = el("div#s", rows.concat([span("div#far", "Far").on("far")]).concat(rows)).css("height: 100px; overflow: auto")
+  screen.draw!(view)
+  expect(screen.spot("far") == None)
+  screen.reveal!("s", "far")
+  screen.draw!(view)
+  let far = screen.spot("far") ?? Point(-1, -1)
+  expect(far.y >= 0 && far.y < 40)
+}
+
+test "restyle! takes a changed style sheet; the same one changes nothing" {
+  let! screen = await screenOf(40, 40)
+  let view = el("div.swatch", [])
+  screen.restyle!(".swatch { width: 40px; height: 40px; background: white }")
+  screen.draw!(view)
+  expect(!dark(screen.image(), 20, 20))
+  screen.restyle!(".swatch { width: 40px; height: 40px; background: black }")
+  expect(screen.dirty)
+  screen.draw!(view)
+  expect(dark(screen.image(), 20, 20))
+  expect(!screen.dirty)
+  screen.restyle!(".swatch { width: 40px; height: 40px; background: black }")
+  expect(!screen.dirty)
+}
+
+test "scrolled, text laid out before is drawn where it now is" {
+  let! screen = await screenOf(200, 100)
+  let rows = Array.generate(30, i => span("div", "Row ${i}").css("height: 20px; font-size: 16px; color: black"))
+  let view = el("div#s", rows.concat([span("div#mark", "WWWW").css("height: 20px; font-size: 16px; color: black")])).css("height: 100px; overflow: auto")
+  screen.draw!(view)
+  // The mark is below the scroller: nothing inked at its height in the first frame.
+  screen.scrollToEnd!("s")
+  screen.draw!(view)
+  // Same words in the same width: its frags are the ones laid out before, now at the
+  // bottom of the scroller.
+  let image = screen.image()
+  let! inked = 0
+  for let y in 80..100 {
+    for let x in 0..60 {
+      if dark(image, x, y) { inked += 1 }
+    }
+  }
+  expect(inked > 20)
+  let! above = 0
+  for let y in 0..80 {
+    for let x in 0..60 {
+      if dark(image, x, y) { above += 1 }
+    }
+  }
+  // The rows above it are drawn too (moved up, not lost).
+  expect(above > 40)
+}
+
+test "nowrap collapses line breaks as CSS does: a long script stays one line" {
+  let! screen = await screenOf(300, 400)
+  screen.draw!(textThenAfter("one line"))
+  let one = screen.spot("after") ?? Point(0, 0)
+  screen.draw!(textThenAfter("cp main.yolo /tmp/x\n\n${"echo step\n".repeat(10)}"))
+  let many = screen.spot("after") ?? Point(0, -1)
+  expect(many.y == one.y)
+}
+
+func textThenAfter(words: String) -> Item {
+  el("div", [span("div", words).css("white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 16px"), span("div", "after").on("after")])
+}
+
+// --- selecting text (M542) ---
+
+func drag(from: Point, to: Point) -> Array<Event> { [MouseMoved(from), MouseDown(LeftButton, from), MouseMoved(to), MouseUp(LeftButton, to)] }
+
+func did(screen!: Ui, events: Array<Event>) -> Array<Action> {
+  let! actions: Array<Action> = []
+  for let event in events { actions = actions.concat(screen.handle!(event)) }
+  actions
+}
+
+func line(words: String) -> Item { span("div", words).css("height: 20px; font-size: 16px; color: black") }
+
+test "dragging over text selects it, across boxes, in either direction; a click lets go" {
+  let! screen = await screenOf(300, 100)
+  let view = el("div", [line("first line"), el("div", [text("second "), span("b", "bold"), text("   line")]).css("height: 20px; font-size: 16px"), line("third line")])
+  screen.draw!(view)
+  let plain = screen.image()
+  did(screen!, drag(Point(0, 10), Point(299, 50)))
+  expect(screen.selected() == "first line\nsecond bold line\nthird line")
+  screen.draw!(view)
+  expect(screen.image() != plain)
+  did(screen!, drag(Point(299, 30), Point(0, 30)))
+  expect(screen.selected() == "second bold line")
+  did(screen!, clickAt(Point(20, 10)))
+  expect(screen.selected() == "")
+  screen.draw!(view)
+  expect(screen.image() == plain)
+}
+
+test "a double click selects a word, a triple one the paragraph" {
+  let! screen = await screenOf(300, 60)
+  screen.draw!(el("div", [line("hello, world"), line("other")]))
+  did(screen!, clickAt(Point(10, 10)).concat(clickAt(Point(10, 10))))
+  expect(screen.selected() == "hello")
+  did(screen!, clickAt(Point(10, 10)))
+  expect(screen.selected() == "hello, world")
+}
+
+test "a selection stays in its scroller, on its words when it scrolls, and passes over user-select: none" {
+  let! screen = await screenOf(200, 140)
+  let rows = Array.generate(30, i => line("Row ${i}"))
+  let view = el("div", [line("above"), el("div#s", [line("no").css("user-select: none")].concat(rows)).css("height: 100px; overflow: auto"), line("below")])
+  screen.draw!(view)
+  did(screen!, drag(Point(0, 50), Point(190, 85)))
+  expect(screen.selected() == "Row 0\nRow 1\nRow 2")
+  screen.handle!(Scrolled(Point(0, 200), Point(50, 60)))
+  screen.draw!(view)
+  expect(screen.selected() == "Row 0\nRow 1\nRow 2")
+  // Past its top, held there: it scrolls, and nothing above it is taken.
+  did(screen!, drag(Point(190, 50), Point(0, 5)))
+  expect(!screen.selected().contains("above") && screen.selected().startsWith("Row"))
+}
+
+test "selecting text in something with an action is no click on it; without moving it is" {
+  let! screen = await screenOf(300, 60)
+  screen.draw!(el("div", [line("press or select").on("go")]))
+  expect(did(screen!, drag(Point(0, 10), Point(290, 10))) == [])
+  expect(screen.selected() == "press or select")
+  expect(did(screen!, clickAt(Point(10, 10))) == [Clicked("go")])
+}
+
+// How many pixels of a dark, empty field with the focus have this color: the caret's, as
+// the placeholder is fainter.
+async func caretPixels(style: String, color: Int) -> Int {
+  let! screen = await screenOf(200, 60)
+  screen.focusOn!("f")
+  screen.draw!(field("input#f", "Name").css("background: #000; color: #0f0; ${style}"))
+  screen.image().pixels.filter(p => p == color).size()
+}
+
+test "the caret has the color of the field's text, or its caret-color" {
+  expect(await caretPixels("", 0x00FF00FF) > 5)
+  expect(await caretPixels("caret-color: #f00", 0xFF0000FF) > 5)
+  expect(await caretPixels("caret-color: #f00", 0x00FF00FF) == 0)
+  expect(await caretPixels("caret-color: auto", 0x00FF00FF) > 5)
+}
+
+func over(screen!: Ui, action: String) -> Unit {
+  let none = screen.handle!(MouseMoved(screen.spot(action) ?? Point(-1, -1)))
+}
+
+let tipView: Item = el("div.row", [el("div", [span("span", "One")]).on("one").tip("The first"), span("span", "Two").on("two")])
+
+test "a tooltip shows when the mouse rests on its element, and goes when it leaves" {
+  let! screen = await screenOf(300, 100)
+  screen.draw!(tipView)
+  let bare = screen.image()
+  let none = screen.handle!(MouseMoved(screen.spot("one") ?? Point(-1, -1)))
+  screen.blink!()
+  screen.draw!(tipView)
+  expect(screen.image() == bare)
+  over(screen!, "one")
+  await time.sleep(420)
+  screen.blink!()
+  expect(screen.dirty)
+  screen.draw!(tipView)
+  expect(screen.image() != bare)
+  let left = screen.handle!(MouseMoved(screen.spot("two") ?? Point(-1, -1)))
+  expect(screen.dirty)
+  screen.draw!(tipView)
+  expect(screen.image() == bare)
+}
+
+test "a click takes the tooltip away until the mouse has left" {
+  let! screen = await screenOf(300, 100)
+  screen.draw!(tipView)
+  let bare = screen.image()
+  over(screen!, "one")
+  await time.sleep(420)
+  screen.blink!()
+  screen.draw!(tipView)
+  for let event in clickAt(screen.spot("one") ?? Point(-1, -1)) { let none = screen.handle!(event) }
+  over(screen!, "one")
+  await time.sleep(420)
+  screen.blink!()
+  screen.draw!(tipView)
+  expect(screen.image() == bare)
+  over(screen!, "two")
+  await time.sleep(420)
+  screen.blink!()
+  over(screen!, "one")
+  await time.sleep(420)
+  screen.blink!()
+  screen.draw!(tipView)
+  expect(screen.image() != bare)
+}

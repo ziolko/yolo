@@ -1,0 +1,6 @@
+// An Int32 constant outside -2147483648 to 2147483647 is an error where it is written.
+pub func main() -> Unit {
+  let fine: Int32 = -2147483648
+  let big: Int32 = 2147483648
+  print("${fine} ${big}")
+}

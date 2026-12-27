@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let x: Float = 1 + 2.0
+  print(x)
+}

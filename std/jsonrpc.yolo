@@ -1,0 +1,145 @@
+// JSON-RPC 2.0 over a byte stream with one message a line (M467), as the Agent
+// Client Protocol and MCP over stdio send it. A Peer is the state of one side: the
+// numbers of its requests still unanswered, and what has come of a line not ended yet.
+// It does no reading or writing itself: the program writes the bytes a call returns,
+// and gives the peer what it read.
+//
+//   let! peer = jsonrpc.peer()
+//   let sent = peer.request!("initialize", params)
+//   await connection.write(sent.line)
+//   for let message in peer.feed!(await connection.read(65536)) {
+//     match message {
+//       Answered(let id, let method, let result) => ...
+//       Refused(let id, let method, let error) => ...
+//       Asked(let id, let method, let params) => await connection.write(jsonrpc.reply(id, result))
+//       Told(let method, let params) => ...
+//     }
+//   }
+//
+// - Requests this side makes get numbers 1, 2, 3...; an answer names the method it
+//   answers, kept from its request.
+// - A line that is not JSON, or not a message, comes as Garbled with its text, so a
+//   program can show what a misbehaving peer said instead of dropping it.
+// - As vscode-jsonrpc's and Go's x/exp/jsonrpc2 line framing; batches (arrays of
+//   messages) are not sent by ACP or MCP peers over stdio and are not read.
+
+import std/json.{Json, JNull, JInt, JText, JObject, Member}
+
+// An error object: code, message and the optional data.
+pub struct RpcError {
+  pub code: Int
+  pub message: String
+  pub data: Json = JNull
+}
+
+impl ToString for RpcError {
+  func toString() -> String { "${self.message} (${self.code})" }
+}
+
+// A message from the other side.
+pub enum Message {
+  Answered(Int, String, Json)         // the result of our request: its number, its method
+  Refused(Int, String, RpcError)      // the error of our request
+  Asked(Json, String, Json)           // its request: id (echo it in the reply), method, params
+  Told(String, Json)                  // its notification: method, params
+  Garbled(String)                     // a line that is not a message
+}
+
+// A request ready to write: its number and its line.
+pub struct Sent {
+  pub id: Int
+  pub line: Bytes
+}
+
+pub struct Peer {
+  pub next: Int
+  pub waiting: Map<Int, String>
+  pub partial: Array<Byte>
+}
+
+// A peer that has sent nothing and read nothing.
+pub func peer() -> Peer { Peer(1, mapOf([]), []) }
+
+// A line of a message: the JSON text and "\n".
+func lineOf(members: Array<Member>) -> Bytes {
+  "${JObject([Member("jsonrpc", JText("2.0"))].concat(members))}\n".utf8()
+}
+
+// A notification: nothing comes back.
+pub func notification(method: String, params: Json) -> Bytes {
+  lineOf([Member("method", JText(method)), Member("params", params)])
+}
+
+// The reply to the other side's request id with a result.
+pub func reply(id: Json, result: Json) -> Bytes {
+  lineOf([Member("id", id), Member("result", result)])
+}
+
+// The reply to the other side's request id with an error.
+pub func replyError(id: Json, error: RpcError) -> Bytes {
+  let fields = [Member("code", JInt(error.code)), Member("message", JText(error.message))]
+  let data = if error.data == JNull { [] } else { [Member("data", error.data)] }
+  lineOf([Member("id", id), Member("error", JObject(fields.concat(data)))])
+}
+
+// Error codes of the specification.
+pub let parseError = -32700
+pub let invalidRequest = -32600
+pub let methodNotFound = -32601
+pub let invalidParams = -32602
+pub let internalError = -32603
+
+impl Peer {
+  // A request: it gets the next number, kept until its answer comes.
+  pub func request!(method: String, params: Json) -> Sent {
+    let id = self.next
+    self.next += 1
+    self.waiting.set!(id, method)
+    Sent(id, lineOf([Member("id", JInt(id)), Member("method", JText(method)), Member("params", params)]))
+  }
+
+  // Whether a request of ours still waits for its answer.
+  pub func pending(id: Int) -> Bool { self.waiting.contains(id) }
+
+  // The messages in bytes just read, in order: every line they end; the rest waits
+  // for the next bytes.
+  pub func feed!(data: Bytes) -> Array<Message> {
+    let! found: Array<Message> = []
+    for let i in 0..data.size() {
+      let b = data.get(i)
+      if b.toInt() == 10 {
+        let text = String.fromUtf8(Bytes.fromArray(self.partial)) ?? ""
+        self.partial = []
+        if text.trim() != "" { found.append!(self.messageOf!(text)) }
+      } else {
+        self.partial.append!(b)
+      }
+    }
+    found
+  }
+
+  func messageOf!(text: String) -> Message {
+    let parsed = json.parse(text)
+    let value = match parsed {
+      Ok(let value) => value
+      Err(_) => return Garbled(text)
+    }
+    let method = value.field("method").text()
+    let id = value.field("id")
+    match method, id {
+      Some(let name), JNull => Told(name, value.field("params"))
+      Some(let name), _ => Asked(id, name, value.field("params"))
+      None, JInt(let number) => self.answerOf!(number, value)
+      None, _ => Garbled(text)
+    }
+  }
+
+  func answerOf!(id: Int, value: Json) -> Message {
+    let method = self.waiting.get(id, default: "")
+    self.waiting.remove!(id)
+    match value.field("error") {
+      JNull => Answered(id, method, value.field("result"))
+      let error => Refused(id, method, RpcError(error.field("code").int() ?? internalError, error.field("message").text() ?? "", data: error.field("data")))
+    }
+  }
+}

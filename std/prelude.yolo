@@ -1,0 +1,1791 @@
+// Standard library visible without import.
+
+// --- Option, Result ---
+
+pub enum Option<T> { Some(T), None }
+
+impl<T> Option<T> {
+  // Whether there is a value: x != None, x == Some(_) (M149).
+  pub func okOr<E>(error: E) -> Result<T, E> {
+    match self {
+      Some(let value) => Ok(value)
+      None => Err(error)
+    }
+  }
+
+  // The value transformed by f; None stays None.
+  pub func map<U>(f: (T) -> U) -> Option<U> {
+    match self {
+      Some(let value) => Some(f(value))
+      None => None
+    }
+  }
+}
+
+impl<T> Option<Option<T>> {
+  // An Option inside an Option as one: the inner one, or None when there is none (M161).
+  pub func flat() -> Option<T> {
+    match self {
+      Some(let inner) => inner
+      None => None
+    }
+  }
+}
+
+pub enum Result<T, E> { Ok(T), Err(E) }
+
+impl<T, E> Result<T, E> {
+  // Success or error: r == Ok(_), r == Err(_) (M149).
+  // The value, or the given fallback if there is an error (the error is lost). The
+  // fallback is always evaluated, even when it is not needed.
+  pub func getOr(fallback: T) -> T {
+    match self {
+      Ok(let value) => value
+      Err(_) => fallback
+    }
+  }
+
+  pub func mapErr<F>(f: (E) -> F) -> Result<T, F> {
+    match self {
+      Ok(let value) => Ok(value)
+      Err(let error) => Err(f(error))
+    }
+  }
+
+  pub func map<U>(f: (T) -> U) -> Result<U, E> {
+    match self {
+      Ok(let value) => Ok(f(value))
+      Err(let error) => Err(error)
+    }
+  }
+
+  // The value transformed by f, or the fallback if there is an error (the error is
+  // lost), like Option.mapOr. The fallback is always evaluated (M112).
+  pub func mapOr<U>(f: (T) -> U, fallback: U) -> U {
+    match self {
+      Ok(let value) => f(value)
+      Err(_) => fallback
+    }
+  }
+
+  // The value as an Option: None for an error, which is lost (M261, Rust's ok()).
+  // For a comparison in one line: (await fs.read(path)).ok() == Some(wanted).
+  pub func ok() -> Option<T> {
+    match self {
+      Ok(let value) => Some(value)
+      Err(_) => None
+    }
+  }
+
+  // The value, or what f makes of the error: another try, or another error (M261,
+  // Rust's or_else). f runs only for an error.
+  pub func orElse<F>(f: (E) -> Result<T, F>) -> Result<T, F> {
+    match self {
+      Ok(let value) => Ok(value)
+      Err(let error) => f(error)
+    }
+  }
+}
+
+// --- ordering and printing ---
+
+pub enum Ordering { Less, Equal, Greater }
+
+impl Ordering {
+  // The opposite order: for sorting from the largest (M131).
+  pub func reverse() -> Ordering {
+    match self {
+      Less => Greater
+      Equal => Equal
+      Greater => Less
+    }
+  }
+
+  // This order, or when equal the next one: for sorting by several keys
+  // (a.age.compare(b.age).then(a.name.compare(b.name))).
+  pub func then(next: Ordering) -> Ordering {
+    match self {
+      Equal => next
+      let other => other
+    }
+  }
+}
+
+// A type whose values are compared with ==. Every type that has == satisfies it by
+// itself (numbers, strings, structs, enums, arrays, maps and sets of such types); a
+// function or trait object does not. No impl is written for it: it serves only as the
+// bound <T: Eq> in generic code that compares.
+pub trait Eq {
+}
+
+pub trait Ord {
+  func compare(other: Self) -> Ordering
+}
+
+pub trait ToString {
+  func toString() -> String
+}
+
+// A value with a line ending to standard error (M116), like print to standard
+// output. Whatever waits in the standard output buffer is written first.
+pub func printError<T: ToString>(value: T) -> Unit {
+  if !hostOutputError("${value}\n".utf8()) {}
+}
+
+// Ok(()) when the condition holds, otherwise Err(error). With ? it leaves the function
+// early: ensure(words.size() == 2, "bad arguments")? (M144). To leave with an error from
+// anywhere, also from inside a loop: return Err(error) (M440).
+pub func ensure<E>(condition: Bool, error: E) -> Result<Unit, E> {
+  if condition { Ok(()) } else { Err(error) }
+}
+
+
+impl Int {
+  // The absolute value. Int.MIN has none and stays Int.MIN.
+  pub func abs() -> Int { if self < 0 { 0 - self } else { self } }
+  // The smaller of the two.
+  pub func min(other: Int) -> Int { if other < self { other } else { self } }
+  // The larger of the two.
+  pub func max(other: Int) -> Int { if other > self { other } else { self } }
+  // The value moved into low..=high; a failure when low > high.
+  pub func clamp(low: Int, high: Int) -> Int {
+    if low > high { panic("clamp: low ${low} is greater than high ${high}") }
+    self.max(low).min(high)
+  }
+}
+
+// ASCII character classes: parsers mean these, not the Unicode ones ('٣' and '²' are not
+// digits here) (M144).
+impl Char {
+  // '0' to '9'.
+  pub func isAsciiDigit() -> Bool { self >= '0' && self <= '9' }
+  // 'A' to 'Z' and 'a' to 'z'.
+  pub func isAsciiLetter() -> Bool { self.isAsciiUpper() || self.isAsciiLower() }
+  // 'A' to 'Z'.
+  pub func isAsciiUpper() -> Bool { self >= 'A' && self <= 'Z' }
+  // 'a' to 'z'.
+  pub func isAsciiLower() -> Bool { self >= 'a' && self <= 'z' }
+  // The value of an ASCII digit ('7' gives Some(7)), None for any other character.
+  pub func digitValue() -> Option<Int> {
+    if self.isAsciiDigit() { Some(self.toInt() - '0'.toInt()) } else { None }
+  }
+}
+
+impl Ord for Int {
+  func compare(other: Int) -> Ordering {
+    match {
+      when self < other => Less
+      when self == other => Equal
+      _ => Greater
+    }
+  }
+}
+
+impl Ord for Float {
+  func compare(other: Float) -> Ordering {
+    match {
+      when self < other => Less
+      when self == other => Equal
+      _ => Greater
+    }
+  }
+}
+
+impl Ord for Int32 {
+  func compare(other: Int32) -> Ordering {
+    match {
+      when self < other => Less
+      when self == other => Equal
+      _ => Greater
+    }
+  }
+}
+
+impl Ord for Byte {
+  func compare(other: Byte) -> Ordering {
+    match {
+      when self < other => Less
+      when self == other => Equal
+      _ => Greater
+    }
+  }
+}
+
+impl Ord for Char {
+  func compare(other: Char) -> Ordering {
+    match {
+      when self < other => Less
+      when self == other => Equal
+      _ => Greater
+    }
+  }
+}
+
+impl Ord for String {
+  // One pass over the bytes (before: < and then ==, two passes on every Map node).
+  func compare(other: String) -> Ordering {
+    match hostCompareText(self, other) {
+      0 => Less
+      1 => Equal
+      _ => Greater
+    }
+  }
+}
+
+// ToString for built-in types: this is how print and interpolation write them (C25).
+
+impl ToString for Int {
+  func toString() -> String { hostIntText(self) }
+}
+
+impl ToString for Bool {
+  func toString() -> String {
+    if self {
+      "true"
+    } else {
+      "false"
+    }
+  }
+}
+
+impl ToString for Char {
+  func toString() -> String { String.fromChars([self]) }
+}
+
+impl ToString for Int32 {
+  func toString() -> String { self.toInt().toString() }
+}
+
+impl ToString for Byte {
+  func toString() -> String { self.toInt().toString() }
+}
+
+impl ToString for String {
+  func toString() -> String { self }
+}
+
+// --- Float: text and parsing in the runtime (M141) ---
+
+impl ToString for Float {
+  // Representation as in C25: shortest, always with a fractional part; very large
+  // and very small numbers with an exponent (1e+21, 1.5e-7).
+  func toString() -> String {
+    let bits: Int = self.toBits()
+    let exponent: Int = bits >>> 52 & 0x7FF
+    let fraction: Int = bits & 0xFFFFFFFFFFFFF
+    let sign: String = if bits < 0 {
+      "-"
+    } else {
+      ""
+    }
+    match {
+      when exponent == 0x7FF => {
+        if fraction != 0 {
+          "NaN"
+        } else {
+          "${sign}Infinity"
+        }
+      }
+      when exponent == 0 && fraction == 0 => "0.0"
+      // The shortest digits that read back to the same number, laid out by the runtime (M141).
+      _ => hostFloatText(bits)
+    }
+  }
+}
+
+func isCharAt(cs: Array<Char>, at: Int, c: Char) -> Bool {
+  at < cs.size() && cs.get(at) == c
+}
+
+// Index of the first character from from that is not a decimal digit.
+func digitsEnd(cs: Array<Char>, from: Int) -> Int {
+  let! at: Int = from
+  for _: Int in 0.. while at < cs.size() && cs.get(at) >= '0' && cs.get(at) <= '9' {
+    at = at + 1
+  }
+  at
+}
+
+impl String {
+  // Syntax like a Float literal (C4): digits, optionally a dot and digits,
+  // optionally an exponent; an optional minus at the start.
+  pub func toFloat() -> Option<Float> {
+    let cs: Array<Char> = self.chars()
+    let negative: Bool = isCharAt(cs, 0, '-')
+    let start: Int = if negative { 1 } else { 0 }
+    // Bounds of the three parts: integer, fraction and exponent.
+    let wholeEnd: Int = digitsEnd(cs, start)
+    let hasDot: Bool = isCharAt(cs, wholeEnd, '.')
+    let fracStart: Int = if hasDot { wholeEnd + 1 } else { wholeEnd }
+    let fracEnd: Int = digitsEnd(cs, fracStart)
+    let hasExp: Bool = isCharAt(cs, fracEnd, 'e') || isCharAt(cs, fracEnd, 'E')
+    let minus: Bool = hasExp && isCharAt(cs, fracEnd + 1, '-')
+    let signed: Bool = minus || (hasExp && isCharAt(cs, fracEnd + 1, '+'))
+    let afterE: Int = if hasExp { fracEnd + 1 } else { fracEnd }
+    let expStart: Int = if signed { afterE + 1 } else { afterE }
+    let expEnd: Int = if hasExp { digitsEnd(cs, expStart) } else { fracEnd }
+    let decimals: Int = fracEnd - fracStart
+    let complete: Bool = wholeEnd > start && (!hasDot || decimals > 0) && (!hasExp || expEnd > expStart)
+    if !complete || expEnd != cs.size() {
+      None
+    } else {
+      // The nearest Float, ties to even (strtod in the runtime, M141).
+      Some(Float.fromBits(hostParseFloat(self)))
+    }
+  }
+}
+
+// Panic messages of built-in operations; code from the lowering calls them.
+
+func panicIndex(i: Int, size: Int) -> Unit {
+  panic("index ${i} out of bounds for array of size ${size}")
+}
+
+func panicFilled(count: Int) -> Unit {
+  panic("Array.filled: count ${count} is negative")
+}
+
+func panicPaste(at: Int, from: Int, to: Int, source: Int, size: Int) -> Unit {
+  panic("paste ${from}..${to} of an array of size ${source} at ${at} out of bounds for array of size ${size}")
+}
+
+func panicFill(from: Int, to: Int, size: Int) -> Unit {
+  panic("fill ${from}..${to} out of bounds for array of size ${size}")
+}
+
+func panicByte(n: Int) -> Unit {
+  panic("value ${n} out of range for Byte")
+}
+
+func panicInt32(n: Int) -> Unit {
+  panic("value ${n} out of range for Int32")
+}
+
+func panicFloat(x: Float) -> Unit {
+  panic("value ${x} out of range for Int")
+}
+
+// --- Var: a variable that must be replaced ---
+
+pub struct Var<T> {
+  pub v: T
+}
+
+impl<T> Var<T> {
+  pub func get() -> T { self.v }
+  pub func set!(x: T) -> Unit { self.v = x }
+  pub func update!(f: (T) -> T) -> Unit { self.v = f(self.v) }
+}
+
+// --- List: accumulation in O(1), then one Array.fromList ---
+
+pub enum List<T> { Empty, Snoc(List<T>, T) }
+
+// An array element together with its index; the result of xs.enumerate().
+pub struct Indexed<T> {
+  pub index: Int
+  pub item: T
+}
+
+// Two elements with the same index from two arrays; the result of Array.zip(xs, ys).
+pub struct Zipped<A, B> {
+  pub left: A
+  pub right: B
+}
+
+// A key and value pair: a map element, the result of m.entries().
+pub struct Entry<K, V> {
+  pub key: K
+  pub value: V
+}
+
+// The two sides of the first separator in a string: "k=v".splitOnce("=") gives Split("k", "v").
+pub struct Split {
+  pub before: String
+  pub after: String
+}
+
+impl<T> List<T> {
+  pub func append(x: T) -> List<T> { Snoc(self, x) }
+  pub func append!(x: T) -> Unit { self = Snoc(self, x) }
+
+  pub func isEmpty() -> Bool {
+    match self {
+      Empty => true
+      Snoc(_, _) => false
+    }
+  }
+
+  pub func size() -> Int {
+    let! rest: List<T> = self
+    let! n: Int = 0
+    for _: Int in 0.. while !rest.isEmpty() {
+      match rest {
+        Snoc(let front, _) => {
+          rest = front
+          n = n + 1
+        }
+        Empty => {}
+      }
+    }
+    n
+  }
+}
+
+// --- Array: size, get, append, set, join and Array.fromList are built in ---
+
+impl<T> Array<T> {
+  // The compiler writes both changes into the array buffer when nobody else sees it (M28).
+  pub func append!(x: T) -> Unit { self = self.append(x) }
+
+  pub func set!(i: Int, x: T) -> Unit { self = self.set(i, x) }
+
+  // The elements from index from (inclusive) to to (exclusive) become value (M187); a
+  // failure when the range is not inside the array. For numbers, bytes, characters and
+  // booleans the lowering writes the block at once.
+  pub func fill!(from: Int, to: Int, value: T) -> Unit {
+    if from < 0 || to > self.size() || from > to { panicFill(from, to, self.size()) }
+    for let i in from..to { self.set!(i, value) }
+  }
+
+  // Without the last element; an empty array stays empty. In place like append!.
+  pub func dropLast!() -> Unit { self = self.dropLast() }
+
+  // Only the first count elements stay; nothing changes when there are no more than
+  // that (Rust truncate). For a stack cut back to an earlier height.
+  pub func truncate!(count: Int) -> Unit {
+    while self.size() > count.max(0) { self.dropLast!() }
+  }
+
+  // The last element; None for an empty array.
+  pub func last() -> Option<T> { self.at(self.size() - 1) }
+
+  // Takes the last element out of the array: a stack's pop. None for an empty array.
+  pub func pop!() -> Option<T> {
+    let found = self.last()
+    self.dropLast!()
+    found
+  }
+
+  pub func at(i: Int) -> Option<T> {
+    if i >= 0 && i < self.size() {
+      Some(self.get(i))
+    } else {
+      None
+    }
+  }
+
+  pub func map<U>(f: (T) -> U) -> Array<U> {
+    let! acc: List<U> = Empty
+    for let x: T in self { acc.append!(f(x)) }
+    Array.fromList(acc)
+  }
+
+  pub func filter(f: (T) -> Bool) -> Array<T> {
+    let! acc: List<T> = Empty
+    for let x: T in self {
+      if f(x) {
+        acc.append!(x)
+      }
+    }
+    Array.fromList(acc)
+  }
+
+  pub func forEach(f: (T) -> Unit) -> Unit {
+    for let x: T in self { f(x) }
+  }
+
+  // Pairs of elements with the same index; the result has the length of the shorter array.
+  pub static func zip<U>(left: Array<T>, right: Array<U>) -> Array<Zipped<T, U>> {
+    let! acc: List<Zipped<T, U>> = Empty
+    let count: Int = if left.size() < right.size() { left.size() } else { right.size() }
+    for let i: Int in 0..count { acc.append!(Zipped(left.get(i), right.get(i))) }
+    Array.fromList(acc)
+  }
+
+  // A new array with the elements in reverse order (like sorted: the value does not change).
+  pub func reversed() -> Array<T> {
+    let! out: List<T> = Empty
+    for let at in 0..self.size() { out.append!(self.get(self.size() - 1 - at)) }
+    Array.fromList(out)
+  }
+
+  // Transforms the elements and keeps only those for which f returned Some.
+  pub func filterMap<U>(f: (T) -> Option<U>) -> Array<U> {
+    let! acc: List<U> = Empty
+    for let x: T in self {
+      match f(x) {
+        Some(let found) => { acc.append!(found) }
+        None => {}
+      }
+    }
+    Array.fromList(acc)
+  }
+
+  // f for every element, or the first error it gave: map for a function that can fail.
+  // f is not called on the elements after the error.
+  pub func tryMap<U, E>(f: (T) -> Result<U, E>) -> Result<Array<U>, E> {
+    let! acc: List<U> = Empty
+    let! failed: Option<E> = None
+    for let x: T in self while failed == None {
+      match f(x) {
+        Ok(let value) => { acc.append!(value) }
+        Err(let e) => { failed = Some(e) }
+      }
+    }
+    match failed {
+      Some(let e) => Err(e)
+      None => Ok(Array.fromList(acc))
+    }
+  }
+
+  // Concatenates the arrays f returned for successive elements.
+  pub func flatMap<U>(f: (T) -> Array<U>) -> Array<U> {
+    let! acc: List<U> = Empty
+    for let x: T in self {
+      for let inner: U in f(x) { acc.append!(inner) }
+    }
+    Array.fromList(acc)
+  }
+
+  // The elements of this array, followed by the elements of the other.
+  pub func concat(other: Array<T>) -> Array<T> {
+    let! all: Array<T> = self
+    for let x: T in other { all.append!(x) }
+    all
+  }
+
+  // Whether any element satisfies the condition.
+  pub func any(test: (T) -> Bool) -> Bool {
+    let! found: Bool = false
+    for let i: Int in 0..self.size() while !found { found = test(self.get(i)) }
+    found
+  }
+
+  // Whether every element satisfies the condition; true for an empty array (M160).
+  pub func all(test: (T) -> Bool) -> Bool {
+    let! holds: Bool = true
+    for let i: Int in 0..self.size() while holds { holds = test(self.get(i)) }
+    holds
+  }
+
+  // Index of the first element that satisfies the condition.
+  pub func indexWhere(test: (T) -> Bool) -> Option<Int> {
+    let! found: Option<Int> = None
+    for let i: Int in 0..self.size() while found == None {
+      if test(self.get(i)) {
+        found = Some(i)
+      }
+    }
+    found
+  }
+
+  // The first element that satisfies the condition; None when none does (Rust
+  // Iterator::find, JavaScript Array.prototype.find, Kotlin firstOrNull).
+  pub func find(test: (T) -> Bool) -> Option<T> {
+    let! found: Option<T> = None
+    for let i: Int in 0..self.size() while found == None {
+      if test(self.get(i)) {
+        found = Some(self.get(i))
+      }
+    }
+    found
+  }
+
+  // Index of the last element that satisfies the condition.
+  pub func lastIndexWhere(test: (T) -> Bool) -> Option<Int> {
+    let! found: Option<Int> = None
+    for let i: Int in 0..self.size() {
+      if test(self.get(i)) {
+        found = Some(i)
+      }
+    }
+    found
+  }
+
+  // Elements from index from (inclusive) to to (exclusive).
+  // Made at its size (M188), not built in a list. The elements are read one by one:
+  // passed to paste, the array would be marked shared and its next change would copy it.
+  pub func slice(from: Int, to: Int) -> Array<T> {
+    match {
+      when from >= to => []
+      _ => {
+        let! out = Array.filled(to - from, self.get(from))
+        for let k in 1..to - from { out.set!(k, self.get(from + k)) }
+        out
+      }
+    }
+  }
+
+  pub func enumerate() -> Array<Indexed<T>> {
+    let! acc: List<Indexed<T>> = Empty
+    for let i: Int in 0..self.size() { acc.append!(Indexed<T>(i, self.get(i))) }
+    Array.fromList(acc)
+  }
+}
+
+// Merges two sorted arrays. On equal elements it takes from the left,
+// so the sort is stable.
+impl<T: Eq> Array<T> {
+  // Whether there is an element equal to item (compared with ==).
+  pub func contains(item: T) -> Bool { self.any(one => one == item) }
+}
+
+impl<T: Ord> Array<T> {
+  pub func sorted() -> Array<T> { sortWith(self, (a, b) => a.compare(b)) }
+  // The smallest element (the first of equal ones), None for an empty array (M144).
+  pub func min() -> Option<T> { self.minBy(x => x) }
+  // The largest element (the first of equal ones), None for an empty array (M144).
+  pub func max() -> Option<T> { self.maxBy(x => x) }
+}
+
+impl Array<Int> {
+  // The sum of the elements, 0 for an empty array (M144).
+  pub func sum() -> Int {
+    let! total = 0
+    for let x in self { total += x }
+    total
+  }
+}
+
+impl<T> Array<T> {
+  // Sorted by a key computed once for each element; stable (M131).
+  pub func sortedBy<K: Ord>(key: (T) -> K) -> Array<T> {
+    let keys = self.map(key)
+    let order = sortWith(indexesUpTo(self.size()), (a, b) => keys.get(a).compare(keys.get(b)))
+    order.map(i => self.get(i))
+  }
+
+  // Sorted by a comparison; stable: elements it calls Equal keep their order.
+  pub func sortedWith(compare: (T, T) -> Ordering) -> Array<T> { sortWith(self, compare) }
+
+  // The element with the smallest key (the first of equal ones), None for an empty array.
+  pub func minBy<K: Ord>(key: (T) -> K) -> Option<T> { extremeBy(self, key, Less) }
+  // The element with the largest key (the first of equal ones), None for an empty array.
+  pub func maxBy<K: Ord>(key: (T) -> K) -> Option<T> { extremeBy(self, key, Greater) }
+
+  // target's elements from index at on become those of source from index from
+  // (inclusive) to to (exclusive) (M189); a failure when either range is not inside
+  // its array. For numbers, bytes, characters and booleans the lowering moves the block
+  // at once.
+  pub static func paste(target!: Array<T>, at: Int, source: Array<T>, from: Int, to: Int) -> Unit {
+    if from < 0 || to > source.size() || from > to || at < 0 || to - from > target.size() - at { panicPaste(at, from, to, source.size(), target.size()) }
+    for let i in 0..to - from { target.set!(at + i, source.get(from + i)) }
+  }
+
+  // target's own elements from..to also from index at on, as paste would put them were
+  // they another array's: the two ranges may overlap (M189).
+  pub static func pasteWithin(target!: Array<T>, at: Int, from: Int, to: Int) -> Unit {
+    if from < 0 || to > target.size() || from > to || at < 0 || to - from > target.size() - at { panicPaste(at, from, to, target.size(), target.size()) }
+    let count = to - from
+    // Moving up, the last element first: none is read after it was written.
+    for let i in 0..count {
+      let k = if at > from { count - 1 - i } else { i }
+      target.set!(at + k, target.get(from + k))
+    }
+  }
+
+  // count copies of value; a failure when count < 0 (M144). For items that hold no
+  // reference (numbers, bytes, characters, booleans, values in place made of them) the
+  // lowering makes the buffer at its size at once (M188, M359).
+  pub static func filled(count: Int, value: T) -> Array<T> {
+    if count < 0 { panicFilled(count) }
+    let! out: Array<T> = []
+    for _ in 0..count { out.append!(value) }
+    out
+  }
+
+  // f(0), f(1), ..., f(count - 1); a failure when count < 0 (M144).
+  pub static func generate(count: Int, f: (Int) -> T) -> Array<T> {
+    if count < 0 { panic("Array.generate: count ${count} is negative") }
+    let! out: Array<T> = []
+    for let i in 0..count { out.append!(f(i)) }
+    out
+  }
+}
+
+// The first element whose key is more extreme in the direction of wanted than all others.
+func extremeBy<T, K: Ord>(xs: Array<T>, key: (T) -> K, wanted: Ordering) -> Option<T> {
+  let! best: Option<T> = None
+  let! bestKey: Option<K> = None
+  for let x in xs {
+    let k = key(x)
+    let better = match bestKey { Some(let b) => k.compare(b) == wanted, None => true }
+    if better {
+      best = Some(x)
+      bestKey = Some(k)
+    }
+  }
+  best
+}
+
+func indexesUpTo(n: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i in 0..n { out.append!(i) }
+  out
+}
+
+// A stable merge sort (M140). One flat buffer of twice the size, passed on as buf!, so every
+// write stays in place: runs of 16 sorted by insertion in the first half, then merged
+// back and forth between the halves, runs twice as long each pass.
+func sortWith<T>(xs: Array<T>, compare: (T, T) -> Ordering) -> Array<T> {
+  let n = xs.size()
+  let! buf: Array<T> = []
+  for let x in xs { buf.append!(x) }
+  sortRuns(buf!, n, compare)
+  match {
+    when n <= 16 => buf
+    _ => {
+      // The second half: room for the merges (its values are overwritten).
+      for let x in xs { buf.append!(x) }
+      let! from = 0
+      let! width = 16
+      while width < n {
+        mergePass(buf!, from, width, compare)
+        from = n - from
+        width = width * 2
+      }
+      let! out: Array<T> = []
+      for let k in 0..n { out.append!(buf.get(from + k)) }
+      out
+    }
+  }
+}
+
+// Runs of 16 among the first n elements, each sorted by insertion. Equal elements stay
+// in their order: only a smaller one moves left.
+func sortRuns<T>(buf!: Array<T>, n: Int, compare: (T, T) -> Ordering) -> Unit {
+  let! start = 0
+  while start < n {
+    let end = if start + 16 < n { start + 16 } else { n }
+    for let i in start + 1..end {
+      let x = buf.get(i)
+      let! j = i
+      while j > start && compare(x, buf.get(j - 1)) == Less {
+        buf.set!(j, buf.get(j - 1))
+        j -= 1
+      }
+      buf.set!(j, x)
+    }
+    start = end
+  }
+}
+
+// One pass: sorted runs of width in the half starting at from merged in pairs into the
+// other half (a buffer of 2n elements).
+func mergePass<T>(buf!: Array<T>, from: Int, width: Int, compare: (T, T) -> Ordering) -> Unit {
+  let n = buf.size() / 2
+  let to = n - from
+  let! run = 0
+  while run < n {
+    let mid = if run + width < n { run + width } else { n }
+    let last = if run + 2 * width < n { run + 2 * width } else { n }
+    let! i = run
+    let! j = mid
+    for let k in run..last {
+      // On equal elements the left one first: stable.
+      if j >= last || (i < mid && compare(buf.get(from + j), buf.get(from + i)) != Less) {
+        buf.set!(to + k, buf.get(from + i))
+        i += 1
+      } else {
+        buf.set!(to + k, buf.get(from + j))
+        j += 1
+      }
+    }
+    run = last
+  }
+}
+
+// --- String ---
+
+impl String {
+  // Decimal digits with an optional minus. Computes on negative numbers to
+  // fit the smallest Int.
+  pub func toInt() -> Option<Int> {
+    let cs: Array<Char> = self.chars()
+    let negative: Bool = cs.size() > 0 && cs.get(0) == '-'
+    let start: Int = if negative {
+      1
+    } else {
+      0
+    }
+    let! acc: Int = 0
+    let! ok: Bool = cs.size() > start
+    for let i: Int in start..cs.size() while ok {
+      let d: Int = cs.get(i).toInt() - 48
+      if d >= 0 && d <= 9 && acc >= -922337203685477580 {
+        let shifted: Int = acc * 10
+        if shifted >= -9223372036854775808 + d {
+          acc = shifted - d
+        } else {
+          ok = false
+        }
+      } else {
+        ok = false
+      }
+    }
+    if ok {
+      match {
+        when negative => Some(acc)
+        when acc == -9223372036854775808 => None
+        _ => Some(-acc)
+      }
+    } else {
+      None
+    }
+  }
+}
+
+// --- String: splitting, trimming, letter case ---
+
+// Whether the bytes of part stand in bytes at `at`. Text compared as UTF-8 bytes
+// matches where its characters do: no character's bytes start inside another's.
+func bytesAt(bytes: Bytes, part: Bytes, at: Int) -> Bool {
+  let! same: Bool = true
+  for let k: Int in 0..part.size() while same { same = bytes.get(at + k) == part.get(k) }
+  same
+}
+
+// Spaces, tabs and line endings (trim, words): each is one byte in UTF-8, and no byte
+// of another character equals them, so text can be cut at them byte by byte.
+func isBlankByte(b: Byte) -> Bool {
+  let n = b.toInt()
+  n == 32 || n == 9 || n == 10 || n == 13
+}
+
+// Characters in UTF-8 bytes: every byte but the continuation ones (10xxxxxx) starts one.
+func charsIn(bytes: Bytes) -> Int {
+  let! count = 0
+  for let i in 0..bytes.size() {
+    if bytes.get(i).toInt() & 0xC0 != 0x80 { count += 1 }
+  }
+  count
+}
+
+// Where separator first stands in bytes at or after from, searching to the right; -1
+// when it does not. Bytes of valid UTF-8 match only where characters do (bytesAt).
+func firstAt(bytes: Bytes, separator: Bytes, from: Int) -> Int {
+  let last = bytes.size() - separator.size()
+  match separator.at(0) {
+    None => if from <= last { from } else { -1 }
+    // The first byte is compared in the loop: the rest only where it matches.
+    Some(let first) => {
+      let! at = from
+      while at <= last && (bytes.get(at) != first || !bytesAt(bytes, separator, at)) { at += 1 }
+      if at <= last { at } else { -1 }
+    }
+  }
+}
+
+// Shifts an ASCII letter in the range starting at first by shift; other characters stay.
+// The text with its ASCII letters from `first` on (A or a) moved by `shift`, byte by
+// byte: in UTF-8 those bytes are never part of another character. The same text,
+// not a copy, when it has none.
+func shiftedLetters(text: String, first: Int, shift: Int) -> String {
+  let bytes = text.utf8()
+  let! at = 0
+  while at < bytes.size() && !inRun(bytes.get(at).toInt(), first) { at += 1 }
+  if at == bytes.size() { text } else { shiftedFrom(bytes, at, first, shift) }
+}
+
+func shiftedFrom(bytes: Bytes, at: Int, first: Int, shift: Int) -> String {
+  let! out: Array<Byte> = []
+  for let i in 0..bytes.size() {
+    let n = bytes.get(i).toInt()
+    out.append!(if i >= at && inRun(n, first) { (n + shift).toByte() } else { bytes.get(i) })
+  }
+  hostText(Bytes.fromArray(out))
+}
+
+func inRun(n: Int, first: Int) -> Bool { n >= first && n < first + 26 }
+
+func shiftLetter(c: Char, first: Int, shift: Int) -> Char {
+  let n: Int = c.toInt()
+  if n >= first && n < first + 26 {
+    Char.fromInt(n + shift) ?? c
+  } else {
+    c
+  }
+}
+
+impl String {
+  // How many bytes it has in UTF-8: at once, a string is its UTF-8 bytes (M437; the
+  // characters are size of chars(), which reads them all).
+  pub func byteSize() -> Int { self.utf8().size() }
+
+  // Parts of the string between occurrences of the separator, empty ones too: "a,,b" gives
+  // ["a", "", "b"], and a string without the separator gives one part. An empty separator splits into characters.
+  pub func split(separator: String) -> Array<String> {
+    let bytes = self.utf8()
+    let sep = separator.utf8()
+    match {
+      when sep.size() == 0 => self.chars().map(c => String.fromChars([c]))
+      _ => {
+        let! parts: Array<String> = []
+        let! start = 0
+        let! at = firstAt(bytes, sep, 0)
+        while at >= 0 {
+          parts.append!(hostText(bytes.slice(start, at)))
+          start = at + sep.size()
+          at = firstAt(bytes, sep, start)
+        }
+        parts.append(hostText(bytes.slice(start, bytes.size())))
+      }
+    }
+  }
+
+  // The parts before and after the first separator; None when there is none. For a
+  // command and the rest of a line, or a key and a value: line.splitOnce(" ").
+  pub func splitOnce(separator: String) -> Option<Split> {
+    let bytes = self.utf8()
+    let sep = separator.utf8()
+    let at = if sep.size() == 0 { -1 } else { firstAt(bytes, sep, 0) }
+    if at < 0 { None } else { Some(splitAt(bytes, at, sep.size())) }
+  }
+
+  // The same at the last separator: a file name and its extension, a path and its last
+  // part (Rust rsplit_once, Python rpartition).
+  pub func splitOnceLast(separator: String) -> Option<Split> {
+    let bytes = self.utf8()
+    let sep = separator.utf8()
+    let! at = bytes.size() - sep.size()
+    while at >= 0 && sep.size() > 0 && !bytesAt(bytes, sep, at) { at -= 1 }
+    if at < 0 || sep.size() == 0 { None } else { Some(splitAt(bytes, at, sep.size())) }
+  }
+
+  // Without prefix when the string starts with it; None when it does not, so that
+  // `name.stripPrefix("--") ?? name` keeps the string and a match can tell the two apart
+  // (Rust strip_prefix, Go strings.CutPrefix, Python removeprefix).
+  pub func stripPrefix(prefix: String) -> Option<String> {
+    let bytes = self.utf8()
+    if self.startsWith(prefix) { Some(hostText(bytes.slice(prefix.utf8().size(), bytes.size()))) } else { None }
+  }
+
+  // Without suffix when the string ends with it; None when it does not.
+  pub func stripSuffix(suffix: String) -> Option<String> {
+    let bytes = self.utf8()
+    if self.endsWith(suffix) { Some(hostText(bytes.slice(0, bytes.size() - suffix.utf8().size()))) } else { None }
+  }
+
+  // The parts between runs of spaces, tabs and line endings, without empty ones: "  a
+  // b\n" gives ["a", "b"] and "" gives [] (Python split(), Go strings.Fields, Rust
+  // split_whitespace). The same four characters as trim.
+  pub func words() -> Array<String> {
+    let bytes = self.utf8()
+    let! found: Array<String> = []
+    let! start = 0
+    for let i in 0..=bytes.size() {
+      if i == bytes.size() || isBlankByte(bytes.get(i)) {
+        if i > start { found.append!(hostText(bytes.slice(start, i))) }
+        start = i + 1
+      }
+    }
+    found
+  }
+
+  // The string with fill before it up to width characters, or unchanged when it is that
+  // long already: "7".padStart(3, '0') gives "007" (JavaScript padStart, Kotlin padStart).
+  // Counts characters, not columns on a terminal (std/term width does).
+  pub func padStart(width: Int, fill: Char = ' ') -> String {
+    let missing = width - charsIn(self.utf8())
+    if missing <= 0 { self } else { "${String.fromChars([fill]).repeat(missing)}${self}" }
+  }
+
+  // The same with fill after the string.
+  pub func padEnd(width: Int, fill: Char = ' ') -> String {
+    let missing = width - charsIn(self.utf8())
+    if missing <= 0 { self } else { "${self}${String.fromChars([fill]).repeat(missing)}" }
+  }
+
+  // Whether the string starts with part, ends with it or contains it. Compared character
+  // by character, case-sensitive; an empty part always matches.
+  pub func startsWith(part: String) -> Bool {
+    let bytes: Bytes = self.utf8()
+    let wanted: Bytes = part.utf8()
+    wanted.size() <= bytes.size() && bytesAt(bytes, wanted, 0)
+  }
+
+  pub func endsWith(part: String) -> Bool {
+    let bytes: Bytes = self.utf8()
+    let wanted: Bytes = part.utf8()
+    wanted.size() <= bytes.size() && bytesAt(bytes, wanted, bytes.size() - wanted.size())
+  }
+
+  pub func contains(part: String) -> Bool {
+    let bytes: Bytes = self.utf8()
+    let wanted: Bytes = part.utf8()
+    let! found: Bool = false
+    for let at: Int in 0..=bytes.size() - wanted.size() while !found { found = bytesAt(bytes, wanted, at) }
+    found
+  }
+
+  // Lines of the text without "\n" or "\r\n" (M120). A line ending at the very end
+  // does not start another line: "a\nb\n" gives ["a", "b"], "" gives [].
+  pub func lines() -> Array<String> {
+    let! found: Array<String> = []
+    let parts = self.split("\n")
+    for let i in 0..parts.size() {
+      let part = parts.get(i)
+      let line = part.stripSuffix("\r") ?? part
+      if i < parts.size() - 1 || part != "" { found.append!(line) }
+    }
+    found
+  }
+
+  // Without spaces, tabs and line endings at the start and at the end.
+  pub func trim() -> String {
+    let bytes = self.utf8()
+    let from = blankEnd(bytes)
+    hostText(bytes.slice(from, blankStart(bytes, from)))
+  }
+
+  // Only at the start, or only at the end.
+  pub func trimStart() -> String {
+    let bytes = self.utf8()
+    hostText(bytes.slice(blankEnd(bytes), bytes.size()))
+  }
+
+  pub func trimEnd() -> String {
+    let bytes = self.utf8()
+    hostText(bytes.slice(0, blankStart(bytes, 0)))
+  }
+
+  // The string with every occurrence of from replaced by to (occurrences
+  // searched from the left, without overlap). An empty from changes nothing.
+  pub func replace(from: String, to: String) -> String {
+    match from { "" => self, _ => self.split(from).join(to) }
+  }
+
+  // The string written count times in a row; an empty string for a count below one,
+  // so a width that came out negative draws nothing instead of stopping the program (M160).
+  pub func repeat(count: Int) -> String {
+    let! parts: Array<String> = []
+    for _ in 0..count.max(0) { parts.append!(self) }
+    parts.join("")
+  }
+
+  // Only ASCII letters change (A–Z, a–z); other characters stay unchanged.
+  pub func lower() -> String { shiftedLetters(self, 65, 32) }
+
+  pub func upper() -> String { shiftedLetters(self, 97, -32) }
+}
+
+// The parts before and after `size` bytes at `at`.
+func splitAt(bytes: Bytes, at: Int, size: Int) -> Split {
+  Split(before: hostText(bytes.slice(0, at)), after: hostText(bytes.slice(at + size, bytes.size())))
+}
+
+// Where the blank bytes at the start end, and where those at the end start (not before from).
+func blankEnd(bytes: Bytes) -> Int {
+  let! at = 0
+  while at < bytes.size() && isBlankByte(bytes.get(at)) { at += 1 }
+  at
+}
+
+func blankStart(bytes: Bytes, from: Int) -> Int {
+  let! at = bytes.size()
+  while at > from && isBlankByte(bytes.get(at - 1)) { at -= 1 }
+  at
+}
+
+// --- UTF-8 ---
+
+// Checked counterparts of operations that fail on a bad argument:
+// at instead of get, Byte.fromInt instead of toByte.
+impl Bytes {
+  pub func at(i: Int) -> Option<Byte> {
+    if i >= 0 && i < self.size() {
+      Some(self.get(i))
+    } else {
+      None
+    }
+  }
+}
+
+impl Byte {
+  pub static func fromInt(n: Int) -> Option<Byte> {
+    if n >= 0 && n <= 255 {
+      Some(n.toByte())
+    } else {
+      None
+    }
+  }
+}
+
+// None for every sequence that is not valid UTF-8 (also for encodings
+// longer than the shortest one and for surrogates). The text keeps the same bytes (M244).
+pub func utf8Decode(bytes: Bytes) -> Option<String> { String.fromUtf8(bytes) }
+
+// --- Map: persistent AVL tree, keys in Ord order ---
+
+enum MapNode<K, V> {
+  MapLeaf
+  MapBranch(MapNode<K, V>, K, V, MapNode<K, V>, Int)
+}
+
+func mapHeight<K, V>(node: MapNode<K, V>) -> Int {
+  match node {
+    MapLeaf => 0
+    MapBranch(_, _, _, _, let h) => h
+  }
+}
+
+func mapBranch<K, V>(left: MapNode<K, V>, key: K, value: V, right: MapNode<K, V>) -> MapNode<K, V> {
+  let lh: Int = mapHeight(left)
+  let rh: Int = mapHeight(right)
+  let h: Int = if lh > rh {
+    lh + 1
+  } else {
+    rh + 1
+  }
+  MapBranch(left, key, value, right, h)
+}
+
+// left subtree too tall
+func mapRotateRight<K, V>(left: MapNode<K, V>, key: K, value: V, right: MapNode<K, V>) -> MapNode<K, V> {
+  match left {
+    MapLeaf => mapBranch(left, key, value, right)
+    MapBranch(let ll, let lk, let lv, let lr, _) => if mapHeight(ll) >= mapHeight(lr) {
+      mapBranch(ll, lk, lv, mapBranch(lr, key, value, right))
+    } else {
+      match lr {
+        MapLeaf => mapBranch(left, key, value, right)
+        MapBranch(let lrl, let lrk, let lrv, let lrr, _) =>
+          mapBranch(mapBranch(ll, lk, lv, lrl), lrk, lrv, mapBranch(lrr, key, value, right))
+      }
+    }
+  }
+}
+
+// right subtree too tall
+func mapRotateLeft<K, V>(left: MapNode<K, V>, key: K, value: V, right: MapNode<K, V>) -> MapNode<K, V> {
+  match right {
+    MapLeaf => mapBranch(left, key, value, right)
+    MapBranch(let rl, let rk, let rv, let rr, _) => if mapHeight(rr) >= mapHeight(rl) {
+      mapBranch(mapBranch(left, key, value, rl), rk, rv, rr)
+    } else {
+      match rl {
+        MapLeaf => mapBranch(left, key, value, right)
+        MapBranch(let rll, let rlk, let rlv, let rlr, _) =>
+          mapBranch(mapBranch(left, key, value, rll), rlk, rlv, mapBranch(rlr, rk, rv, rr))
+      }
+    }
+  }
+}
+
+func mapBalance<K, V>(left: MapNode<K, V>, key: K, value: V, right: MapNode<K, V>) -> MapNode<K, V> {
+  match mapHeight(left) - mapHeight(right) {
+    let d when d > 1 => mapRotateRight(left, key, value, right)
+    let d when d < -1 => mapRotateLeft(left, key, value, right)
+    _ => mapBranch(left, key, value, right)
+  }
+}
+
+// The tree after an insert, and whether the key was new (a small struct: no object).
+struct MapInserted<K, V> {
+  node: MapNode<K, V>
+  added: Bool
+}
+
+// One walk down the tree: set no longer looks the key up first to learn whether it is new.
+func mapInsert<K: Ord, V>(node: MapNode<K, V>, key: K, value: V) -> MapInserted<K, V> {
+  match node {
+    MapLeaf => MapInserted<K, V>(MapBranch(MapLeaf, key, value, MapLeaf, 1), true)
+    MapBranch(let l, let k, let v, let r, let h) => match key.compare(k) {
+      Less => {
+        let below = mapInsert(l, key, value)
+        MapInserted<K, V>(mapBalance(below.node, k, v, r), below.added)
+      }
+      Greater => {
+        let below = mapInsert(r, key, value)
+        MapInserted<K, V>(mapBalance(l, k, v, below.node), below.added)
+      }
+      Equal => MapInserted<K, V>(MapBranch(l, key, value, r, h), false)
+    }
+  }
+}
+
+// The smallest entry of the tree.
+func mapFirst<K, V>(node: MapNode<K, V>) -> Option<Entry<K, V>> {
+  match node {
+    MapLeaf => None
+    MapBranch(let l, let k, let v, _, _) => match l {
+      MapLeaf => Some(Entry<K, V>(k, v))
+      _ => mapFirst(l)
+    }
+  }
+}
+
+// The tree without its smallest entry.
+func mapDropFirst<K, V>(node: MapNode<K, V>) -> MapNode<K, V> {
+  match node {
+    MapLeaf => MapLeaf
+    MapBranch(let l, let k, let v, let r, _) => match l {
+      MapLeaf => r
+      _ => mapBalance(mapDropFirst(l), k, v, r)
+    }
+  }
+}
+
+func mapRemove<K: Ord, V>(node: MapNode<K, V>, key: K) -> MapNode<K, V> {
+  match node {
+    MapLeaf => MapLeaf
+    MapBranch(let l, let k, let v, let r, _) => match key.compare(k) {
+      Less => mapBalance(mapRemove(l, key), k, v, r)
+      Greater => mapBalance(l, k, v, mapRemove(r, key))
+      // The smallest entry of the right subtree takes the removed entry's place.
+      Equal => match mapFirst(r) {
+        None => l
+        Some(let first) => mapBalance(l, first.key, first.value, mapDropFirst(r))
+      }
+    }
+  }
+}
+
+func mapFind<K: Ord, V>(node: MapNode<K, V>, key: K) -> Option<V> {
+  match node {
+    MapLeaf => None
+    MapBranch(let l, let k, let v, let r, _) => match key.compare(k) {
+      Less => mapFind(l, key)
+      Greater => mapFind(r, key)
+      Equal => Some(v)
+    }
+  }
+}
+
+func mapEntries<K, V>(node: MapNode<K, V>, acc: List<Entry<K, V>>) -> List<Entry<K, V>> {
+  match node {
+    MapLeaf => acc
+    MapBranch(let l, let k, let v, let r, _) => mapEntries(r, mapEntries(l, acc).append(Entry<K, V>(k, v)))
+  }
+}
+
+pub struct Map<K, V> {
+  pub root: MapNode<K, V>
+  pub count: Int
+}
+
+impl<K: Ord, V> Map<K, V> {
+  pub func size() -> Int { self.count }
+
+  pub func find(key: K) -> Option<V> { mapFind(self.root, key) }
+
+  pub func contains(key: K) -> Bool { mapFind(self.root, key) != None }
+
+  // This map with the entries of the other; on the same key the other wins.
+  pub func merge(other: Map<K, V>) -> Map<K, V> {
+    let! all: Map<K, V> = self
+    for let entry: Entry<K, V> in other.entries() { all.set!(entry.key, entry.value) }
+    all
+  }
+
+  pub func get(key: K, default: V) -> V {
+    match mapFind(self.root, key) {
+      Some(let value) => value
+      None => default
+    }
+  }
+
+  pub func set(key: K, value: V) -> Map<K, V> {
+    let inserted = mapInsert(self.root, key, value)
+    Map<K, V>(inserted.node, if inserted.added { self.count + 1 } else { self.count })
+  }
+
+  // The map without the entry with this key; the same map if the key is absent.
+  pub func remove(key: K) -> Map<K, V> {
+    if self.contains(key) { Map<K, V>(mapRemove(self.root, key), self.count - 1) } else { self }
+  }
+
+  // Versions with !: the name gets the resulting map (decision M22).
+  pub func set!(key: K, value: V) -> Unit { self = self.set(key, value) }
+  pub func remove!(key: K) -> Unit { self = self.remove(key) }
+  pub func merge!(other: Map<K, V>) -> Unit { self = self.merge(other) }
+
+  pub func entries() -> Array<Entry<K, V>> { Array.fromList(mapEntries(self.root, Empty)) }
+
+  pub func keys() -> Array<K> {
+    self.entries().map<K>(e => e.key)
+  }
+
+  pub func map<U>(f: (K, V) -> U) -> Array<U> {
+    self.entries().map<U>(e => f(e.key, e.value))
+  }
+}
+
+// Whether two maps have the same entries (==, M437): in key order, which does not depend
+// on the shape of their trees, as two maps of the same entries may have.
+func mapEquals<K: Ord + Eq, V: Eq>(a: Map<K, V>, b: Map<K, V>) -> Bool {
+  a.count == b.count && a.entries() == b.entries()
+}
+
+// The literal [k: v, ...] expands to mapOf([Entry(k, v), ...]).
+pub func mapOf<K: Ord, V>(entries: Array<Entry<K, V>>) -> Map<K, V> {
+  let! map: Map<K, V> = Map<K, V>(MapLeaf, 0)
+  for let e: Entry<K, V> in entries { map.set!(e.key, e.value) }
+  map
+}
+
+// --- Set: a set on top of Map ---
+
+pub struct Set<T> {
+  pub items: Map<T, Unit>
+}
+
+impl<T: Ord> Set<T> {
+  pub func size() -> Int { self.items.size() }
+  pub func contains(x: T) -> Bool { self.items.contains(x) }
+  pub func add(x: T) -> Set<T> { Set<T>(self.items.set(x, ())) }
+  pub func addAll(xs: Array<T>) -> Set<T> {
+    let! all: Set<T> = self
+    for let x: T in xs { all.add!(x) }
+    all
+  }
+  pub func remove(x: T) -> Set<T> { Set<T>(self.items.remove(x)) }
+  pub func add!(x: T) -> Unit { self = self.add(x) }
+  pub func remove!(x: T) -> Unit { self = self.remove(x) }
+  pub func addAll!(xs: Array<T>) -> Unit { self = self.addAll(xs) }
+  pub func toArray() -> Array<T> { self.items.keys() }
+}
+
+pub func setOf<T: Ord>(xs: Array<T>) -> Set<T> {
+  Set<T>(Map<T, Unit>(MapLeaf, 0)).addAll(xs)
+}
+
+// The result of a message to an actor method that itself returns a future (M108):
+// the lowering calls this for x->m(), so that the result is Future<T>.
+// The elements of xs without the first front and the last back ones: the rest of an
+// array pattern [a, ..rest, z] (M147, M148).
+func arrayRest<T>(xs: Array<T>, front: Int, back: Int) -> Array<T> { xs.slice(front, xs.size() - back) }
+
+async func joined<T>(outer: Future<Future<T>>) -> T { await (await outer) }
+
+impl<T> Future<T> {
+  // Waits for all futures; results in argument order.
+  pub static async func all(futures: Array<Future<T>>) -> Array<T> {
+    let! out: Array<T> = []
+    for let f: Future<T> in futures { out.append!(await f) }
+    out
+  }
+
+  // A new future with the result of this one, transformed by f. Does not wait at the
+  // call site: f runs when the result is ready. It gives one type to futures of
+  // different types (e.g. before std/task.first); where plain waiting is enough,
+  // write await. A failure of this future or of f passes to the new one.
+  //
+  // Like then in JS: f may be a plain function (M114) or wait, and the result is always
+  // one future, not Future<Future<U>>:
+  //   a.then(n => n + 1)                       // Future<Int>
+  //   a.then(n => store->add!(n))              // Future<Int>, not Future<Future<Int>>
+  pub async func then<U>(f: async (T) -> U) -> U { await f(await self) }
+}
+
+// One object with its elements in it, never a trie (M336). A change writes in place when
+// nobody else sees the vector, otherwise into a copy of the whole.
+impl<T> Vector<T> {
+  pub func append!(x: T) -> Unit { self = self.append(x) }
+
+  pub func set!(i: Int, x: T) -> Unit { self = self.set(i, x) }
+
+  // Without the last element; an empty vector stays empty.
+  pub func dropLast!() -> Unit { self = self.dropLast() }
+
+  pub func isEmpty() -> Bool { self.size() == 0 }
+
+  // The element at index i; None outside the vector.
+  pub func at(i: Int) -> Option<T> {
+    if i >= 0 && i < self.size() {
+      Some(self.get(i))
+    } else {
+      None
+    }
+  }
+
+  // The elements from index from (inclusive) to to (exclusive) as an array.
+  pub func slice(from: Int, to: Int) -> Array<T> {
+    // Made at its size, as Array.slice is (M359).
+    match {
+      when from >= to => []
+      _ => {
+        let! out = Array.filled(to - from, self.get(from))
+        for let k in 1..to - from { out.set!(k, self.get(from + k)) }
+        out
+      }
+    }
+  }
+
+  // The elements from..to of target written over its own elements from at on; the two
+  // ranges may overlap. A failure when either is not inside the vector.
+  pub static func pasteWithin(target!: Vector<T>, at: Int, from: Int, to: Int) -> Unit {
+    if from < 0 || to > target.size() || from > to || at < 0 || to - from > target.size() - at { panicPaste(at, from, to, target.size(), target.size()) }
+    let count = to - from
+    // Moving up, the last element first: none is read after it was written.
+    for let i in 0..count {
+      let k = if at > from { count - 1 - i } else { i }
+      target.set!(at + k, target.get(from + k))
+    }
+  }
+
+  // The elements from index from (inclusive) to to (exclusive) become value; a failure
+  // when the range is not inside the vector. For elements without references the
+  // lowering writes the block at once, after one check.
+  pub func fill!(from: Int, to: Int, value: T) -> Unit {
+    if from < 0 || to > self.size() || from > to { panicFill(from, to, self.size()) }
+    for let i in from..to { self.set!(i, value) }
+  }
+
+  // count copies of value; a failure when count < 0.
+  pub static func filled(count: Int, value: T) -> Vector<T> {
+    if count < 0 { panicFilled(count) }
+    let! out: Vector<T> = Vector.empty()
+    for _ in 0..count { out.append!(value) }
+    out
+  }
+
+  pub static func fromArray(items: Array<T>) -> Vector<T> {
+    let! out: Vector<T> = Vector.empty()
+    for let x in items { out.append!(x) }
+    out
+  }
+
+  pub func toArray() -> Array<T> {
+    let! out: Array<T> = []
+    for let i in 0..self.size() { out.append!(self.get(i)) }
+    out
+  }
+
+  // A new vector with the same elements: a Vector has one holder (M352), so a second
+  // one is a copy made on purpose.
+  pub func copy() -> Vector<T> {
+    let! out: Vector<T> = Vector.empty()
+    for let i in 0..self.size() { out.append!(self.get(i)) }
+    out
+  }
+}
+
+// --- values in the failures of std/test's expect (M455); lowering calls these ---
+
+// Text in quotes, with what cannot be seen written out, cut after 200 characters.
+func describeText(text: String) -> String {
+  let chars = text.chars()
+  let shown = chars.slice(0, chars.size().min(200)).map(c => describedChar(c, '"')).join("")
+  let rest = if chars.size() > 200 { "… ${chars.size() - 200} more characters" } else { "" }
+  "\"${shown}\"${rest}"
+}
+
+func describeChar(c: Char) -> String { "'${describedChar(c, '\'')}'" }
+
+func describedChar(c: Char, quote: Char) -> String {
+  match c {
+    '\n' => "\\n"
+    '\t' => "\\t"
+    '\r' => "\\r"
+    '\\' => "\\\\"
+    _ when c == quote => "\\${String.fromChars([c])}"
+    _ when c.toInt() < 32 || c.toInt() == 127 => "\\u{${"0123456789ABCDEF".chars().get(c.toInt() / 16)}${"0123456789ABCDEF".chars().get(c.toInt() % 16)}}"
+    _ => String.fromChars([c])
+  }
+}
+
+// After the first items of a list shown, how many more there are.
+func describeRest(count: Int, shown: Int) -> String { if count > shown { ", … ${count - shown} more" } else { "" } }
+
+func describeBytes(bytes: Bytes) -> String { "Bytes(${bytes.size()})" }
+
+// --- values as data (M613, M614; compiler/kept writes these methods for every struct and
+// enum, std/json's encode and decode turn the data into JSON and back) ---
+
+// A value as data (compiler/kept, std/json encode and decode).
+pub enum __Kept {
+  __KInt(Int)
+  __KFloat(Float)
+  __KBool(Bool)
+  __KText(String)
+  __KBytes(Bytes)
+  __KList(Array<__Kept>)
+  __KFields(Array<__KeptField>)     // a struct's, by name; a map's with texts for keys
+  __KCase(String, Array<__Kept>)    // an enum's variant and what it holds
+  __KNull                           // an Option's None; JSON's null
+  __KNot                            // nothing: something alive, a field that is not there
+}
+
+pub struct __KeptField {
+  pub name: String
+  pub value: __Kept
+}
+
+func __keptIsNot(k: __Kept) -> Bool {
+  match k {
+    __KNot => true
+    _ => false
+  }
+}
+
+pub func __keptField(name: String, value: __Kept) -> __KeptField { __KeptField(name, value) }
+
+// A struct's fields. Nothing when a field it cannot be made without (needed: those with no
+// default) holds nothing: it could not be read back.
+pub func __keptFields(fields: Array<__KeptField>, needed: Array<String>) -> __Kept {
+  if fields.any(f => __keptIsNot(f.value) && needed.contains(f.name)) { __KNot } else { __KFields(fields) }
+}
+
+// An enum's variant; nothing when something it holds is nothing.
+pub func __keptCase(name: String, items: Array<__Kept>) -> __Kept {
+  if items.any(__keptIsNot) { __KNot } else { __KCase(name, items) }
+}
+
+pub func __keptNot() -> __Kept { __KNot }
+
+// Whether it is a struct's fields.
+pub func __keptHas(k: __Kept) -> Bool {
+  match k {
+    __KFields(_) => true
+    _ => false
+  }
+}
+
+// A struct's field by its name; __KNot when it is not there.
+pub func __keptAt(k: __Kept, name: String) -> __Kept {
+  match k {
+    __KFields(let fields) => fields.find(f => f.name == name).map(f => f.value) ?? __KNot
+    _ => __KNot
+  }
+}
+
+// Whether something was there and could not be read: then nothing of the whole is read.
+pub func __keptLost<T>(k: __Kept, got: Option<T>) -> Bool {
+  match k, got {
+    __KNot, _ => false
+    __KNull, _ => false
+    _, Some(_) => false
+    _, None => true
+  }
+}
+
+// An enum's variant; "" when it is none. As read from JSON a variant is its name as a
+// text, or an object with the name for its one member.
+pub func __keptName(k: __Kept) -> String {
+  match k {
+    __KCase(let name, _) => name
+    __KText(let name) => name
+    __KFields(let fields) when fields.size() == 1 => fields.get(0).name
+    _ => ""
+  }
+}
+
+// What an enum's variant holds, by place.
+pub func __keptItem(k: __Kept, index: Int) -> __Kept {
+  match k {
+    __KCase(_, let items) => items.at(index) ?? __KNot
+    __KFields(let fields) when fields.size() == 1 => match fields.get(0).value {
+      __KList(let items) => items.at(index) ?? __KNot
+      _ => __KNot
+    }
+    _ => __KNot
+  }
+}
+
+impl Int {
+  pub func __kept() -> __Kept { __KInt(self) }
+  pub func __over(k: __Kept) -> Int { Int.__from(k) ?? self }
+  pub static func __from(k: __Kept) -> Option<Int> {
+    match k {
+      __KInt(let n) => Some(n)
+      _ => None
+    }
+  }
+}
+
+impl Float {
+  pub func __kept() -> __Kept { __KFloat(self) }
+  pub func __over(k: __Kept) -> Float { Float.__from(k) ?? self }
+  // Also from a number written without a fraction.
+  pub static func __from(k: __Kept) -> Option<Float> {
+    match k {
+      __KFloat(let x) => Some(x)
+      __KInt(let n) => Some(n.toFloat())
+      _ => None
+    }
+  }
+}
+
+impl Bool {
+  pub func __kept() -> __Kept { __KBool(self) }
+  pub func __over(k: __Kept) -> Bool { Bool.__from(k) ?? self }
+  pub static func __from(k: __Kept) -> Option<Bool> {
+    match k {
+      __KBool(let b) => Some(b)
+      _ => None
+    }
+  }
+}
+
+impl String {
+  pub func __kept() -> __Kept { __KText(self) }
+  pub func __over(k: __Kept) -> String { String.__from(k) ?? self }
+  pub static func __from(k: __Kept) -> Option<String> {
+    match k {
+      __KText(let s) => Some(s)
+      _ => None
+    }
+  }
+}
+
+impl Char {
+  pub func __kept() -> __Kept { __KText(self.toString()) }
+  pub func __over(k: __Kept) -> Char { Char.__from(k) ?? self }
+  pub static func __from(k: __Kept) -> Option<Char> {
+    match k {
+      __KText(let s) when s.chars().size() == 1 => s.chars().at(0)
+      _ => None
+    }
+  }
+}
+
+impl Byte {
+  pub func __kept() -> __Kept { __KInt(self.toInt()) }
+  pub func __over(k: __Kept) -> Byte { Byte.__from(k) ?? self }
+  pub static func __from(k: __Kept) -> Option<Byte> {
+    match k {
+      __KInt(let n) when n >= 0 && n < 256 => Some(n.toByte())
+      _ => None
+    }
+  }
+}
+
+impl Bytes {
+  pub func __kept() -> __Kept { __KBytes(self) }
+  pub func __over(k: __Kept) -> Bytes { Bytes.__from(k) ?? self }
+  pub static func __from(k: __Kept) -> Option<Bytes> {
+    match k {
+      __KBytes(let b) => Some(b)
+      _ => None
+    }
+  }
+}
+
+// A list is all of its items or nothing.
+impl<T> Array<T> {
+  pub func __over(k: __Kept) -> Array<T> {
+    let got: Option<Array<T>> = Array.__from(k)
+    got ?? self
+  }
+  pub func __kept() -> __Kept {
+    let items = self.map(x => __kept(x))
+    if items.any(__keptIsNot) { __KNot } else { __KList(items) }
+  }
+  pub static func __from(k: __Kept) -> Option<Array<T>> {
+    match k {
+      __KList(let items) => {
+        let! out: Array<T> = []
+        for let item in items {
+          let one: Option<T> = __keptFrom(item)
+          out.append!(one?)
+        }
+        Some(out)
+      }
+      _ => None
+    }
+  }
+}
+
+// None is null, and so is what was not written. Laid over a value, only what was written
+// counts: null makes None, nothing leaves the value.
+impl<T> Option<T> {
+  pub func __over(k: __Kept) -> Option<T> {
+    if __keptIsNot(k) { return self }
+    let got: Option<Option<T>> = Option.__from(k)
+    got ?? self
+  }
+  pub func __kept() -> __Kept {
+    match self {
+      Some(let x) => __kept(x)
+      None => __KNull
+    }
+  }
+  pub static func __from(k: __Kept) -> Option<Option<T>> {
+    match k {
+      __KNot => Some(None)
+      __KNull => Some(None)
+      _ => {
+        let one: Option<T> = __keptFrom(k)
+        Some(Some(one?))
+      }
+    }
+  }
+}
+
+impl<T, E> Result<T, E> {
+  pub func __over(k: __Kept) -> Result<T, E> {
+    let got: Option<Result<T, E>> = Result.__from(k)
+    got ?? self
+  }
+  pub func __kept() -> __Kept {
+    match self {
+      Ok(let x) => __keptCase("Ok", [__kept(x)])
+      Err(let e) => __keptCase("Err", [__kept(e)])
+    }
+  }
+  pub static func __from(k: __Kept) -> Option<Result<T, E>> {
+    match __keptName(k) {
+      "Ok" => {
+        let one: Option<T> = __keptFrom(__keptItem(k, 0))
+        Some(Ok(one?))
+      }
+      "Err" => {
+        let one: Option<E> = __keptFrom(__keptItem(k, 0))
+        Some(Err(one?))
+      }
+      _ => None
+    }
+  }
+}
+
+// A map with texts for keys is fields by name; any other is a list of pairs.
+impl<K: Ord, V> Map<K, V> {
+  pub func __over(k: __Kept) -> Map<K, V> {
+    let got: Option<Map<K, V>> = Map.__from(k)
+    got ?? self
+  }
+  pub func __kept() -> __Kept {
+    let pairs = self.entries().map(e => [__kept(e.key), __kept(e.value)])
+    if pairs.any(p => p.any(__keptIsNot)) { return __KNot }
+    let! named: Array<__KeptField> = []
+    for let pair in pairs {
+      match pair.get(0) {
+        __KText(let name) => named.append!(__KeptField(name, pair.get(1)))
+        _ => { return __KList(pairs.map(p => __KList(p))) }
+      }
+    }
+    __KFields(named)
+  }
+  pub static func __from(k: __Kept) -> Option<Map<K, V>> {
+    let pairs: Array<Array<__Kept>> = match k {
+      __KFields(let fields) => fields.map(f => [__KText(f.name), f.value])
+      __KList(let items) => items.map(item => match item {
+        __KList(let pair) when pair.size() == 2 => pair
+        _ => []
+      })
+      _ => { return None }
+    }
+    let! out: Map<K, V> = mapOf([])
+    for let pair in pairs {
+      if pair.size() != 2 { return None }
+      let key: Option<K> = __keptFrom(pair.get(0))
+      let value: Option<V> = __keptFrom(pair.get(1))
+      out.set!(key?, value?)
+    }
+    Some(out)
+  }
+}
+
+impl<T: Ord> Set<T> {
+  pub func __over(k: __Kept) -> Set<T> {
+    let got: Option<Set<T>> = Set.__from(k)
+    got ?? self
+  }
+  pub func __kept() -> __Kept { __kept(self.toArray()) }
+  pub static func __from(k: __Kept) -> Option<Set<T>> {
+    let items: Option<Array<T>> = __keptFrom(k)
+    Some(setOf(items?))
+  }
+}

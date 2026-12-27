@@ -1,0 +1,13 @@
+// A generic function gets a fast struct for a type parameter only when its body keeps
+// one holder of that parameter's values (M352): twice puts its argument in an array
+// two times.
+fast struct Engine {
+  depth: Int = 0
+}
+
+func twice<T>(x: T) -> Array<T> { [x, x] }
+
+pub func main() -> Unit {
+  let engines = twice(Engine())
+  print("${engines.size()}")
+}

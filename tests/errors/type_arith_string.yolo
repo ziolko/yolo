@@ -1,0 +1,4 @@
+pub func main() -> Unit {
+  let a: String = "a"
+  print(a + a)
+}

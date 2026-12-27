@@ -1,0 +1,43 @@
+// Machine code made by the program itself (M476): memory to put it in, writing it there,
+// the addresses of C functions of this process, and handing the process over to a
+// program made this way. Used by jit/, which turns the compiler's output into arm64
+// code without LLVM.
+//
+// A program made this way follows the conventions of jit/: a function that fails
+// returns with x15 set instead of unwinding. Code here is not checked in any way: a
+// mistake in it ends the process.
+
+// Memory for code (executable: it can be written only through write) or for data; 0
+// when there is none. It is never freed.
+pub func memory(size: Int, executable: Bool) -> Int {
+  hostJitMemory(size, if executable { 1 } else { 0 })
+}
+
+// The bytes written at an address of memory().
+pub func write(data: Bytes, at: Int) -> Unit {
+  hostJitWrite(data, at)
+}
+
+// The address of a C function or variable of this process by its name (as C sees it,
+// without a leading underscore); 0 when there is none.
+pub func symbol(name: String) -> Int {
+  hostJitSymbol(name)
+}
+
+// Calls code at an address with one number in x0; what it gives in x0.
+pub func call(at: Int, arg: Int) -> Int {
+  hostJitCall(at, arg)
+}
+
+// The process handed over to a program made this way: its names (lang_init, lang_main,
+// lang_drops, ...) with their addresses take the place of this program's, and it starts as
+// a program does, with these arguments (env.args()). It does not return; a runtime built
+// without LANG_MANY refuses (-1).
+pub func become(names: Array<String>, addresses: Array<Int>, args: Array<String>) -> Int {
+  let! bytes: Array<Byte> = []
+  for let a in addresses {
+    for let i in 0..8 { bytes.append!(((a >> (8 * i)) & 255).toByte()) }
+  }
+  let lines = names.concat(args.map(arg => "\u{1}${arg}"))
+  hostJitBecome(lines.join("\n").utf8(), Bytes.fromArray(bytes))
+}

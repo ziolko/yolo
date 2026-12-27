@@ -1,0 +1,8 @@
+// an array pattern has at most one `..`
+pub func main() -> Unit {
+  let xs = [1, 2, 3]
+  match xs {
+    [a, .., b, ..] => print(a)
+    _ => {}
+  }
+}

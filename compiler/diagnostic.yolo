@@ -1,0 +1,9 @@
+// The only error type of the compiler (R18, R23).
+
+pub struct Diagnostic {
+  pub code: String
+  pub message: String
+  pub file: String
+  pub line: Int
+  pub column: Int
+}

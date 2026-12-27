@@ -1,0 +1,8 @@
+// A function -> Never must not come back; Result<Never, E> is not Result<Int, E>.
+
+func stop() -> Never { 1 }
+
+func give() -> Result<Int, String> {
+  let r: Result<Never, String> = Err("no")
+  r
+}

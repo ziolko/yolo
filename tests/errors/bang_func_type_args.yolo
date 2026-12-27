@@ -1,0 +1,13 @@
+func bump(n!: Int) -> Unit { n += 1 }
+
+func plain(n: Int) -> Int { n + 1 }
+
+pub func main() -> Unit {
+  let f: (Int!) -> Unit = bump
+  let g: (Int) -> Int = plain
+  let! n: Int = 0
+  f(n)
+  let m: Int = g(n!)
+  let h: (Int!) -> Unit = x => { print(x) }
+  f(n!)
+}

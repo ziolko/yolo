@@ -1,0 +1,150 @@
+// std/compress: checksums, DEFLATE, zlib and gzip. Fixtures in tests/fixtures/compress
+// were made by the gzip command and by Python's zlib; what this module writes is read
+// back by itself and by the gzip command.
+import std/fs
+import std/process
+import std/test.{expect}
+import std/compress.{crc32, crc32Update, adler32, deflate, inflate, zlibEncode, zlibDecode, gzipEncode, gzipDecode, Level, Store, Fast, Default, Best, CompressError, Corrupt, TooLarge, Checksum, Unsupported}
+
+func hex(n: Int) -> String {
+  let digits = "0123456789abcdef".chars()
+  let! out: Array<Char> = []
+  for let i in 0..8 { out.append!(digits.get((n >> (28 - 4 * i)) & 15)) }
+  String.fromChars(out)
+}
+
+func kindOf(e: CompressError) -> String {
+  match e.kind {
+    Corrupt => "corrupt"
+    TooLarge => "too large"
+    Checksum => "checksum"
+    Unsupported => "unsupported"
+  }
+}
+
+func describe(result: Result<Bytes, CompressError>) -> String {
+  match result {
+    Ok(let data) => "${data.size()} bytes, crc ${hex(crc32(data))}"
+    Err(let e) => "${kindOf(e)}: ${e}"
+  }
+}
+
+async func fixture(name: String) -> Bytes {
+  match await fs.read("tests/fixtures/compress/${name}") {
+    Ok(let data) => data
+    Err(let e) => panic("${e}")
+  }
+}
+
+func levelName(level: Level) -> String {
+  match level {
+    Store => "store"
+    Fast => "fast"
+    Default => "default"
+    Best => "best"
+  }
+}
+
+// Text with repeats near and far, bytes of every value and a run of one byte.
+func sample() -> Bytes {
+  let! parts: Array<Bytes> = []
+  for let i in 0..400 { parts.append!("line ${i}: the quick brown fox ${i % 7} jumps\n".utf8()) }
+  let! all: Array<Byte> = []
+  for let i in 0..3000 { all.append!(((i * 7919) % 256).toByte()) }
+  for _ in 0..5000 { all.append!(0x41.toByte()) }
+  parts.append!(Bytes.fromArray(all))
+  Bytes.concat(parts)
+}
+
+func flipped(data: Bytes, at: Int) -> Bytes {
+  let! all: Array<Byte> = []
+  for let b in data { all.append!(b) }
+  all.set!(at, (all.get(at).toInt() ^ 0x10).toByte())
+  Bytes.fromArray(all)
+}
+
+test "checksums" {
+  expect(hex(crc32("123456789".utf8())) == "cbf43926")
+  expect(hex(crc32(Bytes.empty())) == "00000000")
+  expect(hex(crc32Update(crc32("12345".utf8()), "6789".utf8())) == "cbf43926")
+  expect(hex(adler32("Wikipedia".utf8())) == "11e60398")
+  expect(hex(adler32(Bytes.empty())) == "00000001")
+}
+
+test "fixtures made by gzip and zlib" {
+  let limit = 1 << 20
+  expect(describe(gzipDecode(await fixture("named.gz"), limit)) == "13 bytes, crc f3a61405")
+  expect(describe(gzipDecode(await fixture("members.gz"), limit)) == "23 bytes, crc 7074f496")
+  let members = gzipDecode(await fixture("members.gz"), limit)?
+  expect(utf8Decode(members) == Some("first part\nsecond part\n"))
+  expect(describe(gzipDecode(await fixture("lexer.gz"), limit)) == "19291 bytes, crc 8aed956b")
+  expect(describe(zlibDecode(await fixture("lexer.zlib"), limit)) == "19291 bytes, crc 8aed956b")
+  expect(describe(inflate(await fixture("lexer.deflate"), limit)) == "19291 bytes, crc 8aed956b")
+  expect(describe(inflate(await fixture("stored.deflate"), limit)) == "90000 bytes, crc 6b89ae76")
+}
+
+test "errors" {
+  let gz = await fixture("lexer.gz")
+  expect(describe(gzipDecode(gz, 1000)) == "too large: deflate: output larger than the limit of 1000 bytes")
+  expect(describe(gzipDecode(gz, 19291)) == "19291 bytes, crc 8aed956b")
+  expect(describe(gzipDecode(gz.slice(0, 2000), 1 << 20)) == "corrupt: deflate: unexpected end of data")
+  expect(describe(gzipDecode(gz.slice(0, gz.size() - 8), 1 << 20)) == "corrupt: gzip: missing checksum and size")
+  expect(describe(gzipDecode(flipped(gz, gz.size() - 6), 1 << 20)) == "checksum: gzip: checksum does not match")
+  expect(describe(gzipDecode("plain text".utf8(), 1 << 20)) == "corrupt: gzip: not gzip data")
+  expect(describe(gzipDecode(Bytes.concat([gz, Bytes.fromArray([0.toByte(), 0.toByte()])]), 1 << 20)) == "19291 bytes, crc 8aed956b")
+  expect(describe(gzipDecode(Bytes.concat([gz, "xyz".utf8()]), 1 << 20)) == "corrupt: gzip: truncated header")
+  expect(describe(zlibDecode(Bytes.fromArray([0x78, 0xBB, 0, 0, 0, 0].map(b => b.toByte())), 1 << 20)) == "unsupported: zlib: preset dictionary is not supported")
+  expect(describe(inflate(Bytes.empty(), 1 << 20)) == "corrupt: deflate: unexpected end of data")
+}
+
+// Damage at every 37th byte: always an error or some data, never a failure.
+test "damaged copies give an error" {
+  let gz = await fixture("lexer.gz")
+  let! errors = 0
+  for let at in 0..gz.size() {
+    if at % 37 == 0 {
+      match gzipDecode(flipped(gz, at), 1 << 20) {
+        Ok(_) => {}
+        Err(_) => { errors += 1 }
+      }
+    }
+  }
+  expect(errors == 143)
+  expect((gz.size() + 36) / 37 == 143)
+}
+
+async func viaGzip(packed: Bytes) -> String {
+  match await process.command("gzip", ["-dc"]).input(packed).output() {
+    Ok(let out) => if out.exit.success() { "${out.stdout.size()} bytes, crc ${hex(crc32(out.stdout))}" } else { "gzip failed" }
+    Err(let e) => "${e}"
+  }
+}
+
+test "round trips at every level" {
+  let data = sample()
+  let expected = "23090 bytes, crc 1e37c653"
+  expect("${data.size()} bytes, crc ${hex(crc32(data))}" == expected)
+  for let level in [Store, Fast, Default, Best] {
+    let raw = deflate(data, level)
+    // Only Store is not smaller.
+    expect((raw.size() < data.size()) == (levelName(level) != "store"))
+    expect(describe(inflate(raw, 1 << 20)) == expected)
+    expect(describe(zlibDecode(zlibEncode(data, level), 1 << 20)) == expected)
+    expect(describe(gzipDecode(gzipEncode(data, level), 1 << 20)) == expected)
+    expect(await viaGzip(gzipEncode(data, level)) == expected)
+  }
+}
+
+test "round trips of short texts" {
+  let! got: Array<String> = []
+  for let text in ["", "a", "ab", "aaa", "abcabcabcabc"] {
+    got.append!(describe(inflate(deflate(text.utf8()), 100)))
+  }
+  expect(got == [
+    "0 bytes, crc 00000000",
+    "1 bytes, crc e8b7be43",
+    "2 bytes, crc 9e83486d",
+    "3 bytes, crc f007732d",
+    "12 bytes, crc 5a6e2a34",
+  ])
+}

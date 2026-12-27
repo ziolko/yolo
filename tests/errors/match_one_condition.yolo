@@ -1,0 +1,7 @@
+// A match with one condition is a choice between two ways: if ... else (M198)
+func sign(exponent: Int) -> String {
+  match { when exponent < 0 => "-", _ => "+" }
+}
+
+pub func main() -> Unit { print(sign(1)) }
+

@@ -1,0 +1,1612 @@
+// std/ui/layout: styled elements laid out into boxes (M468). Block boxes stack,
+// flex boxes share a row or a column (grow, shrink, gap, alignment, order, wrapping into
+// lines or columns), a grid puts its items in columns and rows (std/ui/grid, M640), text
+// wraps into lines, overflow scrolls, and absolute and fixed boxes are placed over the rest.
+// Every place is in CSS pixels from the window's top left corner, scrolling already
+// taken into account.
+
+import std/math
+import std/line.{LineEdit}
+import std/ui/item.{Item, Elem, Words, Part, Element, Curve, Shape}
+import std/ui/style.{Style, Sheet, Facts, Length, Auto, Px, Pct, Display, Block, Flex, Grid, Inline, InlineBlock, NoDisplay, Align, Stretch, Start, Center, End, Baseline, AutoAlign, Justify, JustifyNormal, JustifyStart, JustifyCenter, JustifyEnd, Between, Around, Evenly, JustifyStretch, Space, Normal, PreWrap, NoWrap, Static, Relative, Absolute, Fixed, declsOf, apply}
+import std/ui/text.{Fonts, faceOf}
+import std/ui/grid.{Area, Need, Track}
+
+// --- styling ---
+
+// An element with its computed style, or a text (tag "").
+pub struct Node {
+  pub tag: String
+  pub id: String
+  pub key: String                   // the id, or its place among the elements ("0.3.1")
+  pub action: String                // its own, or the nearest one around it
+  pub field: Bool
+  pub placeholder: String
+  pub tip: String
+  pub text: String
+  pub style: Style
+  pub kids: Array<Node>
+  pub curves: Array<Curve> = []
+  pub shapes: Array<Shape> = []
+  pub svg: String = ""
+  pub menu: String = ""             // its own action for the right button
+  pub drag: String = ""             // its own action for dragging on it
+  pub hover: String = ""            // its own action for the mouse over it
+  pub double: String = ""           // its own action for a double click
+  pub keys: Array<String> = []      // keys a field leaves to the program
+  pub surface: Bool = false
+  pub scene: Bool = false           // painted by the graphics card, under the canvas (std/scene.view)
+  // To use it again in the next frame (Styler): what tells it from every other node, 0 for
+  // one layout makes itself; whether its box depends on nothing but the node and the size
+  // it is given (nothing in it scrolls or is fixed); and what it was styled from.
+  pub stamp: Int = 0
+  pub still: Bool = true
+  pub css: String = ""
+  pub shown: String = ""            // a field's text
+  pub facts: Option<Facts> = None
+}
+
+// What styling needs besides the sheet: which elements are under the mouse, pressed
+// and focused, by key.
+pub struct States {
+  pub hover: Set<String>
+  pub active: Set<String>
+  pub focus: String
+}
+
+func keyOf(element: Element, place: String) -> String {
+  if element.id != "" { element.id } else { place }
+}
+
+// Makes the styled tree of a view. Where nothing changed since the tree before, the node of
+// that tree is used again, the very same (its stamp too), so that layout knows what it
+// laid out before (M545).
+pub struct Styler {
+  pub sheet: Sheet
+  pub states: States
+  pub fields: Map<String, LineEdit>
+  pub stamp: Int                    // the last given
+  pub families: Set<String> = setOf([])   // the font families the styles made here name (M623)
+}
+
+impl Styler {
+  // The styled tree of an item, as a child of `parent`. `was` is the node that was in its
+  // place, only where all around it is as it was: the parent's style, the ancestors, the
+  // place and the action.
+  pub func styled!(item: Item, was: Option<Node>, parent: Style, path: Array<Facts>, place: String, action: String) -> Node {
+    match item {
+      Elem(let e) => self.element!(e, was, parent, path, place, action)
+      Words(let text) => self.words!(text, was, parent, place, action)
+      // Parts are made into their elements before (Ui.draw!).
+      Part(_, _) => self.words!("", was, parent, place, action)
+    }
+  }
+
+  func words!(text: String, was: Option<Node>, parent: Style, place: String, action: String) -> Node {
+    match was {
+      Some(let w) when w.tag == "" && w.text == text => w
+      _ => {
+        self.stamp += 1
+        Node("", "", place, action, false, "", "", text, parent.inherited(), [], stamp: self.stamp)
+      }
+    }
+  }
+
+  func element!(e: Element, was: Option<Node>, parent: Style, path: Array<Facts>, place: String, action: String) -> Node {
+    let key = keyOf(e, place)
+    let states = self.states
+    let facts = Facts(e.tag, e.id, e.classes, states.hover.contains(key), states.active.contains(key), states.focus != "" && states.focus == key, place.endsWith(".0") || place == "0", false)
+    let mine = if e.action != "" { e.action } else { action }
+    // The node before when it was styled alike: the same element for the sheet.
+    let alike = match was {
+      Some(let w) when w.key == key && w.action == mine && w.css == e.style && w.facts == Some(facts) => was
+      _ => None
+    }
+    let style = match alike {
+      Some(let w) => w.style
+      None => self.styleOf(e, facts, parent, path)
+    }
+    let inner = path.append(facts)
+    let! kids: Array<Node> = []
+    let before = alike.map(w => w.kids) ?? []
+    let! same = before.size() == e.children.size()
+    for let child in e.children.enumerate() {
+      let old = before.at(child.index)
+      let kid = self.styled!(child.item, old, style, inner, "${key}.${child.index}", mine)
+      if same && old.map(o => o.stamp) != Some(kid.stamp) { same = false }
+      kids.append!(kid)
+    }
+    let shown = if e.field { self.fields.find(key).map(f => f.text) ?? "" } else { "" }
+    match alike {
+      Some(let w) when same && w.shown == shown && w.field == e.field && w.placeholder == e.placeholder && w.tip == e.tip && w.double == e.double && w.menu == e.menu && w.drag == e.drag && w.hover == e.hover && w.surface == e.surface && w.scene == e.scene && w.keys == e.keys && w.curves == e.curves && w.shapes == e.shapes && w.svg == e.svg => return w
+      _ => {}
+    }
+    self.stamp += 1
+    if style.family != "" { self.families.add!(style.family) }
+    let still = !style.scrolls() && style.position != Fixed && kids.all(k => k.still)
+    Node(e.tag, e.id, key, mine, e.field, e.placeholder, e.tip, "", style, kids, curves: e.curves, shapes: e.shapes, svg: e.svg, double: e.double, menu: e.menu, drag: e.drag, hover: e.hover, keys: e.keys, surface: e.surface, scene: e.scene, stamp: self.stamp, still: still, css: e.style, shown: shown, facts: Some(facts))
+  }
+
+  func styleOf(e: Element, facts: Facts, parent: Style, path: Array<Facts>) -> Style {
+    let! style = parent.inherited()
+    for let rule in self.sheet.matching(facts, path) {
+      for let decl in rule.decls { style = apply(style, decl, parent) }
+    }
+    for let decl in declsOf(e.style) { style = apply(style, decl, parent) }
+    // The children of a flex container or a grid are its items, blocks, whatever their
+    // display (as in CSS).
+    if parent.display == Flex || parent.display == Grid {
+      if style.display == Inline || style.display == InlineBlock { style = Style(...style, display: Block) }
+      if style.inlined { style = Style(...style, inlined: false) }
+    }
+    style
+  }
+}
+
+// --- boxes ---
+
+pub struct Rect {
+  pub x: Float
+  pub y: Float
+  pub w: Float
+  pub h: Float
+}
+
+impl Rect {
+  pub func contains(x: Float, y: Float) -> Bool { x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h }
+
+  pub func cut(other: Rect) -> Rect {
+    let left = math.max(self.x, other.x)
+    let top = math.max(self.y, other.y)
+    let right = math.min(self.x + self.w, other.x + other.w)
+    let bottom = math.min(self.y + self.h, other.y + other.h)
+    Rect(left, top, math.max(0.0, right - left), math.max(0.0, bottom - top))
+  }
+}
+
+// A piece of text of one style: a word or more on one line.
+pub struct Run {
+  pub text: String
+  pub style: Style
+  pub action: String
+  pub background: Int               // an inline element's background
+  pub field: String                 // the field it shows, "" for none
+  pub offset: Int                   // where its text starts in the field's text
+  pub placeholder: Bool
+  pub atom: Option<Node> = None     // an inline-block in place of text: a box in the line (M564)
+  pub within: Array<Node> = []      // the inline elements it is in, outermost first (M565)
+}
+
+pub struct Frag {
+  pub x: Float
+  pub y: Float                      // the top of its line
+  pub w: Float
+  pub text: String
+  pub run: Int
+  pub start: Int                    // its first character in its run's text
+}
+
+pub struct Line {
+  pub y: Float
+  pub h: Float
+  pub from: Int                     // its first frag
+  pub to: Int
+  pub start: Int                    // its first character in the text of a field
+}
+
+pub struct Box {
+  pub node: Node
+  pub x: Float
+  pub y: Float
+  pub w: Float
+  pub h: Float
+  pub kids: Array<Box>
+  pub runs: Array<Run>
+  pub frags: Array<Frag>
+  pub lines: Array<Line>
+  pub scrollTop: Float = 0.0
+  pub scrollMax: Float = 0.0
+  pub scrollLeft: Float = 0.0       // the same across, when the content is wider than the box
+  pub scrollWide: Float = 0.0
+}
+
+impl Box {
+  pub func rect() -> Rect { Rect(self.x, self.y, self.w, self.h) }
+
+  // The padding box: inside the border.
+  pub func inner() -> Rect {
+    let b = self.node.style.border
+    Rect(self.x + b.left, self.y + b.top, self.w - b.left - b.right, self.h - b.top - b.bottom)
+  }
+
+  // Where its frags and lines are measured from: the content box's corner, less what it is
+  // scrolled by (frags and lines are kept relative to it, so a box moves without them).
+  pub func textX() -> Float { self.x + self.node.style.border.left + self.node.style.padding.left - self.scrollLeft }
+  pub func textY() -> Float { self.y + self.node.style.border.top + self.node.style.padding.top - self.scrollTop }
+
+  // A frag where it is on the screen.
+  pub func placedFrag(f: Frag) -> Frag { Frag(...f, x: f.x + self.textX(), y: f.y + self.textY()) }
+
+  // The content box.
+  pub func content() -> Rect {
+    let s = self.node.style
+    Rect(
+      self.x + s.border.left + s.padding.left, self.y + s.border.top + s.padding.top,
+      self.w - s.border.left - s.border.right - s.padding.left - s.padding.right,
+      self.h - s.border.top - s.border.bottom - s.padding.top - s.padding.bottom
+    )
+  }
+}
+
+// Everything layout reads and remembers.
+pub struct Layout {
+  pub fonts: Fonts
+  pub width: Float                  // the window's
+  pub height: Float
+  pub scrolls: Map<String, Float>   // scroll offsets by key
+  pub stuck: Set<String>            // scrollers that stay at their bottom
+  pub fields: Map<String, LineEdit>
+  pub texts: Map<String, Text> = mapOf([])    // text laid out in this frame, by its words and width
+  pub before: Map<String, Text> = mapOf([])   // and in the one before: kept when it is the same
+  pub offsets: Map<String, Offset> = mapOf([])  // where the scrollers with an id are, in this frame
+  // Boxes and widths by their node's stamp, kept from frame to frame (M545).
+  pub laid: Map<Int, Array<Laid>> = mapOf([])
+  pub widest: Map<Int, Float> = mapOf([])
+  pub narrowest: Map<Int, Float> = mapOf([])
+  pub most: Int = 1000              // boxes kept before the dead ones are dropped
+  // Subgrids, by key: what each was handed by the grid it is in, and the rows it made.
+  pub handed: Map<String, Handed> = mapOf([])
+  pub ownRows: Map<String, Array<Float>> = mapOf([])
+}
+
+// A box laid out at 0, 0 in this width and height and with this room.
+struct Laid {
+  width: Float
+  height: Option<Float>
+  room: Float
+  box: Box
+}
+
+// How far a scroller is scrolled, in CSS pixels.
+pub struct Offset {
+  pub top: Int
+  pub left: Int
+}
+
+// Text laid out: what it was made of, and its frags and lines from 0, 0.
+pub struct Text {
+  pub runs: Array<Run>
+  pub width: Float
+  pub align: Int
+  pub frags: Array<Frag>
+  pub lines: Array<Line>
+  pub height: Float
+}
+
+// Whether text laid out before is laid out as these runs would be: the same width,
+// alignment and styles (the key holds the words).
+func sameText(t: Text, runs: Array<Run>, width: Float, align: Int) -> Bool {
+  t.width == width && t.align == align && t.runs.size() == runs.size() && t.runs.enumerate().all(r => r.item.style == runs.get(r.index).style)
+}
+
+// The box moved by dx, dy with all inside it. What is inside a laid out box is kept
+// relative to it (its children's corners, its frags and lines; see kidsOf and textX), so
+// only its own corner changes; a fixed box keeps its place on the screen.
+pub func moved(box: Box, dx: Float, dy: Float) -> Box {
+  if dx == 0.0 && dy == 0.0 { return box }
+  Box(...box, x: box.x + dx, y: box.y + dy)
+}
+
+// A box's children where they are on the screen, the box being where it is on the screen
+// (children are kept relative to their parent; a fixed one is kept on the screen).
+pub func kidsOf(box: Box) -> Array<Box> {
+  box.kids.map(k => if k.node.style.position == Fixed { k } else { Box(...k, x: k.x + box.x, y: k.y + box.y) })
+}
+
+// The pieces of inline elements in a box of text (on the screen), each as a box of its
+// element, outermost first for one piece: an inline element has no box of its own, but it is
+// clicked and hovered where its words are (M565). Blanks between its words are its own too.
+pub func piecesOf(box: Box) -> Array<Box> {
+  let! out: Array<Box> = []
+  if box.runs.all(r => r.within.size() == 0) { return out }
+  for let line in box.lines {
+    for let i in line.from..line.to.min(box.frags.size()) {
+      let frag = box.frags.get(i)
+      for let node in box.runs.get(frag.run).within {
+        out.append!(Box(node, box.textX() + frag.x, box.textY() + line.y, frag.w, line.h, [], [], [frag], []))
+      }
+    }
+  }
+  out
+}
+
+// Children laid out on the screen, made relative to their parent's corner.
+func relativeTo(kids: Array<Box>, x: Float, y: Float) -> Array<Box> {
+  kids.map(k => if k.node.style.position == Fixed { k } else { Box(...k, x: k.x - x, y: k.y - y) })
+}
+
+// Children still on the screen (a box being laid out), shifted.
+func shifted(kids: Array<Box>, dx: Float, dy: Float) -> Array<Box> {
+  if dx == 0.0 && dy == 0.0 { return kids }
+  kids.map(k => if k.node.style.position == Fixed { k } else { moved(k, dx, dy) })
+}
+
+func horizontal(s: Style) -> Float { s.padding.left + s.padding.right + s.border.left + s.border.right }
+func vertical(s: Style) -> Float { s.padding.top + s.padding.bottom + s.border.top + s.border.bottom }
+
+func clampTo(value: Float, min: Length, max: Length, of: Float) -> Float {
+  let low = min.px(of, 0.0)
+  let high = max.px(of, math.infinity)
+  math.max(low, math.min(high, value))
+}
+
+// Whether a node lays out as text in lines.
+func isInline(node: Node) -> Bool {
+  node.tag == "" || (!node.field && (node.style.display == Inline || node.style.display == InlineBlock || node.style.inlined))
+}
+
+func visible(node: Node) -> Bool { node.style.display != NoDisplay }
+
+func inFlow(node: Node) -> Bool {
+  visible(node) && node.style.position != Absolute && node.style.position != Fixed
+}
+
+// The children as boxes are made of them: runs of inline ones go into an
+// anonymous block.
+func blocksOf(node: Node) -> Array<Node> {
+  let! out: Array<Node> = []
+  let! pending: Array<Node> = []
+  for let kid in node.kids.filter(k => visible(k)) {
+    if isInline(kid) && kid.style.position == Static {
+      pending.append!(kid)
+    } else {
+      if pending.size() > 0 {
+        out.append!(anonymous(node, pending))
+        pending = []
+      }
+      out.append!(kid)
+    }
+  }
+  if pending.size() > 0 { out.append!(anonymous(node, pending)) }
+  out
+}
+
+func anonymous(parent: Node, kids: Array<Node>) -> Node {
+  let words = kids.all(k => k.tag == "" && k.text.trim() == "") && parent.style.space == Normal
+  let s = parent.style
+  // The lines take what of their block's style applies to lines.
+  let lines = Style(...s.inherited(), ellipsis: s.ellipsis)
+  Node("#lines", "", "${parent.key}.t${kids.get(0).key}", parent.action, false, "", "", if words { "blank" } else { "" }, lines, kids)
+}
+
+func stampsOf(node: Node, out!: Set<Int>) -> Unit {
+  out.add!(node.stamp)
+  for let k in node.kids { stampsOf(k, out!) }
+}
+
+impl Layout {
+  // --- intrinsic widths ---
+
+  // The widest the node is with no line broken but where the text says (max-content).
+  pub func widest!(node: Node) -> Float {
+    match self.widest.find(node.stamp) {
+      Some(let w) => return w
+      None => {}
+    }
+    let w = self.widestOf!(node)
+    if node.stamp != 0 { self.widest.set!(node.stamp, w) }
+    w
+  }
+
+  func widestOf!(node: Node) -> Float {
+    let s = node.style
+    match s.width {
+      Px(let w) => return w
+      _ => {}
+    }
+    let inside = if node.field || node.tag == "#lines" || (node.kids.size() > 0 && node.kids.all(k => isInline(k))) {
+      self.textWidth!(node, true)
+    } else {
+      let! parts: Array<Float> = []
+      for let k in blocksOf(node).filter(k => inFlow(k)) { parts.append!(self.widest!(k) + margins(k.style)) }
+      match {
+        when s.display == Grid => self.gridWidth!(node, math.infinity)
+        when s.display == Flex && s.row => total(parts) + s.columnGap * math.max(0.0, (parts.size() - 1).toFloat())
+        _ => parts.max() ?? 0.0
+      }
+    }
+    clampTo(inside + horizontal(s), s.minWidth, s.maxWidth, 0.0)
+  }
+
+  // The narrowest without overflowing but by a word (min-content).
+  pub func narrowest!(node: Node) -> Float {
+    match self.narrowest.find(node.stamp) {
+      Some(let w) => return w
+      None => {}
+    }
+    let w = self.narrowestOf!(node)
+    if node.stamp != 0 { self.narrowest.set!(node.stamp, w) }
+    w
+  }
+
+  func narrowestOf!(node: Node) -> Float {
+    let s = node.style
+    match s.width {
+      Px(let w) => return w
+      _ => {}
+    }
+    if s.overflow != style.Visible { return horizontal(s) }
+    let inside = if node.field || node.tag == "#lines" || (node.kids.size() > 0 && node.kids.all(k => isInline(k))) {
+      self.textWidth!(node, false)
+    } else {
+      let! parts: Array<Float> = []
+      for let k in blocksOf(node).filter(k => inFlow(k)) { parts.append!(self.narrowest!(k) + margins(k.style)) }
+      match {
+        when s.display == Grid => self.gridWidth!(node, 0.0)
+        when s.display == Flex && s.row && !s.wrap => total(parts) + s.columnGap * math.max(0.0, (parts.size() - 1).toFloat())
+        _ => parts.max() ?? 0.0
+      }
+    }
+    clampTo(inside + horizontal(s), s.minWidth, Auto, 0.0)
+  }
+
+  // The longest line (whole) or word (!whole) of the text inside.
+  func textWidth!(node: Node, whole: Bool) -> Float {
+    let runs = self.runsOf(node)
+    let! best = 0.0
+    let! line = 0.0
+    for let run in runs {
+      match run.atom {
+        Some(let a) => {
+          let w = (if whole { self.widest!(a) } else { self.narrowest!(a) }) + margins(a.style)
+          line = if whole || run.style.space == NoWrap { line + w } else { w }
+          best = math.max(best, line)
+        }
+        None => {}
+      }
+      let face = self.fonts.faceFor(run.style.family, run.style.bold, run.style.italic, run.style.mono)
+      let collapse = collapses(run)
+      let pieces = if collapse || (whole && run.style.space != PreWrap) { [run.text] } else { run.text.split("\n") }
+      for let piece in pieces.enumerate() {
+        if piece.index > 0 { line = 0.0 }
+        let text = if collapse { collapsed(piece.item) } else { piece.item }
+        if whole || run.style.space == NoWrap {
+          line += self.fonts.width!(face, run.style.fontSize, text)
+          best = math.max(best, line)
+        } else {
+          for let word in text.words() { best = math.max(best, self.fonts.width!(face, run.style.fontSize, word)) }
+        }
+      }
+    }
+    math.ceil(best)
+  }
+
+  // --- text ---
+
+  // The runs of text of an inline subtree, or of a field.
+  pub func runsOf(node: Node) -> Array<Run> {
+    if node.field {
+      let edit = self.fields.find(node.key) ?? LineEdit("", 0, 0)
+      let empty = edit.text == ""
+      let shown = if empty { node.placeholder } else { edit.text }
+      let s = Style(...node.style, space: if node.style.space == NoWrap { NoWrap } else { PreWrap })
+      return [Run(shown, s, "", 0, node.key, 0, empty)]
+    }
+    let! out: Array<Run> = []
+    for let kid in node.kids { collect(kid, 0, node.style, [], out!) }
+    out
+  }
+
+  // The lines of runs in a width, from x, y on.
+  func lines!(runs: Array<Run>, x: Float, y: Float, width: Float, align: Int) -> Flow {
+    let! flow = Flow([], [], x, y, width, 0.0, 0, 0.0, 0, 0)
+    for let run in runs.enumerate() {
+      match run.item.atom {
+        Some(let a) => self.placeAtom!(flow!, a, run.item, run.index)
+        None => self.place!(flow!, run.item, run.index)
+      }
+    }
+    flow.close!(align)
+    flow
+  }
+
+  // An inline-block takes its place in the line as a word does, whole: a frag without text,
+  // as wide as its box with the margins. The line is at least as tall.
+  func placeAtom!(flow!: Flow, atom: Node, run: Run, index: Int) -> Unit {
+    let box = self.box!(atom, 0.0, 0.0, self.widthIn!(atom, flow.width), None, 0.0)
+    let w = box.w + margins(atom.style)
+    if flow.used > 0.0 && flow.used + w > flow.width + 0.01 && run.style.space != NoWrap { flow.close!(-1) }
+    flow.tall!(math.max(flow.tallest, box.h + verticalMargins(atom.style)))
+    flow.add!(Frag(flow.x + flow.used, flow.y, w, "", index, 0))
+  }
+
+  // The boxes of the inline-blocks in lines that start at x, y: each in the middle of its
+  // line, where the text is drawn too.
+  func atomsIn!(runs: Array<Run>, frags: Array<Frag>, lines: Array<Line>, x: Float, y: Float, width: Float) -> Array<Box> {
+    let! out: Array<Box> = []
+    for let line in lines {
+      for let i in line.from..line.to.min(frags.size()) {
+        let f = frags.get(i)
+        match runs.get(f.run).atom {
+          Some(let a) when f.text == "" => {
+            let s = a.style
+            let box = self.box!(a, 0.0, 0.0, self.widthIn!(a, width), None, 0.0)
+            let top = (line.h - box.h - verticalMargins(s)) / 2.0 + s.marginTop.px(0.0, 0.0)
+            out.append!(moved(box, x + f.x + s.marginLeft.px(0.0, 0.0), y + line.y + top))
+          }
+          _ => {}
+        }
+      }
+    }
+    out
+  }
+
+  func place!(flow!: Flow, run: Run, index: Int) -> Unit {
+    let s = run.style
+    let face = self.fonts.faceFor(s.family, s.bold, s.italic, s.mono)
+    let size = s.fontSize
+    flow.tall!(math.max(flow.tallest, s.lineHeightPx()))
+    let! at = 0
+    for let token in tokensOf(run.text, collapses(run)).enumerate() {
+      let t = token.item
+      match t {
+        "\n" => {
+          flow.nextAt!(at + 1)
+          flow.close!(-1)
+          flow.tall!(s.lineHeightPx())
+        }
+        _ => {
+          let w = self.fonts.width!(face, size, t)
+          let blank = t.trim() == ""
+          if blank && flow.used == 0.0 && s.space == Normal {
+            // A blank at the start of a line is dropped.
+          } else {
+            if !blank && flow.used + w > flow.width + 0.01 && flow.used > 0.0 && s.space != NoWrap {
+              flow.nextAt!(at)
+              flow.close!(-1)
+              flow.tall!(s.lineHeightPx())
+            }
+            if !blank && w > flow.width && s.space != NoWrap {
+              self.broken(flow!, run, index, t, at, face)
+            } else {
+              flow.add!(Frag(flow.x + flow.used, flow.y, w, t, index, at))
+            }
+          }
+        }
+      }
+      at += t.chars().size()
+    }
+  }
+
+  // A word wider than the line, broken between letters.
+  func broken(flow!: Flow, run: Run, index: Int, word: String, at: Int, face: Int) -> Unit {
+    let chars = word.chars()
+    let stops = self.fonts.stops(face, run.style.fontSize, word)
+    let! from = 0
+    let! k = 1
+    while k <= chars.size() {
+      if stops.get(k) - stops.get(from) > flow.width - flow.used && k - 1 > from {
+        flow.add!(Frag(flow.x + flow.used, flow.y, stops.get(k - 1) - stops.get(from), String.fromChars(chars.slice(from, k - 1)), index, at + from))
+        flow.nextAt!(at + k - 1)
+        flow.close!(-1)
+        flow.tall!(run.style.lineHeightPx())
+        from = k - 1
+      }
+      k += 1
+    }
+    flow.add!(Frag(flow.x + flow.used, flow.y, stops.get(chars.size()) - stops.get(from), String.fromChars(chars.slice(from, chars.size())), index, at + from))
+  }
+
+  // --- boxes ---
+
+  // The box of a node whose border box is `width` wide at x, y; `height` when its
+  // parent decides it.
+  pub func box!(node: Node, x: Float, y: Float, width: Float, height: Option<Float>, room: Float) -> Box {
+    // A subgrid's box depends on the tracks it is handed too: made each time.
+    if node.stamp == 0 || !node.still || subgrid(node.style) { return self.made!(node, x, y, width, height, room) }
+    let known = self.laid.get(node.stamp, default: [])
+    match known.find(l => l.width == width && l.height == height && l.room == room) {
+      Some(let l) => return moved(l.box, x, y)
+      None => {}
+    }
+    let box = self.made!(node, 0.0, 0.0, width, height, room)
+    // A flex item is laid out in two sizes, or three when its container is too.
+    self.laid.set!(node.stamp, known.slice((known.size() - 3).max(0), known.size()).append(Laid(width, height, room, box)))
+    moved(box, x, y)
+  }
+
+  // Drops what was kept for nodes that are no more, once that is most of it.
+  pub func tidy!(root: Node) -> Unit {
+    if self.laid.size() + self.widest.size() + self.narrowest.size() < self.most { return }
+    let! live: Set<Int> = setOf([])
+    stampsOf(root, live!)
+    for let stamp in self.laid.keys() { if !live.contains(stamp) { self.laid.remove!(stamp) } }
+    for let stamp in self.widest.keys() { if !live.contains(stamp) { self.widest.remove!(stamp) } }
+    for let stamp in self.narrowest.keys() { if !live.contains(stamp) { self.narrowest.remove!(stamp) } }
+    self.most = 1000 + 6 * live.size()
+  }
+
+  // The fonts, with the letters painting has drawn since.
+  pub func keepFonts!(fonts: Fonts) -> Unit { self.fonts = fonts }
+
+  // Forgets every box: the window has another size.
+  pub func forget!() -> Unit {
+    self.laid = mapOf([])
+    self.widest = mapOf([])
+    self.narrowest = mapOf([])
+  }
+
+  func made!(node: Node, x: Float, y: Float, width: Float, height: Option<Float>, room: Float) -> Box {
+    let s = node.style
+    let inner = math.max(0.0, width - horizontal(s))
+    let cx = x + s.border.left + s.padding.left
+    let cy = y + s.border.top + s.padding.top
+    let! given = match height {
+      Some(let h) => Some(math.max(0.0, h - vertical(s)))
+      None => match s.height {
+        Px(let h) => Some(math.max(0.0, clampTo(h, s.minHeight, s.maxHeight, room) - vertical(s)))
+        Pct(let p) when room > 0.0 => Some(math.max(0.0, clampTo(room * p / 100.0, s.minHeight, s.maxHeight, room) - vertical(s)))
+        // aspect-ratio: as tall as its width says.
+        _ => if s.aspect > 0.0 { Some(math.max(0.0, clampTo(width / s.aspect, s.minHeight, s.maxHeight, room) - vertical(s))) } else { None }
+      }
+    }
+    let! made = self.inside!(node, cx, cy, inner, given)
+    // A flex container or a grid that its min-height makes taller than its content shares
+    // out that height: laid out again as tall as that.
+    let least = if given == None && (s.display == Flex || s.display == Grid) { s.minHeight.px(room, 0.0) - vertical(s) } else { 0.0 }
+    if least > made.h + 0.01 {
+      given = Some(math.min(least, math.max(0.0, most(s.maxHeight, room) - vertical(s))))
+      made = self.inside!(node, cx, cy, inner, given)
+    }
+    let contentHeight = made.h
+    let auto = clampTo(contentHeight + vertical(s), s.minHeight, s.maxHeight, room)
+    let h = match given {
+      Some(let g) => g + vertical(s)
+      None => auto
+    }
+    let! out = Box(node, x, y, width, h, made.kids, made.runs, made.frags, made.lines)
+    out = self.stretched!(out)
+    out = self.positioned(out)
+    if s.scrolls() { out = self.scrolled(out, contentHeight) }
+    // Laid out: its children from here on relative to it, so moving it moves nothing else.
+    Box(...out, kids: relativeTo(out.kids, out.x, out.y))
+  }
+
+  // What is in a box, laid out by its display, in its content box.
+  func inside!(node: Node, x: Float, y: Float, width: Float, given: Option<Float>) -> Box {
+    let s = node.style
+    match {
+      when node.field || node.tag == "#lines" => self.textBox!(node, x, y, width)
+      when s.display == Grid => self.gridBox!(node, x, y, width, given)
+      when s.display == Flex && s.row => self.rowBox!(node, x, y, width, given)
+      when s.display == Flex => self.columnBox!(node, x, y, width, given)
+      _ => self.blockBox!(node, x, y, width, given)
+    }
+  }
+
+  // A scroller: its offsets kept in their bounds, its content moved by them; down,
+  // and across when what is in it is wider than it (kept under key:x). The offsets kept
+  // are not changed here: a flex item is laid out more than once, first as tall as its
+  // content, where nothing scrolls. settle! keeps them once the whole tree is laid out.
+  func scrolled(box: Box, contentHeight: Float) -> Box {
+    let s = box.node.style
+    let inner = box.inner()
+    let right = box.kids.map(k => k.x + k.w).max() ?? inner.x
+    let over = right - inner.x - inner.w
+    let wide = if over > 1.0 { over } else { 0.0 }
+    let across = math.max(0.0, math.min(wide, self.scrolls.find("${box.node.key}:x") ?? 0.0))
+    let room = box.h - vertical(s)
+    let most = math.max(0.0, contentHeight - room)
+    let sticks = s.vars.find("--stick") == Some("bottom")
+    let wanted = match self.scrolls.find(box.node.key) {
+      Some(let at) => if self.stuck.contains(box.node.key) { most } else { at }
+      None => if sticks { most } else { 0.0 }
+    }
+    let at = math.max(0.0, math.min(most, wanted))
+    // The content was laid out where it is when not scrolled: it moves up by `at` (its
+    // own frags by scrollTop and scrollLeft, see textX).
+    Box(...box, kids: shifted(box.kids, 0.0 - across, 0.0 - at), scrollTop: at, scrollMax: most, scrollLeft: across, scrollWide: wide)
+  }
+
+  // Keeps the scrollers' offsets as the finished layout has them (in their bounds), and
+  // which of them are at the bottom they stick to.
+  pub func settle!(box: Box) -> Unit {
+    if box.node.still && box.node.stamp != 0 { return }
+    let s = box.node.style
+    if s.scrolls() {
+      let key = box.node.key
+      if box.node.id != "" { self.offsets.set!(key, Offset(math.round(box.scrollTop).toInt(), math.round(box.scrollLeft).toInt())) }
+      self.scrolls.set!(key, box.scrollTop)
+      if box.scrollWide > 0.0 { self.scrolls.set!("${key}:x", box.scrollLeft) }
+      if s.vars.find("--stick") == Some("bottom") && box.scrollTop >= box.scrollMax - 1.0 { self.stuck.add!(key) } else { self.stuck.remove!(key) }
+    }
+    for let kid in box.kids { self.settle!(kid) }
+  }
+
+  // Text in lines: the content of an anonymous block or a field. Its frags and lines are
+  // from 0, 0; the same text in the same width as in this frame or the one before is
+  // not laid out again (a long conversation, scrolled, is all the same text).
+  func textBox!(node: Node, x: Float, y: Float, width: Float) -> Box {
+    let runs = self.runsOf(node)
+    if node.text == "blank" { return Box(node, x, y, width, 0.0, [], [], [], []) }
+    let align = node.style.textAlign
+    // With boxes in the lines the words do not say all: laid out anew.
+    let atoms = runs.any(r => r.atom != None)
+    let key = "${width}|${align}|${runs.map(r => r.text).join("\u{1}")}"
+    let known = if atoms { None } else { match self.texts.find(key) {
+      Some(let t) when sameText(t, runs, width, align) => Some(t)
+      _ => match self.before.find(key) {
+        Some(let t) when sameText(t, runs, width, align) => Some(t)
+        _ => None
+      }
+    } }
+    let text = match known {
+      Some(let t) => t
+      None => {
+        let flow = self.lines!(runs, 0.0, 0.0, width, align)
+        let! frags = flow.frags
+        if node.style.ellipsis && node.style.space == NoWrap { frags = self.ellipsized!(frags, runs, width) }
+        let height = if flow.lines.size() == 0 { node.style.lineHeightPx() } else { flow.y }
+        Text(runs, width, align, frags, flow.lines, height)
+      }
+    }
+    if atoms { return Box(node, x, y, width, text.height, self.atomsIn!(runs, text.frags, text.lines, x, y, width), runs, text.frags, text.lines) }
+    self.texts.set!(key, text)
+    Box(node, x, y, width, text.height, [], runs, text.frags, text.lines)
+  }
+
+  // A new frame: what the last one laid out may be used again, once.
+  pub func nextFrame!() -> Unit {
+    self.before = self.texts
+    self.texts = mapOf([])
+    self.offsets = mapOf([])
+    if self.handed.size() > 0 {
+      self.handed = mapOf([])
+      self.ownRows = mapOf([])
+    }
+  }
+
+  // Frags past `right` cut, and an ellipsis at the end.
+  func ellipsized!(frags: Array<Frag>, runs: Array<Run>, right: Float) -> Array<Frag> {
+    let last = frags.last()
+    if last.map(f => f.x + f.w <= right + 0.5) ?? true { return frags }
+    let! out: Array<Frag> = []
+    for let f in frags {
+      let s = runs.get(f.run).style
+      let face = self.fonts.faceFor(s.family, s.bold, s.italic, s.mono)
+      let dots = self.fonts.width!(face, s.fontSize, "…")
+      if f.x + f.w + dots <= right {
+        out.append!(f)
+      } else {
+        let stops = self.fonts.stops(face, s.fontSize, f.text)
+        let! keep = 0
+        while keep + 1 < stops.size() && f.x + stops.get(keep + 1) + dots <= right { keep += 1 }
+        let text = "${String.fromChars(f.text.chars().slice(0, keep)).trimEnd()}…"
+        out.append!(Frag(...f, w: stops.get(keep) + dots, text: text))
+        return out
+      }
+    }
+    out
+  }
+
+  // Block children stacked from the top.
+  func blockBox!(node: Node, x: Float, y: Float, width: Float, given: Option<Float>) -> Box {
+    let! kids: Array<Box> = []
+    let! at = y
+    let room = given ?? 0.0
+    for let kid in blocksOf(node).filter(k => inFlow(k)) {
+      let s = kid.style
+      let w = self.widthIn!(kid, width)
+      let left = match {
+        when s.marginLeft == Auto && s.marginRight == Auto => (width - w) / 2.0
+        when s.marginLeft == Auto => width - w - s.marginRight.px(width, 0.0)
+        _ => s.marginLeft.px(width, 0.0)
+      }
+      at += s.marginTop.px(width, 0.0)
+      let made = self.box!(kid, x + left, at, w, None, room)
+      at += made.h + s.marginBottom.px(width, 0.0)
+      kids.append!(made)
+    }
+    Box(node, x, y, width, at - y, kids.concat(self.placedKids!(node, x, y, width)), [], [], [])
+  }
+
+  // The border-box width of a block child in a width: its own, or all of it.
+  func widthIn!(kid: Node, width: Float) -> Float {
+    let s = kid.style
+    let room = width - s.marginLeft.px(width, 0.0) - s.marginRight.px(width, 0.0)
+    let w = match s.width {
+      Auto => if kid.style.display == Inline || kid.style.display == InlineBlock || kid.style.inlined || kid.tag == "button" { math.min(self.widest!(kid), room) } else { room }
+      let length => length.px(width, room)
+    }
+    clampTo(w, s.minWidth, s.maxWidth, width)
+  }
+
+  // Absolute and fixed children: their boxes, to be placed by positioned.
+  func placedKids!(node: Node, x: Float, y: Float, width: Float) -> Array<Box> {
+    let! out: Array<Box> = []
+    for let k in node.kids.filter(k => visible(k) && (k.style.position == Absolute || k.style.position == Fixed)) {
+      let s = k.style
+      let room = if s.position == Fixed { self.width } else { width }
+      let w = match {
+        when s.width != Auto => s.width.px(room, room)
+        when s.left != Auto && s.right != Auto => room - s.left.px(room, 0.0) - s.right.px(room, 0.0)
+        _ => math.min(self.widest!(k), room)
+      }
+      let roomH = if s.position == Fixed { self.height } else { 0.0 }
+      let forced = if s.top != Auto && s.bottom != Auto && roomH > 0.0 { Some(roomH - s.top.px(roomH, 0.0) - s.bottom.px(roomH, 0.0)) } else { None }
+      out.append!(self.box!(k, 0.0, 0.0, clampTo(w, s.minWidth, s.maxWidth, room), forced, roomH))
+    }
+    out
+  }
+
+  // The absolute children of a box whose height comes of the box's (top and bottom both
+  // given, or a percentage) laid out again, now that it is known.
+  func stretched!(box: Box) -> Box {
+    if !box.kids.any(k => tall(k.node.style)) { return box }
+    let area = box.inner()
+    let! kids: Array<Box> = []
+    for let k in box.kids {
+      let s = k.node.style
+      let pinned = if s.height == Auto { Some(math.max(0.0, area.h - s.top.px(area.h, 0.0) - s.bottom.px(area.h, 0.0))) } else { None }
+      kids.append!(if tall(s) { self.box!(k.node, 0.0, 0.0, k.w, pinned, area.h) } else { k })
+    }
+    Box(...box, kids: kids)
+  }
+
+  // The absolute and fixed children of a laid out box moved to their places.
+  func positioned(box: Box) -> Box {
+    let inner = box.inner()
+    let screen = Rect(0.0, 0.0, self.width, self.height)
+    Box(...box, kids: box.kids.map(k => placed(k, inner, screen)))
+  }
+
+  // --- flex ---
+
+  // A row: its items in one line, or with flex-wrap in as many as they need. Each line
+  // shares its width among its items (grow, shrink), is as tall as its tallest item, and
+  // places its items along itself (justify-content, auto margins) and across
+  // (align-items, align-self). The lines share the height the row is given (align-content).
+  func rowBox!(node: Node, x: Float, y: Float, width: Float, given: Option<Float>) -> Box {
+    let s = node.style
+    let items = ordered(blocksOf(node).filter(k => inFlow(k)))
+    let! bases: Array<Float> = []
+    let! mins: Array<Float> = []
+    for let k in items {
+      bases.append!(self.basisOf!(k, width))
+      mins.append!(if k.style.minWidth == Auto { self.narrowest!(k) } else { k.style.minWidth.px(width, 0.0) })
+    }
+    let maxes = items.map(k => most(k.style.maxWidth, width))
+    let outer = items.enumerate().map(k => bounded(bases.get(k.index), mins.get(k.index), maxes.get(k.index)) + margins(k.item.style))
+    let lines = if s.wrap { broken(outer, s.columnGap, width) } else { [Lined(0, items.size())] }
+    // Each line laid out at its items' widths: as tall as its tallest item. A row that
+    // does not wrap is one line as tall as the row is given.
+    let! rows: Array<Array<Box>> = []
+    let! cross: Array<Float> = []
+    let! deepest = 0.0
+    for let line in lines {
+      let its = items.slice(line.from, line.to)
+      let room = width - s.columnGap * math.max(0.0, (its.size() - 1).toFloat()) - total(its.map(k => margins(k.style)))
+      let sizes = flexed(its, bases.slice(line.from, line.to), mins.slice(line.from, line.to), maxes.slice(line.from, line.to), room)
+      let! boxes: Array<Box> = []
+      for let k in its.enumerate() {
+        let height = if s.wrap { None } else { crossGiven(k.item, given, s.alignItems) }
+        boxes.append!(self.box!(k.item, 0.0, 0.0, sizes.get(k.index), height, given ?? 0.0))
+      }
+      let drops = self.dropsOf(its, boxes, s.alignItems)
+      let tallest = boxes.enumerate().map(b => drops.get(b.index) + b.item.h + verticalMargins(its.get(b.index).style)).max() ?? 0.0
+      cross.append!(if s.wrap { tallest } else { given ?? tallest })
+      deepest = math.max(deepest, tallest)
+      rows.append!(boxes)
+    }
+    let count = lines.size()
+    let between = s.rowGap * math.max(0.0, (count - 1).toFloat())
+    if s.wrap && stretches(s.alignContent) {
+      let spare = (given ?? 0.0) - total(cross) - between
+      if spare > 0.0 { cross = cross.map(c => c + spare / count.toFloat()) }
+    }
+    let used = total(cross) + between
+    let spare = if s.wrap { (given ?? used) - used } else { 0.0 }
+    let! top = y + leading(s.alignContent, spare, count)
+    let! out: Array<Box> = []
+    let! order: Array<Int> = []
+    for let i in 0..count { order.append!(if s.wrapReverse { count - 1 - i } else { i }) }
+    for let i in order {
+      let line = lines.get(i)
+      out = out.concat(self.rowLine!(s, items.slice(line.from, line.to), rows.get(i), x, top, width, cross.get(i)))
+      top += cross.get(i) + s.rowGap + spacing(s.alignContent, spare, count)
+    }
+    // As tall as its tallest item when that does not fit in the given height: what a scroller scrolls.
+    let content = if s.wrap { used } else { math.max(used, deepest) }
+    Box(node, x, y, width, math.max(given ?? 0.0, content), out.concat(self.placedKids!(node, x, y, width)), [], [], [])
+  }
+
+  // One line of a row placed: `tall` high, from x, y.
+  func rowLine!(s: Style, items: Array<Node>, laid: Array<Box>, x: Float, y: Float, width: Float, tall: Float) -> Array<Box> {
+    // Those that stretch across the line, as tall as it now that it is known.
+    let! boxes = laid
+    for let k in items.enumerate() {
+      let ks = k.item.style
+      let free = ks.marginTop != Auto && ks.marginBottom != Auto
+      let wanted = tall - verticalMargins(ks)
+      if alignOf(ks, s.alignItems) == Stretch && ks.height == Auto && free && math.abs(boxes.get(k.index).h - wanted) > 0.01 {
+        boxes.set!(k.index, self.box!(k.item, 0.0, 0.0, boxes.get(k.index).w, Some(wanted), tall))
+      }
+    }
+    let drops = self.dropsOf(items, boxes, s.alignItems)
+    let used = total(boxes.enumerate().map(b => b.item.w + margins(items.get(b.index).style))) + s.columnGap * math.max(0.0, (items.size() - 1).toFloat())
+    let left = width - used
+    let autos = items.map(k => (if k.style.marginLeft == Auto { 1 } else { 0 }) + (if k.style.marginRight == Auto { 1 } else { 0 })).sum()
+    let share = if autos > 0 && left > 0.0 { left / autos.toFloat() } else { 0.0 }
+    let justify = if s.reverse { flipped(s.justify) } else { s.justify }
+    let between = if autos > 0 { s.columnGap } else { s.columnGap + spacing(justify, left, items.size()) }
+    let! at = x + (if autos > 0 { 0.0 } else { leading(justify, left, items.size()) })
+    let! out: Array<Box> = []
+    for let n in 0..items.size() {
+      let i = if s.reverse { items.size() - 1 - n } else { n }
+      let ks = items.get(i).style
+      let box = boxes.get(i)
+      at += if ks.marginLeft == Auto { share } else { ks.marginLeft.px(width, 0.0) }
+      let spare = tall - box.h - verticalMargins(ks)
+      let down = match {
+        when ks.marginTop == Auto && ks.marginBottom == Auto => math.max(0.0, spare / 2.0)
+        when ks.marginTop == Auto => math.max(0.0, spare)
+        when alignOf(ks, s.alignItems) == Baseline => ks.marginTop.px(width, 0.0) + drops.get(i)
+        _ => ks.marginTop.px(width, 0.0) + crossOffset(alignOf(ks, s.alignItems), spare)
+      }
+      out.append!(moved(box, at, y + down))
+      at += box.w + (if ks.marginRight == Auto { share } else { ks.marginRight.px(width, 0.0) }) + between
+    }
+    // In the order they were written: what is painted last is on top.
+    if s.reverse { out.reversed() } else { out }
+  }
+
+  // How far each item of a line is moved down for the baselines of those aligned to it
+  // to meet (0 for the others).
+  func dropsOf(items: Array<Node>, boxes: Array<Box>, all: Align) -> Array<Float> {
+    if !items.any(k => alignOf(k.style, all) == Baseline) { return items.map(k => 0.0) }
+    let rises = items.enumerate().map(k => if alignOf(k.item.style, all) == Baseline { self.riseOf(boxes.get(k.index)) ?? boxes.get(k.index).h } else { 0.0 })
+    let highest = rises.max() ?? 0.0
+    items.enumerate().map(k => if alignOf(k.item.style, all) == Baseline { highest - rises.get(k.index) } else { 0.0 })
+  }
+
+  // How far below a box's top the baseline of its first line of text is; None without text.
+  func riseOf(box: Box) -> Option<Float> {
+    let s = box.node.style
+    if box.lines.size() > 0 && box.frags.size() > 0 {
+      let of = box.runs.get(box.frags.get(0).run).style
+      let face = self.fonts.faceFor(of.family, of.bold, of.italic, of.mono)
+      let ascent = self.fonts.ascent(face, of.fontSize)
+      let line = box.lines.get(0)
+      let inset = if box.node.field { s.border.top + s.padding.top } else { 0.0 }
+      return Some(inset + line.y + (line.h - ascent - self.fonts.descent(face, of.fontSize)) / 2.0 + ascent)
+    }
+    for let kid in box.kids.filter(k => inFlow(k.node)) {
+      match self.riseOf(kid) {
+        Some(let rise) => return Some(kid.y + rise)
+        None => {}
+      }
+    }
+    None
+  }
+
+  // The flex base size of an item in a row.
+  func basisOf!(item: Node, width: Float) -> Float {
+    let s = item.style
+    let base = match s.basis {
+      Auto => match s.width {
+        Auto => self.widest!(item)
+        let w => w.px(width, 0.0)
+      }
+      let b => b.px(width, 0.0)
+    }
+    clampTo(base, s.minWidth, s.maxWidth, width)
+  }
+
+  // A column: its items one under another, sharing the height it is given. With flex-wrap
+  // and a height, the items that do not fit go on in a new column beside it; the columns
+  // share the width (align-content).
+  func columnBox!(node: Node, x: Float, y: Float, width: Float, given: Option<Float>) -> Box {
+    let s = node.style
+    let written = ordered(blocksOf(node).filter(k => inFlow(k)))
+    let! tall: Array<Float> = []
+    let! wide: Array<Float> = []
+    if s.wrap && given != None {
+      for let k in written {
+        let w = if k.style.width != Auto { self.widthIn!(k, width) } else { math.min(self.widest!(k), width - margins(k.style)) }
+        wide.append!(w + margins(k.style))
+        tall.append!(self.box!(k, 0.0, 0.0, w, None, given ?? 0.0).h + verticalMargins(k.style))
+      }
+    }
+    let parts = if tall.size() > 0 { broken(tall, s.rowGap, given ?? 0.0) } else { [Lined(0, written.size())] }
+    if parts.size() <= 1 {
+      let only = self.columnPart!(s, written, x, y, width, given)
+      // As tall as its items when they do not fit in the given height: what a scroller scrolls.
+      return Box(node, x, y, width, math.max(given ?? 0.0, only.used), only.boxes.concat(self.placedKids!(node, x, y, width)), [], [], [])
+    }
+    let count = parts.size()
+    let! widths = parts.map(p => wide.slice(p.from, p.to).max() ?? 0.0)
+    let gaps = s.columnGap * (count - 1).toFloat()
+    if stretches(s.alignContent) {
+      let more = width - total(widths) - gaps
+      if more > 0.0 { widths = widths.map(w => w + more / count.toFloat()) }
+    }
+    let spare = width - total(widths) - gaps
+    let! at = x + leading(s.alignContent, spare, count)
+    let! out: Array<Box> = []
+    for let n in 0..count {
+      let i = if s.wrapReverse { count - 1 - n } else { n }
+      let part = parts.get(i)
+      out = out.concat(self.columnPart!(s, written.slice(part.from, part.to), at, y, widths.get(i), given).boxes)
+      at += widths.get(i) + s.columnGap + spacing(s.alignContent, spare, count)
+    }
+    Box(node, x, y, width, given ?? 0.0, out.concat(self.placedKids!(node, x, y, width)), [], [], [])
+  }
+
+  // The items of one column placed in `width`, from x, y; and how tall they are together.
+  func columnPart!(s: Style, written: Array<Node>, x: Float, y: Float, width: Float, given: Option<Float>) -> Column {
+    let items = if s.reverse { written.reversed() } else { written }
+    let gaps = s.rowGap * math.max(0.0, (items.size() - 1).toFloat())
+    let room = given ?? 0.0
+    let! widths: Array<Float> = []
+    let! boxes: Array<Box> = []
+    for let k in items {
+      let align = alignOf(k.style, s.alignItems)
+      let w = if align == Stretch || k.style.width != Auto { self.widthIn!(k, width) } else { math.min(self.widest!(k), width - margins(k.style)) }
+      widths.append!(w)
+      let basis = match k.style.basis {
+        Px(let b) when given != None => Some(b)
+        Pct(let p) when given != None => Some(room * p / 100.0)
+        _ => None
+      }
+      boxes.append!(self.box!(k, 0.0, 0.0, w, basis, room))
+    }
+    match given {
+      Some(let height) => {
+        let sizes = boxes.map(b => b.h)
+        let mins = items.enumerate().map(k => match k.item.style.minHeight {
+          Auto => if k.item.style.overflow == style.Visible { sizes.get(k.index) } else { 0.0 }
+          let m => m.px(height, 0.0)
+        })
+        let maxes = items.map(k => most(k.style.maxHeight, height))
+        let wanted = flexed(items, sizes, mins, maxes, height - gaps - total(items.map(k => verticalMargins(k.style))))
+        for let k in items.enumerate() {
+          if wanted.get(k.index) != boxes.get(k.index).h {
+            boxes.set!(k.index, self.box!(k.item, 0.0, 0.0, widths.get(k.index), Some(wanted.get(k.index)), height))
+          }
+        }
+      }
+      None => {}
+    }
+    let used = total(boxes.enumerate().map(b => b.item.h + verticalMargins(items.get(b.index).style))) + gaps
+    let left = (given ?? used) - used
+    // What is left goes to the auto margins along the column, when there are any.
+    let autos = items.map(k => (if k.style.marginTop == Auto { 1 } else { 0 }) + (if k.style.marginBottom == Auto { 1 } else { 0 })).sum()
+    let share = if autos > 0 && left > 0.0 { left / autos.toFloat() } else { 0.0 }
+    let justify = if s.reverse { flipped(s.justify) } else { s.justify }
+    let! at = y + (if autos > 0 { 0.0 } else { leading(justify, left, items.size()) })
+    let between = s.rowGap + (if autos > 0 { 0.0 } else { spacing(justify, left, items.size()) })
+    let! out: Array<Box> = []
+    for let b in boxes.enumerate() {
+      let ks = items.get(b.index).style
+      let free = width - b.item.w - margins(ks)
+      let side = match {
+        when ks.marginLeft == Auto && ks.marginRight == Auto => free / 2.0
+        when ks.marginLeft == Auto => free
+        _ => ks.marginLeft.px(width, 0.0) + crossOffset(alignOf(ks, s.alignItems), free)
+      }
+      at += if ks.marginTop == Auto { share } else { ks.marginTop.px(width, 0.0) }
+      out.append!(moved(b.item, x + side, at))
+      at += b.item.h + (if ks.marginBottom == Auto { share } else { ks.marginBottom.px(width, 0.0) }) + between
+    }
+    Column(if s.reverse { out.reversed() } else { out }, used)
+  }
+
+  // --- grid ---
+
+  // Where the items of a grid go, and its columns. room: what the columns and their gaps
+  // may take (infinity: all they like; 0: the least). whole: the grid's width when it has
+  // one, of which percentages are. tall: its height when it has one. handed: the tracks a
+  // subgrid takes from the grid it is in.
+  func gridPlan!(s: Style, items: Array<Node>, room: Float, whole: Option<Float>, tall: Option<Float>, handed: Option<Handed>) -> Plan {
+    let g = s.grid
+    let given = handed.map(h => h.columns) ?? []
+    let rowsGiven = handed.map(h => h.rowCount) ?? 0
+    let columnGap = if s.columnGap == 0.0 { handed.map(h => h.columnGap) ?? 0.0 } else { s.columnGap }
+    let rowGap = if s.rowGap == 0.0 { handed.map(h => h.rowGap) ?? 0.0 } else { s.rowGap }
+    // The tracks the templates name (a subgrid's: those it is given), and those the named
+    // areas cover beyond them.
+    let listed = if given.size() > 0 { given.map(c => grid.anyTrack) } else { grid.explicit(g.columns, whole, columnGap) }
+    let listedRows = if rowsGiven > 0 { grid.withImplicit([], rowsGiven, []) } else { grid.explicit(g.rows, tall, rowGap) }
+    let named = grid.withImplicit(listed, listed.size().max(grid.areasWide(g.areas)), g.autoColumns)
+    let namedRows = grid.withImplicit(listedRows, listedRows.size().max(grid.areasTall(g.areas)), g.autoRows)
+    let areas = grid.place(items.map(k => grid.resolved(k.style.grid.place, g.columns, g.rows, g.areas)), named.size(), namedRows.size(), g.byColumn, g.dense)
+    let across = areas.map(a => a.col + a.cols).max() ?? 0
+    let down = areas.map(a => a.row + a.rows).max() ?? 0
+    let fit = grid.fitted(g.columns, named, across)
+    let fitRows = grid.fitted(g.rows, namedRows, down)
+    let tracks = grid.withImplicit(fit, across.max(fit.size()), g.autoColumns)
+    let rows = grid.withImplicit(fitRows, down.max(fitRows.size()), g.autoRows)
+    if given.size() > 0 && given.size() == tracks.size() { return Plan(areas, given, rows, columnGap, rowGap) }
+    let! needs: Array<Need> = []
+    for let k in items.enumerate() {
+      let a = areas.get(k.index)
+      self.needsOf!(k.item, a.col, a.cols, 0.0, 0.0, needs!)
+    }
+    Plan(areas, grid.sized(tracks, needs, columnGap, room, whole, stretches(s.justify)), rows, columnGap, rowGap)
+  }
+
+  // What an item needs of the columns from `at` on that it covers. A subgrid needs what its
+  // own items need of them, each in the columns it covers there. before and after: what
+  // the subgrids it is in take at its first column and at its last.
+  func needsOf!(item: Node, at: Int, span: Int, before: Float, after: Float, out!: Array<Need>) -> Unit {
+    let s = item.style
+    if !(s.display == Grid && s.grid.subColumns) {
+      let outside = margins(s) + before + after
+      out.append!(Need(at, span, self.narrowest!(item) + outside, self.widest!(item) + outside))
+      return
+    }
+    let left = before + s.marginLeft.px(0.0, 0.0) + s.border.left + s.padding.left
+    let right = after + s.marginRight.px(0.0, 0.0) + s.border.right + s.padding.right
+    let kids = ordered(blocksOf(item).filter(k => inFlow(k)))
+    let areas = grid.place(kids.map(k => grid.resolved(k.style.grid.place, s.grid.columns, s.grid.rows, s.grid.areas)), span, 0, s.grid.byColumn, s.grid.dense)
+    if kids.size() == 0 { out.append!(Need(at, span, left + right, left + right)) }
+    for let k in kids.enumerate() {
+      let a = areas.get(k.index)
+      let cols = a.cols.min(span - a.col).max(1)
+      self.needsOf!(k.item, at + a.col.min(span - 1), cols, if a.col == 0 { left } else { 0.0 }, if a.col + a.cols >= span { right } else { 0.0 }, out!)
+    }
+  }
+
+  // The width of what is in a grid when its columns take `room` (see gridPlan!).
+  func gridWidth!(node: Node, room: Float) -> Float {
+    let s = node.style
+    let plan = self.gridPlan!(s, ordered(blocksOf(node).filter(k => inFlow(k))), room, None, None, None)
+    total(plan.columns) + plan.columnGap * math.max(0.0, (plan.columns.size() - 1).toFloat())
+  }
+
+  // A grid (std/ui/grid): the columns sized from the width, each item laid out as wide as
+  // its area lets it be, the rows sized from the items' heights, and each item placed in
+  // its area (justify-items and align-items, or its own justify-self and align-self).
+  //
+  // An item that is a subgrid (grid-template-columns or -rows: subgrid) is handed the
+  // tracks it covers, less its own edges, and lays its items out in them; for the rows it
+  // is first laid out with rows of its own, which this grid's rows are then sized by.
+  func gridBox!(node: Node, x: Float, y: Float, width: Float, given: Option<Float>) -> Box {
+    let s = node.style
+    let items = ordered(blocksOf(node).filter(k => inFlow(k)))
+    let handed = if s.grid.subColumns || s.grid.subRows { self.handed.find(node.key) } else { None }
+    let plan = self.gridPlan!(s, items, width, Some(width), given, handed)
+    let columns = plan.columns
+    let spare = width - total(columns) - plan.columnGap * math.max(0.0, (columns.size() - 1).toFloat())
+    let xs = grid.starts(columns, plan.columnGap, leading(s.justify, spare, columns.size()), spacing(s.justify, spare, columns.size()))
+    let! boxes: Array<Box> = []
+    let! needs: Array<Need> = []
+    for let k in items.enumerate() {
+      let a = plan.areas.get(k.index)
+      let ks = k.item.style
+      let wide = grid.across(columns, xs, a.col, a.cols)
+      let justify = if ks.justifySelf == AutoAlign { s.justifyItems } else { ks.justifySelf }
+      let w = match {
+        when ks.width != Auto => ks.width.px(wide, wide)
+        when justify == Stretch && ks.marginLeft != Auto && ks.marginRight != Auto => wide - margins(ks)
+        _ => math.min(self.widest!(k.item), wide - margins(ks))
+      }
+      if subgrid(ks) {
+        let own = if ks.grid.subColumns { trimmed(columns.slice(a.col.min(columns.size()), (a.col + a.cols).min(columns.size())), ks.marginLeft.px(0.0, 0.0) + ks.border.left + ks.padding.left, ks.marginRight.px(0.0, 0.0) + ks.border.right + ks.padding.right) } else { [] }
+        self.handed.set!(k.item.key, Handed(own, plan.columnGap, [], if ks.grid.subRows { a.rows } else { 0 }, plan.rowGap))
+      }
+      let box = self.box!(k.item, 0.0, 0.0, math.max(0.0, clampTo(w, ks.minWidth, ks.maxWidth, wide)), None, 0.0)
+      boxes.append!(box)
+      // A subgrid of rows: each of its rows is a need of the row it lies in.
+      let inner = if ks.grid.subRows { self.ownRows.find(k.item.key) ?? [] } else { [] }
+      if inner.size() == a.rows && a.rows > 0 {
+        let top = ks.marginTop.px(0.0, 0.0) + ks.border.top + ks.padding.top
+        let bottom = ks.marginBottom.px(0.0, 0.0) + ks.border.bottom + ks.padding.bottom
+        for let r in inner.enumerate() {
+          let h = r.item + (if r.index == 0 { top } else { 0.0 }) + (if r.index == a.rows - 1 { bottom } else { 0.0 })
+          needs.append!(Need(a.row + r.index, 1, h, h))
+        }
+      } else {
+        needs.append!(Need(a.row, a.rows, box.h + verticalMargins(ks), box.h + verticalMargins(ks)))
+      }
+    }
+    let rowsGiven = handed.map(h => h.rows) ?? []
+    let rows = if rowsGiven.size() > 0 && rowsGiven.size() == plan.rows.size() { rowsGiven } else { grid.sized(plan.rows, needs, plan.rowGap, given ?? math.infinity, given, given != None && stretches(s.alignContent)) }
+    if s.grid.subRows { self.ownRows.set!(node.key, rows) }
+    let used = total(rows) + plan.rowGap * math.max(0.0, (rows.size() - 1).toFloat())
+    let left = (given ?? used) - used
+    let ys = grid.starts(rows, plan.rowGap, leading(s.alignContent, left, rows.size()), spacing(s.alignContent, left, rows.size()))
+    let! out: Array<Box> = []
+    for let k in items.enumerate() {
+      let a = plan.areas.get(k.index)
+      let ks = k.item.style
+      let wide = grid.across(columns, xs, a.col, a.cols)
+      let tall = grid.across(rows, ys, a.row, a.rows)
+      let align = alignOf(ks, s.alignItems)
+      let justify = if ks.justifySelf == AutoAlign { s.justifyItems } else { ks.justifySelf }
+      let first = boxes.get(k.index)
+      let wanted = tall - verticalMargins(ks)
+      let takes = ks.grid.subRows && subgrid(ks)
+      if takes {
+        let own = trimmed(rows.slice(a.row.min(rows.size()), (a.row + a.rows).min(rows.size())), ks.marginTop.px(0.0, 0.0) + ks.border.top + ks.padding.top, ks.marginBottom.px(0.0, 0.0) + ks.border.bottom + ks.padding.bottom)
+        let was = self.handed.find(k.item.key) ?? Handed([], plan.columnGap, [], a.rows, plan.rowGap)
+        self.handed.set!(k.item.key, Handed(was.columns, was.columnGap, own, a.rows, plan.rowGap))
+      }
+      // As tall as its area when it stretches (a subgrid of rows always is); a height in
+      // percent is of its area.
+      let box = match {
+        when takes => self.box!(k.item, 0.0, 0.0, first.w, Some(math.max(0.0, wanted)), tall)
+        when align == Stretch && ks.height == Auto && ks.marginTop != Auto && ks.marginBottom != Auto && math.abs(first.h - wanted) > 0.01 => self.box!(k.item, 0.0, 0.0, first.w, Some(math.max(0.0, wanted)), tall)
+        when percent(ks.height) => self.box!(k.item, 0.0, 0.0, first.w, None, tall)
+        _ => first
+      }
+      let free = wide - box.w - margins(ks)
+      let side = match {
+        when ks.marginLeft == Auto && ks.marginRight == Auto => math.max(0.0, free / 2.0)
+        when ks.marginLeft == Auto => math.max(0.0, free)
+        _ => ks.marginLeft.px(wide, 0.0) + crossOffset(justify, free)
+      }
+      let spare = tall - box.h - verticalMargins(ks)
+      let down = match {
+        when ks.marginTop == Auto && ks.marginBottom == Auto => math.max(0.0, spare / 2.0)
+        when ks.marginTop == Auto => math.max(0.0, spare)
+        _ => ks.marginTop.px(wide, 0.0) + crossOffset(align, spare)
+      }
+      out.append!(moved(box, x + (xs.at(a.col) ?? 0.0) + side, y + (ys.at(a.row) ?? 0.0) + down))
+    }
+    Box(node, x, y, width, math.max(given ?? 0.0, used), out.concat(self.placedKids!(node, x, y, width)), [], [], [])
+  }
+}
+
+// Whether a grid takes tracks of the grid it is in.
+func subgrid(s: Style) -> Bool { s.display == Grid && (s.grid.subColumns || s.grid.subRows) }
+
+// The tracks a subgrid covers as it has them: the first less what it takes itself at its
+// start (margin, border, padding), the last less what it takes at its end.
+func trimmed(sizes: Array<Float>, start: Float, end: Float) -> Array<Float> {
+  let last = sizes.size() - 1
+  sizes.enumerate().map(size => math.max(0.0, size.item - (if size.index == 0 { start } else { 0.0 }) - (if size.index == last { end } else { 0.0 })))
+}
+
+func percent(length: Length) -> Bool {
+  match length {
+    Pct(_) => true
+    _ => false
+  }
+}
+
+// What a subgrid is handed by the grid it is in: the widths of its columns (none: its
+// columns are its own), how many rows it covers when its rows are the grid's (0: its own)
+// and their heights once they are known, and the grid's gaps.
+pub struct Handed {
+  pub columns: Array<Float>
+  pub columnGap: Float
+  pub rows: Array<Float>
+  pub rowCount: Int
+  pub rowGap: Float
+}
+
+// A grid before its rows are sized: where its items go, how wide its columns are, what
+// its rows are, and its gaps.
+struct Plan {
+  areas: Array<Area>
+  columns: Array<Float>
+  rows: Array<Track>
+  columnGap: Float
+  rowGap: Float
+}
+
+// The height a row of a given height gives an item: all of it when the item stretches (its own
+// align-self, or else the row's align-items); an item placed otherwise keeps its own height.
+func crossGiven(item: Node, given: Option<Float>, alignItems: Align) -> Option<Float> {
+  let align = if item.style.alignSelf == AutoAlign { alignItems } else { item.style.alignSelf }
+  match given {
+    Some(let g) when item.style.height == Auto && align == Stretch && item.style.marginTop != Auto && item.style.marginBottom != Auto => Some(g - verticalMargins(item.style))
+    _ => None
+  }
+}
+
+// Whether an absolute box is as tall as its parent says: from its top to its bottom, or a part.
+func tall(s: Style) -> Bool {
+  let part = match s.height {
+    Pct(_) => true
+    _ => false
+  }
+  s.position == Absolute && (part || (s.height == Auto && s.top != Auto && s.bottom != Auto))
+}
+
+// A positioned box moved to its place in its parent's padding box (absolute) or the
+// window (fixed).
+func placed(k: Box, inner: Rect, screen: Rect) -> Box {
+  let s = k.node.style
+  if s.position != Absolute && s.position != Fixed { return k }
+  let area = if s.position == Fixed { screen } else { inner }
+  let left = match {
+    when s.left != Auto => area.x + s.left.px(area.w, 0.0)
+    when s.right != Auto => area.x + area.w - s.right.px(area.w, 0.0) - k.w
+    _ => area.x
+  }
+  let top = match {
+    when s.top != Auto => area.y + s.top.px(area.h, 0.0)
+    when s.bottom != Auto => area.y + area.h - s.bottom.px(area.h, 0.0) - k.h
+    _ => area.y
+  }
+  moved(k, left - k.x, top - k.y)
+}
+
+// The sum of numbers.
+func total(xs: Array<Float>) -> Float {
+  let! sum = 0.0
+  for let x in xs { sum += x }
+  sum
+}
+
+func margins(s: Style) -> Float { s.marginLeft.px(0.0, 0.0) + s.marginRight.px(0.0, 0.0) }
+func verticalMargins(s: Style) -> Float { s.marginTop.px(0.0, 0.0) + s.marginBottom.px(0.0, 0.0) }
+
+// The sizes of flex items along their container (CSS Flexbox 9.7): what is left of `room`
+// (or missing) after their base sizes is shared by flex-grow (or by flex-shrink weighted
+// by size). An item that reaches its min or max stops there, and the rest is shared anew
+// among the others, until none is stopped. The caller gives the bounds, since they are
+// widths in a row and heights in a column.
+func flexed(items: Array<Node>, bases: Array<Float>, mins: Array<Float>, maxes: Array<Float>, room: Float) -> Array<Float> {
+  let fitted = bases.enumerate().map(b => bounded(b.item, mins.get(b.index), maxes.get(b.index)))
+  let growing = total(fitted) < room
+  let weights = items.enumerate().map(k => if growing { k.item.style.grow } else { k.item.style.shrink * bases.get(k.index) })
+  // Free: takes part in the sharing still. One that its min already made larger than its
+  // base has nothing to give when shrinking, nor one its max made smaller when growing.
+  let! free = weights.enumerate().map(w => w.item > 0.0 && (if growing { fitted.get(w.index) >= bases.get(w.index) } else { fitted.get(w.index) <= bases.get(w.index) }))
+  let! sizes = fitted
+  while free.any(f => f) {
+    let! left = room
+    let! all = 0.0
+    for let i in 0..items.size() {
+      left -= if free.get(i) { bases.get(i) } else { sizes.get(i) }
+      if free.get(i) { all += weights.get(i) }
+    }
+    // How far the bounds move each from its share, and all of them together.
+    let! moves: Array<Float> = []
+    for let i in 0..items.size() {
+      let share = if free.get(i) { bases.get(i) + left * weights.get(i) / all } else { sizes.get(i) }
+      if free.get(i) { sizes.set!(i, bounded(share, mins.get(i), maxes.get(i))) }
+      moves.append!(sizes.get(i) - share)
+    }
+    // Together they added: those at their min stop; they took away: those at their max;
+    // they even out: all are done.
+    let over = total(moves)
+    for let i in 0..items.size() {
+      let stops = match {
+        when over > 0.001 => moves.get(i) > 0.0
+        when over < -0.001 => moves.get(i) < 0.0
+        _ => true
+      }
+      if stops { free.set!(i, false) }
+    }
+  }
+  sizes
+}
+
+// A size within its bounds; the min wins over the max, as in CSS.
+func bounded(size: Float, min: Float, max: Float) -> Float { math.max(min, math.min(max, size)) }
+
+// A length as an upper bound: auto is none.
+func most(length: Length, of: Float) -> Float { length.px(of, 1000000000.0) }
+
+// What is left along an axis before the first of `count` items, and between two of them.
+func leading(justify: Justify, left: Float, count: Int) -> Float {
+  if left <= 0.0 { return 0.0 }
+  match justify {
+    JustifyCenter => left / 2.0
+    JustifyEnd => left
+    Around => left / (2.0 * count.max(1).toFloat())
+    Evenly => left / (count + 1).toFloat()
+    _ => 0.0
+  }
+}
+
+func spacing(justify: Justify, left: Float, count: Int) -> Float {
+  if left <= 0.0 { return 0.0 }
+  match justify {
+    Between => if count > 1 { left / (count - 1).toFloat() } else { 0.0 }
+    Around => left / count.max(1).toFloat()
+    Evenly => left / (count + 1).toFloat()
+    _ => 0.0
+  }
+}
+
+// justify-content in a container that runs the other way (row-reverse): start and end change places.
+func flipped(justify: Justify) -> Justify {
+  match justify {
+    JustifyNormal | JustifyStart => JustifyEnd
+    JustifyEnd => JustifyStart
+    _ => justify
+  }
+}
+
+// Whether the tracks of a grid, or the lines of a wrapping row, take what is left.
+func stretches(justify: Justify) -> Bool { justify == JustifyNormal || justify == JustifyStretch }
+
+// The items in the order they are laid out in: by `order`, those of one order as written.
+func ordered(items: Array<Node>) -> Array<Node> {
+  if items.all(k => k.style.order == 0) { return items }
+  let! out: Array<Node> = []
+  let! last: Option<Int> = None
+  for let order in items.map(k => k.style.order).sorted() {
+    if last != Some(order) { out = out.concat(items.filter(k => k.style.order == order)) }
+    last = Some(order)
+  }
+  out
+}
+
+// The alignment of an item: its own, or what its container says for all.
+func alignOf(item: Style, all: Align) -> Align { if item.alignSelf == AutoAlign { all } else { item.alignSelf } }
+
+// One column of a flex column placed.
+struct Column {
+  boxes: Array<Box>
+  used: Float
+}
+
+// One line of a wrapping row, or one column of a wrapping column: which of the items.
+struct Lined {
+  from: Int
+  to: Int
+}
+
+// The lines of a wrapping row: each takes the items that fit in `width` at their sizes
+// (margins included), at least one.
+func broken(sizes: Array<Float>, gap: Float, width: Float) -> Array<Lined> {
+  let! out: Array<Lined> = []
+  let! from = 0
+  let! used = 0.0
+  for let size in sizes.enumerate() {
+    if size.index > from && used + gap + size.item > width + 0.001 {
+      out.append!(Lined(from, size.index))
+      from = size.index
+      used = 0.0
+    }
+    used += size.item + (if size.index > from { gap } else { 0.0 })
+  }
+  if sizes.size() > from || out.size() == 0 { out.append!(Lined(from, sizes.size())) }
+  out
+}
+
+func crossOffset(align: Align, free: Float) -> Float {
+  match align {
+    Center => math.max(0.0, free / 2.0)
+    End => math.max(0.0, free)
+    _ => 0.0
+  }
+}
+
+// around: the style of what the node is in, which says whether the line may break before an
+// inline-block (its own white-space is for what is inside it). within: the inline elements
+// it is in.
+func collect(node: Node, background: Int, around: Style, within: Array<Node>, out!: Array<Run>) -> Unit {
+  match {
+    when !visible(node) => {}
+    when node.tag == "" => out.append!(Run(node.text, node.style, node.action, background, "", 0, false, within: within))
+    when node.tag == "br" => out.append!(Run("\n", Style(...node.style, space: PreWrap), node.action, background, "", 0, false))
+    when (node.style.display == InlineBlock || node.style.inlined) && !node.field => out.append!(Run("", around, node.action, 0, "", 0, false, atom: Some(node), within: within))
+    _ => {
+      let mine = if node.style.background != 0 { node.style.background } else { background }
+      let inside = within.append(node)
+      for let kid in node.kids { collect(kid, mine, node.style, inside, out!) }
+    }
+  }
+}
+
+// Runs of blanks as one space.
+func collapsed(text: String) -> String {
+  let! out: Array<Char> = []
+  let! blank = false
+  for let c in text.chars() {
+    let space = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+    if space {
+      if !blank { out.append!(' ') }
+    } else {
+      out.append!(c)
+    }
+    blank = space
+  }
+  String.fromChars(out)
+}
+
+// Whether a run's blanks and line breaks collapse into one blank: in normal white space
+// and, as in CSS, in nowrap, which only keeps the line from wrapping (a field's own text
+// stays as typed: the caret counts its characters).
+func collapses(run: Run) -> Bool { run.style.space == Normal || (run.style.space == NoWrap && run.field == "") }
+
+// A run's text as its frags count it: with its blanks collapsed when they are.
+pub func sourceOf(run: Run) -> String { if collapses(run) { collapsed(run.text) } else { run.text.replace("\r", "") } }
+
+// A text cut into words, blanks and line breaks, for lines to be made of; with
+// `collapse`, runs of blanks are one blank and breaks are blanks.
+func tokensOf(text: String, collapse: Bool) -> Array<String> {
+  let source = if collapse { collapsed(text) } else { text.replace("\r", "") }
+  let! out: Array<String> = []
+  let! word: Array<Char> = []
+  let! blanks: Array<Char> = []
+  for let c in source.chars() {
+    match c {
+      '\n' => {
+        if word.size() > 0 { out.append!(String.fromChars(word)) }
+        if blanks.size() > 0 { out.append!(String.fromChars(blanks)) }
+        word = []
+        blanks = []
+        out.append!("\n")
+      }
+      ' ' | '\t' => {
+        if word.size() > 0 {
+          out.append!(String.fromChars(word))
+          word = []
+        }
+        blanks.append!(c)
+      }
+      _ => {
+        if blanks.size() > 0 {
+          out.append!(String.fromChars(blanks))
+          blanks = []
+        }
+        word.append!(c)
+      }
+    }
+  }
+  if word.size() > 0 { out.append!(String.fromChars(word)) }
+  if blanks.size() > 0 { out.append!(String.fromChars(blanks)) }
+  out
+}
+
+// Lines being made.
+struct Flow {
+  frags: Array<Frag>
+  lines: Array<Line>
+  x: Float
+  y: Float                      // the top of the line being made
+  width: Float
+  used: Float                   // how much of it is used
+  from: Int                     // its first frag
+  tallest: Float
+  start: Int                    // the first character of the line being made
+  next: Int                     // of the next one, when this one ends
+}
+
+impl Flow {
+  func tall!(h: Float) -> Unit { self.tallest = h }
+
+  func nextAt!(at: Int) -> Unit { self.next = at }
+
+  func add!(frag: Frag) -> Unit {
+    self.frags.append!(frag)
+    self.used += frag.w
+  }
+
+  // Ends the line: its frags aligned (0 left, 1 center, 2 right; -1 as before).
+  func close!(align: Int) -> Unit {
+    let h = if self.tallest > 0.0 { self.tallest } else { 0.0 }
+    // Blanks at the end of a line take no room.
+    let! end = self.frags.size()
+    let! used = self.used
+    while end > self.from && self.frags.get(end - 1).text.trim() == "" && self.frags.get(end - 1).text != "" {
+      used -= self.frags.get(end - 1).w
+      end -= 1
+    }
+    let shift = match align {
+      1 => math.max(0.0, (self.width - used) / 2.0)
+      2 => math.max(0.0, self.width - used)
+      _ => 0.0
+    }
+    if shift > 0.0 {
+      for let i in self.from..self.frags.size() {
+        let f = self.frags.get(i)
+        self.frags.set!(i, Frag(...f, x: f.x + shift))
+      }
+    }
+    self.lines.append!(Line(self.y, h, self.from, self.frags.size(), self.start))
+    self.start = self.next
+    self.y += h
+    self.from = self.frags.size()
+    self.used = 0.0
+    self.tallest = 0.0
+  }
+}

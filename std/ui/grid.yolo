@@ -1,0 +1,688 @@
+// std/ui/grid: CSS Grid without the boxes (M640): what a grid's style says (track lists, the
+// lines an item asks for), where the items go (CSS Grid 8.5, auto-placement) and how wide
+// or tall the tracks are (CSS Grid 11, track sizing). Pure numbers: std/ui/layout measures
+// the items and makes the boxes.
+//
+// Read: lengths, percentages, fr, auto, min-content, max-content, minmax(), fit-content(),
+// repeat(n, ...), repeat(auto-fill | auto-fit, ...); line numbers (from the end when
+// negative), spans, named lines and named areas. A subgrid is std/ui/layout's.
+
+import std/math
+
+// How large a track is at least, or at most.
+pub enum Size {
+  Fixed(Float)                      // CSS pixels
+  Percent(Float)                    // of the grid's own size along the track
+  Fr(Float)                         // a share of what is left
+  Content                           // auto
+  MinContent
+  MaxContent
+}
+
+// One column or row: minmax(min, max). `100px` is minmax(100px, 100px), `1fr` is
+// minmax(auto, 1fr), `auto` is minmax(auto, auto). cap: fit-content(cap), in pixels.
+pub struct Track {
+  pub min: Size
+  pub max: Size
+  pub cap: Option<Float> = None
+}
+
+// A track list: `before repeat(auto-fill, repeated) after`; with nothing repeated the
+// list is `before`. fit: auto-fit, where the repetitions left empty take no room.
+pub struct Template {
+  pub before: Array<Track> = []
+  pub repeated: Array<Track> = []
+  pub after: Array<Track> = []
+  pub fit: Bool = false
+  pub names: Map<String, Int> = mapOf([])   // the lines with a name, counted from 0 (those before an auto-fill only)
+}
+
+// One side of an item's place: a line counted from 1 (from the end when below 0), a
+// number of tracks, or wherever there is room.
+pub enum Line {
+  AnyLine
+  At(Int)
+  Span(Int)
+  Named(String)                     // a line's name or an area's, looked up by `resolved`
+}
+
+// What an item asks for: grid-column-start / end and grid-row-start / end.
+pub struct Wanted {
+  pub colStart: Line = AnyLine
+  pub colEnd: Line = AnyLine
+  pub rowStart: Line = AnyLine
+  pub rowEnd: Line = AnyLine
+}
+
+// Where an item is: its first column and row, counted from 0, and how many it covers.
+pub struct Area {
+  pub col: Int
+  pub cols: Int
+  pub row: Int
+  pub rows: Int
+}
+
+// What an item needs of the tracks it covers, its margins included: the least without
+// overflowing (min-content) and what it takes when nothing holds it back (max-content).
+pub struct Need {
+  pub at: Int
+  pub span: Int
+  pub min: Float
+  pub max: Float
+}
+
+pub let anyTrack: Track = Track(Content, Content)
+
+// --- reading ---
+
+// The pieces of a value between blanks, a function with its brackets as one piece, and
+// the names of a line, "[a b]", as one.
+func pieces(text: String) -> Array<String> {
+  let! out: Array<String> = []
+  let! piece: Array<Char> = []
+  let! depth = 0
+  let! named = false
+  for let c in text.chars() {
+    match {
+      when named => {
+        piece.append!(c)
+        if c == ']' {
+          out.append!(String.fromChars(piece))
+          piece = []
+          named = false
+        }
+      }
+      when c == '[' && depth == 0 => {
+        if piece.size() > 0 { out.append!(String.fromChars(piece)) }
+        piece = ['[']
+        named = true
+      }
+      when (c == ' ' || c == '\n' || c == '\t') && depth == 0 => {
+        if piece.size() > 0 { out.append!(String.fromChars(piece)) }
+        piece = []
+      }
+      _ => {
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1 }
+        piece.append!(c)
+      }
+    }
+  }
+  if piece.size() > 0 { out.append!(String.fromChars(piece)) }
+  out
+}
+
+// The arguments of name(a, b): None when the piece is not that function.
+func arguments(piece: String, name: String) -> Option<Array<String>> {
+  let inside = piece.stripPrefix("${name}(").map(p => p.stripSuffix(")")).flat()
+  inside.map(text => {
+    let! out: Array<String> = []
+    let! part: Array<Char> = []
+    let! depth = 0
+    for let c in text.chars() {
+      if c == ',' && depth == 0 {
+        out.append!(String.fromChars(part).trim())
+        part = []
+      } else {
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1 }
+        part.append!(c)
+      }
+    }
+    out.append!(String.fromChars(part).trim())
+    out
+  })
+}
+
+func numberOf(text: String) -> Option<Float> { text.toFloat() ?? text.toInt().map(n => n.toFloat()) }
+
+// One size; px reads a length in pixels (12px, 1.5em, 2rem).
+func sizeOf(text: String, px: (String) -> Option<Float>) -> Option<Size> {
+  match {
+    when text == "auto" => Some(Content)
+    when text == "min-content" => Some(MinContent)
+    when text == "max-content" => Some(MaxContent)
+    when text.endsWith("fr") => numberOf(text.stripSuffix("fr") ?? "").map(n => Fr(math.max(0.0, n)))
+    when text.endsWith("%") => numberOf(text.stripSuffix("%") ?? "").map(n => Percent(n))
+    _ => px(text).map(n => Fixed(math.max(0.0, n)))
+  }
+}
+
+func trackOf(piece: String, px: (String) -> Option<Float>) -> Option<Track> {
+  match arguments(piece, "minmax") {
+    Some(let args) when args.size() == 2 => {
+      let min = sizeOf(args.get(0), px)?
+      let max = sizeOf(args.get(1), px)?
+      // A share can only be the most a track is.
+      return Some(Track(match min {
+        Fr(_) => Content
+        _ => min
+      }, max))
+    }
+    _ => {}
+  }
+  match arguments(piece, "fit-content") {
+    Some(let args) when args.size() == 1 => return px(args.get(0)).map(cap => Track(Content, MaxContent, cap: Some(cap)))
+    _ => {}
+  }
+  sizeOf(piece, px).map(size => match size {
+    Fr(_) => Track(Content, size)
+    _ => Track(size, size)
+  })
+}
+
+// The tracks of a list without auto-fill: grid-auto-columns and -rows, and the inside of
+// a repeat().
+pub func tracksOf(text: String, px: (String) -> Option<Float>) -> Array<Track> { spread(text.lower()).filterMap(piece => trackOf(piece, px)) }
+
+// The pieces of a track list with every repeat(n, ...) written out.
+func spread(text: String) -> Array<String> {
+  let! out: Array<String> = []
+  for let piece in pieces(text) {
+    let times = match arguments(piece, "repeat") {
+      Some(let args) when args.size() == 2 => args.get(0).toInt().map(n => Entry(n.clamp(0, 1000), args.get(1)))
+      _ => None
+    }
+    match times {
+      Some(let t) => {
+        let inner = spread(t.value)
+        for let i in 0..t.key { out = out.concat(inner) }
+      }
+      None => out.append!(piece)
+    }
+  }
+  out
+}
+
+// grid-template-columns or -rows.
+pub func templateOf(text: String, px: (String) -> Option<Float>) -> Template {
+  let! before: Array<Track> = []
+  let! repeated: Array<Track> = []
+  let! after: Array<Track> = []
+  let! fit = false
+  let! names: Map<String, Int> = mapOf([])
+  for let piece in spread(text.lower()) {
+    let args = arguments(piece, "repeat") ?? []
+    match {
+      // The names of the line here: counted from 0, while the lines can be counted.
+      when piece.startsWith("[") => {
+        if repeated.size() == 0 {
+          for let name in piece.replace("[", "").replace("]", "").words() {
+            if names.find(name) == None { names.set!(name, before.size()) }
+          }
+        }
+      }
+      when args.size() == 2 && repeated.size() == 0 => {
+        repeated = tracksOf(args.get(1), px)
+        fit = args.get(0) == "auto-fit"
+      }
+      _ => match trackOf(piece, px) {
+        Some(let track) => { if repeated.size() == 0 { before.append!(track) } else { after.append!(track) } }
+        None => {}
+      }
+    }
+  }
+  Template(before: before, repeated: repeated, after: after, fit: fit, names: names)
+}
+
+// grid-template-areas: the rows as texts of names, "head head" "side main"; a dot is a
+// cell of no area. Each name with the cells it covers.
+pub func areasOf(text: String) -> Map<String, Area> {
+  let! out: Map<String, Area> = mapOf([])
+  let rows = text.lower().split("\"").enumerate().filter(p => p.index % 2 == 1).map(p => p.item.words())
+  for let row in rows.enumerate() {
+    for let name in row.item.enumerate() {
+      if !name.item.startsWith(".") {
+        let a = out.find(name.item) ?? Area(name.index, 1, row.index, 1)
+        let left = a.col.min(name.index)
+        let top = a.row.min(row.index)
+        out.set!(name.item, Area(left, (a.col + a.cols).max(name.index + 1) - left, top, (a.row + a.rows).max(row.index + 1) - top))
+      }
+    }
+  }
+  out
+}
+
+// How many columns and rows the areas cover.
+pub func areasWide(areas: Map<String, Area>) -> Int { areas.entries().map(a => a.value.col + a.value.cols).max() ?? 0 }
+pub func areasTall(areas: Map<String, Area>) -> Int { areas.entries().map(a => a.value.row + a.value.rows).max() ?? 0 }
+
+// What an item asks for with the names it uses looked up: an area's name is its edges, a
+// line's name is the line (also as name-start and name-end); a name nothing has is anywhere.
+pub func resolved(w: Wanted, columns: Template, rows: Template, areas: Map<String, Area>) -> Wanted {
+  Wanted(
+    colStart: lined(w.colStart, columns, areas.find(nameOf(w.colStart)).map(a => a.col), "-start"),
+    colEnd: lined(w.colEnd, columns, areas.find(nameOf(w.colEnd)).map(a => a.col + a.cols), "-end"),
+    rowStart: lined(w.rowStart, rows, areas.find(nameOf(w.rowStart)).map(a => a.row), "-start"),
+    rowEnd: lined(w.rowEnd, rows, areas.find(nameOf(w.rowEnd)).map(a => a.row + a.rows), "-end")
+  )
+}
+
+func nameOf(line: Line) -> String {
+  match line {
+    Named(let name) => name
+    _ => ""
+  }
+}
+
+func lined(line: Line, template: Template, edge: Option<Int>, side: String) -> Line {
+  match line {
+    Named(let name) => match edge ?? template.names.find(name) ?? template.names.find("${name}${side}") {
+      Some(let at) => At(at + 1)
+      None => AnyLine
+    }
+    _ => line
+  }
+}
+
+// One side of grid-column or grid-row: "2", "-1", "span 3", "auto", or the name of a line or
+// an area.
+pub func lineOf(text: String) -> Line {
+  let words = text.trim().lower().words()
+  match {
+    when words.size() == 2 && words.get(0) == "span" => match words.get(1).toInt() {
+      Some(let n) when n > 0 => Span(n)
+      _ => AnyLine
+    }
+    when words.size() == 1 => match words.get(0).toInt() {
+      Some(let n) => if n != 0 { At(n) } else { AnyLine }
+      None => if words.get(0) == "auto" { AnyLine } else { Named(words.get(0)) }
+    }
+    _ => AnyLine
+  }
+}
+
+// --- the explicit grid ---
+
+// What a track surely takes: its fixed size, 0 when it has none.
+func sure(track: Track, whole: Option<Float>) -> Float { known(track.max, whole) ?? known(track.min, whole) ?? 0.0 }
+
+// A size that does not depend on what is in the track.
+func known(size: Size, whole: Option<Float>) -> Option<Float> {
+  match size {
+    Fixed(let v) => Some(v)
+    Percent(let p) => whole.map(w => w * p / 100.0)
+    _ => None
+  }
+}
+
+// The tracks a template names in a grid `whole` wide (None: as wide as its content): the
+// auto-fill part repeated as often as fits, at least once.
+pub func explicit(template: Template, whole: Option<Float>, gap: Float) -> Array<Track> {
+  if template.repeated.size() == 0 { return template.before }
+  let ends = template.before.concat(template.after)
+  let fixed = total(ends.map(t => sure(t, whole))) + gap * ends.size().toFloat()
+  let each = total(template.repeated.map(t => sure(t, whole))) + gap * template.repeated.size().toFloat()
+  let times = match whole {
+    Some(let w) when each > 0.0 => math.floor((w + gap - fixed) / each).toInt().clamp(1, 1000)
+    _ => 1
+  }
+  let! out = template.before
+  for let i in 0..times { out = out.concat(template.repeated) }
+  out.concat(template.after)
+}
+
+// The tracks of an auto-fit template with the repetitions nothing is in dropped from its end,
+// when it ends with them. `used` is how many tracks the items cover.
+pub func fitted(template: Template, tracks: Array<Track>, used: Int) -> Array<Track> {
+  if !template.fit || template.repeated.size() == 0 || template.after.size() > 0 { return tracks }
+  let least = template.before.size() + template.repeated.size()
+  tracks.slice(0, used.clamp(least.min(tracks.size()), tracks.size()))
+}
+
+// `count` tracks: the explicit ones, then the implicit ones, which take their sizes from
+// grid-auto-columns or -rows in turn.
+pub func withImplicit(tracks: Array<Track>, count: Int, auto: Array<Track>) -> Array<Track> {
+  let! out = tracks
+  for let i in tracks.size()..count {
+    out.append!(if auto.size() == 0 { anyTrack } else { auto.get((i - tracks.size()) % auto.size()) })
+  }
+  out
+}
+
+// --- placement ---
+
+// An item's place along one axis: where it starts when it says, and how many tracks.
+struct Reach {
+  start: Option<Int>
+  span: Int
+}
+
+// A line number as a place among `count` explicit tracks, counted from 0.
+func placeOf(line: Int, count: Int) -> Int { if line > 0 { line - 1 } else { (count + 1 + line).max(0) } }
+
+func reachOf(from: Line, to: Line, count: Int) -> Reach {
+  let start = unnamed(from)
+  let end = unnamed(to)
+  match start {
+    At(let a) => match end {
+      At(let b) => {
+        let from = placeOf(a, count).min(placeOf(b, count))
+        let to = placeOf(a, count).max(placeOf(b, count))
+        Reach(Some(from), (to - from).max(1))
+      }
+      Span(let n) => Reach(Some(placeOf(a, count)), n)
+      _ => Reach(Some(placeOf(a, count)), 1)
+    }
+    Span(let n) => match end {
+      At(let b) => Reach(Some((placeOf(b, count) - n).max(0)), n)
+      _ => Reach(None, n)
+    }
+    AnyLine => match end {
+      At(let b) => Reach(Some((placeOf(b, count) - 1).max(0)), 1)
+      Span(let n) => Reach(None, n)
+      _ => Reach(None, 1)
+    }
+    Named(_) => Reach(None, 1)
+  }
+}
+
+// A name not looked up is anywhere.
+func unnamed(line: Line) -> Line {
+  match line {
+    Named(_) => AnyLine
+    _ => line
+  }
+}
+
+// The cells taken, for a grid `wide` across the flow.
+struct Taken {
+  wide: Int
+  cells: Set<Int> = setOf([])
+}
+
+impl Taken {
+  func free(line: Int, at: Int, lines: Int, span: Int) -> Bool {
+    if at + span > self.wide { return false }
+    for let l in line..(line + lines) {
+      for let c in at..(at + span) {
+        if self.cells.contains(l * self.wide + c) { return false }
+      }
+    }
+    true
+  }
+
+  func take!(line: Int, at: Int, lines: Int, span: Int) -> Unit {
+    for let l in line..(line + lines) {
+      for let c in at..(at + span) { self.cells.add!(l * self.wide + c) }
+    }
+  }
+}
+
+// One item while it is placed: along the flow's lines (rows, when the grid fills row by
+// row) and across them.
+struct Seat {
+  line: Reach
+  cross: Reach
+}
+
+// Where each item goes (CSS Grid 8.5). columns and rows: how many tracks the templates
+// name. byColumn: grid-auto-flow: column. dense: holes left earlier are filled.
+pub func place(items: Array<Wanted>, columns: Int, rows: Int, byColumn: Bool, dense: Bool) -> Array<Area> {
+  let seats = items.map(w => if byColumn {
+    Seat(reachOf(w.colStart, w.colEnd, columns), reachOf(w.rowStart, w.rowEnd, rows))
+  } else {
+    Seat(reachOf(w.rowStart, w.rowEnd, rows), reachOf(w.colStart, w.colEnd, columns))
+  })
+  // As wide as the template says, or as the items that say where they are need.
+  let named = if byColumn { rows } else { columns }
+  let wide = seats.map(s => (s.cross.start ?? 0) + s.cross.span).max().map(m => m.max(named)) ?? named
+  let! taken = Taken(wide.max(1))
+  let! lines: Array<Int> = seats.map(s => -1)
+  let! ats: Array<Int> = seats.map(s => -1)
+  // First those that say both, then those that say their line.
+  for let s in seats.enumerate() {
+    match s.item.line.start {
+      Some(let line) => match s.item.cross.start {
+        Some(let at) => {
+          taken.take!(line, at, s.item.line.span, s.item.cross.span)
+          lines.set!(s.index, line)
+          ats.set!(s.index, at)
+        }
+        None => {}
+      }
+      None => {}
+    }
+  }
+  for let s in seats.enumerate() {
+    match s.item.line.start {
+      Some(let line) when s.item.cross.start == None => {
+        let! at = 0
+        while !taken.free(line, at, s.item.line.span, s.item.cross.span) && at + s.item.cross.span <= taken.wide { at += 1 }
+        // No room in its line: it still goes there, over the edge.
+        if at + s.item.cross.span > taken.wide { at = (taken.wide - s.item.cross.span).max(0) }
+        taken.take!(line, at, s.item.line.span, s.item.cross.span)
+        lines.set!(s.index, line)
+        ats.set!(s.index, at)
+      }
+      _ => {}
+    }
+  }
+  // The rest in their order, from where the one before went.
+  let! line = 0
+  let! at = 0
+  for let s in seats.enumerate() {
+    if lines.get(s.index) < 0 {
+      if dense {
+        line = 0
+        at = 0
+      }
+      let span = s.item.cross.span.min(taken.wide)
+      match s.item.cross.start {
+        Some(let fixed) => {
+          if at > fixed { line += 1 }
+          at = fixed
+          while !taken.free(line, at, s.item.line.span, span) { line += 1 }
+        }
+        None => {
+          while !taken.free(line, at, s.item.line.span, span) {
+            at += 1
+            if at + span > taken.wide {
+              at = 0
+              line += 1
+            }
+          }
+        }
+      }
+      taken.take!(line, at, s.item.line.span, span)
+      lines.set!(s.index, line)
+      ats.set!(s.index, at)
+    }
+  }
+  seats.enumerate().map(s => {
+    let span = s.item.cross.span.min(taken.wide)
+    if byColumn {
+      Area(lines.get(s.index), s.item.line.span, ats.get(s.index), span)
+    } else {
+      Area(ats.get(s.index), span, lines.get(s.index), s.item.line.span)
+    }
+  })
+}
+
+// --- track sizing ---
+
+// from, from + 1 ... to - 1.
+func upTo(from: Int, to: Int) -> Array<Int> {
+  let! out: Array<Int> = []
+  for let i in from..to { out.append!(i) }
+  out
+}
+
+func sumAt(values: Array<Float>, at: Array<Int>) -> Float {
+  let! sum = 0.0
+  for let i in at { sum += values.get(i) }
+  sum
+}
+
+// Each limit, or the base when that is more (or there is no limit yet).
+func reached(limit: Array<Float>, base: Array<Float>) -> Array<Float> { limit.enumerate().map(l => math.max(l.item, base.get(l.index))) }
+
+// The tracks among `at` whose size is below its limit by more than `by`.
+func below(at: Array<Int>, sizes: Array<Float>, limit: Array<Float>, by: Float) -> Array<Int> { at.filter(i => sizes.get(i) < limit.get(i) - by) }
+
+// The tracks among `taking` that `one` share each leaves at least as large as they are.
+func within(taking: Array<Int>, sizes: Array<Float>, tracks: Array<Track>, one: Float) -> Array<Int> {
+  taking.filter(i => sizes.get(i) <= one * flexible(tracks.get(i)) + 0.001)
+}
+
+func total(xs: Array<Float>) -> Float {
+  let! sum = 0.0
+  for let x in xs { sum += x }
+  sum
+}
+
+func intrinsic(size: Size, whole: Option<Float>) -> Bool {
+  match size {
+    Content | MinContent | MaxContent => true
+    Percent(_) => whole == None
+    _ => false
+  }
+}
+
+func flexible(track: Track) -> Float {
+  match track.max {
+    Fr(let f) => f
+    _ => -1.0
+  }
+}
+
+// The sizes of the tracks (CSS Grid 11.3 to 11.8). room: what the tracks and their gaps
+// may take together: the grid's size, infinity for all they like (max-content), 0 for the
+// least (min-content). whole: what percentages are of, None when the grid's size comes of
+// its content. stretch: tracks that are auto at most share what is left (the usual
+// justify-content and align-content).
+pub func sized(tracks: Array<Track>, needs: Array<Need>, gap: Float, room: Float, whole: Option<Float>, stretch: Bool) -> Array<Float> {
+  let count = tracks.size()
+  if count == 0 { return [] }
+  let gaps = gap * (count - 1).toFloat()
+  let! base: Array<Float> = []
+  let! limit: Array<Float> = []      // below 0: none yet
+  for let t in tracks {
+    let low = match t.min {
+      Fixed(let v) => v
+      Percent(let p) => whole.map(w => w * p / 100.0) ?? 0.0
+      _ => 0.0
+    }
+    base.append!(low)
+    limit.append!(match t.max {
+      Fixed(let v) => math.max(v, low)
+      Percent(let p) => whole.map(w => math.max(w * p / 100.0, low)) ?? -1.0
+      _ => -1.0
+    })
+  }
+  // Content: items in one track first, then those over more, the fewer the sooner.
+  let spans = needs.map(n => n.span).filter(s => s > 1).sorted()
+  for let n in needs.filter(n => n.span == 1 && n.at < count) {
+    let t = tracks.get(n.at)
+    if intrinsic(t.min, whole) {
+      base.set!(n.at, math.max(base.get(n.at), if t.min == MaxContent { n.max } else { n.min }))
+    }
+    if intrinsic(t.max, whole) {
+      limit.set!(n.at, math.max(limit.get(n.at), if t.max == MinContent { n.min } else { n.max }))
+    }
+  }
+  let! done = 1
+  for let span in spans {
+    if span != done {
+      for let n in needs.filter(n => n.span == span && n.at + n.span <= count) { widened(tracks, n, gap, whole, base!, limit!) }
+    }
+    done = span
+  }
+  for let i in 0..count {
+    let capped = match tracks.get(i).cap {
+      Some(let cap) => math.min(limit.get(i), cap)
+      None => limit.get(i)
+    }
+    limit.set!(i, math.max(capped, base.get(i)))
+  }
+  // What is left goes to the tracks that may still grow, evenly, each up to its limit.
+  let! sizes = base
+  let! left = room - gaps - total(sizes)
+  let! growing = below(upTo(0, count).filter(i => flexible(tracks.get(i)) < 0.0), sizes, limit, 0.0)
+  while left > 0.001 && growing.size() > 0 {
+    let share = left / growing.size().toFloat()
+    for let i in growing { sizes.set!(i, math.min(limit.get(i), sizes.get(i) + share)) }
+    left = room - gaps - total(sizes)
+    growing = below(growing, sizes, limit, 0.001)
+  }
+  sizes = shared(tracks, needs, sizes, gap, room)
+  left = room - gaps - total(sizes)
+  let autos = upTo(0, count).filter(i => tracks.get(i).max == Content)
+  if stretch && math.isFinite(room) && left > 0.001 && autos.size() > 0 {
+    for let i in autos { sizes.set!(i, sizes.get(i) + left / autos.size().toFloat()) }
+  }
+  sizes
+}
+
+// An item over several tracks: when they are too small for it together, those that go by
+// their content grow evenly. An item over a track that takes a share is counted with the
+// shares (see shared).
+func widened(tracks: Array<Track>, n: Need, gap: Float, whole: Option<Float>, base!: Array<Float>, limit!: Array<Float>) -> Unit {
+  let over = upTo(n.at, n.at + n.span)
+  if over.any(i => flexible(tracks.get(i)) >= 0.0) { return }
+  let between = gap * (n.span - 1).toFloat()
+  let growing = over.filter(i => intrinsic(tracks.get(i).min, whole))
+  let short = n.min - between - sumAt(base, over)
+  if short > 0.0 && growing.size() > 0 {
+    for let i in growing { base.set!(i, base.get(i) + short / growing.size().toFloat()) }
+  }
+  let reaching = over.filter(i => intrinsic(tracks.get(i).max, whole))
+  let far = n.max - between - sumAt(reached(limit, base), over)
+  if far > 0.0 && reaching.size() > 0 {
+    for let i in reaching { limit.set!(i, math.max(limit.get(i), base.get(i)) + far / reaching.size().toFloat()) }
+  }
+}
+
+// The tracks that take shares (fr) given them (CSS Grid 11.7): one share is what is left
+// after the others, by the sum of the shares; a track that already needs more than its
+// shares keeps its size and is counted with the others.
+func shared(tracks: Array<Track>, needs: Array<Need>, sizes: Array<Float>, gap: Float, room: Float) -> Array<Float> {
+  let count = tracks.size()
+  let! taking = upTo(0, count).filter(i => flexible(tracks.get(i)) >= 0.0)
+  if taking.size() == 0 { return sizes }
+  let! out = sizes
+  let! one = 0.0
+  if math.isFinite(room) {
+    let! settled = false
+    while !settled {
+      let parts = math.max(1.0, total(taking.map(i => flexible(tracks.get(i)))))
+      let rest = room - gap * (count - 1).toFloat() - (total(out) - sumAt(out, taking))
+      one = math.max(0.0, rest / parts)
+      let kept = within(taking, out, tracks, one)
+      settled = kept.size() == taking.size() || kept.size() == 0
+      if kept.size() == 0 { one = 0.0 }
+      taking = kept
+    }
+  } else {
+    // As wide as its content: the largest share any track or item needs.
+    for let i in taking { one = math.max(one, out.get(i) / math.max(1.0, flexible(tracks.get(i)))) }
+    for let n in needs.filter(n => n.at + n.span <= count) {
+      let over = upTo(n.at, n.at + n.span)
+      let parts = total(over.map(i => math.max(0.0, flexible(tracks.get(i)))))
+      if parts > 0.0 {
+        let others = sumAt(out, over.filter(i => flexible(tracks.get(i)) < 0.0))
+        one = math.max(one, (n.max - others - gap * (n.span - 1).toFloat()) / math.max(1.0, parts))
+      }
+    }
+  }
+  for let i in taking { out.set!(i, math.max(out.get(i), one * flexible(tracks.get(i)))) }
+  out
+}
+
+// Where each track starts, from 0, given their sizes.
+pub func starts(sizes: Array<Float>, gap: Float, lead: Float, between: Float) -> Array<Float> {
+  let! out: Array<Float> = []
+  let! at = lead
+  for let size in sizes {
+    out.append!(at)
+    at += size + gap + between
+  }
+  out
+}
+
+// From the start of an area's first track to the end of its last.
+pub func across(sizes: Array<Float>, places: Array<Float>, at: Int, span: Int) -> Float {
+  let last = (at + span - 1).min(sizes.size() - 1)
+  if last < at || at < 0 { return 0.0 }
+  places.get(last) + sizes.get(last) - places.get(at)
+}

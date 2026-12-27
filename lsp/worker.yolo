@@ -1,0 +1,93 @@
+// Language server worker: an actor that checks files off the thread that talks
+// to the editor. It has no state of its own; it gets the project with each task.
+import compiler/diagnostic.{Diagnostic}
+import compiler/front.{analyze, loose, gather, fileOf, Typed}
+import lsp/analysis.{usesIn, anchor, Spot}
+import lsp/project.{Project, Job, units}
+
+// Result of checking a file: errors and the typed program (as much as could be determined).
+pub struct Outcome {
+  file: String
+  job: Job
+  sources: Map<String, String>
+  diags: Array<Diagnostic>
+  typed: Typed
+}
+
+// The declaration searched for: file and position of its name (line and column from 1, in characters).
+pub struct Target {
+  file: String
+  line: Int
+  column: Int
+  name: String
+}
+
+// A position in a file as the protocol wants it: line from 0, columns in UTF-16 units.
+pub struct Hit {
+  file: String
+  line: Int
+  start: Int
+  end: Int
+}
+
+// File and name range for a position in a module.
+pub func hitOf(std: String, job: Job, sources: Map<String, String>, raw: Spot) -> Hit {
+  let spot = anchor(sources, raw)
+  let chars = (sources.get(spot.module, default: "").split("\n").at(spot.line - 1) ?? "").chars()
+  let name = spot.name.chars()
+  let start = if spot.column - 1 < chars.size() { spot.column - 1 } else { chars.size() }
+  // The range covers the name if it really stands at that position; otherwise it is empty.
+  let named = start + name.size() <= chars.size() && chars.slice(start, start + name.size()) == name
+  let end = if named { start + name.size() } else { start }
+  Hit(fileOf(job.root, std, spot.module), spot.line - 1, units(chars, start), units(chars, end))
+}
+
+// Uses found in one program and the files that program covered.
+struct Part {
+  hits: Array<Hit>
+  files: Array<String>
+}
+
+pub struct Worker {
+  id: Int
+}
+
+impl Worker {
+  // Checks a file together with what it imports.
+  pub async func check(project: Project, file: String) -> Outcome {
+    let job = await project.locate(file)
+    let sources = await gather(job.root, project.std, job.entry, project.open)
+    let all = analyze(sources, job.entry)
+    Outcome(file, job, sources, all.diags, all.typed)
+  }
+
+  // Uses of the declaration target in the files files. Every file whose text contains
+  // the name searched for is checked as a separate program; the worker does not touch
+  // files from the list covered (and those an earlier program covered).
+  pub async func uses(project: Project, files: Array<String>, covered: Array<String>, target: Target) -> Array<Hit> {
+    let! done = setOf(covered)
+    let! out: Array<Hit> = []
+    for let file in files {
+      let text = if done.contains(file) { "" } else { (await project.textOf(file)) ?? "" }
+      if text.contains(target.name) {
+        let part = await self.usesOf(project, file, target, done)
+        out = out.concat(part.hits)
+        for let one in part.files { done.add!(one) }
+      }
+    }
+    out
+  }
+
+  async func usesOf(project: Project, file: String, target: Target, done: Set<String>) -> Part {
+    let std = project.std
+    let job = await project.locate(file)
+    let sources = await gather(job.root, std, job.entry, project.open)
+    let program = loose(sources, job.entry)
+    // The same file has different module names in different programs, so declarations
+    // are compared by file and position.
+    let same: (Spot) -> Bool = to => to.line == target.line && to.column == target.column && fileOf(job.root, std, to.module) == target.file
+    let fresh = program.program.sources.filter(source => !done.contains(fileOf(job.root, std, source.path)))
+    let hits = fresh.flatMap(source => usesIn(program, sources, source, target.name, same).map(spot => hitOf(std, job, sources, spot)))
+    Part(hits, fresh.map(source => fileOf(job.root, std, source.path)))
+  }
+}

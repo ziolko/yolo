@@ -1,0 +1,138 @@
+// The models an agent offers, and how hard each can think (M637): the person chooses both for
+// the agent in use. Claude Code and Codex are asked in a process of their own, which is not a
+// conversation and costs nothing; an agent of the Agent Client Protocol says it with each
+// session (its configOptions), so it is known once a tool's chat is open.
+import std/json.{Json, JObject, JText, JList, JInt, Member, parse}
+import std/process
+import std/time
+import workshop/agents.{Agent}
+
+// How hard a model thinks: the agent's own word for it, and what the person reads.
+pub struct Level {
+  pub id: String
+  pub name: String
+  pub note: String = ""
+}
+
+pub struct Model {
+  pub id: String                    // what the agent is told
+  pub name: String
+  pub note: String = ""
+  pub levels: Array<Level> = []     // []: it has no such choice
+  pub usual: Bool = false           // the one the agent takes when it is told nothing
+}
+
+// What the person wants of an agent; "": what the agent takes by itself.
+pub struct Want {
+  pub model: String = ""
+  pub level: String = ""
+}
+
+pub func levelName(id: String) -> String {
+  match id {
+    "none" => "Off"
+    "minimal" => "Minimal"
+    "low" => "Low"
+    "medium" => "Medium"
+    "high" => "High"
+    "xhigh" => "Extra high"
+    "max" => "Max"
+    _ => id
+  }
+}
+
+// From Claude Code's answer to the control request initialize.
+pub func ofClaude(response: Json) -> Array<Model> {
+  response.field("models").items().map(m => {
+    let id = m.field("value").text() ?? ""
+    Model(id, m.field("displayName").text() ?? id, note: m.field("description").text() ?? "",
+      levels: m.field("supportedEffortLevels").items().filterMap(l => l.text()).map(l => Level(l, levelName(l))), usual: id == "default")
+  }).filter(m => m.id != "")
+}
+
+// From Codex's answer to model/list.
+pub func ofCodex(result: Json) -> Array<Model> {
+  result.field("data").items().filter(m => m.field("hidden").bool() != Some(true)).map(m => {
+    let id = m.field("model").text() ?? (m.field("id").text() ?? "")
+    Model(id, m.field("displayName").text() ?? id, note: m.field("description").text() ?? "",
+      levels: m.field("supportedReasoningEfforts").items().map(l => {
+        let level = l.field("reasoningEffort").text() ?? ""
+        Level(level, levelName(level), note: l.field("description").text() ?? "")
+      }).filter(l => l.id != ""), usual: m.field("isDefault").bool() ?? false)
+  }).filter(m => m.id != "")
+}
+
+// --- the Agent Client Protocol: a session's configOptions ---
+
+// The option of this category ("model", "thought_level"), a list to select from.
+pub func optionOf(options: Json, category: String) -> Option<Json> {
+  options.items().find(o => o.field("category").text() == Some(category) && (o.field("type").text() ?? "select") == "select")
+}
+
+// What an option offers; its groups are taken apart.
+pub func valuesOf(option: Json) -> Array<Json> {
+  option.field("options").items().flatMap(o => if o.field("group").text() != None { o.field("options").items() } else { [o] })
+}
+
+// The models a session offers. The levels are those of the model it has now: the agent gives
+// others, if there are, when the model is changed.
+pub func ofOptions(options: Json) -> Array<Model> {
+  let levels = optionOf(options, "thought_level").map(o => valuesOf(o).map(v => Level(v.field("value").text() ?? "", v.field("name").text() ?? "", note: v.field("description").text() ?? ""))) ?? []
+  let models = optionOf(options, "model").map(o => valuesOf(o).map(v => Model(v.field("value").text() ?? "", v.field("name").text() ?? "", note: v.field("description").text() ?? "", levels: levels))) ?? []
+  // One that offers only how hard it thinks: of the model it has, whichever that is.
+  if models.size() == 0 && levels.size() > 0 { [Model("", "Its own", levels: levels, usual: true)] } else { models.filter(m => m.id != "") }
+}
+
+pub func setOption(session: String, option: String, value: String) -> Json {
+  JObject([Member("sessionId", JText(session)), Member("configId", JText(option)), Member("value", JText(value))])
+}
+
+// --- asking ---
+
+// How long the agent has to answer, ms.
+let patience = 20000
+
+// The models of Claude Code or Codex, asked of the program itself.
+pub async func asked(agent: Agent) -> Result<Array<Model>, String> {
+  let program = await agent.found()
+  if program.size() == 0 { return Err("${agent.name} is not on this Mac") }
+  let line: (Json) -> Bytes = j => "${j}\n".utf8()
+  let words = match agent.id {
+    "codex" => program.concat(["app-server"])
+    _ => ["-u", "CLAUDECODE", "-u", "CLAUDE_CODE_ENTRYPOINT"].concat(program).concat(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--setting-sources", "user"])
+  }
+  let asks = match agent.id {
+    "codex" => [line(JObject([Member("id", JText("hello")), Member("method", JText("initialize")), Member("params", JObject([Member("clientInfo", JObject([Member("name", JText("yolo")), Member("title", JText("YOLO!")), Member("version", JText("0.1"))]))]))])),
+      line(JObject([Member("method", JText("initialized"))])),
+      line(JObject([Member("id", JText("models")), Member("method", JText("model/list")), Member("params", JObject([Member("limit", JInt(100))]))]))]
+    _ => [line(JObject([Member("type", JText("control_request")), Member("request_id", JText("models")), Member("request", JObject([Member("subtype", JText("initialize"))]))]))]
+  }
+  let child = match await process.command("/usr/bin/env", words).separateErrors().endWithThis().start() {
+    Ok(let c) => c
+    Err(let problem) => return Err("${agent.name} did not start: ${problem}")
+  }
+  for let l in asks { let sent = await child.stream.write(l) }
+  let until = time.now() + patience
+  let! heard = ""
+  let! found: Option<Array<Model>> = None
+  let! open = true
+  while open && found == None && time.now() < until {
+    let bytes = (await time.timeout(child.stream.read(65536), until - time.now())) ?? Bytes.empty()
+    open = bytes.size() > 0
+    heard = "${heard}${String.fromUtf8(bytes) ?? ""}"
+    // Only whole lines are read; the last one may still be coming.
+    let lines = heard.split("\n")
+    for let message in lines.slice(0, lines.size() - 1).filterMap(l => parse(l).ok()) {
+      match agent.id {
+        "codex" => if message.field("id").text() == Some("models") { found = Some(ofCodex(message.field("result"))) }
+        _ => if message.field("type").text() == Some("control_response") { found = Some(ofClaude(message.field("response").field("response"))) }
+      }
+    }
+    heard = lines.last() ?? ""
+  }
+  child.stop()
+  match found {
+    Some(let models) when models.size() > 0 => Ok(models)
+    _ => Err("${agent.name} did not say which models it has")
+  }
+}

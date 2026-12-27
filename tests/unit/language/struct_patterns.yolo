@@ -1,0 +1,71 @@
+// M150: a struct matches by its fields in declaration order; a for loop takes a pattern
+// that every element matches.
+import std/test.{expect}
+
+struct Point {
+  x: Int
+  y: Int
+}
+
+struct Pair<A, B> {
+  left: A
+  right: B
+}
+
+enum Shape { Dot(Point), Line(Point, Point) }
+
+func describe(p: Point) -> String {
+  match p {
+    Point(0, 0) => "origin"
+    Point(0, let y) => "on the y axis at ${y}"
+    Point(let x, 0) => "on the x axis at ${x}"
+    Point(let x, let y) => "at ${x},${y}"
+  }
+}
+
+func length(s: Shape) -> Int {
+  match s {
+    Dot(_) => 0
+    Line(Point(let x1, let y1), Point(let x2, let y2)) => (x2 - x1) + (y2 - y1)
+  }
+}
+
+test "match on struct fields" {
+  expect(describe(Point(x: 0, y: 0)) == "origin")
+  expect(describe(Point(x: 0, y: 5)) == "on the y axis at 5")
+  expect(describe(Point(x: 3, y: 0)) == "on the x axis at 3")
+  expect(describe(Point(x: 3, y: 4)) == "at 3,4")
+}
+
+test "struct patterns inside an enum pattern" {
+  expect(length(Line(Point(x: 1, y: 1), Point(x: 4, y: 5))) == 7)
+}
+
+test "a for loop takes a pattern" {
+  let! seen: Array<String> = []
+  for Indexed(let i, let word) in ["a", "b", "c"].enumerate() {
+    seen.append!("${i}: ${word}")
+  }
+  expect(seen == ["0: a", "1: b", "2: c"])
+  let! m: Map<String, Int> = mapOf([])
+  m.set!("one", 1)
+  m.set!("two", 2)
+  let! sum = 0
+  for Entry(_, let value) in m.entries() { sum += value }
+  expect(sum == 3)
+  let! names: Array<String> = []
+  for Pair(let name, Point(let x, _)) in [Pair(left: "p", right: Point(x: 7, y: 8))] {
+    names.append!("${name} ${x}")
+  }
+  expect(names == ["p 7"])
+}
+
+test "a pattern in a comparison" {
+  let p = Point(x: 2, y: 9)
+  let! bound = -1
+  if p == Point(2, let y) { bound = y }
+  expect(bound == 9)
+  expect(p == Point(_, 9))
+  let limit = 9
+  expect(p == Point(_, limit))
+}
