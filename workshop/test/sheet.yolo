@@ -1,7 +1,7 @@
 // A test tool for editors in a panel (M544): a list of 100 000 rows of which it builds
 // those in sight, a field over the list with the value of the chosen row, and every new
 // message and event. Each event is printed.
-import std/grant.{Restarting, PanelEvent, Clicked, Dragged, Hovered, Submitted, Changed, Key, Scrolled, Resized, Closed}
+import std/grant.{Restarting, PanelEvent, Clicked, Dragged, Hovered, Replaced, Submitted, Changed, Key, Scrolled, Resized, Closed}
 import std/ui/item.{Item, el, span, field, virtual}
 
 let count = 100000
@@ -24,6 +24,7 @@ pub async func main() -> Result<Unit, String> {
     if await panel.lastSeen() > shown { print("from the future") }
     match event {
       Dragged(_, _) => {}
+      Replaced(_, _) => {}
       Hovered(let id, let h) => print("${if h.done { "left" } else { "over" }} ${id}")
       Clicked("end") => await panel.scrollTo("rows", count * tall, 0)
       Clicked("texts") => {

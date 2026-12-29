@@ -19,7 +19,7 @@ import workshop/git
 import workshop/naming
 import workshop/sharing
 import workshop/store.{Checked, Grants, Settings}
-import workshop/serve.{decide, give, allowed, closed, forPerson, question, Give, AskPerson, Refuse}
+import workshop/serve.{decide, give, allowed, closed, forPerson, question, byPicking, Give, AskPerson, Refuse}
 import workshop/judge.{Allowed, Refused, Unsure, promptOf, longest}
 import workshop/view.{view, placeOf, iconOf, turning}
 import workshop/scripted.{Step, Events, Click, Double, RightClick, Hover, Scroll, Wait, Idle, Question, Shot, Time, End, Bad}
@@ -35,7 +35,8 @@ pub struct Options {
   home: String
   agent: String                 // the command of an agent of the Agent Client Protocol; "": the one the person chose
   script: Option<String> = None
-  pick: String = ""
+  pick: String = ""             // the folder a dialog gives, in tests; a file to save lies there
+  pickFile: String = ""         // the file the dialog to open one gives, in tests
   picture: String = ""          // the file "Add picture…" takes, in tests
 }
 
@@ -558,7 +559,7 @@ impl Session {
             AskPerson => {
               self.front.app.wait!(id, Some(request))
               // Auto mode judges it first; a folder the person picks anyway.
-              if self.front.app.auto && request.kind != "readFolder" && request.kind != "folder" {
+              if self.front.app.auto && !byPicking(request.kind) {
                 // The program as it started, not as its files are now.
                 let name = self.front.app.tools.find(t => t.id == id).map(t => t.name) ?? id
                 let long = if live.program.chars().size() > longest { Some("The tool is too long for auto mode to check.") } else { None }
@@ -1426,7 +1427,13 @@ impl Session {
   // Opens the system's dialog. YOLO goes on meanwhile (M606): tools play and draw.
   func pickFor!(choosing: Choosing) -> Unit {
     let number = self.numbered!()
-    self.works.set!(number, pickFolder(self.options.pick, choosing.request.why).then(f => FolderPicked(number, choosing, f)))
+    let request = choosing.request
+    let picking = match request.kind {
+      "openFile" => pickFile(self.options.pickFile, request.why)
+      "saveFile" => pickPlace(self.options.pick, request.why, request.name)
+      _ => pickFolder(self.options.pick, request.why)
+    }
+    self.works.set!(number, picking.then(f => FolderPicked(number, choosing, f)))
   }
 
   async func folderPicked!(number: Int, choosing: Choosing, folder: Option<String>) -> Unit {
@@ -1441,7 +1448,7 @@ impl Session {
     match self.lives.find(id) {
       Some(let live) => {
         let home = self.home
-        let no = if request.kind == "folder" { picked.map(f => closed(f, home)).flat() } else { None }
+        let no = if request.kind == "folder" || request.kind == "saveFile" { picked.map(f => closed(f, home)).flat() } else { None }
         match picked {
           Some(_) when no != None => {
             self.front.app.complain!(no ?? "")
@@ -1518,6 +1525,7 @@ impl Session {
     let g = self.front.app.grants
     let without = match kind {
       "folder" => Grants(...g, folders: g.folders.enumerate().filter(e => e.index != index).map(e => e.item))
+      "file" => Grants(...g, files: g.files.enumerate().filter(e => e.index != index).map(e => e.item))
       "origin" => Grants(...g, origins: g.origins.enumerate().filter(e => e.index != index).map(e => e.item))
       "server" => Grants(...g, servers: g.servers.enumerate().filter(e => e.index != index).map(e => e.item))
       "program" => Grants(...g, programs: g.programs.enumerate().filter(e => e.index != index).map(e => e.item))
@@ -1549,10 +1557,26 @@ async func pictureFile() -> Option<String> { await dialog("POSIX path of (choose
 // script. None: they cancelled.
 async func pickFolder(given: String, why: String) -> Option<String> {
   if given != "" { return Some(given) }
-  let quoted = why.replace("\\", "\\\\").replace("\"", "\\\"")
-  let chosen = (await dialog("POSIX path of (choose folder with prompt \"A tool asks for a folder: ${quoted}\")"))?
+  let chosen = (await dialog("POSIX path of (choose folder with prompt \"A tool asks for a folder: ${inScript(why)}\")"))?
   Some(chosen.stripSuffix("/") ?? chosen)
 }
+
+// A file the person picks to open (M644), or the --pick-file file in a script.
+async func pickFile(given: String, why: String) -> Option<String> {
+  if given != "" { return Some(given) }
+  await dialog("POSIX path of (choose file with prompt \"A tool asks for a file: ${inScript(why)}\")")
+}
+
+// Where the person saves a file, and under which name (M644); the dialog asks before one
+// that is there is replaced. In a script: the name asked for, in the --pick folder.
+async func pickPlace(given: String, why: String, name: String) -> Option<String> {
+  if given != "" { return Some(path.join(given, if name == "" { "untitled" } else { name })) }
+  let named = if name == "" { "" } else { " default name \"${inScript(name)}\"" }
+  await dialog("POSIX path of (choose file name with prompt \"A tool saves a file: ${inScript(why)}\"${named})")
+}
+
+// A text inside the quotes of an AppleScript string.
+func inScript(text: String) -> String { text.replace("\\", "\\\\").replace("\"", "\\\"") }
 
 // What the person chose in a dialog of the system's; None: they cancelled. It closes when YOLO
 // ends.

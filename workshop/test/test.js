@@ -50,7 +50,7 @@ const world = (name, auto, tools) => {
   const run = (lines, env = {}) => new Promise((done, fail) => {
     const file = path.join(dir, 'script.txt');
     fs.writeFileSync(file, lines.filter(Boolean).join('\n'));
-    execFile(bin, ['--home', home, ...(env.YOLO_CLAUDE || env.YOLO_CODEX || env.YOLO_ANTIGRAVITY ? [] : ['--agent', agent]), '--script', file, ...(env.DIALOG ? [] : ['--pick', picked, '--picture', path.join(scratch, 'sketch.jpg')])],
+    execFile(bin, ['--home', home, ...(env.YOLO_CLAUDE || env.YOLO_CODEX || env.YOLO_ANTIGRAVITY ? [] : ['--agent', agent]), '--script', file, ...(env.DIALOG ? [] : ['--pick', env.PICK || picked, '--pick-file', path.join(picked, 'c.md'), '--picture', path.join(scratch, 'sketch.jpg')])],
       { encoding: 'utf8', env: { ...process.env, LANG_AUDIO: 'null', FAKE_LOG: prompts, ...env }, timeout: 120000 },
       (error, stdout, stderr) => (error ? fail(new Error(`${name}: ${error.message}\n${stdout}${stderr}`)) : done(stdout)));
   });
@@ -84,6 +84,7 @@ scenario(async () => {
   check(read('list-the-files-please/main.yolo').includes('grant.readFolder'), 'the agent wrote main.yolo in the tool\'s folder');
   const prompts = w.prompts();
   check(prompts.includes('[YOLO]') && prompts.includes('std/grant') && prompts.includes('List the files, please') && prompts.split('[picture').length === 3, 'the first prompt carries the briefing');
+  check(prompts.includes('# Writing a tool') && prompts.includes('## std/ui/item') && prompts.indexOf('# Writing a tool') < prompts.indexOf('You are building a tool') && prompts.split('# Writing a tool').length === 2, 'and the manual before it, once (M643)');
 
   // 2. Run: the tool shows its panel; its button asks for a folder; the person picks one;
   // the panel lists the entries.
@@ -996,6 +997,27 @@ scenario(async () => {
   const want = ['begun red 0', 'red 1', 'red 2', 'saved 2', 'begun blue 2', 'blue 3', 'begun green 2', 'green 3'];
   check(lines.join(' / ') === want.join(' / '), 'a tool told of its new code saves what it holds, and one that takes too long is stopped', `${lines.join('\n')}\n${out}`);
 }, true);
+
+// 28. One file at a time (M644): the person picks the file to open each time; the file opened
+// last is had again without asking; a file is saved under the name asked for where they say;
+// taking it back forgets it; and no file is saved among YOLO's own.
+scenario(async () => {
+  const w = world('filer', true, [{ id: 'filer', name: 'Filer', source: 'filer.yolo' }]), { read, run } = w;
+  const saved = path.join(scratch, 'filer-saved');
+  fs.mkdirSync(saved);
+  const grants = () => JSON.parse(read('.private/filer/grants.json') || '{}').files || [];
+  let out = await run(['idle', 'click tool:filer', 'idle', 'click t.filer.again', 'wait 300', 'click t.filer.open', 'asked', shot('file-asked'), 'click grant:pick:*', 'wait 400',
+    'click t.filer.save', 'asked', 'click grant:pick:*', 'wait 400', 'click t.filer.inside', 'wait 300', 'quit'], { PICK: saved });
+  check(out.includes('not again: not allowed before') && out.includes('opened c.md: c.md'), 'a tool opens the one file the person picked, and none before that', out);
+  check(out.includes('saved report.txt: written') && fs.readFileSync(path.join(saved, 'report.txt'), 'utf8') === 'a report', 'and saves one where they said', out);
+  check(out.includes('not saved: not a name for a file'), 'a name that leads elsewhere is not asked about', out);
+  check(JSON.stringify(grants().map((f) => [f.why, path.basename(f.path), f.writable])) === JSON.stringify([['the text to count', 'c.md', false], ['the report', 'report.txt', true]]), 'both are remembered', read('.private/filer/grants.json'));
+  out = await run(['idle', 'click tool:filer', 'idle', 'click t.filer.again', 'wait 400', 'click t.filer.open', 'asked', 'click grant:refuse:*', 'wait 300', 'click shield', 'click revoke:file:0', 'idle', 'click menu', 'idle', 'click t.filer.again', 'wait 400', 'quit']);
+  check(out.includes('again c.md: c.md') && !out.includes('nothing to click'), 'the file opened last is had again without asking', out);
+  check(out.includes('not opened:') && out.includes('not again: not allowed before') && grants().length === 1, 'to open another the person is asked again, and a file taken back is forgotten', out);
+  out = await run(['idle', 'click tool:filer', 'idle', 'click t.filer.save', 'asked', 'click grant:pick:*', 'wait 400', 'quit'], { PICK: path.join(scratch, 'filer/Tools/.private/filer') });
+  check(out.includes('not saved:') && !fs.existsSync(path.join(scratch, 'filer/Tools/.private/filer/report.txt')), 'no file is saved among YOLO\'s own', out);
+});
 
 // As many at a time as there are cores: their scripts wait fixed times, too short for a machine
 // with all of them at once.

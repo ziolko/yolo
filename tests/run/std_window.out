@@ -21,6 +21,7 @@ PageDown
 F5
 nothing
 down true 10,20
+down true 10,20 shift command
 up true 999,700
 scrolled -3,120 at 6,5
 resized 640x480

@@ -1,10 +1,10 @@
 // std/ui (M468): elements styled by CSS, laid out, drawn and made to answer events;
 // headless, so no window is needed.
-import std/ui.{Ui, Action, el, text, span, field, Clicked, Submitted, Changed}
-import std/ui/item.{Curve, Item}
+import std/ui.{Ui, Action, el, text, span, field, Clicked, Submitted, Changed, Replaced, KeyPressed}
+import std/ui/item.{Curve, Item, Caret, Reach, Rewrite, replaceIn}
 import std/image.{Image}
-import std/window.{Event, Pressed, MouseDown, MouseUp, MouseMoved, Scrolled, Point, LeftButton}
-import std/term.{Key, Character, Enter}
+import std/window.{Event, Pressed, MouseDown, MouseUp, MouseMoved, Scrolled, Point, LeftButton, Mods}
+import std/term.{Key, KeyCode, Character, Enter, Left, Right, Up, Down, Backspace}
 import std/test.{expect}
 import std/time
 
@@ -20,7 +20,7 @@ async func screenOf(width: Int, height: Int) -> Ui {
   }
 }
 
-func clickAt(at: Point) -> Array<Event> { [MouseMoved(at), MouseDown(LeftButton, at), MouseUp(LeftButton, at)] }
+func clickAt(at: Point) -> Array<Event> { [MouseMoved(at), MouseDown(LeftButton, at, Mods()), MouseUp(LeftButton, at)] }
 
 func dark(image: Image, x: Int, y: Int) -> Bool { ((image.at(x, y) ?? 0xFFFFFFFF) >> 24) & 255 < 128 }
 
@@ -167,7 +167,7 @@ func textThenAfter(words: String) -> Item {
 
 // --- selecting text (M542) ---
 
-func drag(from: Point, to: Point) -> Array<Event> { [MouseMoved(from), MouseDown(LeftButton, from), MouseMoved(to), MouseUp(LeftButton, to)] }
+func drag(from: Point, to: Point) -> Array<Event> { [MouseMoved(from), MouseDown(LeftButton, from, Mods()), MouseMoved(to), MouseUp(LeftButton, to)] }
 
 func did(screen!: Ui, events: Array<Event>) -> Array<Action> {
   let! actions: Array<Action> = []
@@ -290,4 +290,193 @@ test "a click takes the tooltip away until the mouse has left" {
   screen.blink!()
   screen.draw!(tipView)
   expect(screen.image() != bare)
+}
+
+// --- lines in fields, the caret, and joined fields (M645) ---
+
+func pressed(code: KeyCode, shift: Bool = false, command: Bool = false, alt: Bool = false) -> Event { Pressed(Key(...Key(code, false, alt, shift), command: command)) }
+
+test "a textarea keeps the lines of a paste and of Shift-Enter; an input drops them" {
+  let! screen = await screenOf(300, 200)
+  let view = el("div", [field("textarea#t", ""), field("input#i", "")])
+  screen.draw!(view)
+  screen.focusOn!("t")
+  expect(screen.paste!("one\r\ntwo", None) == [Changed("t")])
+  expect(screen.text("t") == "one\ntwo")
+  expect(screen.handle!(pressed(Enter, shift: true)) == [Changed("t")])
+  expect(screen.handle!(pressed(Enter, alt: true)) == [Changed("t")])
+  expect(screen.text("t") == "one\ntwo\n\n")
+  screen.setText!("t", "a\nb")
+  expect(screen.text("t") == "a\nb")
+  screen.focusOn!("i")
+  expect(screen.paste!("one\ntwo", None) == [Changed("i")])
+  expect(screen.text("i") == "onetwo")
+}
+
+test "the caret is known when Enter, a change or a key comes" {
+  let! screen = await screenOf(300, 100)
+  let view = field("input#f", "", value: "hello")
+  screen.draw!(view)
+  screen.focusOn!("f", at: 2)
+  screen.draw!(view)
+  expect(screen.handle!(pressed(Enter)) == [Submitted("f")])
+  expect(screen.caret() == Caret("f", 2, 2, 2))
+  expect(screen.handle!(key('X')) == [Changed("f")])
+  expect(screen.caret() == Caret("f", 3, 3, 3))
+  did(screen!, [pressed(Left, shift: true), pressed(Left, shift: true)])
+  expect(screen.handle!(pressed(Up)).size() == 1)
+  expect(screen.caret() == Caret("f", 1, 1, 3))
+}
+
+// An editor of a field for each line, a result after the first.
+func lineField(id: String, words: String) -> Item {
+  field("input#${id}", "", value: words).joined().css("display: block; width: 200px; height: 20px; line-height: 20px; font-size: 16px; color: black; border: 0; padding: 0; margin: 0")
+}
+
+let editor: Item = el("div", [
+  lineField("a", "first"), line("= 1").css("user-select: none"), lineField("b", "second"), lineField("c", ""), lineField("d", "fourth")
+])
+
+async func editing() -> Ui {
+  let! screen = await screenOf(300, 200)
+  screen.draw!(editor)
+  screen
+}
+
+func replaced(actions: Array<Action>) -> String {
+  actions.map(a => match a {
+    Replaced(let ranges, let words) => "${ranges.map(r => "${r.from}:${r.start}-${r.to}:${r.end}").join(" ")} <${words}>"
+    _ => "?"
+  }).join("; ")
+}
+
+test "a paste of several lines into a joined input is the program's to place" {
+  let! screen = await editing()
+  screen.focusOn!("b", at: 3)
+  screen.draw!(editor)
+  expect(replaced(screen.paste!("x\r\ny", None)) == "b:3-b:3 <x\ny>")
+  expect(screen.text("b") == "second")
+  expect(screen.paste!("xy", None) == [Changed("b")])
+  expect(screen.text("b") == "secxyond")
+}
+
+test "a drag from a joined field reaches into the next ones, and back into its own" {
+  let! screen = await editing()
+  let plain = screen.image()
+  did(screen!, [MouseMoved(Point(299, 10)), MouseDown(LeftButton, Point(299, 10), Mods()), MouseMoved(Point(299, 50))])
+  expect(screen.selected() == "\nsecond")
+  did(screen!, [MouseMoved(Point(0, 90))])
+  expect(screen.selected() == "\nsecond\n\n")
+  screen.draw!(editor)
+  expect(screen.image() != plain)
+  // Back in the field it started in, the selection is that field's own.
+  did(screen!, [MouseMoved(Point(0, 10)), MouseUp(LeftButton, Point(0, 10))])
+  expect(screen.selected() == "")
+  expect(screen.caret() == Caret("a", 0, 0, 5))
+  expect(screen.handle!(key('X')) == [Changed("a")])
+  expect(screen.text("a") == "X")
+}
+
+test "Shift with arrows takes a selection across joined fields; an arrow alone ends it" {
+  let! screen = await editing()
+  screen.focusOn!("a", at: 4)
+  screen.draw!(editor)
+  did(screen!, [pressed(Right, shift: true)])
+  expect(screen.caret() == Caret("a", 5, 4, 5))
+  expect(did(screen!, [pressed(Right, shift: true), pressed(Right, shift: true)]) == [])
+  expect(screen.selected() == "t\ns")
+  did(screen!, [pressed(Down, shift: true)])
+  expect(screen.selected() == "t\nsecond\n")
+  did(screen!, [pressed(Left, shift: true)])
+  expect(screen.selected() == "t\nsecond")
+  did(screen!, [pressed(Up, shift: true), pressed(Up, shift: true)])
+  expect(screen.caret() == Caret("a", 4, 4, 4) || screen.caret().id == "a")
+  did(screen!, [pressed(Down, shift: true)])
+  expect(screen.selected().startsWith("t\n"))
+  did(screen!, [pressed(Right)])
+  expect(screen.selected() == "")
+  expect(screen.caret().id == "b")
+  // Backspace at the start of a joined field is the program's: it joins the lines.
+  screen.focusOn!("b", at: 0)
+  screen.draw!(editor)
+  expect(screen.handle!(pressed(Backspace)).size() == 1 && screen.text("b") == "second")
+  // At the last field's end there is nowhere to go: the key is the program's, as before.
+  screen.focusOn!("d")
+  screen.draw!(editor)
+  expect(screen.handle!(pressed(Right, shift: true)).size() == 1)
+}
+
+test "Command-A selects the field, and all in its scope the second time" {
+  let! screen = await editing()
+  screen.focusOn!("b", at: 1)
+  screen.draw!(editor)
+  did(screen!, [pressed(Character('a'), command: true)])
+  expect(screen.caret() == Caret("b", 6, 0, 6))
+  expect(screen.selected() == "")
+  did(screen!, [pressed(Character('a'), command: true)])
+  expect(screen.selected() == "first\nsecond\n\nfourth")
+  did(screen!, [pressed(Character('c'), command: true)])
+  expect(screen.copied == Some("first\nsecond\n\nfourth"))
+  expect(replaced(screen.handle!(key('x'))) == "a:0-d:6 <x>")
+  expect(screen.selected() == "")
+  // A field that is not joined keeps to itself.
+  let alone = field("input#f", "", value: "ab")
+  screen.draw!(alone)
+  screen.focusOn!("f")
+  did(screen!, [pressed(Character('a'), command: true), pressed(Character('a'), command: true)])
+  expect(screen.selected() == "")
+  expect(screen.handle!(key('x')) == [Changed("f")])
+}
+
+test "Command-drag adds a range; what is typed over them is told as one event" {
+  let! screen = await editing()
+  did(screen!, drag(Point(0, 10), Point(299, 10)))
+  expect(screen.caret() == Caret("a", 5, 0, 5))
+  let more = [MouseDown(LeftButton, Point(0, 50), Mods(command: true)), MouseMoved(Point(299, 90)), MouseUp(LeftButton, Point(299, 90))]
+  did(screen!, more)
+  expect(screen.selected() == "first\nsecond\n\nfourth" || screen.selected() == "first\nsecond\n\n")
+  did(screen!, [pressed(Character('c'), command: true)])
+  expect(screen.copied == Some(screen.selected()))
+  expect(replaced(screen.handle!(pressed(Backspace))).startsWith("a:0-a:5 b:0-"))
+}
+
+test "keys and a paste over a selection across fields: the program replaces it" {
+  let! screen = await editing()
+  let select: (Ui!) -> Unit = s! => {
+    s.focusOn!("a", at: 2)
+    s.draw!(editor)
+    // A line down keeps the place across: "fi" is as wide as "s".
+    did(s!, [pressed(Down, shift: true)])
+  }
+  select(screen!)
+  expect(screen.selected() == "rst\ns")
+  expect(replaced(screen.handle!(key('Z'))) == "a:2-b:1 <Z>")
+  expect(screen.text("a") == "first" && screen.text("b") == "second")
+  select(screen!)
+  expect(replaced(screen.handle!(pressed(Backspace))) == "a:2-b:1 <>")
+  select(screen!)
+  expect(replaced(screen.handle!(pressed(Enter))) == "a:2-b:1 <\n>")
+  select(screen!)
+  expect(replaced(screen.paste!("p\r\nq", None)) == "a:2-b:1 <p\nq>")
+  select(screen!)
+  expect(replaced(screen.handle!(pressed(Character('x'), command: true))) == "a:2-b:1 <>")
+  expect(screen.copied == Some("rst\ns"))
+}
+
+test "Shift with a click reaches from the caret into another joined field" {
+  let! screen = await editing()
+  did(screen!, clickAt(Point(0, 10)))
+  did(screen!, [MouseDown(LeftButton, Point(299, 50), Mods(shift: true)), MouseUp(LeftButton, Point(299, 50))])
+  expect(screen.selected() == "first\nsecond")
+}
+
+test "replaceIn puts a text in place of stretches of lines" {
+  let lines = ["first", "second", "", "fourth"]
+  let lineOf: (String) -> Option<Int> = id => ["a", "b", "c", "d"].indexWhere(k => k == id)
+  expect(replaceIn(lines, [Reach("a", 2, "b", 1)], "Z", lineOf) == Rewrite(["fiZecond", "", "fourth"], 0, 3))
+  expect(replaceIn(lines, [Reach("b", 3, "b", 3)], "\n", lineOf) == Rewrite(["first", "sec", "ond", "", "fourth"], 2, 0))
+  expect(replaceIn(lines, [Reach("b", 6, "b", 6)], "x\r\ny\nz", lineOf) == Rewrite(["first", "secondx", "y", "z", "", "fourth"], 3, 1))
+  expect(replaceIn(lines, [Reach("a", 0, "a", 5), Reach("b", 0, "d", 3)], "", lineOf) == Rewrite(["", "rth"], 0, 0))
+  expect(replaceIn(lines, [Reach("a", 5, "b", 0)], "", lineOf) == Rewrite(["firstsecond", "", "fourth"], 0, 5))
+  expect(replaceIn(lines, [Reach("nowhere", 0, "b", 0)], "x", lineOf).lines == lines)
 }

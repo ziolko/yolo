@@ -8,7 +8,7 @@ import std/process.{Child}
 import std/grant.{storageKey}
 import std/fs
 import std/path
-import workshop/store.{Grants, FolderGrant, plain, tempOf}
+import workshop/store.{Grants, FolderGrant, FileGrant, plain, tempOf}
 
 pub enum Decision {
   Give                          // allowed before: answer at once
@@ -25,6 +25,13 @@ pub func decide(grants: Grants, request: Request, home: String) -> Decision {
   let allowed = match request.kind {
     "readFolder" => grants.folders.any(f => f.why == request.why)
     "folder" => grants.folders.any(f => f.why == request.why && f.writable)
+    // One file (M644): the person picks each time they are asked; without asking, the one
+    // picked last for that reason.
+    "openFile" | "saveFile" => return match {
+      when request.prompt => AskPerson
+      when grants.files.any(f => f.why == request.why && (f.writable || request.kind == "openFile")) => Give
+      _ => Refuse("not allowed before")
+    }
     "site" | "connection" => grants.origins.contains(request.origin)
     "listen" => grants.servers.contains(serverKey(request))
     "program" => grants.programs.contains(request.origin)
@@ -57,6 +64,7 @@ func wrongIn(request: Request) -> Option<String> {
     "program" | "run" when !isProgram(request.origin) => Some("not the name of a program, or a whole path to one")
     "listen" when portOf(request) < 0 || portOf(request) > 65535 => Some("not a port")
     "run" when request.args.any(a => a != plain(a)) => Some("an argument has characters that cannot be shown")
+    "saveFile" when request.name != plain(request.name) || request.name.contains("/") || request.name.startsWith(".") => Some("not a name for a file")
     _ => None
   }
 }
@@ -78,7 +86,8 @@ func ownProgram(grants: Grants, request: Request, home: String) -> Option<String
   let runs = request.kind == "program" || request.kind == "run"
   if !runs || !request.origin.startsWith("/") { return None }
   let at = straight(request.origin)
-  if grants.folders.filter(f => f.writable).map(f => f.path).append(home).any(f => at.startsWith(straight(f))) { Some("the program lies in a folder the tool can change") } else { None }
+  let written = grants.folders.filter(f => f.writable).map(f => f.path).concat(grants.files.filter(f => f.writable).map(f => f.path))
+  if written.append(home).any(f => at.startsWith(straight(f))) { Some("the program lies in a folder the tool can change") } else { None }
 }
 
 // Programs that do whatever they are told: a yes to one is a yes to anything, so the person
@@ -149,12 +158,16 @@ func placeIn(at: String) -> String {
 pub func closed(folder: String, home: String) -> Option<String> {
   let a = straight(folder)
   let b = straight(home)
-  if a.startsWith(b) || b.startsWith(a) { Some("YOLO! keeps the tools and their permissions in that folder, so a tool cannot be given it to change. Choose another, or one inside it.") } else { None }
+  if a.startsWith(b) || b.startsWith(a) { Some("YOLO! keeps the tools and their permissions in that folder, so a tool cannot be given it to change. Choose another place.") } else { None }
 }
 
-// The grants with the person's yes to request; folder: the folder they picked.
+// A request the person answers by picking in the system's dialog: a yes is a place.
+pub func byPicking(kind: String) -> Bool { ["readFolder", "folder", "openFile", "saveFile"].contains(kind) }
+
+// The grants with the person's yes to request; folder: the folder or the file they picked.
 pub func allowed(grants: Grants, request: Request, folder: String) -> Grants {
   match request.kind {
+    "openFile" | "saveFile" => Grants(...grants, files: grants.files.filter(f => f.why != request.why).append(FileGrant(request.why, folder, request.kind == "saveFile")))
     "readFolder" | "folder" => Grants(...grants, folders: grants.folders.filter(f => f.why != request.why).append(FolderGrant(request.why, folder, request.kind == "folder")))
     "site" | "connection" => Grants(...grants, origins: grants.origins.filter(o => o != request.origin).append(request.origin))
     "listen" => Grants(...grants, servers: grants.servers.filter(s => s != serverKey(request)).append(serverKey(request)))
@@ -170,6 +183,8 @@ pub func question(request: Request) -> String {
   match request.kind {
     "readFolder" => "wants to read a folder: ${reasonOf(request)}"
     "folder" => "wants to read and change a folder: ${reasonOf(request)}"
+    "openFile" => "wants to open a file you choose: ${reasonOf(request)}"
+    "saveFile" => "wants to save a file${if request.name == "" { "" } else { " (${request.name})" }} where you choose: ${reasonOf(request)}"
     "site" => "wants to reach ${request.origin}: ${reasonOf(request)}"
     "connection" => "wants to connect to ${request.origin.stripPrefix("tcp://") ?? request.origin}: ${reasonOf(request)}"
     "listen" => "wants to run a server on this computer${portShown(request)}: ${reasonOf(request)}"
@@ -189,6 +204,17 @@ pub async func give(channel: Int, grants: Grants, request: Request, own: String,
       match if request.kind == "folder" { closed(folder.path, home) } else { None } {
         Some(let reason) => (await toolhost.refuse(channel, reason))?
         None => (await toolhost.grantFolder(channel, folder.path, request.kind == "folder"))?
+      }
+    }
+    "openFile" | "saveFile" => {
+      let file = grants.files.find(f => f.why == request.why).okOr("no file for ${request.why}")?
+      match if request.kind == "saveFile" { closed(file.path, home) } else { None } {
+        Some(let reason) => (await toolhost.refuse(channel, reason))?
+        None => match await toolhost.grantFile(channel, file.path, request.kind == "saveFile") {
+          Ok(_) => {}
+          // A file picked before that is gone, or its folder.
+          Err(let problem) => (await toolhost.refuse(channel, problem))?
+        }
       }
     }
     "storage" => match await fs.createDir(own) {

@@ -80,9 +80,22 @@ pub enum Pointer {
   NoPointer                     // none at all
 }
 
+// The keys held while a mouse button went down (M645).
+pub struct Mods {
+  pub shift: Bool = false
+  pub alt: Bool = false
+  pub ctrl: Bool = false
+  pub command: Bool = false
+}
+
+impl Mods {
+  // The key for shortcuts: Command, or Ctrl where there is none.
+  pub func shortcut() -> Bool { self.command || self.ctrl }
+}
+
 pub enum Event {
   Pressed(Key)
-  MouseDown(Button, Point)
+  MouseDown(Button, Point, Mods)    // and the keys held with it: Shift-click, Command-drag (M645)
   MouseUp(Button, Point)
   MouseMoved(Point)             // over the picture; of several moves in a row the last
   MouseLeft                     // it is no longer over the picture, and no button is held (M569)
@@ -226,7 +239,10 @@ pub func decode(event: Int) -> Option<Event> {
       }
       plain.map(found => Pressed(Key(...Key(found, (event >> 33) & 1 == 1, (event >> 34) & 1 == 1, (event >> 32) & 1 == 1), command: (event >> 35) & 1 == 1)))
     }
-    2 => Some(MouseDown(buttonOf((event >> 48) & 3), at))
+    2 => {
+      let held: (Int) -> Bool = bit => (event >> bit) & 1 == 1
+      Some(MouseDown(buttonOf((event >> 48) & 3), at, Mods(shift: held(32), alt: held(34), ctrl: held(33), command: held(35))))
+    }
     3 => Some(MouseUp(buttonOf((event >> 48) & 3), at))
     4 => Some(Scrolled(Point(((event >> 44) & 4095) - 2048, ((event >> 32) & 4095) - 2048), at))
     5 => Some(Resized(Size(at.x, at.y)))

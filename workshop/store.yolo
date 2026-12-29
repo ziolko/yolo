@@ -46,11 +46,19 @@ pub struct FolderGrant {
   writable: Bool
 }
 
+// One file the person picked for a tool (M644): the one picked last for that reason.
+pub struct FileGrant {
+  why: String
+  path: String
+  writable: Bool
+}
+
 // What the person allowed a tool. origins: sites and connections ("https://host",
 // "tcp://host:port"); servers: the reasons of the local servers allowed; programs:
 // names; runs: the argument lists allowed for a program, as workshop/serve.runKey writes them.
 pub struct Grants {
   folders: Array<FolderGrant> = []
+  files: Array<FileGrant> = []
   origins: Array<String> = []
   servers: Array<String> = []
   programs: Array<String> = []
@@ -290,6 +298,7 @@ pub async func grantsOf(home: String, tool: String) -> Grants {
       let texts: (Json) -> Array<String> = list => list.items().map(i => i.text() ?? "")
       Grants(
         folders: g.field("folders").items().map(f => FolderGrant(f.field("why").text() ?? "", f.field("path").text() ?? "", f.field("writable").bool() ?? false)),
+        files: g.field("files").items().map(f => FileGrant(f.field("why").text() ?? "", f.field("path").text() ?? "", f.field("writable").bool() ?? false)),
         origins: texts(g.field("origins")), servers: texts(g.field("servers")),
         programs: texts(g.field("programs")), runs: texts(g.field("runs")).filter(r => r.startsWith("[")), sound: g.field("sound").bool() ?? false)
     }
@@ -301,6 +310,7 @@ pub async func saveGrants(home: String, tool: String, grants: Grants) -> Result<
   let texts: (Array<String>) -> Json = list => JList(list.map(t => JText(t)))
   let json = JObject([
     Member("folders", JList(grants.folders.map(f => JObject([Member("why", JText(f.why)), Member("path", JText(f.path)), Member("writable", JBool(f.writable))])))),
+    Member("files", JList(grants.files.map(f => JObject([Member("why", JText(f.why)), Member("path", JText(f.path)), Member("writable", JBool(f.writable))])))),
     Member("origins", texts(grants.origins)), Member("servers", texts(grants.servers)),
     Member("programs", texts(grants.programs)), Member("runs", texts(grants.runs)), Member("sound", JBool(grants.sound))
   ])

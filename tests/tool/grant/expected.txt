@@ -73,6 +73,16 @@ many and a new one: ok true
 many sub "": ok true true
 many at once: ok 320
 many left: ok deep
+file name: ok doc.txt
+file text: ok document
+file linked: ok target.txt linked to
+save name: ok export.txt
+save not there yet: refused No such file or directory
+save write: ok done
+save read back: ok exported
+save again: ok done
+file refused: refused the person said no
+file not before: refused not allowed before
 escape descriptors of the app: ok 0
 refused: refused the person said no
 not before: refused not allowed before

@@ -1,0 +1,32 @@
+// A test tool for single files (M644): it opens one the person picks, saves one where they
+// say, and goes on with the file opened last without asking.
+import std/grant.{Clicked, Closed}
+import std/ui/item.{el, span}
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  while true {
+    await panel.show(el("div.p-4.flex.gap-2", [span("button#open", "Open…").on("open"), span("button#again", "Again").on("again"), span("button#save", "Save…").on("save"), span("button#inside", "Inside").on("inside")]))
+    match await panel.next!() {
+      Clicked("open") => print(match await grant.openFile("the text to count") {
+        Ok(let file) => "opened ${file.name}: ${(await file.readText()).ok() ?? "unread"}"
+        Err(let why) => "not opened: ${why}"
+      })
+      Clicked("again") => print(match await grant.openFile("the text to count", prompt: false) {
+        Ok(let file) => "again ${file.name}: ${(await file.readText()).ok() ?? "unread"}"
+        Err(let why) => "not again: ${why}"
+      })
+      Clicked("save") => print(match await grant.saveFile("the report", name: "report.txt") {
+        Ok(let file) => "saved ${file.name}: ${(await file.writeText("a report")).map(_ => "written").ok() ?? "unwritten"}"
+        Err(let why) => "not saved: ${why}"
+      })
+      Clicked("inside") => print(match await grant.saveFile("a name with a way out", name: "../report.txt") {
+        Ok(let file) => "saved ${file.name}"
+        Err(let why) => "not saved: ${why}"
+      })
+      Closed => return Ok(())
+      _ => {}
+    }
+  }
+  Ok(())
+}

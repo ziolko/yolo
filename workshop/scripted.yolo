@@ -25,7 +25,7 @@
 //
 // Lines starting with # are comments.
 
-import std/window.{Event, Pressed, MouseDown, MouseUp, MouseMoved, Scrolled, Resized, Raw, KeysGone, Point, Size, LeftButton, RightButton}
+import std/window.{Event, Pressed, MouseDown, MouseUp, MouseMoved, Scrolled, Resized, Raw, KeysGone, Point, Size, LeftButton, RightButton, Mods}
 import std/keys.{Stroke, KeyDown, KeyUp, MovedBy}
 import std/term.{Key, KeyCode, Character, F, Enter, Esc, Backspace, Tab, Delete, Up, Down, Left, Right, PageUp, PageDown}
 
@@ -84,7 +84,7 @@ pub func stepOf(line: String) -> Step {
       if at.size() != 4 { return Bad("drag X Y X2 Y2") }
       let from = Point(at.get(0), at.get(1))
       let to = Point(at.get(2), at.get(3))
-      Events([MouseMoved(from), MouseDown(LeftButton, from), MouseMoved(to), MouseUp(LeftButton, to)])
+      Events([MouseMoved(from), MouseDown(LeftButton, from, Mods()), MouseMoved(to), MouseUp(LeftButton, to)])
     }
     "size" => match rest.trim().splitOnce(" ") {
       Some(let p) => Events([Resized(Size(p.before.toInt() ?? 1280, p.after.trim().toInt() ?? 820))])
@@ -109,13 +109,13 @@ pub func stepOf(line: String) -> Step {
 
 // The events of a click at a point.
 pub func clickAt(at: Point) -> Array<Event> {
-  [MouseMoved(at), MouseDown(LeftButton, at), MouseUp(LeftButton, at)]
+  [MouseMoved(at), MouseDown(LeftButton, at, Mods()), MouseUp(LeftButton, at)]
 }
 
 pub func hoverAt(at: Point) -> Array<Event> { [MouseMoved(at)] }
 
 pub func rightClickAt(at: Point) -> Array<Event> {
-  [MouseMoved(at), MouseDown(RightButton, at), MouseUp(RightButton, at)]
+  [MouseMoved(at), MouseDown(RightButton, at, Mods()), MouseUp(RightButton, at)]
 }
 
 pub func scrollAt(at: Point, by: Int) -> Array<Event> {

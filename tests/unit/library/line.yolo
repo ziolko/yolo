@@ -118,3 +118,25 @@ test "the caret is kept in sight" {
   empty.key!(alt(Left))
   expect(look(empty) == "|")
 }
+
+test "a text of several lines keeps its line breaks; one line drops them" {
+  let! one = LineEdit.of("ab")
+  one.insert!("c\r\nd\ne")
+  expect(one.text == "abcde")
+  let! many = LineEdit("ab", 2, 2, lines: true)
+  many.insert!("c\r\nd\re")
+  expect(many.text == "abc\nd\ne")
+  expect(many.caret == 7)
+  // Home, End and Command with an arrow stay in the caret's line.
+  many.moveTo!(5)
+  many.key!(plain(Home))
+  expect(many.caret == 4)
+  many.key!(plain(End))
+  expect(many.caret == 5)
+  many.key!(command(Right, shift: true))
+  expect(look(many) == "abc\nd|\ne")
+  many.key!(command(Left, shift: true))
+  expect(look(many) == "abc\n[d]\ne")
+  many.key!(command(Backspace))
+  expect(many.text == "abc\n\ne")
+}

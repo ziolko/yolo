@@ -18,7 +18,7 @@ func show(event: Option<Event>) -> String {
   match event {
     None => "nothing"
     Some(Pressed(let key)) => name(key)
-    Some(MouseDown(let button, let at)) => "down ${button == window.LeftButton} ${at.x},${at.y}"
+    Some(MouseDown(let button, let at, let held)) => "down ${button == window.LeftButton} ${at.x},${at.y}${if held.shift { " shift" } else { "" }}${if held.command { " command" } else { "" }}${if held.alt || held.ctrl { " more" } else { "" }}"
     Some(MouseUp(let button, let at)) => "up ${button == window.RightButton} ${at.x},${at.y}"
     Some(Scrolled(let by, let at)) => "scrolled ${by.x},${by.y} at ${at.x},${at.y}"
     Some(Resized(let size)) => "resized ${size.width}x${size.height}"
@@ -69,6 +69,8 @@ pub func main() -> Unit {
   print(show(decode(key | (25 << 21))))
   print(show(decode(key | (200 << 21))))
   print(show(decode((2 << 56) | (20 << 16) | 10)))
+  // With Shift and Command held (M645).
+  print(show(decode((2 << 56) | (9 << 32) | (20 << 16) | 10)))
   print(show(decode((3 << 56) | (1 << 48) | (700 << 16) | 999)))
   print(show(decode((4 << 56) | ((2048 - 3) << 44) | ((2048 + 120) << 32) | (5 << 16) | 6)))
   print(show(decode((5 << 56) | (480 << 16) | 640)))

@@ -34,6 +34,7 @@ pub struct Node {
   pub hover: String = ""            // its own action for the mouse over it
   pub double: String = ""           // its own action for a double click
   pub keys: Array<String> = []      // keys a field leaves to the program
+  pub joined: Bool = false          // a field that is a part of one text with others (Item.joined)
   pub surface: Bool = false
   pub scene: Bool = false           // painted by the graphics card, under the canvas (std/scene.view)
   // To use it again in the next frame (Styler): what tells it from every other node, 0 for
@@ -118,13 +119,13 @@ impl Styler {
     }
     let shown = if e.field { self.fields.find(key).map(f => f.text) ?? "" } else { "" }
     match alike {
-      Some(let w) when same && w.shown == shown && w.field == e.field && w.placeholder == e.placeholder && w.tip == e.tip && w.double == e.double && w.menu == e.menu && w.drag == e.drag && w.hover == e.hover && w.surface == e.surface && w.scene == e.scene && w.keys == e.keys && w.curves == e.curves && w.shapes == e.shapes && w.svg == e.svg => return w
+      Some(let w) when same && w.shown == shown && w.field == e.field && w.placeholder == e.placeholder && w.tip == e.tip && w.double == e.double && w.menu == e.menu && w.drag == e.drag && w.hover == e.hover && w.surface == e.surface && w.scene == e.scene && w.keys == e.keys && w.joined == e.joined && w.curves == e.curves && w.shapes == e.shapes && w.svg == e.svg => return w
       _ => {}
     }
     self.stamp += 1
     if style.family != "" { self.families.add!(style.family) }
     let still = !style.scrolls() && style.position != Fixed && kids.all(k => k.still)
-    Node(e.tag, e.id, key, mine, e.field, e.placeholder, e.tip, "", style, kids, curves: e.curves, shapes: e.shapes, svg: e.svg, double: e.double, menu: e.menu, drag: e.drag, hover: e.hover, keys: e.keys, surface: e.surface, scene: e.scene, stamp: self.stamp, still: still, css: e.style, shown: shown, facts: Some(facts))
+    Node(e.tag, e.id, key, mine, e.field, e.placeholder, e.tip, "", style, kids, curves: e.curves, shapes: e.shapes, svg: e.svg, double: e.double, menu: e.menu, drag: e.drag, hover: e.hover, keys: e.keys, joined: e.joined, surface: e.surface, scene: e.scene, stamp: self.stamp, still: still, css: e.style, shown: shown, facts: Some(facts))
   }
 
   func styleOf(e: Element, facts: Facts, parent: Style, path: Array<Facts>) -> Style {

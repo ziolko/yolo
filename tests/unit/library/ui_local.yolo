@@ -2,7 +2,7 @@
 // elements without the program, drawn from the program's current data.
 import std/ui.{Ui, Action, el, span, text, local, Clicked}
 import std/ui/item.{Item}
-import std/window.{Event, MouseMoved, MouseDown, MouseUp, Point, LeftButton}
+import std/window.{Event, MouseMoved, MouseDown, MouseUp, Point, LeftButton, Mods}
 import std/test.{expect}
 
 async func screenOf() -> Ui {
@@ -12,7 +12,7 @@ async func screenOf() -> Ui {
   }
 }
 
-func clickAt(at: Point) -> Array<Event> { [MouseMoved(at), MouseDown(LeftButton, at), MouseUp(LeftButton, at)] }
+func clickAt(at: Point) -> Array<Event> { [MouseMoved(at), MouseDown(LeftButton, at, Mods()), MouseUp(LeftButton, at)] }
 
 // A card that opens and closes by itself; its title comes from the program.
 func card(title: String) -> Item {

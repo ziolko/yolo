@@ -449,7 +449,7 @@ pub struct Marks {
   pub caret: Int
   pub anchor: Int
   pub caretOn: Bool
-  pub selected: Map<String, Marked> = mapOf([])   // text selected outside fields, by box (std/ui/select)
+  pub selected: Map<String, Array<Marked>> = mapOf([])   // text selected across the view, by box: a part for each range (std/ui/select)
   pub pictures: Map<String, Pixels> = mapOf([])  // what other programs painted, by surface
 }
 
@@ -546,7 +546,7 @@ impl Canvas {
   }
 
   func paintText!(fonts!: Fonts, box: Box, marks: Marks, opacity: Float) -> Unit {
-    if box.frags.size() == 0 && !(box.node.field && box.node.key == marks.focus) { return }
+    if box.frags.size() == 0 && !(box.node.field && (box.node.key == marks.focus || marks.selected.contains(box.node.key))) { return }
     let focused = box.node.field && box.node.key == marks.focus
     // Frags and lines are relative to the box (std/ui/layout textX).
     let ox = box.textX()
@@ -559,29 +559,33 @@ impl Canvas {
         self.round!(Rect(ox + f.x - 3.0, oy + f.y + 1.0, f.w + 6.0, h - 2.0), 4.0, faded(run.background, opacity))
       }
     }
-    match marks.selected.find(box.node.key) {
-      Some(let part) => {
-        // Pieces that touch or overlap are one bar: two see-through ones would show a seam.
-        let! bar = Rect(0.0, 0.0, 0.0, 0.0)
-        for let f in box.frags {
-          let style = box.runs.get(f.run).style
-          let cut = part.within(f.run, f.start, f.text.chars().size())
-          if cut.to > cut.from {
-            let stops = fonts.stops(fonts.faceFor(style.family, style.bold, style.italic, style.mono), style.fontSize, f.text)
-            let line = lineOf(box, f)
-            let left = ox + f.x + stops.get(cut.from)
-            let right = ox + f.x + stops.get(cut.to)
-            if bar.w > 0.0 && bar.y == oy + line.y && left >= bar.x && left < bar.x + bar.w + 2.0 {
-              bar = Rect(...bar, w: math.max(bar.w, right - bar.x))
-            } else {
-              if bar.w > 0.0 { self.fill!(bar, 0x2F7BF640) }
-              bar = Rect(left, oy + line.y, right - left, line.h)
-            }
+    for let part in marks.selected.find(box.node.key) ?? [] {
+      // Pieces that touch or overlap are one bar: two see-through ones would show a seam.
+      let! bar = Rect(0.0, 0.0, 0.0, 0.0)
+      for let f in box.frags {
+        let run = box.runs.get(f.run)
+        let style = run.style
+        let cut = part.within(f.run, f.start, f.text.chars().size())
+        if cut.to > cut.from && !run.placeholder {
+          let stops = fonts.stops(fonts.faceFor(style.family, style.bold, style.italic, style.mono), style.fontSize, f.text)
+          let line = lineOf(box, f)
+          let left = ox + f.x + stops.get(cut.from)
+          let right = ox + f.x + stops.get(cut.to)
+          if bar.w > 0.0 && bar.y == oy + line.y && left >= bar.x && left < bar.x + bar.w + 2.0 {
+            bar = Rect(...bar, w: math.max(bar.w, right - bar.x))
+          } else {
+            if bar.w > 0.0 { self.fill!(bar, 0x2F7BF640) }
+            bar = Rect(left, oy + line.y, right - left, line.h)
           }
         }
-        if bar.w > 0.0 { self.fill!(bar, 0x2F7BF640) }
       }
-      None => {}
+      if bar.w > 0.0 { self.fill!(bar, 0x2F7BF640) }
+      // A joined field's line break is selected too: a little bar after its text, so that
+      // an empty line in a selection is seen.
+      if box.node.field && part.past {
+        let end = caretPlace(fonts!, box, box.node.shown.chars().size())
+        self.fill!(Rect(end.x, end.y, math.max(4.0, box.node.style.fontSize * 0.35), end.h), 0x2F7BF640)
+      }
     }
     if focused && marks.caret != marks.anchor {
       let from = marks.caret.min(marks.anchor)

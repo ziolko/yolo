@@ -80,7 +80,7 @@ async function main() {
   }
 
   fs.cpSync(path.join(root, 'std'), path.join(inside, 'std'), { recursive: true, filter: (f) => path.basename(f) !== '.DS_Store' });
-  for (const guide of ['spec/GUIDE.md', 'spec/SCENES.md', 'examples/orchard/main.yolo']) {
+  for (const guide of ['spec/MANUAL.md', 'spec/SCENES.md', 'examples/orchard/main.yolo']) {
     fs.mkdirSync(path.dirname(path.join(inside, guide)), { recursive: true });
     fs.copyFileSync(path.join(root, guide), path.join(inside, guide));
   }

@@ -624,6 +624,8 @@ async func removeAll(path: String) -> Result<Unit, FsError>  // Removes a file o
 ```
 struct ReadFolder { name: String, key: String = "", ... }  // A folder whose files a tool may read.
 struct Folder { name: String, key: String = "", ... }  // A folder whose files a tool may read, write and remove.
+struct ReadFile { name: String, ... }  // One file the person picked, to read (M644).
+struct File { name: String, ... }  // One file the person picked a place and a name for, to write and to read back (M644).
 struct Program { name: String }  // A program the person allowed the tool to run, such as git: which arguments it may get is the app's to say (fixed forms such as "log --oneline"). It runs in...
 struct Running { name: String, id: String, output: Connection }  // A program running for the tool (Program.start): what it writes is read as it comes, and it can be ended. A tool that also has a panel awaits both with...
 struct Lines { buffer: Bytes = Bytes.empty() }  // The lines in what a program writes, as it comes. A line ends with a line feed, a carriage return (progress drawn over itself) or both; empty lines are left out.
@@ -633,6 +635,8 @@ struct Remote { host: String, port: Int, tls: Bool }  // A TCP connection to one
 enum Entry { NoEntry, FileEntry, FolderEntry, OtherEntry }  // What is at a path in a folder. A link is OtherEntry: it is never followed.
 async func readFolder(why: String, prompt: Bool = true) -> Result<ReadFolder, String>  // A folder to read. Err: the person said no, or no app started this tool.
 async func folder(why: String, prompt: Bool = true) -> Result<Folder, String>  // A folder to read and change. Err: the person said no, or no app started this tool.
+async func openFile(why: String, prompt: Bool = true) -> Result<ReadFile, String>  // One file to read, which the person picks (M644): for a tool that opens a document, a picture, a table. The person picks each time it is asked for, so ask...
+async func saveFile(why: String, name: String = "", prompt: Bool = true) -> Result<File, String>  // One file to write, in a place and under a name the person picks (M644): for a tool that saves or exports. name: the name to start from ("report.pdf"). The...
 async func storage() -> Result<Folder, String>  // The tool's own folder (M561), for its data: settings, what the person entered, a cache. It is given without asking, is empty the first time, stays between...
 async func attention(on: Bool) -> Result<Unit, String>  // Asks for the person's attention, or takes that back: the tool's icon in the app's list of tools pulses, also while another tool is shown. It lasts until...
 let storageKey: String  // The key of the tool's own folder, for program.run's at.
@@ -658,6 +662,13 @@ async ReadFolder.readText(path: String) -> Result<String, String>  // The file a
 async ReadFolder.list(path: String = "") -> Result<Array<String>, String>  // The names in the folder (path "") or in a folder inside it, in byte order.
 async ReadFolder.entry(path: String) -> Entry
 async ReadFolder.sub(path: String) -> Result<ReadFolder, String>  // A folder inside this one, as a permission of its own.
+async ReadFile.read() -> Result<Bytes, String>
+async ReadFile.readText() -> Result<String, String>  // The file as text; bytes that are not UTF-8 are an error.
+async File.read() -> Result<Bytes, String>  // Err while nothing was written to a new file.
+async File.readText() -> Result<String, String>
+async File.write(data: Bytes) -> Result<Unit, String>  // Writes the whole file, replacing what it held.
+async File.writeText(text: String) -> Result<Unit, String>
+File.readOnly() -> ReadFile  // The same file for code that only reads.
 async Folder.read(path: String) -> Result<Bytes, String>
 async Folder.readText(path: String) -> Result<String, String>
 async Folder.list(path: String = "") -> Result<Array<String>, String>
@@ -668,7 +679,7 @@ async Folder.write(path: String, data: Bytes) -> Result<Unit, String>  // Writes
 async Folder.writeText(path: String, text: String) -> Result<Unit, String>
 async Folder.createFolder(path: String) -> Result<Unit, String>  // A folder, with the missing ones on the way; one that is there already is fine.
 async Folder.remove(path: String) -> Result<Unit, String>  // Removes a file or an empty folder.
-enum PanelEvent { Clicked(String), Submitted(String, String), Changed(String, String), Key(String, String, Bool, Bool), Scrolled(String, Int, Int), Resized(Int, Int), Dragged(String, Drag), Hovered(String, Hover), Restarting, Closed }  // What the person did in the panel.
+enum PanelEvent { Clicked(String), Submitted(String, String), Changed(String, String), Replaced(Array<Reach>, String), Key(String, String, Bool, Bool), Scrolled(String, Int, Int), Resized(Int, Int), Dragged(String, Drag), Hovered(String, Hover), Restarting, Closed }  // What the person did in the panel.
 struct Panel { ... }  // The tool's panel. show draws a view (std/ui/item: el, text, span, field, canvas, virtual, with Tailwind-like utility classes and inline css), replacing the...
 async func panel() -> Result<Panel, String>  // The panel, always given (it shows only inside YOLO).
 async Panel.show(view: Item, number: Int = 0) -> Bool  // Shows view in the panel in place of what was there. False: the panel is gone. number: the tool's own number for the view, above 0, which the events that...
@@ -676,6 +687,7 @@ async Panel.update(id: String, item: Item, number: Int = 0) -> Bool  // Replaces
 async Panel.setText(id: String, text: String) -> Bool  // Puts text in the panel's field with this id (or, better, give the field a value: std/ui/item.field).
 async Panel.setTexts(texts: Map<String, String>) -> Bool  // The same for many fields, by id.
 async Panel.focus(id: String, at: Int = -1, all: Bool = false) -> Bool  // Puts the caret in the field with this id: where it was, before character `at`, or with all of the text selected; "" for no field, with the keys coming as...
+async Panel.caret() -> Caret  // Where the caret stood in the field with the focus when the last event happened (M645): the field, the caret before character `at` (as chars() counts) and...
 async Panel.scrollTo(id: String, top: Int, left: Int = 0) -> Bool  // Scrolls the scroller with this id ("" for the whole view), as far as it goes.
 async Panel.next!() -> PanelEvent  // What the person does next.
 async Panel.event() -> PanelEvent  // The same as a future, for a tool that waits for other things too (std/task.first). Ask for one event at a time.
@@ -1022,7 +1034,8 @@ func nameOf(place: String) -> String  // What a key that types nothing and has n
 
 ```
 enum Edit { Handled, Copy(String), Paste, Ignored }  // What a key did.
-struct LineEdit { text: String, caret: Int, anchor: Int, from: Int = 0 }
+struct LineEdit { text: String, caret: Int, anchor: Int, from: Int = 0, lines: Bool = false }
+func lined(text: String) -> String  // Lines as they are kept: each ends with "\n" alone, whatever system the text was copied on.
 static LineEdit.of(text: String) -> LineEdit  // The text with the caret at its end.
 static LineEdit.selected(text: String) -> LineEdit  // The text, all of it selected.
 LineEdit.start() -> Int  // The selection's start and end; the same when nothing is selected.
@@ -1036,6 +1049,8 @@ LineEdit.selectAll!() -> Unit
 LineEdit.selectWord!(at: Int) -> Unit  // Selects the word at a position (a double click), or the run of other characters there.
 LineEdit.wordBefore(at: Int) -> Int  // Where a word before the position starts: past other characters, then the word.
 LineEdit.wordAfter(at: Int) -> Int  // Where a word after the position ends.
+LineEdit.lineStart() -> Int  // Where the caret's line starts and ends: the whole text, unless it has lines.
+LineEdit.lineEnd() -> Int
 LineEdit.key!(key: Key) -> Edit  // Changes the field as the key says.
 LineEdit.show!(room: Int) -> Unit  // Keeps the caret in sight when `room` characters are: `from` moves only as far as it must, and never leaves room unused after the end of the text. All of it...
 LineEdit.shown(room: Int) -> String  // The characters in sight in `room` of them, from `from`.
@@ -1498,9 +1513,10 @@ async func connect(host: String, port: Int, extraRoots: String = "") -> Result<C
 
 ```
 func command(binary: String, args: Array<String>) -> Command  // The command that starts a tool: a grant channel at its descriptor 3, and the tool sandbox (M529), which its runtime enters before any of its code runs. Add...
-struct Request { kind: String, why: String, prompt: Bool, origin: String = "", args: Array<String> = [], at: String = "", rate: Int = 0, channels: Int = 0, on: Bool = false }  // What a tool asks for: the kind of permission, its reason as the person reads it, and whether the person may be asked now (prompt) or only what was allowed...
+struct Request { kind: String, why: String, prompt: Bool, origin: String = "", args: Array<String> = [], at: String = "", rate: Int = 0, channels: Int = 0, on: Bool = false, name: String = "" }  // What a tool asks for: the kind of permission, its reason as the person reads it, and whether the person may be asked now (prompt) or only what was allowed...
 async func next(channel: Int) -> Result<Request, String>  // The tool's next request. Err: the tool has gone, or sent something that is not one.
 async func grantFolder(channel: Int, path: String, writable: Bool) -> Result<Unit, String>  // Grants the folder at path (an absolute path): it is opened here and handed over, with the sandbox extension that lets the tool's process open what is inside...
+async func grantFile(channel: Int, path: String, writable: Bool) -> Result<Unit, String>  // Grants the one file at path (an absolute path; M644): the folder it lies in is opened here and handed over, as std/grant reaches files, with a sandbox...
 async func grantSite(channel: Int, origin: String) -> Result<Unit, String>  // Grants HTTP to the request's origin; the connections come with open requests.
 async func openSite(origin: String) -> Result<Connection, String>  // A connection to an origin: "https://host[:port]" and "tls://host:port" with TLS, "http://host[:port]" and "tcp://host:port" without. (A name on the internet...
 func reachable(host: String, port: Int) -> Int  // The port to ask for: with the mark of the runtime's onlyPublic for a name of the internet. An address in numbers, a name with no dot and the endings of...
@@ -1542,13 +1558,13 @@ func el(spec: String, children: Array<Item>) -> Item  // An element from "tag.cl
 func local(id: String, view: (Local) -> Item) -> Item  // A part of the view with state of its own (M507), as a React component with useState: std/ui keeps its Local under the id, and the part's elements change it...
 func text(words: String) -> Item  // Text.
 func span(spec: String, words: String) -> Item  // An element holding one text: span("b", "bold words").
-func field(spec: String, placeholder: String, value: String = item.unset) -> Item  // A text field; spec must give an id ("textarea#prompt"), under which std/ui keeps its text. Enter says Submitted(id); Shift-Enter starts a new line. With...
+func field(spec: String, placeholder: String, value: String = item.unset) -> Item  // A text field; spec must give an id ("textarea#prompt"), under which std/ui keeps its text. Enter says Submitted(id). An "input" is one line; any other tag...
 func surface(spec: String, children: Array<Item>) -> Item  // A place another program paints (std/ui/item.surface, M544).
 func svg(spec: String, width: Float, height: Float, text: String) -> Item  // An SVG picture, its text given (std/ui/item.svg, M552).
 func keyName(key: Key) -> String  // A key's name (std/term.keyName).
-func markup(text: String) -> Array<Item>  // Elements from HTML-like markup: class, id, style, on (the action), placeholder, title; a textarea or an input with an id is a field.
-enum Action { Clicked(String), Submitted(String), Changed(String), KeyPressed(Key), PastedPicture(String, Bytes), OnSurface(String, Event), Dragged(String, Drag), Hovered(String, Hover), Quit }
-struct Ui { window: Option<Window>, scale: Int, sheet: Sheet, layout: Layout, root: Option<Box>, hover: Set<String>, active: Set<String>, focus: String, pressed: String, selecting: Bool, mouse: Rect, shown: Bool, dirty: Bool, frameTime: Int, canvas: Canvas, caretDue: Bool = false, css: String = "", known: Set<String> = setOf([]), styledIn: String = "", locals: Map<String, Local> = mapOf([]), picked: Option<Selection> = None, press: Option<Press> = None, styled: Option<Node> = None, stamp: Int = 0, clicked: Option<Press> = None, valued: Map<String, String> = mapOf([]), offered: Map<String, String> = mapOf([]), held: Set<String> = setOf([]), wanted: Option<Caret> = None, families: Array<String> = [], sought: Set<String> = setOf([]), keyboard: Bool = true, pictures: Map<String, Pixels> = mapOf([]), pointers: Map<String, Pointer> = mapOf([]), grabbed: String = "", over: String = "", pointer: Pointer = Arrow, copied: Option<String> = None, dragging: String = "", dragAction: String = "", dragBox: Rect = Rect(0.0, 0.0, 0.0, 0.0), hovering: String = "", hoverAction: String = "", hoverBox: Rect = Rect(0.0, 0.0, 0.0, 0.0), lateActions: Array<Action> = [], tipped: Option<Tipped> = None, tipBox: Rect = Rect(0.0, 0.0, 0.0, 0.0), tipWords: String = "" }  // A window with a user interface.
+func markup(text: String) -> Array<Item>  // Elements from HTML-like markup: class, id, style, on (the action), placeholder, title; a textarea or an input with an id is a field, with `joined` a joined one.
+enum Action { Clicked(String), Submitted(String), Changed(String), KeyPressed(Key), Replaced(Array<Reach>, String), PastedPicture(String, Bytes), OnSurface(String, Event), Dragged(String, Drag), Hovered(String, Hover), Quit }
+struct Ui { window: Option<Window>, scale: Int, sheet: Sheet, layout: Layout, root: Option<Box>, hover: Set<String>, active: Set<String>, focus: String, pressed: String, selecting: Bool, mouse: Rect, shown: Bool, dirty: Bool, frameTime: Int, canvas: Canvas, caretDue: Bool = false, css: String = "", known: Set<String> = setOf([]), styledIn: String = "", locals: Map<String, Local> = mapOf([]), picked: Option<Selection> = None, press: Option<Press> = None, styled: Option<Node> = None, stamp: Int = 0, clicked: Option<Press> = None, valued: Map<String, String> = mapOf([]), offered: Map<String, String> = mapOf([]), held: Set<String> = setOf([]), wanted: Option<Wanted> = None, families: Array<String> = [], sought: Set<String> = setOf([]), keyboard: Bool = true, pictures: Map<String, Pixels> = mapOf([]), pointers: Map<String, Pointer> = mapOf([]), grabbed: String = "", over: String = "", pointer: Pointer = Arrow, copied: Option<String> = None, dragging: String = "", dragAction: String = "", dragBox: Rect = Rect(0.0, 0.0, 0.0, 0.0), hovering: String = "", hoverAction: String = "", hoverBox: Rect = Rect(0.0, 0.0, 0.0, 0.0), lateActions: Array<Action> = [], tipped: Option<Tipped> = None, tipBox: Rect = Rect(0.0, 0.0, 0.0, 0.0), tipWords: String = "" }  // A window with a user interface.
 struct SceneBox { id: String, at: Rect }  // An element the graphics card paints: its id and where it is.
 async func open(title: String, width: Int, height: Int, css: String) -> Result<Ui, String>  // Opens a window with a user interface styled by css. Err when there is no display or no font.
 async func headless(width: Int, height: Int, scale: Int, css: String) -> Result<Ui, String>  // A user interface without a window, for tests: draw! keeps the frame (image), and handle! takes events made by the test.
@@ -1556,6 +1572,7 @@ Ui.restyle!(css: String) -> Unit  // The program's style sheet, read again when 
 Ui.event() -> Future<Event>  // The window's next event; never one without a window.
 Ui.image() -> Image  // The last frame as an image (headless only; an empty one otherwise).
 Ui.text(id: String) -> String  // The text of a field.
+Ui.caret() -> Caret  // Where the caret stands in the field with the focus, and what is selected in it (M645): asked when an action comes (Submitted, Changed, KeyPressed), it is as...
 Ui.setText!(id: String, value: String) -> Unit  // Sets the text of a field, the caret at its end.
 Ui.focusOn!(id: String, at: Int = -1, all: Bool = false) -> Unit  // Puts the keyboard's focus on a field ("" for none), its caret where it was, before character `at`, or with all of the text selected. The field may be new in...
 Ui.scrollTo!(id: String, top: Int, left: Int) -> Unit  // Scrolls a scroller to an offset in CSS pixels, as far as it goes.
@@ -1579,9 +1596,9 @@ async Ui.loadFonts!() -> Bool  // Looks for the wanted families among the machin
 Ui.redraw!(view: Item, only: Array<String>) -> Option<Clip>  // draw! for a view that is the last one but for the elements with these ids: when the rest is laid out as it was, only where they are is painted. Gives the...
 Ui.local(id: String) -> Local  // A part's state (M507): what its elements changed, as the program may read it.
 Ui.late!() -> Array<Action>  // What the last drawing had to say (an element gone from under the mouse), once. For a program that wants it at once; else the next handle! says it first.
-Ui.selected() -> String  // The text selected with the mouse outside fields; "" for none.
+Ui.selected() -> String  // The text selected across the view, outside fields and over joined ones; "" for none.
 Ui.handle!(event: Event) -> Array<Action>  // What an event means: actions for the program. Whether to draw again: dirty, or any action (the program's state may have changed).
-Ui.paste!(words: String, picture: Option<Bytes>) -> Array<Action>  // Puts text from the clipboard in the field with the focus, or tells of the picture there when there is no text.
+Ui.paste!(words: String, picture: Option<Bytes>) -> Array<Action>  // Puts text from the clipboard in the field with the focus, or tells of the picture there when there is no text. Over a selection across joined fields, and...
 Ui.copy!(words: String) -> Unit  // Puts text on the clipboard, for a button that copies.
 Ui.lessMotion() -> Bool  // Whether the person has the system show less motion (Window.lessMotion); not without a window.
 Ui.blink!(alone: Bool = false) -> Unit  // Called every half second: the caret goes on and off, and the tooltip of an element the mouse rests on shows (a program that does not call it has neither)....
@@ -1638,7 +1655,11 @@ let localMark  // How a part's own actions begin: "local", then the part's id, t
 func partOf(action: String) -> Option<String>  // The part an action of a part's own belongs to; None for the program's actions.
 struct Drag { x: Float, y: Float, width: Float, height: Float, done: Bool = false }  // Where the mouse is while an element is dragged on (onDrag, M562): x, y in CSS pixels from the element's top left corner (below 0 or past its size when the...
 struct Hover { x: Float, y: Float, width: Float, height: Float, done: Bool = false }  // Where the mouse is on an element that asks (onHover, M569): x, y in CSS pixels from the element's top left corner, its width and height, and whether the...
-struct Element { tag: String, id: String = "", classes: Array<String> = [], style: String = "", action: String = "", menu: String = "", drag: String = "", hover: String = "", double: String = "", field: Bool = false, value: Option<String> = None, keys: Array<String> = [], surface: Bool = false, scene: Bool = false, placeholder: String = "", tip: String = "", children: Array<Item> = [], curves: Array<Curve> = [], shapes: Array<Shape> = [], svg: String = "" }
+struct Caret { id: String, at: Int, start: Int, end: Int }  // Where the caret stands in a field (M645): before character `at`, counted as chars() counts, and the selection from `start` to `end`, the same when nothing...
+struct Reach { from: String, start: Int, to: String, end: Int }  // A stretch of the text of joined fields (Item.joined, M645): from before character `start` of the field `from` to before character `end` of the field `to`,...
+struct Rewrite { lines: Array<String>, line: Int, at: Int }  // Lines after a replacement (replaceIn), and where the caret belongs: before character `at` of line `line`.
+func replaceIn(lines: Array<String>, ranges: Array<Reach>, text: String, lineOf: (String) -> Option<Int>) -> Rewrite  // The lines of a text kept as a joined field for each line, with `text` put in place of the stretches a Replaced event names (M645): the text where the first...
+struct Element { tag: String, id: String = "", classes: Array<String> = [], style: String = "", action: String = "", menu: String = "", drag: String = "", hover: String = "", double: String = "", field: Bool = false, value: Option<String> = None, keys: Array<String> = [], joined: Bool = false, surface: Bool = false, scene: Bool = false, placeholder: String = "", tip: String = "", children: Array<Item> = [], curves: Array<Curve> = [], shapes: Array<Shape> = [], svg: String = "" }
 enum Form { Lines, Rectangle, Circle }
 struct Shape { form: Form, at: Array<Float>, fill: Int = 0, stroke: Int = 0, width: Float = 1.0, radius: Float = 0.0 }  // One shape, in CSS pixels from the canvas's top left corner; colours 0xRRGGBBAA, 0 for none.
 func line(points: Array<Float>, color: Int, width: Float = 1.5) -> Shape
@@ -1650,7 +1671,7 @@ func svg(spec: String, width: Float, height: Float, text: String) -> Item  // An
 func el(spec: String, children: Array<Item>) -> Item  // An element from "tag.class.other#id" and its children.
 func text(words: String) -> Item  // Text.
 func span(spec: String, words: String) -> Item  // An element holding one text: span("b", "bold words").
-func field(spec: String, placeholder: String, value: String = unset) -> Item  // A text field; spec must give an id ("textarea#prompt"), under which its text is kept. Enter says Submitted(id); Shift-Enter starts a new line. With value...
+func field(spec: String, placeholder: String, value: String = unset) -> Item  // A text field; spec must give an id ("textarea#prompt"), under which its text is kept. Enter says Submitted(id). An "input" is one line: line breaks pasted...
 let unset  // Stands for a field without a value; no text a person can type.
 func virtual(spec: String, width: Float, height: Float, left: Float, top: Float, children: Array<Item>) -> Item  // A scroller over content too large to build (M544), 100 000 rows of a sheet: it scrolls over width by height CSS pixels, of which the program builds the part...
 func surface(spec: String, children: Array<Item>) -> Item  // A place another program paints (M544): std/ui draws there the last picture given with setPicture!, or the children until there is one, and hands over what...
@@ -1661,6 +1682,7 @@ Item.onDrag(action: String) -> Item  // The element that can be dragged on (M562
 Item.onHover(action: String) -> Item  // The element that hears of the mouse over it (M569), as a chart with a tooltip: with the mouse on it, or on what is inside, comes Hovered(action, where),...
 Item.onDouble(action: String) -> Item  // The element with an action for a double click (M544): the first click says the element's own action, if any, the second Clicked(action).
 Item.keys(names: Array<String>) -> Item  // The field that leaves these keys to the program (KeyPressed, a tool's Key) in place of acting on them (M544): .keys(["Left", "Right", "Delete"]); names as...
+Item.joined() -> Item  // The field as a part of one text made of several fields (M645), as the lines of an editor that has a field for each line: with the other joined fields of its...
 Item.css(declarations: String) -> Item  // The element with declarations added to its inline style.
 Item.cls(name: String, enabled: Bool = true) -> Item  // The element with a class, or several separated by spaces (utility classes, M506: .cls("px-2.5 py-1 bg-[#f8f6f2]"), which el's "tag.class" cannot hold), when...
 Item.curves(lines: Array<Curve>) -> Item  // The element with lines drawn behind its children.
@@ -1670,7 +1692,7 @@ Item.tip(text: String) -> Item  // The element with a tooltip: shown when the mo
 ## std/ui/layout
 
 ```
-struct Node { tag: String, id: String, key: String, action: String, field: Bool, placeholder: String, tip: String, text: String, style: Style, kids: Array<Node>, curves: Array<Curve> = [], shapes: Array<Shape> = [], svg: String = "", menu: String = "", drag: String = "", hover: String = "", double: String = "", keys: Array<String> = [], surface: Bool = false, scene: Bool = false, stamp: Int = 0, still: Bool = true, css: String = "", shown: String = "", facts: Option<Facts> = None }  // An element with its computed style, or a text (tag "").
+struct Node { tag: String, id: String, key: String, action: String, field: Bool, placeholder: String, tip: String, text: String, style: Style, kids: Array<Node>, curves: Array<Curve> = [], shapes: Array<Shape> = [], svg: String = "", menu: String = "", drag: String = "", hover: String = "", double: String = "", keys: Array<String> = [], joined: Bool = false, surface: Bool = false, scene: Bool = false, stamp: Int = 0, still: Bool = true, css: String = "", shown: String = "", facts: Option<Facts> = None }  // An element with its computed style, or a text (tag "").
 struct States { hover: Set<String>, active: Set<String>, focus: String }  // What styling needs besides the sheet: which elements are under the mouse, pressed and focused, by key.
 struct Styler { sheet: Sheet, states: States, fields: Map<String, LineEdit>, stamp: Int, families: Set<String> = setOf([]) }  // Makes the styled tree of a view. Where nothing changed since the tree before, the node of that tree is used again, the very same (its stamp too), so that...
 Styler.styled!(item: Item, was: Option<Node>, parent: Style, path: Array<Facts>, place: String, action: String) -> Node  // The styled tree of an item, as a child of `parent`. `was` is the node that was in its place, only where all around it is as it was: the parent's style, the...
@@ -1737,7 +1759,7 @@ Canvas.ring!(r: Rect, radius: Float, widths: Sides, colors: Array<Int>) -> Unit 
 Canvas.curve!(c: Curve, color: Int) -> Unit  // An S curve, a cubic Bézier with level ends, drawn column by column: for each column of pixels the point of the curve over it (x grows along the curve) and...
 Canvas.shadow!(r: Rect, radius: Float, shadow: Shadow) -> Unit  // A soft shadow around r: it fades over `blur` pixels outside the rounded rectangle.
 Canvas.text!(fonts!: Fonts, frag: Frag, style: Style, height: Float, color: Int) -> Unit  // A piece of text whose line starts at top and is `height` tall.
-struct Marks { focus: String, caret: Int, anchor: Int, caretOn: Bool, selected: Map<String, Marked> = mapOf([]), pictures: Map<String, Pixels> = mapOf([]) }  // What painting needs besides the boxes: the focused field and its selection.
+struct Marks { focus: String, caret: Int, anchor: Int, caretOn: Bool, selected: Map<String, Array<Marked>> = mapOf([]), pictures: Map<String, Pixels> = mapOf([]) }  // What painting needs besides the boxes: the focused field and its selection.
 struct Pixels { width: Int, height: Int, bytes: Array<Byte> }  // A picture that is painted on: rows from the top, four bytes a pixel.
 Pixels.paste!(part: Pixels, x: Int, y: Int) -> Unit  // Others over these, their corner at x, y; they must lie within.
 func faded(color: Int, opacity: Float) -> Int  // Colour with its alpha times `opacity`.
@@ -1750,7 +1772,7 @@ func indexAt(fonts!: Fonts, box: Box, onScreenX: Float, onScreenY: Float) -> Int
 
 ```
 struct Painted { width: Int, height: Int, x: Int, y: Int, part: Picture }  // What of a drawn frame the app does not have yet: a part of it, its corner at x, y, or all.
-struct Painter { ui: Ui, view: Item = el("div", []), size: Option<Size> = None, number: Int = 0, drawn: Int = 0, dirty: Bool = false, updated: Array<String> = [], unsent: Clip = Clip(0, 0, 0, 0), taking: Bool = false, ended: Bool = false, said: Array<FromPainter> = [], saying: Bool = false, events: Array<Waiting> = [], handing: Bool = false, listening: Bool = false, told: Int = 0, heard: Int = 0, endingAt: Int = 0, endingTaken: Bool = false, seen: Int = 0, typed: Map<String, Int> = mapOf([]), scrolled: Map<String, Offset> = mapOf([]), shape: Int = 0, wide: Option<Size> = None, scenes: Array<String> = [], spots: Array<Rect> = [], stretched: Array<String> = [], rested: Array<Int> = [], inSight: Bool = true, holding: Bool = false, held: Map<String, Stroke> = mapOf([]), captured: Bool = false, arrived: Array<Arrived> = [] }
+struct Painter { ui: Ui, view: Item = el("div", []), size: Option<Size> = None, number: Int = 0, drawn: Int = 0, dirty: Bool = false, updated: Array<String> = [], unsent: Clip = Clip(0, 0, 0, 0), taking: Bool = false, ended: Bool = false, said: Array<FromPainter> = [], saying: Bool = false, events: Array<Waiting> = [], handing: Bool = false, listening: Bool = false, told: Int = 0, heard: Int = 0, endingAt: Int = 0, endingTaken: Bool = false, seen: Int = 0, caret: Caret = Caret("", 0, 0, 0), typed: Map<String, Int> = mapOf([]), scrolled: Map<String, Offset> = mapOf([]), shape: Int = 0, wide: Option<Size> = None, scenes: Array<String> = [], spots: Array<Rect> = [], stretched: Array<String> = [], rested: Array<Int> = [], inSight: Bool = true, holding: Bool = false, held: Map<String, Stroke> = mapOf([]), captured: Bool = false, arrived: Array<Arrived> = [] }
 enum Arrived { Keyed(Input), Due(Int), Caught(Bool) }  // For the program, besides its events.
 enum SceneSpot { InSight(Int, Int, Int), OutOfSight, NotYet, NoScene, NoPanel }  // Where a scene is to be drawn, for its stage.
 Painter.show!(view: Item, number: Int) -> Bool  // A new view; number 0 gives it the one after the last. False: nobody sees it.
@@ -1763,8 +1785,9 @@ Painter.wantFrame!() -> Unit
 Painter.take!() -> Array<Arrived>  // What came since the last time.
 Painter.scrollTo!(id: String, top: Int, left: Int) -> Bool
 Painter.listen!() -> Unit  // The program reads its events with Panel.event: it knows all of them. When it asks again after the one that told it of its end, it is done with that one, and...
-Painter.took!(event: Int, view: Int) -> Unit  // The program took the event with this number, which happened on that view.
+Painter.took!(event: Int, view: Int, caret: Caret) -> Unit  // The program took the event with this number, which happened on that view, the caret standing there.
 Painter.lastSeen() -> Int
+Painter.lastCaret() -> Caret
 Painter.came!(message: ToPainter) -> Unit
 Painter.end!() -> Unit
 Painter.scene!(id: String) -> SceneSpot  // Where the scene in the element with this id is now.
@@ -1797,16 +1820,26 @@ func fromPainter(message: Json) -> Option<FromPainter>  // The app reads this fr
 
 ```
 struct Place { box: String, run: Int, at: Int }  // Before character `at` of run `run` in the text of the box with this key.
-struct Selection { scope: String, anchor: Place, head: Place }
-struct Marked { from: Place, to: Place }  // The part of one box's text that is selected.
+struct Stretch { anchor: Place, head: Place }  // One range: from where it started to where the mouse, or Shift with an arrow, took it.
+struct Selection { scope: String, ranges: Array<Stretch> }
+static Selection.of(scope: String, anchor: Place, head: Place) -> Selection
+Selection.last() -> Option<Stretch>  // The range that grows.
+Selection.to(head: Place) -> Selection  // With the range that grows reaching to another place.
+struct Marked { from: Place, to: Place, past: Bool = false }  // The part of one box's text that is selected.
 Marked.within(run: Int, start: Int, n: Int) -> Cut  // The selected characters of a piece of text of n characters, from start in its run.
 struct Cut { from: Int, to: Int }
-func textsIn(box: Box) -> Array<Box>  // The boxes of text that can be selected in a box (on the screen), in reading order: not fields, which have a selection of their own, nor what has...
-func placeAt(fonts!: Fonts, texts: Array<Box>, x: Float, y: Float) -> Option<Place>  // The place in the texts nearest to a point: in the nearest line of the nearest box.
-func wordAt(texts: Array<Box>, place: Place, scope: String) -> Option<Selection>  // The word around a place (a double click), and the whole text of its box (a triple one).
-func allOf(texts: Array<Box>, place: Place, scope: String) -> Option<Selection>
-func marked(texts: Array<Box>, s: Selection) -> Map<String, Marked>  // What is selected of each text, by the key of its box.
+func textsIn(box: Box) -> Array<Box>  // The boxes of text that can be selected in a box (on the screen), in reading order: not what has user-select: none, and of fields only the joined ones (the...
+func nearest(texts: Array<Box>, x: Float, y: Float) -> Option<Box>  // The box of text nearest to a point.
+func placeIn(fonts!: Fonts, box: Box, x: Float, y: Float) -> Option<Place>  // The place in a box of text (not a field: paint.indexAt knows those) nearest to a point: in its nearest line.
+func startOf(box: Box) -> Place
+func endOf(box: Box) -> Place
+func wordAt(texts: Array<Box>, place: Place) -> Option<Stretch>  // The word around a place (a double click), and the whole text of its box (a triple one).
+func allOf(texts: Array<Box>, place: Place) -> Option<Stretch>
+func everything(texts: Array<Box>) -> Option<Stretch>  // Everything in the texts: from the start of the first to the end of the last.
+func marked(texts: Array<Box>, s: Selection) -> Map<String, Array<Marked>>  // What is selected of each text, by the key of its box: a part for each range on it.
 func wordsOf(texts: Array<Box>, s: Selection) -> String  // The selected words, as they are copied: texts beside each other (a bullet and its item, the cells of a row) with a blank between, others on lines of their...
+func reaches(texts: Array<Box>, s: Selection) -> Array<Reach>  // What a selection covers of joined fields (M645): for each range the reach from the first field it touches to the last, in the order of the view; ranges that...
+func fieldBeside(texts: Array<Box>, key: String, forward: Bool) -> Option<Box>  // The joined field before or after the text with this key among the texts.
 ```
 
 ## std/ui/style
@@ -1938,7 +1971,9 @@ struct Size { width: Int, height: Int }
 struct Point { x: Int, y: Int }  // A place in the picture, in pixels from its top left corner.
 enum Button { LeftButton, RightButton, MiddleButton }
 enum Pointer { Arrow, Hand, TextBar, Crosshair, OpenHand, ClosedHand, NotAllowed, ResizeSideways, ResizeUpDown, CopyArrow, AliasArrow, MenuArrow, SidewaysTextBar, NoPointer }  // The mouse pointer's shape, as the system draws it.
-enum Event { Pressed(Key), MouseDown(Button, Point), MouseUp(Button, Point), MouseMoved(Point), MouseLeft, Scrolled(Point, Point), Resized(Size), Visible(Bool), Closed, Raw(Input), KeysGone, Ticked(Int) }
+struct Mods { shift: Bool = false, alt: Bool = false, ctrl: Bool = false, command: Bool = false }  // The keys held while a mouse button went down (M645).
+Mods.shortcut() -> Bool  // The key for shortcuts: Command, or Ctrl where there is none.
+enum Event { Pressed(Key), MouseDown(Button, Point, Mods), MouseUp(Button, Point), MouseMoved(Point), MouseLeft, Scrolled(Point, Point), Resized(Size), Visible(Bool), Closed, Raw(Input), KeysGone, Ticked(Int) }
 struct Picture { width: Int, height: Int, pixels: Bytes }  // Rows of pixels from the top; a pixel is four bytes: red, green, blue, and how much of what is under it the pixel covers (255: all of it; the window's own...
 struct Window { size: Size, scale: Int = 1 }
 struct Layer { ... }  // A picture of its own over the window's picture (see the top of the file).

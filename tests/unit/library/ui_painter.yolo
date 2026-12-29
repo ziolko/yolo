@@ -7,8 +7,8 @@ import std/ui/defaults.{look}
 import std/keys.{Input, Stroke, KeyDown, KeyUp, MovedBy, MouseFreed}
 import std/ui/layout.{Box, kidsOf}
 import std/ui/remote.{ToPainter, FromPainter, Ending, Settled, Sized, Did, Taken, Keyboard, Shown, Mouse, WantsFrame, HoldsKeys, WantsMouse, Pasted, Find, Found, WantsKeyboard, Frame, Copied, Shaped, Blinked, Part, toJson, toPainter, fromJson, fromPainter}
-import std/window.{Event, Picture, Raw, KeysGone, Pressed, MouseDown, MouseUp, MouseMoved, MouseLeft, Scrolled, Point, Size, LeftButton, RightButton, Hand, Arrow, TextBar}
-import std/term.{Key, KeyCode, Character, Enter, Esc, Up, Left, Right, Delete, PageDown, F}
+import std/window.{Event, Picture, Raw, KeysGone, Pressed, MouseDown, MouseUp, MouseMoved, MouseLeft, Scrolled, Point, Size, LeftButton, RightButton, Mods, Hand, Arrow, TextBar}
+import std/term.{Key, KeyCode, Character, Enter, Esc, Up, Down, Left, Right, Delete, PageDown, F}
 import std/json.{Json, JObject}
 import std/test.{expect}
 
@@ -21,7 +21,7 @@ async func screenOf(css: String) -> Ui {
 
 func press(code: KeyCode) -> Event { Pressed(Key(code, false, false, false)) }
 
-func clickAt(at: Point) -> Array<Event> { [MouseDown(LeftButton, at), MouseUp(LeftButton, at)] }
+func clickAt(at: Point) -> Array<Event> { [MouseDown(LeftButton, at, Mods()), MouseUp(LeftButton, at)] }
 
 // The runs of text in red, in a box and under it.
 func reds(box: Box) -> Int { box.runs.filter(r => r.style.color == 0xFF0000FF).size() + kidsOf(box).map(k => reds(k)).sum() }
@@ -97,7 +97,7 @@ test "a value does not undo typing the program has not heard of" {
   painter.came!(Taken)
   expect(painter.ui.text("f") == "ab")
   // It heard, and says otherwise.
-  painter.took!(painter.told, 1)
+  painter.took!(painter.told, 1, painter.lastCaret())
   painter.show!(shown("AB"), 0)
   frame = painter.frame!()
   expect(painter.ui.text("f") == "AB")
@@ -158,7 +158,7 @@ test "a double click says its own action" {
   expect(screen.selected() == "")
 }
 
-func right(at: Point) -> Array<Event> { [MouseDown(RightButton, at), MouseUp(RightButton, at)] }
+func right(at: Point) -> Array<Event> { [MouseDown(RightButton, at, Mods()), MouseUp(RightButton, at)] }
 
 test "the right button asks for a menu and presses nothing" {
   let! screen = await screenOf("")
@@ -176,7 +176,7 @@ test "an element to drag on says where the mouse is, and is not clicked" {
   let! screen = await screenOf(".track { position: absolute; left: 100px; top: 50px; width: 200px; height: 20px }")
   screen.draw!(el("div", [el("div.track", [span("div", "thumb").on("thumb")]).onDrag("speed")]))
   let! actions: Array<Action> = []
-  for let e in [MouseDown(LeftButton, Point(110, 60)), MouseMoved(Point(250, 61)), MouseMoved(Point(380, 200)), MouseUp(LeftButton, Point(380, 200))] {
+  for let e in [MouseDown(LeftButton, Point(110, 60), Mods()), MouseMoved(Point(250, 61)), MouseMoved(Point(380, 200)), MouseUp(LeftButton, Point(380, 200))] {
     actions = actions.concat(screen.handle!(e))
   }
   // Past the element too, and the release last; the click inside is not said.
@@ -188,14 +188,14 @@ test "an element to drag on says where the mouse is, and is not clicked" {
   ])
   // Once let go, moving says nothing, and the right button does not drag.
   expect(screen.handle!(MouseMoved(Point(200, 60))) == [])
-  expect(screen.handle!(MouseDown(RightButton, Point(150, 60))) == [])
+  expect(screen.handle!(MouseDown(RightButton, Point(150, 60), Mods())) == [])
 }
 
 test "a drag reaches the program, the newest one only" {
   let! painter = await painterOf(el("div", []).css("width: 100px; height: 40px").onDrag("pad"))
   let frame = painter.frame!()
   expect(frame != None)
-  for let e in [MouseDown(LeftButton, Point(30, 20)), MouseMoved(Point(40, 20)), MouseMoved(Point(60, 25))] { painter.came!(Did(e)) }
+  for let e in [MouseDown(LeftButton, Point(30, 20), Mods()), MouseMoved(Point(40, 20)), MouseMoved(Point(60, 25))] { painter.came!(Did(e)) }
   let! last: Option<Json> = None
   let! count = 0
   let! more = true
@@ -287,13 +287,13 @@ test "an element gone, moved or covered under a still mouse says it left, and a 
 test "a drag ends the hover, and none starts until the button is up" {
   let! screen = await screenOf(two)
   screen.draw!(el("div", [el("div#a", []).onHover("a").onDrag("pan"), el("div#b", []).onHover("b")]))
-  expect(did(screen!, [MouseMoved(Point(110, 60)), MouseDown(LeftButton, Point(110, 60)), MouseMoved(Point(210, 60)), MouseUp(LeftButton, Point(210, 60)), MouseMoved(Point(211, 60))]) == [
+  expect(did(screen!, [MouseMoved(Point(110, 60)), MouseDown(LeftButton, Point(110, 60), Mods()), MouseMoved(Point(210, 60)), MouseUp(LeftButton, Point(210, 60)), MouseMoved(Point(211, 60))]) == [
     Hovered("a", Hover(10.0, 10.0, 100.0, 50.0)), Hovered("a", Hover(10.0, 10.0, 100.0, 50.0, done: true)),
     Dragged("pan", Drag(10.0, 10.0, 100.0, 50.0)), Dragged("pan", Drag(110.0, 10.0, 100.0, 50.0)), Dragged("pan", Drag(110.0, 10.0, 100.0, 50.0, done: true)),
     Hovered("b", Hover(11.0, 10.0, 100.0, 50.0))
   ])
   // Let go outside the window: the drag ends there.
-  expect(did(screen!, [MouseDown(LeftButton, Point(110, 60)), MouseLeft, MouseMoved(Point(20, 20))]) == [
+  expect(did(screen!, [MouseDown(LeftButton, Point(110, 60), Mods()), MouseLeft, MouseMoved(Point(20, 20))]) == [
     Hovered("b", Hover(-90.0, 10.0, 100.0, 50.0, done: true)), Dragged("pan", Drag(10.0, 10.0, 100.0, 50.0)), Dragged("pan", Drag(10.0, 10.0, 100.0, 50.0, done: true))
   ])
 }
@@ -392,7 +392,7 @@ test "a word with an action in a line of text can be clicked and hovered" {
   actions = []
   for let e in clickAt(Point(4, open.y)) { actions = actions.concat(screen.handle!(e)) }
   expect(actions == [Clicked("row")])
-  expect(screen.handle!(MouseDown(RightButton, open)) == [Clicked("menu")])
+  expect(screen.handle!(MouseDown(RightButton, open, Mods())) == [Clicked("menu")])
   // :hover holds on it only while the mouse is on it.
   let red: (Ui) -> Int = s => s.root.map(r => reds(r)) ?? 0
   screen.handle!(MouseMoved(open))
@@ -414,7 +414,7 @@ test "a surface shows its picture and hands over its events" {
   let inside = image.at(60, 30) ?? 0
   expect(inside != (image.at(45, 30) ?? 0) && inside == (image.at(89, 49) ?? 0))
   expect((image.at(91, 30) ?? 0) == (image.at(45, 30) ?? 0))
-  expect(screen.handle!(MouseDown(LeftButton, Point(60, 30))) == [OnSurface("s", MouseDown(LeftButton, Point(10, 10)))])
+  expect(screen.handle!(MouseDown(LeftButton, Point(60, 30), Mods())) == [OnSurface("s", MouseDown(LeftButton, Point(10, 10), Mods()))])
   // It keeps the mouse until the button is up, and has the keyboard.
   expect(screen.handle!(MouseMoved(Point(10, 10))) == [OnSurface("s", MouseMoved(Point(-40, -10)))])
   expect(screen.handle!(MouseUp(LeftButton, Point(10, 10))) == [OnSurface("s", MouseUp(LeftButton, Point(-40, -10)))])
@@ -455,7 +455,7 @@ test "a surface's new picture stays under a menu" {
 }
 
 test "messages are the same on the other side" {
-  let events = [Pressed(Key(Character('ż'), true, false, true, command: true)), press(F(5)), press(Delete), MouseDown(RightButton, Point(-3, 4)), MouseMoved(Point(1, 2)), Scrolled(Point(0, -9), Point(5, 6))]
+  let events = [Pressed(Key(Character('ż'), true, false, true, command: true)), press(F(5)), press(Delete), MouseDown(RightButton, Point(-3, 4), Mods()), MouseMoved(Point(1, 2)), Scrolled(Point(0, -9), Point(5, 6))]
   let there: Array<ToPainter> = [Sized(3, 4, 2), Pasted("a\nb"), Keyboard(true), Blinked, Taken, Find("x")]
   for let m in there.concat(events.map(e => Did(e))) { expect(toPainter(toJson(m)) == Some(m)) }
   let back: Array<FromPainter> = [Frame(Size(8, 9), Part(1, 2, 3, 4)), Shaped(2), Copied("c"), WantsKeyboard, Found("x", None), Found("x", Some(Point(1, 2)))]
@@ -611,7 +611,7 @@ test "told that its new code is about to start, the program hears it and says wh
   expect(event.field("did").text() == Some("restarting"))
   // Not done before it took the event and asks for its next one.
   expect(!painter.startSaying!())
-  painter.took!(event.field("event").int() ?? 0, event.field("view").int() ?? 0)
+  painter.took!(event.field("event").int() ?? 0, event.field("view").int() ?? 0, painter.lastCaret())
   expect(!painter.startSaying!())
   painter.listen!()
   expect(painter.startSaying!())
@@ -622,4 +622,33 @@ test "told that its new code is about to start, the program hears it and says wh
   expect(!painter.startSaying!())
   expect(toPainter(toJson(Ending)) == Some(Ending))
   expect(fromPainter(fromJson(Settled)) == Some(Settled))
+}
+
+test "the caret goes with Enter, a change and a key, and a replacement is told with its stretches" {
+  let line: (String, String) -> Item = (id, words) => field("input#${id}", "", value: words).joined().css("display: block; height: 20px")
+  let! painter = await painterOf(el("div", [line("a", "first"), line("b", "second")]))
+  painter.focus!("a", 2, false)
+  let frame = painter.frame!()
+  painter.came!(Taken)
+  let mine = told(painter!)
+  let carets: (Painter!) -> Array<String> = p! => {
+    let! out: Array<String> = []
+    let! more = true
+    while more {
+      match p.nextEvent!() {
+        Some(let e) => out.append!("${e.field("did").text() ?? ""} ${e.field("value").text() ?? ""} ${e.field("caret").items().map(v => v.text() ?? "${v.int() ?? -1}").join(",")}${e.field("ranges").items().map(r => r.items().map(v => v.text() ?? "${v.int() ?? -1}").join(",")).join(" ")}")
+        None => { more = false }
+      }
+    }
+    out
+  }
+  painter.came!(Did(press(Enter)))
+  painter.came!(Did(press(Character('X'))))
+  painter.came!(Did(press(Up)))
+  expect(carets(painter!) == ["submitted first a,2,2,2", "changed fiXrst a,3,3,3", "key Up a,3,3,3"])
+  // Shift-Down reaches into the next field; a paste over it is the program's to do.
+  painter.came!(Did(Pressed(Key(Down, false, false, true))))
+  painter.came!(Pasted("p\nq"))
+  let after = carets(painter!)
+  expect(after.size() == 1 && (after.at(0) ?? "").startsWith("replaced p\nq a,3,b,"))
 }

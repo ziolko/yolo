@@ -9,11 +9,11 @@
 // taken the last one, so a program that shows views faster than they can be seen does not
 // fall behind.
 
-import std/json.{Json, JBool, JInt, JFloat, JText, JObject, Member}
+import std/json.{Json, JBool, JInt, JFloat, JText, JObject, JList, Member}
 import std/keys.{Input, Stroke, KeyDown, KeyUp, MovedBy, MouseFreed}
 import std/window.{Event, Raw, KeysGone, Resized, Size, MouseMoved, Picture}
-import std/ui.{Ui, Action, Clicked, Submitted, Changed, KeyPressed, Dragged, Hovered, keyName, el}
-import std/ui/item.{Item, Elem, Element}
+import std/ui.{Ui, Action, Clicked, Submitted, Changed, Replaced, KeyPressed, Dragged, Hovered, keyName, el}
+import std/ui/item.{Item, Elem, Element, Caret}
 import std/ui/layout.{Offset, Rect}
 import std/ui/text.{Family}
 import std/math
@@ -62,6 +62,7 @@ pub struct Painter {
   pub endingAt: Int = 0
   pub endingTaken: Bool = false
   pub seen: Int = 0                 // the view it happened on
+  pub caret: Caret = Caret("", 0, 0, 0)       // where the caret stood then (M645)
   pub typed: Map<String, Int> = mapOf([])        // a field's last Changed, by its number
   pub scrolled: Map<String, Offset> = mapOf([])  // the scrollers' places last told
   pub shape: Int = 0                // the pointer's, last told
@@ -217,14 +218,18 @@ impl Painter {
     }
   }
 
-  // The program took the event with this number, which happened on that view.
-  pub func took!(event: Int, view: Int) -> Unit {
+  // The program took the event with this number, which happened on that view, the caret
+  // standing there.
+  pub func took!(event: Int, view: Int, caret: Caret) -> Unit {
     self.heard = event
     self.seen = view
+    self.caret = caret
     if self.endingAt > 0 && event >= self.endingAt { self.endingTaken = true }
   }
 
   pub func lastSeen() -> Int { self.seen }
+
+  pub func lastCaret() -> Caret { self.caret }
 
   // --- from the app ---
 
@@ -308,11 +313,14 @@ impl Painter {
   func acted!(action: Action) -> Unit {
     match action {
       Clicked(let what) => self.tell!("clicked", "", [Member("id", JText(what))])
-      Submitted(let id) => self.tell!("submitted", "", [Member("id", JText(id)), Member("value", JText(self.ui.text(id)))])
+      Submitted(let id) => self.tell!("submitted", "", [Member("id", JText(id)), Member("value", JText(self.ui.text(id)))].concat(self.caretNow()))
       Changed(let id) => {
-        self.tell!("changed", "", [Member("id", JText(id)), Member("value", JText(self.ui.text(id)))])
+        self.tell!("changed", "", [Member("id", JText(id)), Member("value", JText(self.ui.text(id)))].concat(self.caretNow()))
         self.typed.set!(id, self.told)
       }
+      // Each stretch as four members of a list: the field it starts in and where, the field
+      // it ends in and where (M645).
+      Replaced(let ranges, let text) => self.tell!("replaced", "", [Member("ranges", JList(ranges.map(r => JList([JText(r.from), JInt(r.start), JText(r.to), JInt(r.end)])))), Member("value", JText(text))])
       // One drag event waits at a time: the newest says where the mouse is (M562).
       Dragged(let what, let d) => self.tell!("dragged", "dragged", [Member("id", JText(what)), Member("x", JFloat(d.x)), Member("y", JFloat(d.y)),
         Member("width", JFloat(d.width)), Member("height", JFloat(d.height)), Member("done", JBool(d.done))])
@@ -323,9 +331,16 @@ impl Painter {
       // Told as KeyDown.
       KeyPressed(_) when self.holding && self.ui.focus == "" => {}
       KeyPressed(let key) => self.tell!("key", "", [Member("id", JText(self.ui.focus)), Member("value", JText(keyName(key))),
-        Member("shift", JBool(key.shift)), Member("command", JBool(key.command || key.ctrl))])
+        Member("shift", JBool(key.shift)), Member("command", JBool(key.command || key.ctrl))].concat(self.caretNow()))
       _ => {}
     }
+  }
+
+  // Where the caret stands as an event is made (M645): it goes with the event, as the
+  // person may have typed on by the time the program takes it.
+  func caretNow() -> Array<Member> {
+    let c = self.ui.caret()
+    [Member("caret", JList([JText(c.id), JInt(c.at), JInt(c.start), JInt(c.end)]))]
   }
 
   // An event for the program; one still waiting of the same kind (when not "") gives way.

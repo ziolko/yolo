@@ -259,9 +259,9 @@ const lanes = Math.max(1, Math.floor(os.cpus().length / 3));
     run('tests/run', []),
     run('tests/run with poisoning freed memory', ['--check']),
     node('tests/errors, tests/run and own source through the front end', 'tools/test-front.js', ['tests/errors', 'tests/run', 'compiler', 'std'], ['tests/errors', 'tests/run', '']),
-    node('tests/tool: the tool profile', 'tests/tool/test.js', ['tests/tool'], ['tests/tool', '']),
+    node('tests/tool: the tool profile', 'tests/tool/test.js', ['tests/tool', 'spec/TOOLS.md'], ['tests/tool', '']),
     node('tests/scene: the 3D helper', 'tests/scene/test.js', ['tests/scene', 'scene', 'gpu'], ['tests/scene', '']),
-    node('workshop: tools made, run under the sandbox, grants remembered', 'workshop/test/test.js', ['workshop', 'build/jit/jit', 'spec/GUIDE.md']),
+    node('workshop: tools made, run under the sandbox, grants remembered', 'workshop/test/test.js', ['workshop', 'build/jit/jit', 'spec/MANUAL.md']),
     node('lexer', 'tools/test-lexer.js', ['tests/syntax']),
     node('parser', 'tools/test-parser.js', ['tests/syntax']),
     node('own sources through the parser', 'tools/check-grammar.js', ['tests/run', 'std', 'compiler'], ['tests/run', '']),
@@ -272,6 +272,7 @@ const lanes = Math.max(1, Math.floor(os.cpus().length / 3));
     node('std/tls', 'tests/tls/test.js', ['tests/tls'], ['tests/tls', '']),
     node('language server', 'lsp/test.js', ['lsp', 'std']),
     { ...node('std/REFERENCE.md is up to date', 'tools/reference.js', ['std', 'compiler/types.yolo']), args: [tool('reference.js'), '--check'] },
+    { ...node('spec/MANUAL.md is up to date', 'tools/manual.js', ['tools/reference.js', 'std', 'compiler/types.yolo', 'compiler/tool.yolo', 'spec/GUIDE.md', 'spec/TOOLS.md']), args: [tool('manual.js'), '--check'] },
     node('inlining: element reads cheap enough to inline, failures and rare ways out of line', 'tools/inlining.js', ['tests/fixtures/inline'], ['tests/fixtures/inline', '']),
   ], 2);
   if (skipped > 0) console.log(`${skipped} checks skipped: nothing they read changed since they passed (--all runs them)`);

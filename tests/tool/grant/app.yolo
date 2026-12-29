@@ -1,6 +1,7 @@
 // Plays the tool app for tests/tool/test.js: starts the tool binary with a grant channel
 // and answers as a person would: readFolder "data" and folder "out" are given the folders
-// named on the command line, site "rates" is given when it is ORIGIN, connections only
+// named on the command line, openFile "doc" and "linked" a file and a link to one in the folder
+// "picked" beside them, saveFile "export" the name it asks for there, site "rates" is given when it is ORIGIN, connections only
 // to sites it gave, connection "echo" to ECHO (tcp://127.0.0.1:port), connection "self"
 // to any port of this machine, a server "server" on the port asked for, the program
 // "git" ("history") with two forms of arguments and "tail" ("follow") with one, in the
@@ -9,6 +10,7 @@
 //
 // app TOOL DATA OUT ORIGIN ECHO
 import std/env
+import std/path
 import std/process.{Child, Exit, Code, Signal, TimedOut}
 import std/task
 import std/toolhost.{Request}
@@ -72,6 +74,9 @@ async func answer(channel: Int, request: Request, data: String, out: String, sit
   match request.kind, request.why {
     "readFolder", "data" => await toolhost.grantFolder(channel, data, false)
     "folder", "out" => await toolhost.grantFolder(channel, out, true)
+    "openFile", "doc" => await toolhost.grantFile(channel, path.join(path.join(path.parent(data), "picked"), "doc.txt"), false)
+    "openFile", "linked" => await toolhost.grantFile(channel, path.join(path.join(path.parent(data), "picked"), "link.txt"), false)
+    "saveFile", "export" => await toolhost.grantFile(channel, path.join(path.join(path.parent(data), "picked"), request.name), true)
     "site", _ | "connection", _ when site => await toolhost.grantSite(channel, request.origin)
     "program", _ when site => await toolhost.grantProgram(channel, request)
     "listen", "server" => await toolhost.grantListener(channel, portOf(request.origin))

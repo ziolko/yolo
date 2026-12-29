@@ -2,7 +2,7 @@
 import workshop/chat/markdown.{copyable, markdownCss}
 import std/test.{expect}
 import std/ui.{Action, Clicked, headless}
-import std/window.{MouseDown, MouseUp, LeftButton, Point}
+import std/window.{MouseDown, MouseUp, LeftButton, Point, Mods}
 
 test "the button gives the code as it is written, and says when it was copied" {
   let answer = "Run this:\n\n```sh\necho a: b\n  echo c\n```\n"
@@ -15,7 +15,7 @@ test "the button gives the code as it is written, and says when it was copied" {
   let! clicked: Array<Action> = []
   for let y in 0..60 {
     let p = Point(380, y * 2)
-    if clicked.size() == 0 { clicked = screen.handle!(MouseDown(LeftButton, p)).concat(screen.handle!(MouseUp(LeftButton, p))) }
+    if clicked.size() == 0 { clicked = screen.handle!(MouseDown(LeftButton, p, Mods())).concat(screen.handle!(MouseUp(LeftButton, p))) }
   }
   expect(clicked == [Clicked("copy:${code}")])
   screen.copy!(code)

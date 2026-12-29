@@ -8,9 +8,10 @@ import workshop/git
 pub struct Place {
   jit: String                   // the program that checks and runs a tool
   scene: String                 // the one that draws a tool's scenes
-  guides: String                // the folder with spec/GUIDE.md and std
+  guides: String                // the folder with spec/ and std
   icon: String
   version: String               // the day of the last change to the language; "" when unknown
+  manual: String = ""           // spec/MANUAL.md: what the agent is told of the language and std (M643)
 }
 
 pub async func placeOf(program: String) -> Place {
@@ -19,13 +20,17 @@ pub async func placeOf(program: String) -> Place {
     Some(let app) => {
       let inside = path.join(app, "Contents/Resources")
       let version = (await fs.read(path.join(inside, "version.txt"))).ok().map(b => String.fromUtf8(b)).flat() ?? ""
-      Place(path.join(dir, "jit"), path.join(dir, "scene"), inside, path.join(inside, "icon.png"), version.trim())
+      Place(path.join(dir, "jit"), path.join(dir, "scene"), inside, path.join(inside, "icon.png"), version.trim(), manual: await manualIn(inside))
     }
     None => {
       let repo = path.parent(path.parent(dir))
-      Place(path.join(repo, "build/jit/jit"), env.get("YOLO_SCENE") ?? path.join(repo, "build/gpu/scene"), repo, path.join(repo, "workshop/icon.png"), await git.versionOf(repo))
+      Place(path.join(repo, "build/jit/jit"), env.get("YOLO_SCENE") ?? path.join(repo, "build/gpu/scene"), repo, path.join(repo, "workshop/icon.png"), await git.versionOf(repo), manual: await manualIn(repo))
     }
   }
+}
+
+async func manualIn(guides: String) -> String {
+  (await fs.read(path.join(guides, "spec/MANUAL.md"))).ok().map(b => String.fromUtf8(b)).flat() ?? ""
 }
 
 // Where the tools are: ~/YOLO, or ~/Tools for who has them there from before (YOLO's own files

@@ -13,7 +13,7 @@ import workshop/models
 import workshop/store
 import workshop/git.{Found}
 
-import workshop/serve.{question, runShown}
+import workshop/serve.{question, runShown, byPicking}
 import workshop/chat/chat.{Said, You, Agent, Thought, Tool, Plan, Ask, Notice}
 import workshop/chat/markdown.{copyable, markdownCss}
 
@@ -896,7 +896,7 @@ func wish(app: App, t: store.Tool) -> String {
 // The question a tool waits with, and its answers.
 func ask(app: App, t: store.Tool) -> Item {
   let run = app.runOf(t.id) ?? Run(running: false)
-  let folder = run.asking.map(r => r.kind == "readFolder" || r.kind == "folder") ?? false
+  let folder = run.asking.map(r => byPicking(r.kind)) ?? false
   let note = match {
     when run.judging => "Auto mode is checking…"
     when run.doubt != "" => run.doubt
@@ -945,6 +945,7 @@ func permissions(app: App) -> Array<Item> {
 // What the tool was allowed, each with a way to take it back.
 func allowed(g: store.Grants) -> Item {
   let lines = g.folders.enumerate().map(f => line("${if f.item.writable { "Change" } else { "Read" }} ${f.item.path} (${f.item.why})", "revoke:folder:${f.index}"))
+    .concat(g.files.enumerate().map(f => line("${if f.item.writable { "Save" } else { "Open" }} ${f.item.path} (${f.item.why})", "revoke:file:${f.index}")))
     .concat(g.origins.enumerate().map(o => line("Reach ${o.item}", "revoke:origin:${o.index}")))
     .concat(g.servers.enumerate().map(s => line("Run a server (${s.item})", "revoke:server:${s.index}")))
     .concat(g.programs.enumerate().map(p => line("Run ${p.item}", "revoke:program:${p.index}")))

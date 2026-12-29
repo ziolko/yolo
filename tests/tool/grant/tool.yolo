@@ -1,6 +1,6 @@
 // A tool (built with --tool) that uses its folders and tries every way out of them.
 // Each line: a label, then "ok VALUE" or "refused REASON"; tests/tool/test.js checks them.
-import std/grant.{ReadFolder, Folder, Site, Program, Ran, Running, Entry, NoEntry, FileEntry, FolderEntry, OtherEntry}
+import std/grant.{ReadFolder, Folder, ReadFile, File, Site, Program, Ran, Running, Entry, NoEntry, FileEntry, FolderEntry, OtherEntry}
 import std/http/message.{Request, Response}
 import std/net/stream.{Connection, Handler}
 
@@ -42,6 +42,7 @@ pub async func main() -> Unit {
     }
     Err(let reason) => failed("out", reason)
   }
+  await files()
   // Descriptors the app holds must not be here: a Connection can be built with any number.
   let! reachable = 0
   for let fd in 4..256 {
@@ -50,6 +51,34 @@ pub async func main() -> Unit {
   say("escape descriptors of the app", Ok("${reachable}"))
   say("refused", (await grant.readFolder("nope")).map(f => f.name))
   say("not before", (await grant.folder("later", prompt: false)).map(f => f.name))
+}
+
+// One file at a time (M644): the one picked, and nothing beside it.
+async func files() -> Unit {
+  match await grant.openFile("doc") {
+    Ok(let doc) => {
+      say("file name", Ok(doc.name))
+      say("file text", await doc.readText())
+    }
+    Err(let reason) => failed("doc", reason)
+  }
+  // A link the person picked is the file it leads to.
+  say("file linked", match await grant.openFile("linked") {
+    Ok(let linked) => (await linked.readText()).map(t => "${linked.name} ${t}")
+    Err(let reason) => Err(reason)
+  })
+  match await grant.saveFile("export", name: "export.txt") {
+    Ok(let export) => {
+      say("save name", Ok(export.name))
+      say("save not there yet", await export.readText())
+      say("save write", (await export.writeText("exported")).map(_ => "done"))
+      say("save read back", await export.readOnly().readText())
+      say("save again", (await export.writeText("again")).map(_ => "done"))
+    }
+    Err(let reason) => failed("export", reason)
+  }
+  say("file refused", (await grant.openFile("nope")).map(f => f.name))
+  say("file not before", (await grant.saveFile("later", prompt: false)).map(f => f.name))
 }
 
 async func reads(data: ReadFolder) -> Unit {

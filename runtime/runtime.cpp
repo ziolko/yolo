@@ -5988,7 +5988,10 @@ static void macServe() {
       } else if (type == 11) {
         passOn = false;
       } else if ((type == 1 || type == 3 || type == 25) && macPlace(event, x, y)) {
-        windowEvent((2LL << 56) | ((int64_t)(type == 1 ? 0 : type == 3 ? 1 : 2) << 48) | (y << 16) | x);
+        // With the keys held, in the bits a key has them (M645): Shift-click, Command-drag.
+        unsigned long flags = send<unsigned long>(event, "modifierFlags");
+        int64_t held = (int64_t)((((flags >> 20) & 1) << 35) | (((flags >> 19) & 1) << 34) | (((flags >> 18) & 1) << 33) | (((flags >> 17) & 1) << 32));
+        windowEvent((2LL << 56) | ((int64_t)(type == 1 ? 0 : type == 3 ? 1 : 2) << 48) | held | (y << 16) | x);
       } else if ((type == 2 || type == 4 || type == 26) && macPlace(event, x, y)) {
         windowEvent((3LL << 56) | ((int64_t)(type == 2 ? 0 : type == 4 ? 1 : 2) << 48) | (y << 16) | x);
       } else if (type == 2 || type == 4 || type == 26) {

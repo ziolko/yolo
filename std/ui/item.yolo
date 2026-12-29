@@ -92,6 +92,65 @@ pub struct Hover {
   pub done: Bool = false
 }
 
+// Where the caret stands in a field (M645): before character `at`, counted as chars()
+// counts, and the selection from `start` to `end`, the same when nothing is selected.
+// id is "" when no field has the focus.
+pub struct Caret {
+  pub id: String
+  pub at: Int
+  pub start: Int
+  pub end: Int
+}
+
+// A stretch of the text of joined fields (Item.joined, M645): from before character `start`
+// of the field `from` to before character `end` of the field `to`, with all of the joined
+// fields between them, as the view has them from top to bottom. In one field `from` and `to`
+// are the same.
+pub struct Reach {
+  pub from: String
+  pub start: Int
+  pub to: String
+  pub end: Int
+}
+
+// Lines after a replacement (replaceIn), and where the caret belongs: before character `at`
+// of line `line`.
+pub struct Rewrite {
+  pub lines: Array<String>
+  pub line: Int
+  pub at: Int
+}
+
+// The lines of a text kept as a joined field for each line, with `text` put in place of the
+// stretches a Replaced event names (M645): the text where the first stretch was, the others
+// only taken away, and a "\n" in the text starting a new line. lineOf says which line a
+// field's id stands for; a stretch of a field it does not know is left alone. The same
+// does Enter at the caret (one stretch in the field, from the caret's start to its end, and
+// "\n") and joining a line to the one before (from the end of that one to the start of
+// this, and "").
+pub func replaceIn(lines: Array<String>, ranges: Array<Reach>, text: String, lineOf: (String) -> Option<Int>) -> Rewrite {
+  let! out = Rewrite(lines, 0, 0)
+  // From the last to the first, so that the places of those before stay as they were.
+  for let r in ranges.enumerate().reversed() {
+    match lineOf(r.item.from), lineOf(r.item.to) {
+      Some(let from), Some(let to) when from >= 0 && to >= from && to < out.lines.size() => {
+        let first = out.lines.get(from).chars()
+        let last = out.lines.get(to).chars()
+        let start = r.item.start.clamp(0, first.size())
+        let put = if r.index == 0 { text.replace("\r\n", "\n").replace("\r", "\n").split("\n") } else { [""] }
+        let head = String.fromChars(first.slice(0, start))
+        let tail = String.fromChars(last.slice(r.item.end.clamp(0, last.size()), last.size()))
+        let end = put.get(put.size() - 1)
+        let made = if put.size() == 1 { ["${head}${end}${tail}"] } else { ["${head}${put.get(0)}"].concat(put.slice(1, put.size() - 1)).append("${end}${tail}") }
+        let at = if put.size() == 1 { start + end.chars().size() } else { end.chars().size() }
+        out = Rewrite(out.lines.slice(0, from).concat(made).concat(out.lines.slice(to + 1, out.lines.size())), from + put.size() - 1, at)
+      }
+      _, _ => {}
+    }
+  }
+  out
+}
+
 pub struct Element {
   pub tag: String
   pub id: String = ""
@@ -105,6 +164,7 @@ pub struct Element {
   pub field: Bool = false           // a text field: its text is std/ui's, under its id
   pub value: Option<String> = None  // the field's text as the program has it (see field)
   pub keys: Array<String> = []      // keys the field leaves to the program (Item.keys)
+  pub joined: Bool = false          // the field is a part of one text with the other joined fields (Item.joined)
   pub surface: Bool = false         // a place another program paints (surface)
   pub scene: Bool = false           // a place the graphics card paints, seen through the view (std/scene.view, M607)
   pub placeholder: String = ""      // shown in an empty field
@@ -187,7 +247,9 @@ pub func text(words: String) -> Item { Words(words) }
 pub func span(spec: String, words: String) -> Item { el(spec, [text(words)]) }
 
 // A text field; spec must give an id ("textarea#prompt"), under which its text is
-// kept. Enter says Submitted(id); Shift-Enter starts a new line.
+// kept. Enter says Submitted(id). An "input" is one line: line breaks pasted into it are
+// dropped. Any other tag ("textarea") keeps lines: Shift-Enter or Alt-Enter starts a new
+// one, and a paste, a value and setText keep theirs (M645).
 //
 // With value the program says what the text is (M544): the field takes it when it differs
 // from the value in the view before, so a view drawn again does not undo what is being
@@ -299,6 +361,24 @@ impl Item {
   pub func keys(names: Array<String>) -> Item {
     match self {
       Elem(let e) => Elem(Element(...e, keys: names))
+      _ => self
+    }
+  }
+
+  // The field as a part of one text made of several fields (M645), as the lines of an
+  // editor that has a field for each line: with the other joined fields of its scroller (or
+  // of the whole view) it is what the blocks of one contenteditable are on a page.
+  // - A selection reaches from it into the others and the text between them: by dragging, by
+  //   Shift with a click or an arrow, and by Command-A pressed again when all of the field
+  //   is selected. Command-drag adds another range. Command-C copies it, a line for a field.
+  // - What std/ui cannot do in one field it hands to the program as Replaced(ranges, text):
+  //   a key or a paste over such a selection, and a paste of several lines into a one-line
+  //   field. The fields are untouched: the program changes its text, shows it and puts the
+  //   caret (focus).
+  // Fields that are not joined are as before: each a selection of its own.
+  pub func joined() -> Item {
+    match self {
+      Elem(let e) => Elem(Element(...e, joined: true))
       _ => self
     }
   }

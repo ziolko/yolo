@@ -39,10 +39,13 @@ function signatureOf(line) {
 // The comment lines right above line `at`, as one sentence or two.
 function commentAbove(lines, at) {
   const parts = [];
+  const most = commentAbove.most;
   for (let i = at - 1; i >= 0 && /^\s*\/\//.test(lines[i]); i--) parts.unshift(lines[i].replace(/^\s*\/\/\s?/, ''));
   const text = parts.join(' ').replace(/\s+/g, ' ').trim();
-  return text.length > 160 ? text.slice(0, 157).replace(/\s+\S*$/, '') + '...' : text;
+  return text.length > most ? text.slice(0, most - 3).replace(/\s+\S*$/, '') + '...' : text;
 }
+// How much of a comment an entry carries: tools/manual.js asks for more.
+commentAbove.most = 160;
 
 function entry(text, comment) { return comment ? `${text}  // ${comment}` : text; }
 
@@ -227,6 +230,18 @@ function reference() {
   }
   return lines.join('\n') + '\n';
 }
+
+// The entries of one module ("std/grant") or of the compiler's own methods, with comments
+// up to `most` characters: for tools/manual.js.
+function entriesOf(name, most) {
+  commentAbove.most = most;
+  const found = moduleEntries(path.join(root, `${name}.yolo`)).out;
+  commentAbove.most = 160;
+  return found;
+}
+
+module.exports = { entriesOf, builtinEntries, sources };
+if (require.main !== module) return;
 
 const text = reference();
 if (process.argv.includes('--check')) {

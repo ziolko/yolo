@@ -6,7 +6,7 @@ import std/net/stream.{Connection}
 import std/toolhost.{Request, SoundFrames}
 import std/test.{expect}
 import workshop/serve.{Decision, decide, allowed, closed, forPerson, question, runKey, runShown, Give, AskPerson, Refuse}
-import workshop/store.{Grants, FolderGrant, drawable}
+import workshop/store.{Grants, FolderGrant, FileGrant, drawable}
 
 func decided(grants: Grants, request: Request) -> Decision { decide(grants, request, "/Users/ada/Tools") }
 
@@ -43,6 +43,27 @@ test "a yes to a run covers that run in that folder" {
   expect(decided(now, Request(...run, at: storageKey)) == AskPerson)
   expect(decided(now, Request(...run, args: ["clean -f"])) == AskPerson)
   expect(runKey(Request(...run, at: "", args: ["notes"])) != runKey(Request(...run, args: [])))
+}
+
+test "a file is picked each time, and had again only without asking" {
+  let open = Request("openFile", "the text", true)
+  let save = Request("saveFile", "the report", true, name: "report.txt")
+  let held = allowed(allowed(Grants(), open, "/a/text.txt"), save, "/a/report.txt")
+  expect(held.files == [FileGrant("the text", "/a/text.txt", false), FileGrant("the report", "/a/report.txt", true)])
+  expect(decided(held, open) == AskPerson && decided(held, save) == AskPerson)
+  expect(decided(held, Request(...open, prompt: false)) == Give && decided(held, Request(...save, prompt: false)) == Give)
+  expect(decided(Grants(), Request(...open, prompt: false)) == Refuse("not allowed before"))
+  // A file picked to read is not one to write; one picked to write can be read.
+  expect(decided(held, Request(...save, why: "the text", prompt: false)) == Refuse("not allowed before"))
+  expect(decided(held, Request(...open, why: "the report", prompt: false)) == Give)
+  // Picked again for the same reason: the one before is forgotten.
+  expect(allowed(held, open, "/b/other.txt").files.map(f => f.path) == ["/a/report.txt", "/b/other.txt"])
+  for let bad in ["../x.txt", "a/b.txt", ".zshrc", "x\n.txt"] { expect(refused(Request(...save, name: bad))) }
+  expect(question(save) == "wants to save a file (report.txt) where you choose: the report")
+  expect(closed("/Users/ada/Tools/.private/x/grants.json", "/Users/ada/Tools") != None && closed("/Users/ada/Documents/report.txt", "/Users/ada/Tools") == None)
+  // A program in a file the tool wrote is not the person's program.
+  expect(decided(held, Request("program", "", true, origin: "/a/report.txt")) == Refuse("the program lies in a folder the tool can change"))
+  expect(decided(held, Request("program", "", true, origin: "/a/text.txt")) == AskPerson)
 }
 
 test "a run is shown with its folder and its arguments apart" {

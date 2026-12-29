@@ -46,7 +46,12 @@
 //   bottom as content grows, unless the person scrolled up (a chat).
 // - Text can be selected with the mouse and copied with Command-C (M542): dragging, a
 //   double click for a word, a triple one for a paragraph; user-select: none on what
-//   should not be. selected() is the text.
+//   should not be. selected() is the text. Command-drag adds another range, and Shift
+//   with a click reaches from where the selection started (M645).
+// - Fields that are joined (Item.joined, M645) are parts of one text, as the lines of an
+//   editor: a selection reaches across them, and what is typed or pasted over it comes
+//   to the program as Replaced, which changes its text itself. caret() says where the
+//   caret is when an action comes.
 // - Drawn on the processor at the display's scale; every frame anew, or only the elements
 //   the program says it changed (redraw!, M588).
 // - Like Elm and Dear ImGui (the view a function of the state), with HTML and CSS
@@ -55,17 +60,17 @@
 import std/math
 import std/task
 import std/image.{Image, rgba}
-import std/window.{Window, Event, Point, Pressed, MouseDown, MouseUp, MouseMoved, MouseLeft, Scrolled, Resized, Visible, Closed, Raw, KeysGone, Ticked, LeftButton, RightButton, Picture, Pointer, Size, Arrow, TextBar}
+import std/window.{Window, Event, Point, Pressed, MouseDown, MouseUp, MouseMoved, MouseLeft, Scrolled, Resized, Visible, Closed, Raw, KeysGone, Ticked, LeftButton, RightButton, Mods, Picture, Pointer, Size, Arrow, TextBar}
 import std/term.{Key, KeyCode, Character, Enter, Tab, Esc, Up, Down, Left, Right, Home, End, Backspace, Delete, PageUp, PageDown, Insert, F}
-import std/line.{LineEdit, Edit, Handled, Copy, Paste, Ignored}
+import std/line.{LineEdit, Edit, Handled, Copy, Paste, Ignored, lined}
 import std/html.{ElementNode, TextNode, CommentNode}
 import std/time
-import std/ui/item.{Item, Elem, Words, Part, Element, Local, Drag, Hover, elementOf, partOf}
+import std/ui/item.{Item, Elem, Words, Part, Element, Local, Drag, Hover, Caret, Reach, elementOf, partOf}
 import std/ui/defaults.{defaults}
 import std/ui/style.{Sheet, Style, emptySheet, Absolute, Fixed, NoDisplay, windowWide, windowTall}
 import std/ui/layout.{Node, States, Box, Rect, Run, Offset, Layout, Styler, kidsOf, piecesOf}
 import std/ui/paint.{Canvas, Clip, Marks, Pixels, canvasOf, caretPlace, indexAt}
-import std/ui/select.{Selection, Marked, textsIn, placeAt, wordAt, allOf, marked, wordsOf}
+import std/ui/select.{Selection, Stretch, Place, Marked, textsIn, nearest, placeIn, wordAt, allOf, everything, marked, wordsOf, reaches, fieldBeside, endOf}
 import std/ui/text.{Fonts, Family, systemFonts, familiesFor}
 
 // --- building elements ---
@@ -92,7 +97,8 @@ pub func text(words: String) -> Item { Words(words) }
 pub func span(spec: String, words: String) -> Item { el(spec, [text(words)]) }
 
 // A text field; spec must give an id ("textarea#prompt"), under which std/ui keeps
-// its text. Enter says Submitted(id); Shift-Enter starts a new line.
+// its text. Enter says Submitted(id). An "input" is one line; any other tag keeps lines:
+// Shift-Enter or Alt-Enter starts a new one, and a paste keeps its own (M645).
 // With value, the text as the program has it (std/ui/item.field, M544).
 pub func field(spec: String, placeholder: String, value: String = item.unset) -> Item { item.field(spec, placeholder, value: value) }
 
@@ -106,7 +112,7 @@ pub func svg(spec: String, width: Float, height: Float, text: String) -> Item { 
 pub func keyName(key: Key) -> String { term.keyName(key) }
 
 // Elements from HTML-like markup: class, id, style, on (the action), placeholder,
-// title; a textarea or an input with an id is a field.
+// title; a textarea or an input with an id is a field, with `joined` a joined one.
 pub func markup(text: String) -> Array<Item> { html.parseFragment(text).filterMap(n => fromHtml(n)) }
 
 func fromHtml(node: html.Node) -> Option<Item> {
@@ -118,7 +124,7 @@ func fromHtml(node: html.Node) -> Option<Item> {
       let isField = (e.tag == "textarea" || e.tag == "input") && e.attr("id") != None
       Some(Elem(Element(
         e.tag, id: e.attr("id") ?? "", classes: classes, style: e.attr("style") ?? "", action: e.attr("on") ?? "",
-        field: isField, placeholder: e.attr("placeholder") ?? "", tip: e.attr("title") ?? "",
+        field: isField, joined: isField && e.attr("joined") != None, placeholder: e.attr("placeholder") ?? "", tip: e.attr("title") ?? "",
         children: e.children.filterMap(c => fromHtml(c))
       )))
     }
@@ -133,8 +139,18 @@ pub enum Action {
   Changed(String)               // the text of the field with this id changed
   // A key no field took: every key when none has the focus, and of those pressed in one
   // Esc, Tab, PageUp and PageDown, Up, Down and Shift-Enter in one line (an input), Left at
-  // the text's start, Right and Delete at its end, and the field's own list (Item.keys).
+  // the text's start, Right and Delete at its end, Backspace at the start of a joined field,
+  // and the field's own list (Item.keys).
   KeyPressed(Key)
+  // What was typed or pasted in place of a stretch of joined fields (Item.joined, M645),
+  // which the program is to do, as the fields' texts are its own: the stretches, in the
+  // order of the view and apart from each other, and the text in their place ("" to
+  // delete, "\n" for Enter, a paste with its lines). The text goes where the first
+  // stretch was, and the others are only taken away. It comes for a key or a paste over a
+  // selection that reaches across fields, and for a paste of several lines into a
+  // one-line field (one stretch in it: its selection, or the caret). Nothing is changed
+  // here: the program changes its text, draws, and puts the caret (focusOn!).
+  Replaced(Array<Reach>, String)
   PastedPicture(String, Bytes)  // Command-V in the field with this id with a picture and no text on the clipboard: the picture as a PNG file
   OnSurface(String, Event)      // what happened on the surface with this id, places measured from its corner (M544)
   Dragged(String, Drag)         // an element with this drag action held and moved (Item.onDrag, M562)
@@ -165,7 +181,7 @@ pub struct Ui {
   pub known: Set<String> = setOf([])  // the classes the sheet was given a utility rule for, or found none (M506)
   pub styledIn: String = ""          // the window's size the styled tree was made in
   pub locals: Map<String, Local> = mapOf([])  // the parts' own state, by id (M507)
-  pub picked: Option<Selection> = None        // text selected outside fields (M542)
+  pub picked: Option<Selection> = None        // text selected across the view (M542): outside fields, and over joined ones (M645)
   pub press: Option<Press> = None             // the mouse is down on text that can be selected
   // The styled tree of the last frame, whose nodes and boxes are used again (M545).
   pub styled: Option<Node> = None
@@ -176,7 +192,7 @@ pub struct Ui {
   pub valued: Map<String, String> = mapOf([])
   pub offered: Map<String, String> = mapOf([])
   pub held: Set<String> = setOf([])
-  pub wanted: Option<Caret> = None            // where the caret is to be put at the next draw
+  pub wanted: Option<Wanted> = None           // where the caret is to be put at the next draw
   // Font families the styles name (M623): those not looked for yet, and all that were.
   pub families: Array<String> = []
   pub sought: Set<String> = setOf([])
@@ -237,11 +253,12 @@ struct Press {
   count: Int                    // which click in a row
   moved: Bool = false
   down: Bool = true             // still held
+  more: Bool = false            // Command is held: once it moves, a range is added to those there
 }
 
 // A caret to put in a field at the next draw, once the field has its text: before
 // character at, or all of the text selected.
-struct Caret {
+struct Wanted {
   id: String
   at: Int
   all: Bool
@@ -317,6 +334,15 @@ impl Ui {
   // The text of a field.
   pub func text(id: String) -> String { self.layout.fields.find(id).map(e => e.text) ?? "" }
 
+  // Where the caret stands in the field with the focus, and what is selected in it (M645):
+  // asked when an action comes (Submitted, Changed, KeyPressed), it is as that left it.
+  pub func caret() -> Caret {
+    match self.layout.fields.find(self.focus) {
+      Some(let edit) => Caret(self.focus, edit.caret, edit.start(), edit.end())
+      None => Caret(self.focus, 0, 0, 0)
+    }
+  }
+
   // Sets the text of a field, the caret at its end.
   pub func setText!(id: String, value: String) -> Unit {
     let end = value.chars().size()
@@ -327,8 +353,10 @@ impl Ui {
   // Puts the keyboard's focus on a field ("" for none), its caret where it was, before
   // character `at`, or with all of the text selected. The field may be new in the next view.
   pub func focusOn!(id: String, at: Int = -1, all: Bool = false) -> Unit {
+    // The program says where the caret is: a selection across fields gives way to it.
+    if self.across() { self.picked = None }
     self.focus = id
-    self.wanted = if at >= 0 || all { Some(Caret(id, at, all)) } else { None }
+    self.wanted = if at >= 0 || all { Some(Wanted(id, at, all)) } else { None }
     self.shown = true
     self.dirty = true
   }
@@ -531,8 +559,9 @@ impl Ui {
     let width = (w * scale.toFloat()).toInt()
     let height = (h * scale.toFloat()).toInt()
     let field = self.layout.fields.find(self.focus) ?? LineEdit("", 0, 0)
-    let marks = Marks(self.focus, field.caret, field.anchor, self.shown && self.keyboard, selected: self.markedIn(box), pictures: self.pictures)
     self.root = Some(box)
+    // No caret while a selection reaches across fields: it is the selection that is typed over.
+    let marks = Marks(self.focus, field.caret, field.anchor, self.shown && self.keyboard && !self.across(), selected: self.markedIn(box), pictures: self.pictures)
     let tip = self.placeTip!(root.style)
     let caret = self.caretPart(scale.toFloat())
     let parts = match before {
@@ -815,7 +844,7 @@ impl Ui {
 
   // --- selected text (M542) ---
 
-  // The text selected with the mouse outside fields; "" for none.
+  // The text selected across the view, outside fields and over joined ones; "" for none.
   pub func selected() -> String {
     match self.picked {
       Some(let s) => wordsOf(self.textsOf(s.scope), s)
@@ -830,7 +859,7 @@ impl Ui {
     }
   }
 
-  func markedIn(root: Box) -> Map<String, Marked> {
+  func markedIn(root: Box) -> Map<String, Array<Marked>> {
     match self.picked {
       Some(let s) => marked(textsIn(find(root, s.scope) ?? root), s)
       None => mapOf([])
@@ -838,13 +867,29 @@ impl Ui {
   }
 
   // The mouse went down outside fields: what was selected no longer is; text here can be.
-  func pressed!(path: Array<Box>, x: Float, y: Float) -> Unit {
-    self.picked = None
+  // With Shift the selection reaches here from where it started, and with Command what
+  // is selected stays, for a range to be added (M645).
+  func pressed!(path: Array<Box>, x: Float, y: Float, held: Mods) -> Unit {
     let before = self.press
     self.press = None
-    if !(path.last().map(b => b.node.style.selectable) ?? false) { return }
+    if !(path.last().map(b => b.node.style.selectable) ?? false) {
+      self.picked = None
+      self.focus = ""
+      return
+    }
     let scope = path.find(b => b.node.style.scrolls()).map(b => b.node.key) ?? path.get(0).node.key
     let now = time.now()
+    if held.shortcut() {
+      self.keep!(scope)
+      self.press = Some(Press(x, y, scope, now, 1, more: true))
+      return
+    }
+    if held.shift && self.reachTo!(scope, x, y) {
+      self.press = Some(Press(x, y, scope, now, 1, moved: true))
+      return
+    }
+    self.picked = None
+    self.focus = ""
     let count = match before {
       Some(let p) when !p.moved && now - p.at < 400 && math.abs(x - p.x) < 4.0 && math.abs(y - p.y) < 4.0 => p.count + 1
       _ => 1
@@ -852,11 +897,119 @@ impl Ui {
     self.press = Some(Press(x, y, scope, now, count))
     if count > 1 {
       let texts = self.textsOf(scope)
-      match placeAt(self.layout.fonts!, texts, x, y) {
-        Some(let place) => { self.picked = if count == 2 { wordAt(texts, place, scope) } else { allOf(texts, place, scope) } }
+      match self.placeAt!(texts, x, y) {
+        Some(let place) => { self.picked = (if count == 2 { wordAt(texts, place) } else { allOf(texts, place) }).map(r => Selection(scope, [r])) }
         None => {}
       }
     }
+  }
+
+  // The place in the texts nearest to a point: in the nearest line of the nearest box.
+  func placeAt!(texts: Array<Box>, x: Float, y: Float) -> Option<Place> {
+    let box = nearest(texts, x, y)?
+    if box.node.field { return Some(Place(box.node.key, 0, indexAt(self.layout.fonts!, box, x, y))) }
+    placeIn(self.layout.fonts!, box, x, y)
+  }
+
+  // --- a selection across joined fields (M645) ---
+
+  // What the selection covers of joined fields; nothing when it holds none.
+  func covered() -> Array<Reach> {
+    match self.picked {
+      Some(let s) => reaches(self.textsOf(s.scope), s)
+      None => []
+    }
+  }
+
+  // Whether the selection reaches over joined fields: then keys are for it, not for the
+  // field with the focus.
+  func across() -> Bool { self.covered().size() > 0 }
+
+  // The scope of a selection that starts in the field with this key: the outermost
+  // scroller around it, or the whole view.
+  func scopeOf(key: String) -> String {
+    match self.root {
+      Some(let root) => pathTo(root, key).find(b => b.node.style.scrolls() && b.node.key != key).map(b => b.node.key) ?? root.node.key
+      None => ""
+    }
+  }
+
+  // Where the selection of the field with the focus started, when that field is joined
+  // and one of these texts.
+  func fieldAnchor(texts: Array<Box>) -> Option<Place> {
+    let id = self.focus
+    texts.find(t => t.node.key == id && t.node.field)?
+    Some(Place(id, 0, (self.layout.fields.find(id) ?? LineEdit("", 0, 0)).anchor))
+  }
+
+  // Makes this the selection. A joined field the head lies in has the focus, its caret at
+  // the head; and one range inside one field is that field's own selection, so that keys
+  // and the mouse in a single field find what they always did.
+  func pick!(next: Selection) -> Unit {
+    self.shown = true
+    self.dirty = true
+    // The field that had the focus keeps no selection of its own beside this one.
+    match self.layout.fields.find(self.focus) {
+      Some(let was) when was.hasSelection() => self.layout.fields.set!(self.focus, LineEdit(...was, anchor: was.caret))
+      _ => {}
+    }
+    let range = match next.last() {
+      Some(let r) => r
+      None => {
+        self.picked = None
+        return
+      }
+    }
+    let head = range.head
+    if !self.textsOf(next.scope).any(t => t.node.key == head.box && t.node.field) {
+      self.picked = Some(next)
+      return
+    }
+    let alone = next.ranges.size() == 1 && range.anchor.box == head.box
+    let! edit = self.layout.fields.find(head.box) ?? LineEdit("", 0, 0)
+    if alone { edit.select!(range.anchor.at, head.at) } else { edit.moveTo!(head.at) }
+    self.layout.fields.set!(head.box, edit)
+    self.focus = head.box
+    self.picked = if alone { None } else { Some(next) }
+  }
+
+  // What is selected stays while a range is added (Command held): the selection in this
+  // scope, or the one of a joined field in it, which becomes a range.
+  func keep!(scope: String) -> Unit {
+    match self.picked {
+      Some(let s) when s.scope == scope => return
+      _ => {}
+    }
+    self.picked = None
+    let texts = self.textsOf(scope)
+    let anchor = match self.fieldAnchor(texts) {
+      Some(let a) => a
+      None => return
+    }
+    let! edit = self.layout.fields.find(anchor.box) ?? LineEdit("", 0, 0)
+    if !edit.hasSelection() { return }
+    self.picked = Some(Selection.of(scope, anchor, Place(anchor.box, 0, edit.caret)))
+    edit.moveTo!(edit.caret)
+    self.layout.fields.set!(anchor.box, edit)
+  }
+
+  // Shift with a click: the selection reaches from where it started to this point. False
+  // when nothing in the scope says where that is.
+  func reachTo!(scope: String, x: Float, y: Float) -> Bool {
+    let texts = self.textsOf(scope)
+    let before = match self.picked {
+      Some(let s) when s.scope == scope => s.ranges
+      _ => []
+    }
+    let anchor = match before.last().map(r => r.anchor) ?? self.fieldAnchor(texts) {
+      Some(let a) => a
+      None => return false
+    }
+    match self.placeAt!(texts, x, y) {
+      Some(let head) => self.pick!(Selection(scope, before.dropLast().append(Stretch(anchor, head))))
+      None => {}
+    }
+    true
   }
 
   // The mouse moved with the button down: the selection reaches it, and its scroller
@@ -866,23 +1019,20 @@ impl Ui {
       Some(let p) when p.down => p
       _ => return
     }
-    if !press.moved {
-      if math.abs(x - press.x) < 4.0 && math.abs(y - press.y) < 4.0 { return }
-      self.press = Some(Press(...press, moved: true))
-    }
+    if !press.moved && math.abs(x - press.x) < 4.0 && math.abs(y - press.y) < 4.0 { return }
+    self.press = Some(Press(...press, moved: true))
     let texts = self.textsOf(press.scope)
-    let anchor = match self.picked {
-      Some(let s) => Some(s.anchor)
-      None => placeAt(self.layout.fonts!, texts, press.x, press.y)
+    let before = match self.picked {
+      Some(let s) when s.scope == press.scope => s.ranges
+      _ => []
     }
-    match anchor, placeAt(self.layout.fonts!, texts, x, y) {
-      Some(let a), Some(let head) => {
-        let next = Some(Selection(press.scope, a, head))
-        if next != self.picked {
-          self.picked = next
-          self.dirty = true
-        }
-      }
+    // A range begins with the first move of a press with Command; else the last one grows,
+    // from where it started: a word (a double click), a place in a joined field, the press.
+    let starts = press.more && !press.moved
+    let kept = if starts { before } else { before.dropLast() }
+    let from = if starts { None } else { before.last().map(r => r.anchor) ?? self.fieldAnchor(texts) }
+    match from ?? self.placeAt!(texts, press.x, press.y), self.placeAt!(texts, x, y) {
+      Some(let anchor), Some(let head) => self.pick!(Selection(press.scope, kept.append(Stretch(anchor, head))))
       _, _ => {}
     }
     match self.fieldBox(press.scope) {
@@ -891,6 +1041,139 @@ impl Ui {
         if past != 0.0 { self.scrollBox!(box, math.max(-40.0, math.min(40.0, past))) }
       }
       _ => {}
+    }
+  }
+
+  // A key while the selection reaches across joined fields; None: not a key for it.
+  func acrossKey!(key: Key, ranges: Array<Reach>) -> Option<Array<Action>> {
+    let shortcut = key.command || key.ctrl
+    match key.code {
+      Character('a') when shortcut => {
+        self.pickAll!(self.picked.map(s => s.scope) ?? "")
+        Some([])
+      }
+      Character('x') when shortcut => {
+        self.copy!(self.selected())
+        Some(self.replaced!(ranges, ""))
+      }
+      Character('v') when shortcut => Some(self.paste!(window.clipboard(), window.clipboardPicture()))
+      Character(_) when shortcut => None
+      Character(let c) => Some(self.replaced!(ranges, c.toString()))
+      Enter => Some(self.replaced!(ranges, "\n"))
+      Backspace | Delete => Some(self.replaced!(ranges, ""))
+      Left | Right | Up | Down | Home | End when key.shift => {
+        self.moveHead!(key)
+        Some([])
+      }
+      // Without Shift the selection gives way to the caret, at its start or its end.
+      Left | Up | Home => {
+        self.caretAt!(ranges.get(0).from, ranges.get(0).start)
+        Some([])
+      }
+      Right | Down | End => {
+        self.caretAt!(ranges.get(ranges.size() - 1).to, ranges.get(ranges.size() - 1).end)
+        Some([])
+      }
+      _ => None
+    }
+  }
+
+  // The program is to put this text in place of what the selection covers; the selection
+  // is over, as its places mean nothing in the text the program makes.
+  func replaced!(ranges: Array<Reach>, text: String) -> Array<Action> {
+    self.picked = None
+    self.dirty = true
+    [Replaced(ranges, text)]
+  }
+
+  func caretAt!(id: String, at: Int) -> Unit {
+    self.picked = None
+    self.focus = id
+    let! edit = self.layout.fields.find(id) ?? LineEdit("", 0, 0)
+    edit.moveTo!(at)
+    self.layout.fields.set!(id, edit)
+    self.shown = true
+    self.dirty = true
+  }
+
+  // Everything in a scope is selected (Command-A a second time).
+  func pickAll!(scope: String) -> Unit {
+    match everything(self.textsOf(scope)) {
+      Some(let all) => self.pick!(Selection(scope, [all]))
+      None => {}
+    }
+  }
+
+  // Shift with an arrow while the selection reaches across fields: its head moves.
+  func moveHead!(key: Key) -> Unit {
+    let s = match self.picked {
+      Some(let s) => s
+      None => return
+    }
+    let head = match s.last() {
+      Some(let r) => r.head
+      None => return
+    }
+    let texts = self.textsOf(s.scope)
+    let forward = key.code == Right || key.code == Down || key.code == End
+    let next = match texts.find(t => t.node.key == head.box) {
+      Some(let box) when box.node.field => self.stepFrom!(texts, box, head.at, key)
+      // The head is on text between the fields: to the field beside it.
+      _ => fieldBeside(texts, head.box, forward).map(b => if forward { Place(b.node.key, 0, 0) } else { endOf(b) })
+    }
+    match next {
+      Some(let place) => self.pick!(s.to(place))
+      None => {}
+    }
+  }
+
+  // Where a key with Shift takes the head of a selection from before character `at` of a
+  // joined field: on in the field, or, when it cannot move there, into the joined field
+  // before or after it. None: it stays.
+  func stepFrom!(texts: Array<Box>, box: Box, at: Int, key: Key) -> Option<Place> {
+    let id = box.node.key
+    let! edit = LineEdit(self.text(id), at, at, lines: box.node.tag != "input")
+    let upDown = key.code == Up || key.code == Down
+    if upDown && edit.lines { self.vertical!(edit!, id, Key(...key, shift: true)) }
+    if !upDown { edit.key!(Key(...key, shift: true)) }
+    if edit.caret != at { return Some(Place(id, 0, edit.caret)) }
+    if key.command { return None }
+    let forward = key.code == Right || key.code == Down
+    match key.code {
+      Left | Right => fieldBeside(texts, id, forward).map(b => if forward { Place(b.node.key, 0, 0) } else { endOf(b) })
+      // A line up or down, keeping the place across.
+      Up | Down => {
+        let other = fieldBeside(texts, id, forward)?
+        let from = caretPlace(self.layout.fonts!, box, at)
+        Some(Place(other.node.key, 0, indexAt(self.layout.fonts!, other, from.x, if forward { other.y + 1.0 } else { other.y + other.h - 1.0 })))
+      }
+      _ => None
+    }
+  }
+
+  // A key in a joined field that makes its selection reach out of it: Command-A when all of
+  // the field is selected, and Shift with an arrow that cannot move in the field. False:
+  // the key is the field's own.
+  func reachesOut!(key: Key, id: String, edit: LineEdit) -> Bool {
+    let box = match self.fieldBox(id) {
+      Some(let b) when b.node.field && b.node.joined => b
+      _ => return false
+    }
+    let scope = self.scopeOf(id)
+    if key.code == Character('a') && (key.command || key.ctrl) {
+      if edit.start() != 0 || edit.end() != edit.text.chars().size() { return false }
+      self.pickAll!(scope)
+      return true
+    }
+    let arrow = key.code == Left || key.code == Right || key.code == Up || key.code == Down
+    if !arrow || !key.shift { return false }
+    let texts = self.textsOf(scope)
+    match self.stepFrom!(texts, box, edit.caret, key) {
+      Some(let place) when place.box != id => {
+        self.pick!(Selection.of(scope, Place(id, 0, edit.anchor), place))
+        true
+      }
+      _ => false
     }
   }
 
@@ -906,7 +1189,7 @@ impl Ui {
 
   func handled!(event: Event) -> Array<Action> {
     match event {
-      MouseDown(_, _) | Scrolled(_, _) | Pressed(_) => self.hushTip!()
+      MouseDown(_, _, _) | Scrolled(_, _) | Pressed(_) => self.hushTip!()
       _ => {}
     }
     match event {
@@ -949,11 +1232,11 @@ impl Ui {
         out
       }
       // The right button asks for the menu of what it is on (onMenu) and presses nothing.
-      MouseDown(RightButton, let at) when self.surfaceAt(at.x.toFloat(), at.y.toFloat()) == "" => {
+      MouseDown(RightButton, let at, _) when self.surfaceAt(at.x.toFloat(), at.y.toFloat()) == "" => {
         let menu = self.under(at.x.toFloat(), at.y.toFloat()).filter(b => b.node.menu != "").last().map(b => b.node.menu) ?? ""
         if menu == "" { [] } else { self.taken!([Clicked(menu)]) }
       }
-      MouseDown(_, let at) => self.down!(event, at.x.toFloat(), at.y.toFloat())
+      MouseDown(_, let at, let held) => self.down!(event, at.x.toFloat(), at.y.toFloat(), held)
       MouseUp(_, let at) when self.grabbed != "" => {
         let id = self.grabbed
         self.grabbed = ""
@@ -1000,7 +1283,7 @@ impl Ui {
     let moved: (Point) -> Point = p => Point(p.x - math.round(from.x).toInt(), p.y - math.round(from.y).toInt())
     OnSurface(id, match event {
       MouseMoved(let at) => MouseMoved(moved(at))
-      MouseDown(let button, let at) => MouseDown(button, moved(at))
+      MouseDown(let button, let at, let held) => MouseDown(button, moved(at), held)
       MouseUp(let button, let at) => MouseUp(button, moved(at))
       Scrolled(let by, let at) => Scrolled(by, moved(at))
       _ => event
@@ -1040,7 +1323,7 @@ impl Ui {
     count
   }
 
-  func down!(event: Event, x: Float, y: Float) -> Array<Action> {
+  func down!(event: Event, x: Float, y: Float, held: Mods) -> Array<Action> {
     self.mouse = Rect(x, y, 0.0, 0.0)
     let path = self.under(x, y)
     let on = self.surfaceAt(x, y)
@@ -1073,6 +1356,26 @@ impl Ui {
     self.pressed = self.actionAt(path)
     self.dirty = true
     match path.filter(b => b.node.field).last() {
+      // A joined field (M645): the press may become a selection that leaves it, so it is
+      // followed as one on text is (pickTo!), in the scope the field lies in.
+      Some(let box) when box.node.joined => {
+        let key = box.node.key
+        let scope = path.find(b => b.node.style.scrolls() && b.node.key != key).map(b => b.node.key) ?? path.get(0).node.key
+        self.shown = true
+        if held.shortcut() {
+          self.keep!(scope)
+          self.press = Some(Press(x, y, scope, time.now(), 1, more: true))
+          return []
+        }
+        if held.shift && self.reachTo!(scope, x, y) {
+          self.press = Some(Press(x, y, scope, time.now(), 1, moved: true))
+          return []
+        }
+        self.picked = None
+        self.press = Some(Press(x, y, scope, time.now(), 1))
+        self.caretAt!(key, indexAt(self.layout.fonts!, box, x, y))
+        []
+      }
       Some(let box) => {
         self.picked = None
         self.press = None
@@ -1086,13 +1389,13 @@ impl Ui {
         []
       }
       None => {
-        self.focus = ""
         // A double click with an action of its own does that, and selects no word.
         if path.any(b => b.node.double != "") && (self.clicked.map(p => p.count >= 2) ?? false) {
+          self.focus = ""
           self.picked = None
           self.press = None
         } else {
-          self.pressed!(path, x, y)
+          self.pressed!(path, x, y, held)
         }
         []
       }
@@ -1108,6 +1411,12 @@ impl Ui {
     // Text was selected: no click on what it lies in.
     let dragged = self.press.map(p => p.moved) ?? false
     self.press = self.press.map(p => Press(...p, down: false))
+    // Command pressed and let go without a move added nothing: what was kept for it is
+    // one field's own selection again, when it is no more than that.
+    match self.picked {
+      Some(let s) when !dragged && s.ranges.size() == 1 => self.pick!(s)
+      _ => {}
+    }
     if !dragged && action != "" && action == self.pressed { [Clicked(action)] } else { [] }
   }
 
@@ -1194,9 +1503,18 @@ impl Ui {
         return []
       }
     }
+    // A selection across joined fields takes the keys that change or move it (M645).
+    let ranges = self.covered()
+    if ranges.size() > 0 {
+      match self.acrossKey!(key, ranges) {
+        Some(let done) => return done
+        None => {}
+      }
+    }
     if self.focus == "" { return [KeyPressed(key)] }
     let id = self.focus
-    let! edit = self.layout.fields.find(id) ?? LineEdit("", 0, 0)
+    let! edit = self.editOf(id)
+    if self.reachesOut!(key, id, edit) { return [] }
     if self.leaves(key, edit) { return [KeyPressed(key)] }
     if key.code == Character('v') && (key.command || key.ctrl) { return self.paste!(window.clipboard(), window.clipboardPicture()) }
     let before = edit.text
@@ -1227,6 +1545,14 @@ impl Ui {
     if edit.text != before { result.append(Changed(id)) } else { result }
   }
 
+  // The text of a field as keys and a paste change it: one that is not an "input" keeps
+  // line breaks (M645).
+  func editOf(id: String) -> LineEdit {
+    let edit = self.layout.fields.find(id) ?? LineEdit("", 0, 0)
+    let oneLine = self.fieldBox(id).map(b => b.node.tag == "input") ?? false
+    LineEdit(...edit, lines: !oneLine)
+  }
+
   // Whether the field with the focus leaves a key to the program (KeyPressed).
   func leaves(key: Key, edit: LineEdit) -> Bool {
     let box = match self.fieldBox(self.focus) {
@@ -1240,21 +1566,29 @@ impl Ui {
       Enter => oneLine && key.shift
       Up | Down => oneLine && !key.command
       Left => !edit.hasSelection() && edit.caret == 0
+      // In a joined field the line before is the program's to join this one to.
+      Backspace => box.node.joined && !edit.hasSelection() && edit.caret == 0
       Right | Delete => atEnd
       _ => false
     }
   }
 
   // Puts text from the clipboard in the field with the focus, or tells of the picture
-  // there when there is no text.
+  // there when there is no text. Over a selection across joined fields, and for several
+  // lines into a joined field of one line, the program is told what to put where
+  // (Replaced, M645): the lines are not dropped without a word.
   pub func paste!(words: String, picture: Option<Bytes>) -> Array<Action> {
+    let ranges = self.covered()
+    if ranges.size() > 0 { return if words == "" { [] } else { self.replaced!(ranges, lined(words)) } }
     let id = self.focus
     if id == "" { return [] }
     match picture {
       Some(let png) when words == "" => return [PastedPicture(id, png)]
       _ => {}
     }
-    let! edit = self.layout.fields.find(id) ?? LineEdit("", 0, 0)
+    let! edit = self.editOf(id)
+    let joined = self.fieldBox(id).map(b => b.node.joined) ?? false
+    if joined && !edit.lines && lined(words).contains("\n") { return [Replaced([Reach(id, edit.start(), id, edit.end())], lined(words))] }
     let before = edit.text
     edit.insert!(words)
     self.layout.fields.set!(id, edit)
@@ -1483,6 +1817,17 @@ func spotOf(box: Box, action: String, clip: Rect) -> Option<Rect> {
   None
 }
 
+// The boxes from this one down to the one with a key, outermost first; none when it is
+// not there.
+func pathTo(box: Box, key: String) -> Array<Box> {
+  if box.node.key == key { return [box] }
+  for let kid in kidsOf(box) {
+    let below = pathTo(kid, key)
+    if below.size() > 0 { return [box].concat(below) }
+  }
+  []
+}
+
 // The box with a key.
 func find(box: Box, key: String) -> Option<Box> {
   if box.node.key == key { return Some(box) }
@@ -1503,7 +1848,7 @@ struct Prepared {
 // Whether an event is the left button going down.
 func isLeft(event: Event) -> Bool {
   match event {
-    MouseDown(LeftButton, _) => true
+    MouseDown(LeftButton, _, _) => true
     _ => false
   }
 }

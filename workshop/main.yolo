@@ -6,7 +6,7 @@
 // repository and added from one (workshop/git).
 //
 //   YOLO [--home DIR] [--agent "COMMAND"]   the window; tools in DIR (~/YOLO, workshop/place)
-//   YOLO ... --script FILE [--pick DIR]     headless, driven by a script (tests): a
+//   YOLO ... --script FILE [--pick DIR] [--pick-file FILE]     headless, driven by a script (tests): a
 //                                               folder asked for is DIR, not a picker
 //
 // The agent is the one the person chose: Claude Code, Codex or Antigravity (workshop/agents),
@@ -40,9 +40,10 @@ pub async func main() -> Unit {
       "--agent" => { options = Options(...options, agent: value) }
       "--script" => { options = Options(...options, script: Some(value)) }
       "--pick" => { options = Options(...options, pick: value) }
+      "--pick-file" => { options = Options(...options, pickFile: value) }
       "--picture" => { options = Options(...options, picture: value) }
       _ => {
-        print("usage: YOLO [--home DIR] [--agent \"COMMAND\"] [--script FILE [--pick DIR] [--picture FILE]]")
+        print("usage: YOLO [--home DIR] [--agent \"COMMAND\"] [--script FILE [--pick DIR] [--pick-file FILE] [--picture FILE]]")
         return
       }
     }

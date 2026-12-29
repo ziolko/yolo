@@ -23,6 +23,10 @@
 //   copy, and that a paste is wanted.
 // - Like Go's Bubbles textinput and Rust's tui-input, without the drawing; unlike them
 //   it keeps a selection, as fields in windows have.
+// - With `lines` the text has several lines (M645, a textarea): a line break typed or
+//   pasted stays, and Home, End and Command-Left and -Right go to the ends of the
+//   caret's line. Up and Down are the program's there: only it knows where the lines
+//   wrap.
 
 import std/term.{Key, Character, Left, Right, Up, Down, Home, End, Backspace, Delete}
 
@@ -39,6 +43,7 @@ pub struct LineEdit {
   pub caret: Int                    // the characters before the caret
   pub anchor: Int                   // where the selection started: the caret, when nothing is selected
   pub from: Int = 0                 // the first character in sight (show!)
+  pub lines: Bool = false           // line breaks stay in what is inserted (a textarea)
 }
 
 // Characters that make up a word, for moving and selecting by words: letters, digits
@@ -50,6 +55,9 @@ func wordy(c: Char) -> Bool {
 
 // One line: a line break pasted or typed becomes nothing, a tab a space.
 func oneLine(text: String) -> String { text.replace("\r", "").replace("\n", "").replace("\t", " ") }
+
+// Lines as they are kept: each ends with "\n" alone, whatever system the text was copied on.
+pub func lined(text: String) -> String { text.replace("\r\n", "\n").replace("\r", "\n") }
 
 impl LineEdit {
   // The text with the caret at its end.
@@ -78,7 +86,7 @@ impl LineEdit {
   // The text typed or pasted in place of the selection; the caret after it.
   pub func insert!(text: String) -> Unit {
     let chars = self.text.chars()
-    let added = oneLine(text)
+    let added = if self.lines { lined(text).replace("\t", " ") } else { oneLine(text) }
     self.text = "${String.fromChars(chars.slice(0, self.start()))}${added}${String.fromChars(chars.slice(self.end(), chars.size()))}"
     self.caret = self.start() + added.chars().size()
     self.anchor = self.caret
@@ -138,6 +146,23 @@ impl LineEdit {
     place
   }
 
+  // Where the caret's line starts and ends: the whole text, unless it has lines.
+  pub func lineStart() -> Int {
+    if !self.lines { return 0 }
+    let chars = self.text.chars()
+    let! place = self.caret.min(chars.size())
+    while place > 0 && chars.get(place - 1) != '\n' { place -= 1 }
+    place
+  }
+
+  pub func lineEnd() -> Int {
+    let chars = self.text.chars()
+    if !self.lines { return chars.size() }
+    let! place = self.caret.min(chars.size())
+    while place < chars.size() && chars.get(place) != '\n' { place += 1 }
+    place
+  }
+
   // Takes away the selection, or the text from the caret to a position.
   func remove!(to: Int) -> Unit {
     if !self.hasSelection() { self.anchor = to.clamp(0, self.text.chars().size()) }
@@ -172,7 +197,7 @@ impl LineEdit {
       }
       Left => {
         match {
-          when key.command => self.moveTo!(0, extend: key.shift)
+          when key.command => self.moveTo!(self.lineStart(), extend: key.shift)
           when word => self.moveTo!(self.wordBefore(self.caret), extend: key.shift)
           // Without Shift, a selection gives way to the caret at its start.
           when self.hasSelection() && !key.shift => self.moveTo!(self.start())
@@ -182,24 +207,32 @@ impl LineEdit {
       }
       Right => {
         match {
-          when key.command => self.moveTo!(size, extend: key.shift)
+          when key.command => self.moveTo!(self.lineEnd(), extend: key.shift)
           when word => self.moveTo!(self.wordAfter(self.caret), extend: key.shift)
           when self.hasSelection() && !key.shift => self.moveTo!(self.end())
           _ => self.moveTo!(self.caret + 1, extend: key.shift)
         }
         Handled
       }
-      Home | Up => {
+      Home => {
+        self.moveTo!(self.lineStart(), extend: key.shift)
+        Handled
+      }
+      End => {
+        self.moveTo!(self.lineEnd(), extend: key.shift)
+        Handled
+      }
+      Up => {
         self.moveTo!(0, extend: key.shift)
         Handled
       }
-      End | Down => {
+      Down => {
         self.moveTo!(size, extend: key.shift)
         Handled
       }
       Backspace => {
         match {
-          when key.command => self.remove!(0)
+          when key.command => self.remove!(self.lineStart())
           when word => self.remove!(self.wordBefore(self.caret))
           _ => self.remove!(self.caret - 1)
         }
@@ -207,7 +240,7 @@ impl LineEdit {
       }
       Delete => {
         match {
-          when key.command => self.remove!(size)
+          when key.command => self.remove!(self.lineEnd())
           when word => self.remove!(self.wordAfter(self.caret))
           _ => self.remove!(self.caret + 1)
         }

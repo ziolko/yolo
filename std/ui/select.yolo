@@ -3,9 +3,16 @@
 // the run in it and the character there. So it stays on its words when the view is
 // drawn again, scrolled or made wider. It lies in one scope: the outermost scroller the
 // mouse went down in (a conversation), or the whole view.
+//
+// Since M645 it is modelled on a page's Selection: several ranges (Command-drag adds one),
+// each from an anchor to a head, and it takes in the fields that are joined (Item.joined),
+// as the blocks of one contenteditable. A field's text is one run, its places count the
+// characters of the text. What a selection covers of such fields is told as reaches, for
+// the program to edit: the fields' texts are its own.
 
 import std/math
 import std/line.{LineEdit}
+import std/ui/item.{Reach}
 import std/ui/layout.{Box, kidsOf, sourceOf}
 import std/ui/style.{NoDisplay}
 import std/ui/text.{Fonts, faceOf}
@@ -17,16 +24,37 @@ pub struct Place {
   pub at: Int
 }
 
+// One range: from where it started to where the mouse, or Shift with an arrow, took it.
+pub struct Stretch {
+  pub anchor: Place
+  pub head: Place
+}
+
 pub struct Selection {
   pub scope: String                 // the key of the box it lies in
-  pub anchor: Place                 // where it started
-  pub head: Place                   // where the mouse is
+  pub ranges: Array<Stretch>        // the last is the one that grows
+}
+
+impl Selection {
+  pub static func of(scope: String, anchor: Place, head: Place) -> Selection { Selection(scope, [Stretch(anchor, head)]) }
+
+  // The range that grows.
+  pub func last() -> Option<Stretch> { self.ranges.last() }
+
+  // With the range that grows reaching to another place.
+  pub func to(head: Place) -> Selection {
+    match self.ranges.last() {
+      Some(let r) => Selection(self.scope, self.ranges.dropLast().append(Stretch(r.anchor, head)))
+      None => self
+    }
+  }
 }
 
 // The part of one box's text that is selected.
 pub struct Marked {
   pub from: Place
   pub to: Place
+  pub past: Bool = false            // and the selection goes on after the box: a field's line break is in it
 }
 
 impl Marked {
@@ -52,7 +80,8 @@ pub struct Cut {
 }
 
 // The boxes of text that can be selected in a box (on the screen), in reading order:
-// not fields, which have a selection of their own, nor what has user-select: none.
+// not what has user-select: none, and of fields only the joined ones (the others have a
+// selection of their own), also when they are empty: an empty line is a line.
 pub func textsIn(box: Box) -> Array<Box> {
   let! out: Array<Box> = []
   gather(box, out!)
@@ -60,26 +89,43 @@ pub func textsIn(box: Box) -> Array<Box> {
 }
 
 func gather(box: Box, out!: Array<Box>) -> Unit {
-  if box.node.style.display == NoDisplay || box.node.field { return }
+  if box.node.style.display == NoDisplay { return }
+  if box.node.field {
+    if box.node.joined { out.append!(box) }
+    return
+  }
   if box.frags.size() > 0 && box.node.style.selectable { out.append!(box) }
   for let kid in kidsOf(box) { gather(kid, out!) }
 }
 
-// The place in the texts nearest to a point: in the nearest line of the nearest box.
-pub func placeAt(fonts!: Fonts, texts: Array<Box>, x: Float, y: Float) -> Option<Place> {
-  let! nearest: Option<Box> = None
+// The text of a run of a box as places count it: a field's is its whole text.
+func textOf(box: Box, run: Int) -> String {
+  if box.node.field { return box.node.shown }
+  box.runs.at(run).map(sourceOf) ?? ""
+}
+
+func runsOf(box: Box) -> Int { if box.node.field { 1 } else { box.runs.size() } }
+
+// The box of text nearest to a point.
+pub func nearest(texts: Array<Box>, x: Float, y: Float) -> Option<Box> {
+  let! found: Option<Box> = None
   let! down = 0.0
   let! across = 0.0
   for let t in texts {
     let dy = away(y, t.y, t.y + t.h)
     let dx = away(x, t.x, t.x + t.w)
-    if nearest == None || dy < down || (dy == down && dx < across) {
-      nearest = Some(t)
+    if found == None || dy < down || (dy == down && dx < across) {
+      found = Some(t)
       down = dy
       across = dx
     }
   }
-  let box = nearest?
+  found
+}
+
+// The place in a box of text (not a field: paint.indexAt knows those) nearest to a
+// point: in its nearest line.
+pub func placeIn(fonts!: Fonts, box: Box, x: Float, y: Float) -> Option<Place> {
   if y < box.y { return Some(Place(box.node.key, 0, 0)) }
   if y >= box.y + box.h { return Some(endOf(box)) }
   let inX = x - box.textX()
@@ -104,38 +150,46 @@ pub func placeAt(fonts!: Fonts, texts: Array<Box>, x: Float, y: Float) -> Option
 
 func away(at: Float, from: Float, to: Float) -> Float { math.max(0.0, math.max(from - at, at - to)) }
 
-func endOf(box: Box) -> Place {
-  let last = box.runs.size() - 1
-  Place(box.node.key, last, sourceOf(box.runs.get(last)).chars().size())
+pub func startOf(box: Box) -> Place { Place(box.node.key, 0, 0) }
+
+pub func endOf(box: Box) -> Place {
+  let last = runsOf(box) - 1
+  Place(box.node.key, last, textOf(box, last).chars().size())
 }
 
 // The word around a place (a double click), and the whole text of its box (a triple
 // one).
-pub func wordAt(texts: Array<Box>, place: Place, scope: String) -> Option<Selection> {
+pub func wordAt(texts: Array<Box>, place: Place) -> Option<Stretch> {
   let box = texts.find(t => t.node.key == place.box)?
-  let! edit = LineEdit.of(sourceOf(box.runs.get(place.run)))
+  let! edit = LineEdit.of(textOf(box, place.run))
   edit.selectWord!(place.at)
-  Some(Selection(scope, Place(...place, at: edit.start()), Place(...place, at: edit.end())))
+  Some(Stretch(Place(...place, at: edit.start()), Place(...place, at: edit.end())))
 }
 
-pub func allOf(texts: Array<Box>, place: Place, scope: String) -> Option<Selection> {
+pub func allOf(texts: Array<Box>, place: Place) -> Option<Stretch> {
   let box = texts.find(t => t.node.key == place.box)?
-  Some(Selection(scope, Place(place.box, 0, 0), endOf(box)))
+  Some(Stretch(startOf(box), endOf(box)))
 }
 
-// What is selected of each text, by the key of its box.
-pub func marked(texts: Array<Box>, s: Selection) -> Map<String, Marked> {
-  let! out: Map<String, Marked> = mapOf([])
-  for let one in covered(texts, s) { out.set!(one.box.node.key, one.part) }
+// Everything in the texts: from the start of the first to the end of the last.
+pub func everything(texts: Array<Box>) -> Option<Stretch> { Some(Stretch(startOf(texts.at(0)?), endOf(texts.last()?))) }
+
+// What is selected of each text, by the key of its box: a part for each range on it.
+pub func marked(texts: Array<Box>, s: Selection) -> Map<String, Array<Marked>> {
+  let! out: Map<String, Array<Marked>> = mapOf([])
+  for let range in s.ranges {
+    for let one in covered(texts, range) { out.set!(one.box.node.key, (out.find(one.box.node.key) ?? []).append(one.part)) }
+  }
   out
 }
 
 struct Covered {
   box: Box
+  index: Int                    // its place among the texts
   part: Marked
 }
 
-func covered(texts: Array<Box>, s: Selection) -> Array<Covered> {
+func covered(texts: Array<Box>, s: Stretch) -> Array<Covered> {
   let! a = -1
   let! b = -1
   for let t in texts.enumerate() {
@@ -152,27 +206,34 @@ func covered(texts: Array<Box>, s: Selection) -> Array<Covered> {
   let! out: Array<Covered> = []
   for let i in first..last + 1 {
     let box = texts.get(i)
-    let start = if i == first { from } else { Place(box.node.key, 0, 0) }
+    let start = if i == first { from } else { startOf(box) }
     let end = if i == last { to } else { endOf(box) }
-    out.append!(Covered(box, Marked(start, end)))
+    out.append!(Covered(box, i, Marked(start, end, past: i < last)))
   }
   out
 }
 
 // The selected words, as they are copied: texts beside each other (a bullet and its
 // item, the cells of a row) with a blank between, others on lines of their own, with an
-// empty line where the view leaves a gap (paragraphs).
+// empty line where the view leaves a gap (paragraphs). Joined fields are the lines of one
+// text: a line each, empty ones too, whatever lies between them in the view. Several ranges
+// are lines of their own, in the order of the view.
 pub func wordsOf(texts: Array<Box>, s: Selection) -> String {
+  let ranges = s.ranges.map(r => covered(texts, r)).filter(c => c.size() > 0).sortedBy(c => orderOf(c.get(0).index, c.get(0).part.from))
+  ranges.map(wordsIn).filter(words => words != "").join("\n")
+}
+
+func wordsIn(range: Array<Covered>) -> String {
   let! out: Array<String> = []
   let! before: Option<Box> = None
-  for let one in covered(texts, s) {
+  for let one in range {
     let! words = ""
-    for let r in one.box.runs.enumerate() {
-      let chars = sourceOf(r.item).chars()
-      let cut = one.part.within(r.index, 0, chars.size())
+    for let run in 0..runsOf(one.box) {
+      let chars = textOf(one.box, run).chars()
+      let cut = one.part.within(run, 0, chars.size())
       if cut.to > cut.from { words = "${words}${String.fromChars(chars.slice(cut.from, cut.to))}" }
     }
-    if words != "" {
+    if words != "" || (one.box.node.field && range.size() > 1) {
       match before {
         Some(let b) => out.append!(between(b, one.box))
         None => {}
@@ -185,11 +246,58 @@ pub func wordsOf(texts: Array<Box>, s: Selection) -> String {
 }
 
 func between(a: Box, b: Box) -> String {
-  let line = a.runs.get(0).style.lineHeightPx()
+  if a.node.field && b.node.field { return "\n" }
+  let line = a.runs.at(0).map(r => r.style.lineHeightPx()) ?? 20.0
   let shared = math.min(a.y + a.h, b.y + b.h) - math.max(a.y, b.y)
   match {
     when shared > math.min(a.h, b.h) / 2.0 => " "
     when b.y - (a.y + a.h) >= line * 0.4 => "\n\n"
     _ => "\n"
   }
+}
+
+// A place among the texts as one number, for putting places in the order of the view.
+func orderOf(index: Int, place: Place) -> Int { (index * 4096 + place.run) * 16777216 + place.at }
+
+// What a selection covers of joined fields (M645): for each range the reach from the first
+// field it touches to the last, in the order of the view; ranges that overlap are one, and
+// one that covers no character and no line break of a field is left out.
+pub func reaches(texts: Array<Box>, s: Selection) -> Array<Reach> {
+  let! found: Array<Ends> = []
+  for let range in s.ranges {
+    let fields = covered(texts, range).filter(c => c.box.node.field)
+    match fields.at(0), fields.last() {
+      Some(let first), Some(let last) => {
+        let ends = Ends(first.index, first.part.from.at, last.index, last.part.to.at)
+        if ends.from < ends.to || ends.start < ends.end { found.append!(ends) }
+      }
+      _, _ => {}
+    }
+  }
+  let! out: Array<Ends> = []
+  for let next in found.sortedBy(e => e.from * 16777216 + e.start) {
+    match out.last() {
+      Some(let before) when next.from < before.to || (next.from == before.to && next.start <= before.end) => {
+        let further = next.to > before.to || (next.to == before.to && next.end > before.end)
+        if further { out = out.dropLast().append(Ends(before.from, before.start, next.to, next.end)) }
+      }
+      _ => out.append!(next)
+    }
+  }
+  out.map(e => Reach(texts.get(e.from).node.key, e.start, texts.get(e.to).node.key, e.end))
+}
+
+// A reach by the places of its fields among the texts.
+struct Ends {
+  from: Int
+  start: Int
+  to: Int
+  end: Int
+}
+
+// The joined field before or after the text with this key among the texts.
+pub func fieldBeside(texts: Array<Box>, key: String, forward: Bool) -> Option<Box> {
+  let at = texts.indexWhere(t => t.node.key == key)?
+  if forward { return texts.slice(at + 1, texts.size()).find(t => t.node.field) }
+  texts.slice(0, at).filter(t => t.node.field).last()
 }

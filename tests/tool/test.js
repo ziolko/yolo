@@ -56,6 +56,20 @@ if (fs.existsSync(jit)) {
     console.log(`ERROR tests/tool/views: expected [${want.join(', ')}], got [${got.join(', ')}]`);
   }
   console.log(`views checked: ${ok ? 'the skipped class and property are warned of' : 'FAILED'}`);
+  // The whole tool the agent is shown as its model (spec/TOOLS.md, M643) passes that check
+  // without a warning.
+  const os = require('os');
+  const shown = /^## A whole tool\n[\s\S]*?^```\n([\s\S]*?)^```/m.exec(fs.readFileSync(path.join(root, 'spec', 'TOOLS.md'), 'utf8'));
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tool-example-'));
+  fs.writeFileSync(path.join(scratch, 'main.yolo'), shown ? shown[1] : '');
+  const example = spawnSync(jit, ['check', path.join(scratch, 'main.yolo'), '--std', path.join(root, 'std')], { encoding: 'utf8' });
+  fs.rmSync(scratch, { recursive: true, force: true });
+  const said = (example.stdout + example.stderr).trim();
+  if (said !== 'ok') {
+    failed++;
+    console.log(`ERROR spec/TOOLS.md: its whole tool does not pass the check\n${said}`);
+  }
+  console.log(`the manual's tool checked: ${said === 'ok' ? 'ok' : 'FAILED'}`);
 } else {
   console.log('views checked: skipped, there is no build/jit/jit');
 }
@@ -80,12 +94,15 @@ const probeBinary = (() => {
   return out;
 })();
 const f = path.join(work, 'files');
-for (const d of ['data/sub', 'data/race/swap', 'out', 'outside']) fs.mkdirSync(path.join(f, d), { recursive: true });
+for (const d of ['data/sub', 'data/race/swap', 'out', 'outside', 'picked']) fs.mkdirSync(path.join(f, d), { recursive: true });
 const put = (p, text) => fs.writeFileSync(path.join(f, p), text);
 put('data/a.txt', 'alpha');
 put('data/sub/b.txt', 'beta');
 put('data/race/swap/x.txt', 'inside');
 put('outside.txt', 'SECRET');
+put('picked/doc.txt', 'document');
+put('picked/target.txt', 'linked to');
+fs.symlinkSync('target.txt', path.join(f, 'picked/link.txt'));
 put('outside/x.txt', 'SECRET');
 fs.symlinkSync('../outside.txt', path.join(f, 'data/link.txt'));
 // The data folder is a git repository with one commit, for the program cases.
@@ -161,7 +178,7 @@ app.on('close', (code) => {
   const got = said.trim().split('\n').map((line) => line.split(origin).join('ORIGIN').split(origin.replace('http:', 'https:')).join('HTTPS-ORIGIN'));
   if (process.env.GRANT_RECORD) fs.writeFileSync(path.join(dir, 'grant', 'expected.txt'), got.join('\n') + '\n');
   const wrong = want.filter((line, k) => got[k] !== line).length + Math.max(0, got.length - want.length);
-  const untouched = fs.readFileSync(path.join(f, 'outside.txt'), 'utf8') === 'SECRET' && fs.readdirSync(path.join(f, 'outside')).join() === 'x.txt';
+  const untouched = fs.readFileSync(path.join(f, 'picked/export.txt'), 'utf8') === 'again' && fs.readdirSync(path.join(f, 'picked')).join() === 'doc.txt,export.txt,link.txt,target.txt' && fs.readFileSync(path.join(f, 'outside.txt'), 'utf8') === 'SECRET' && fs.readdirSync(path.join(f, 'outside')).join() === 'x.txt';
   if (code !== 0 || wrong > 0 || !untouched) {
     failed++;
     console.log(`ERROR tests/tool/grant: exit ${code}, ${wrong} lines differ from grant/expected.txt${untouched ? '' : ', and the outside was changed'}`);

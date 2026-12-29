@@ -5,7 +5,7 @@
 
 import std/json.{Json, JNull, JBool, JInt, JFloat, JText, JList, JObject, Member}
 import std/term.{Key, KeyCode, Character, F}
-import std/window.{Event, Pressed, MouseDown, MouseUp, MouseMoved, MouseLeft, Scrolled, Resized, Visible, Closed, Raw, KeysGone, Ticked, Point, Size, Button, LeftButton, RightButton, MiddleButton, Pointer}
+import std/window.{Event, Pressed, MouseDown, MouseUp, MouseMoved, MouseLeft, Scrolled, Resized, Visible, Closed, Raw, KeysGone, Ticked, Point, Size, Mods, Button, LeftButton, RightButton, MiddleButton, Pointer}
 import std/ui.{keyName}
 import std/keys.{Input, Stroke, KeyDown, KeyUp, MovedBy, MouseFreed}
 import std/ui/layout.{Rect}
@@ -141,6 +141,8 @@ pub func fromPainter(message: Json) -> Option<FromPainter> {
   }
 }
 
+func bit(on: Bool, value: Int) -> Int { if on { value } else { 0 } }
+
 func buttonNumber(button: Button) -> Int {
   match button {
     LeftButton => 0
@@ -152,7 +154,8 @@ func buttonNumber(button: Button) -> Int {
 func eventJson(event: Event) -> Json {
   match event {
     Pressed(let key) => tagged("key", [Member("text", JText(keyName(key))), Member("ctrl", JBool(key.ctrl)), Member("alt", JBool(key.alt)), Member("shift", JBool(key.shift)), Member("command", JBool(key.command))])
-    MouseDown(let button, let at) => tagged("down", [numbers([at.x, at.y, buttonNumber(button)])])
+    // The keys held are the fourth number: 1 Shift, 2 Ctrl, 4 Alt, 8 Command.
+    MouseDown(let button, let at, let held) => tagged("down", [numbers([at.x, at.y, buttonNumber(button), bit(held.shift, 1) + bit(held.ctrl, 2) + bit(held.alt, 4) + bit(held.command, 8)])])
     MouseUp(let button, let at) => tagged("up", [numbers([at.x, at.y, buttonNumber(button)])])
     MouseMoved(let at) => tagged("moved", [numbers([at.x, at.y])])
     MouseLeft => tagged("left", [])
@@ -189,7 +192,10 @@ func eventOf(what: String, message: Json) -> Option<Event> {
       let code = named.find(c => keyName(Key(c, false, false, false)) == name) ?? name.chars().at(0).map(c => Character(c))
       code.map(c => Pressed(Key(c, flag(message, "ctrl"), flag(message, "alt"), flag(message, "shift"), command: flag(message, "command"))))
     }
-    "down" => Some(MouseDown(button, place))
+    "down" => {
+      let held = at.at(3) ?? 0
+      Some(MouseDown(button, place, Mods(shift: held & 1 != 0, ctrl: held & 2 != 0, alt: held & 4 != 0, command: held & 8 != 0)))
+    }
     "up" => Some(MouseUp(button, place))
     "moved" => Some(MouseMoved(place))
     "left" => Some(MouseLeft)

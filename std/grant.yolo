@@ -23,7 +23,7 @@ import std/task
 import std/http
 import std/http/message.{Request, Response, Header}
 import std/ui
-import std/ui/item.{Item, Drag, Hover}
+import std/ui/item.{Item, Drag, Hover, Caret, Reach}
 import std/ui/painter.{Painter, Arrived, Keyed, Due, Caught}
 import std/ui/defaults.{look}
 import std/keys.{Input, MouseFreed}
@@ -47,6 +47,18 @@ pub struct Folder {
   fd: Int
   pub name: String
   pub key: String = ""
+}
+
+// One file the person picked, to read (M644).
+pub struct ReadFile {
+  fd: Int                           // the folder it lies in: nothing else in it is reached
+  pub name: String                  // the file's own name, as the person sees it
+}
+
+// One file the person picked a place and a name for, to write and to read back (M644).
+pub struct File {
+  fd: Int
+  pub name: String
 }
 
 // A program the person allowed the tool to run, such as git: which arguments it may
@@ -118,6 +130,28 @@ pub async func folder(why: String, prompt: Bool = true) -> Result<Folder, String
   let given = (await ask("folder", why, prompt, ""))?
   ensure(given.fd >= 0, "the app granted a folder but sent none")?
   Ok(Folder(given.fd, given.name, key: why))
+}
+
+// One file to read, which the person picks (M644): for a tool that opens a document, a
+// picture, a table. The person picks each time it is asked for, so ask when they press Open,
+// not at the start. With prompt: false nobody is asked: it is the file picked last for the
+// same why, for a tool that goes on with it after it was started again, or Err when there
+// is none. Err also when the person said no.
+pub async func openFile(why: String, prompt: Bool = true) -> Result<ReadFile, String> {
+  let given = (await ask("openFile", why, prompt, ""))?
+  ensure(given.fd >= 0, "the app granted a file but sent none")?
+  Ok(ReadFile(given.fd, given.name))
+}
+
+// One file to write, in a place and under a name the person picks (M644): for a tool that
+// saves or exports. name: the name to start from ("report.pdf"). The file is made by the
+// first write; one that is there already the person agreed to replace. Asked each time and
+// with prompt: false as openFile is: keep the File while the document is open, to save again
+// without asking.
+pub async func saveFile(why: String, name: String = "", prompt: Bool = true) -> Result<File, String> {
+  let given = (await ask("saveFile", why, prompt, "", extra: [Member("name", JText(name))]))?
+  ensure(given.fd >= 0, "the app granted a file but sent none")?
+  Ok(File(given.fd, given.name))
 }
 
 // The tool's own folder (M561), for its data: settings, what the person entered, a cache.
@@ -326,6 +360,23 @@ impl ReadFolder {
   }
 }
 
+impl ReadFile {
+  pub async func read() -> Result<Bytes, String> { await readIn(self.fd, self.name) }
+  // The file as text; bytes that are not UTF-8 are an error.
+  pub async func readText() -> Result<String, String> { await textIn(self.fd, self.name) }
+}
+
+impl File {
+  // Err while nothing was written to a new file.
+  pub async func read() -> Result<Bytes, String> { await readIn(self.fd, self.name) }
+  pub async func readText() -> Result<String, String> { await textIn(self.fd, self.name) }
+  // Writes the whole file, replacing what it held.
+  pub async func write(data: Bytes) -> Result<Unit, String> { await done(2, self.fd, self.name, data) }
+  pub async func writeText(text: String) -> Result<Unit, String> { await done(2, self.fd, self.name, text.utf8()) }
+  // The same file for code that only reads.
+  pub func readOnly() -> ReadFile { ReadFile(self.fd, self.name) }
+}
+
 impl Folder {
   pub async func read(path: String) -> Result<Bytes, String> { await readIn(self.fd, path) }
   pub async func readText(path: String) -> Result<String, String> { await textIn(self.fd, path) }
@@ -412,13 +463,26 @@ func lastName(path: String) -> String {
 // What the person did in the panel.
 pub enum PanelEvent {
   Clicked(String)               // an element with this action (.on, or .onDouble at the second click)
-  Submitted(String, String)     // Enter in the field with this id, and its text
-  Changed(String, String)       // the field's text changed: its id and text
+  // Enter in the field with this id, and its text. Where the caret stood, to break the
+  // line there, is panel.caret().
+  Submitted(String, String)
+  Changed(String, String)       // the field's text changed: its id and text; the caret after it is panel.caret()
+  // The text to put in place of stretches of joined fields (Item.joined, M645), which the
+  // tool does itself, as the fields' texts are its own: the stretches, in the order of the
+  // view and apart from each other, and the text ("" to delete, "\n" for Enter, a paste
+  // with its lines). The text goes where the first stretch was, and the others are only
+  // taken away. It comes for a key or a paste over a selection that reaches across fields,
+  // and for a paste of several lines into a one-line field (one stretch in it: what was
+  // selected, or the caret). The panel changed nothing: change the text, show it, and put
+  // the caret with focus(id, at:).
+  Replaced(Array<Reach>, String)
   // A key no field took: the field it was pressed in ("" for none), its name (std/ui.keyName:
   // "Esc", "Tab", "Up", "Left", "PageDown", "Delete", ..., or the character), and whether
   // Shift and Command (or Ctrl) were held. From a one-line field ("input#id") come Esc, Tab,
   // PageUp, PageDown, Up, Down, Shift-Enter, Left at its start, Right and Delete at its end,
-  // and those in its .keys([...]); with no field in focus, every key.
+  // Backspace at the start of a joined field, and those in its .keys([...]); with no field in
+  // focus, every key. Where the caret stood in
+  // the field is panel.caret().
   Key(String, String, Bool, Bool)
   Scrolled(String, Int, Int)    // the scroller with this id is now this far down and right, in CSS pixels
   Resized(Int, Int)             // the size the view has: on start, and when it changes
@@ -523,6 +587,14 @@ impl Panel {
     open
   }
 
+  // Where the caret stood in the field with the focus when the last event happened (M645):
+  // the field, the caret before character `at` (as chars() counts) and the selection from
+  // `start` to `end`, the same when nothing was selected; after Changed, as the change left
+  // it. It came with the event, so it is not where the person has typed on to since. For
+  // Submitted, to break a line at the caret; for Key, to know that Backspace was pressed at
+  // the start of a line. An event of no field leaves it as it was.
+  pub async func caret() -> Caret { await self.painter->lastCaret() }
+
   // Scrolls the scroller with this id ("" for the whole view), as far as it goes.
   pub async func scrollTo(id: String, top: Int, left: Int = 0) -> Bool {
     let open = await self.painter->scrollTo!(id, top, left)
@@ -548,7 +620,8 @@ impl Panel {
         Some(let text) => parse(text).ok() ?? JObject([])
         None => return Closed
       }
-      await self.painter->took!(message.field("event").int() ?? 0, message.field("view").int() ?? 0)
+      let before = await self.painter->lastCaret()
+      await self.painter->took!(message.field("event").int() ?? 0, message.field("view").int() ?? 0, caretOf(message) ?? before)
       match eventOf(message) {
         Some(let event) => return event
         None => {}
@@ -692,6 +765,10 @@ func eventOf(message: Json) -> Option<PanelEvent> {
     "clicked" => Some(Clicked(id))
     "submitted" => Some(Submitted(id, value))
     "changed" => Some(Changed(id, value))
+    "replaced" => Some(Replaced(message.field("ranges").items().map(r => {
+      let part = r.items()
+      Reach(part.at(0).map(v => v.text()).flat() ?? "", part.at(1).map(v => v.int()).flat() ?? 0, part.at(2).map(v => v.text()).flat() ?? "", part.at(3).map(v => v.int()).flat() ?? 0)
+    }), value))
     "key" => Some(Key(id, value, message.field("shift").bool() ?? false, message.field("command").bool() ?? false))
     "scrolled" => Some(Scrolled(id, number("top"), number("left")))
     "resized" => Some(Resized(number("width"), number("height")))
@@ -700,6 +777,13 @@ func eventOf(message: Json) -> Option<PanelEvent> {
     "restarting" => Some(Restarting)
     _ => None
   }
+}
+
+// The caret an event came with; None for an event of no field.
+func caretOf(message: Json) -> Option<Caret> {
+  let part = message.field("caret").items()
+  let number: (Int) -> Int = k => part.at(k).map(v => v.int()).flat() ?? 0
+  Some(Caret(part.at(0)?.text()?, number(1), number(2), number(3)))
 }
 
 // One message read from a connection, and not a byte more, so that nothing is kept

@@ -30,8 +30,9 @@ pub func command(binary: String, args: Array<String>) -> Command {
 
 // What a tool asks for: the kind of permission, its reason as the person reads it, and
 // whether the person may be asked now (prompt) or only what was allowed before may be
-// given. Kinds: readFolder, folder (answer with grantFolder); storage, the tool's own folder
-// (grantFolder, without asking anyone); site, for HTTP to origin
+// given. Kinds: readFolder, folder (answer with grantFolder); openFile, saveFile, one file the
+// person picks, the second under a name they give, with `name` to start from (grantFile);
+// storage, the tool's own folder (grantFolder, without asking anyone); site, for HTTP to origin
 // "https://host[:port]", and connection, for TCP to "tcp://host:port" or
 // "tls://host:port" (answer with grantSite); open, a connection to the origin of a site
 // or connection it holds (openSite and grantConnection); listen, a server on
@@ -51,6 +52,7 @@ pub struct Request {
   pub rate: Int = 0                 // speaker: frames a second
   pub channels: Int = 0             // speaker: 1 or 2
   pub on: Bool = false              // attention: wanted, or no more
+  pub name: String = ""             // saveFile: the name the tool would give the file
 }
 
 // The tool's next request. Err: the tool has gone, or sent something that is not one.
@@ -67,7 +69,7 @@ pub async func next(channel: Int) -> Result<Request, String> {
   let kind = asked.field("ask").text().okOr("the tool's request names no permission: ${text}")?
   let args = asked.field("args").items().map(a => a.text() ?? "")
   Ok(Request(kind, asked.field("why").text() ?? "", asked.field("prompt").bool() ?? true, origin: asked.field("origin").text() ?? "", args: args, at: asked.field("at").text() ?? "",
-    rate: asked.field("rate").int() ?? 0, channels: asked.field("channels").int() ?? 0, on: asked.field("on").bool() ?? false))
+    rate: asked.field("rate").int() ?? 0, channels: asked.field("channels").int() ?? 0, on: asked.field("on").bool() ?? false, name: asked.field("name").text() ?? ""))
 }
 
 // Grants the folder at path (an absolute path): it is opened here and handed over, with
@@ -87,6 +89,33 @@ pub async func grantFolder(channel: Int, path: String, writable: Bool) -> Result
     None => path
   }
   let sent = await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText(name)), Member("extension", JText(token))]), dir)
+  await closeDescriptor(dir)
+  sent
+}
+
+// Grants the one file at path (an absolute path; M644): the folder it lies in is opened here
+// and handed over, as std/grant reaches files, with a sandbox extension for that file alone,
+// for reading and writing when writable (saveFile; the file need not be there yet), for
+// reading otherwise (openFile). std/grant keeps the folder and the name to itself, and the
+// tool's process can open nothing else there.
+pub async func grantFile(channel: Int, path: String, writable: Bool) -> Result<Unit, String> {
+  let split = path.splitOnceLast("/").okOr("${path}: not a whole path to a file")?
+  ensure(split.after != "", "${path}: not a whole path to a file")?
+  // Where it really lies: a link the person picked is followed here, once, and a file that is
+  // not there yet is named in its real folder.
+  let real = match await realPath(path) {
+    Ok(let whole) => whole
+    Err(_) => "${(await realPath(if split.before == "" { "/" } else { split.before }))?}/${split.after}"
+  }
+  let place = real.splitOnceLast("/").okOr("${real}: not a whole path to a file")?
+  let opening = hostGrantStart(4, 0, if place.before == "" { "/" } else { place.before }, -1)
+  await hostDone(opening)
+  let dir = hostNumber(opening)
+  ensure(dir >= 0, "${path}: ${hostError()}")?
+  let issuing = hostGrantStart(8, 0, real, if writable { 1 } else { 0 })
+  await hostDone(issuing)
+  let token = String.fromUtf8(hostBytes(issuing).okOr(hostError())?) ?? ""
+  let sent = await send(channel, JObject([Member("granted", JBool(true)), Member("name", JText(place.after)), Member("extension", JText(token))]), dir)
   await closeDescriptor(dir)
   sent
 }
